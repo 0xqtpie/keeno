@@ -1,0 +1,159 @@
+/// Discover: the online catalog, or everything a search finds, as a wall of posters on the same grid
+/// as the other screens.
+namespace keeno.mac
+
+/// The narrowest a poster gets before a row holds one fewer, and what is between two.
+priv const POSTER_MIN: f32 = 142.0
+priv const POSTER_GAP: f32 = 18.0
+/// The two lines under a poster, and the air under those.
+priv const POSTER_CAPTION: f32 = 62.0
+
+/// How many posters fit across `w`, and how wide each is.
+pub fn poster_columns(w: f32) -> (u64, f32) {
+    let n = std.num.max(((std.num.max(w, 0.0) + POSTER_GAP) / (POSTER_MIN + POSTER_GAP)).to_u64(), 1)
+    (n, std.num.max(std.f32.floor((w - (n - 1).to_f32() * POSTER_GAP) / n.to_f32()), 1.0))
+}
+
+/// From the top of one row of posters to the next.
+fn poster_row_height(poster_w: f32) -> f32 { std.f32.round(poster_w * 1.5) + POSTER_CAPTION }
+
+/// The wall's scroll view, for `ui.Scene.scroll_of`.
+fn wall_id(gen: u64) -> ui.Id { ui.key("app").child("page").child("discover").child("wall").child("posters-$gen") }
+
+fn draw_discover(s: AppState, t: Theme, mut v: ui.View<AppMsg>) {
+    let vp = v.vp()
+    let d = s.discover
+    let films = d.shown()
+    let w = vp.w - COLUMN - MARGIN
+    v.row("discover", ui.Box { h: .Fill }) { mut v =>
+        v.scroll("choices", ui.Box { w: .Fixed { pt: COLUMN }, h: .Fill }) { mut v => choices(s, d, t, mut v) }
+        v.col("wall", ui.Box { w: .Fixed { pt: w }, h: .Fill }) { mut v =>
+            masthead(d, films.len(), t, w, mut v)
+            rule(mut v, "line", t)
+            // Another list starts at its top.
+            v.scroll("posters-${d.gen}", ui.Box { h: .Fill }) { mut v => wall(s, d, films, t, w, mut v) }
+        }
+    }
+}
+
+/// What is listed, in type as large as the other screens' names, and the field that searches it.
+priv fn masthead(d: DiscoverState, n: u64, t: Theme, w: f32, mut v: ui.View<AppMsg>) {
+    let searching = !d.query.is_empty()
+    let side: f32 = std.num.min(300.0, w * 0.4)
+    let room = w - side - 24.0
+    // An empty field shows its hint in its own color, which must not read as something typed.
+    let field = v.style(ui.Style { bg: .Some(ui.Color.clear()), border: .Some(ui.Color.clear()), color: .Some(if searching { t.ink } else { t.muted }), caret_ink: .Some(t.accent), font: ui.Font.sized(14.0, ui.FACE_REGULAR), pad: ui.Insets.xy(0.0, 6.0) })
+    v.stack("top", ui.Box { h: .Fixed { pt: 112.0 } }) { mut v =>
+        let named = if searching { "“${std.text.trim(d.query)}”" } else { d.title() }
+        let pt = display_size(mut v, [named.clone()], room, 76.0)
+        let shown = fitted(mut v, named, ui.Font.sized(pt, ui.FACE_SEMIBOLD), room)
+        monument(mut v, "title", [shown], 0.0, 82.0, pt, t.ink)
+        at(mut v, "side", ui.Rect.new(w - side, 18.0, side, 72.0)) { mut v =>
+            v.col("lines", ui.Box { h: .Fill, justify: .SpaceBetween }) { mut v =>
+                v.col("search", ui.Box {}) { mut v =>
+                    v.row("row", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                        v.field("query", "Search films and series", d.query, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: field }) { move text => AppMsg.GridType { text } }
+                        v.on_key(.Enter, ui.Mods {}, .GridAsk { gen: d.gen })
+                        if searching { clear_link(mut v, t) }
+                    }
+                    rule(mut v, "under", t)
+                }
+                let count = if n == 1 { "1 TITLE" } else { "$n TITLES" }
+                v.row("count", ui.Box { justify: .End }) { mut v =>
+                    heading(mut v, "text", t, if d.loading && n == 0 { "LOOKING" } else { dotted([if searching || d.list is .ByYear { "" } else { std.text.upper(d.genre) }, count]) })
+                }
+            }
+        }
+    }
+}
+
+priv fn clear_link(mut v: ui.View<AppMsg>, t: Theme) {
+    let box = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.surface), pressed_bg: .Some(t.surface), radius: 2.0 })
+    v.row("clear", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: box }) { mut v =>
+        v.on_click(.GridClear)
+        v.describe_label("Clear the search")
+        v.text("label", "CLEAR", mono_in(mut v, t.accent))
+        v.text("hint", "ESC", mono_in(mut v, t.muted))
+    }
+}
+
+/// The label column: which kind, which list, and which part of it.
+priv fn choices(s: AppState, d: DiscoverState, t: Theme, mut v: ui.View<AppMsg>) {
+    let searching = !d.query.is_empty()
+    v.col("rows", ui.Box { h: .Hug, gap: 0.0, pad: ui.Insets { left: MARGIN, top: 20.0, right: 0.0, bottom: 24.0 } }) { mut v =>
+        choice_head(mut v, "kind", t, "KIND", 0.0)
+        if searching { kind_row(mut v, t, 0, d, .All, "${d.items.len()}") }
+        kind_row(mut v, t, 1, d, .Movies, if searching { "${[f.id.clone() for f in d.items if !f.series].len()}" } else { "" })
+        kind_row(mut v, t, 2, d, .Series, if searching { "${[f.id.clone() for f in d.items if f.series].len()}" } else { "" })
+        choice_head(mut v, "list", t, if searching { "BACK TO THE CATALOG" } else { "LIST" }, 18.0)
+        for (ix, list) in [(10u64, DiscoverList.Popular), (11, .TopRated), (12, .ByYear)] {
+            side_row(mut v, t, ix, list.label(), "", ui.FACE_MEDIUM, !searching && d.list == list, .DiscoverListTo { to: list })
+        }
+        if searching { return }
+        if d.list is .ByYear {
+            choice_head(mut v, "part", t, "YEAR", 18.0)
+            let years = s.discover_years()
+            for i in 0..years.len() { side_row(mut v, t, 20 + i, "${years[i]}", "", ui.FACE_MONO, d.genre == "${years[i]}", .DiscoverGenre { to: "${years[i]}" }) }
+        } else {
+            choice_head(mut v, "part", t, "GENRE", 18.0)
+            side_row(mut v, t, 40, "All", "", ui.FACE_MEDIUM, d.genre.is_empty(), .DiscoverGenre { to: "" })
+            for i in 0..GENRES.len() { side_row(mut v, t, 41 + i, GENRES[i], "", ui.FACE_MEDIUM, d.genre == GENRES[i], .DiscoverGenre { to: GENRES[i].clone() }) }
+        }
+    }
+}
+
+priv fn choice_head(mut v: ui.View<AppMsg>, key: str, t: Theme, text: str, above: f32) {
+    v.col(key, ui.Box { pad: ui.Insets { left: 0.0, top: above, right: 0.0, bottom: 8.0 } }) { mut v => heading(mut v, "text", t, text) }
+}
+
+priv fn kind_row(mut v: ui.View<AppMsg>, t: Theme, ix: u64, d: DiscoverState, kind: DiscoverKind, count: str) {
+    side_row(mut v, t, ix, kind.label(), count, ui.FACE_MEDIUM, d.kind == kind, .DiscoverKindTo { to: kind })
+}
+
+priv fn wall(s: AppState, d: DiscoverState, films: Vec<FilmCard>, t: Theme, w: f32, mut v: ui.View<AppMsg>) {
+    let (n, poster_w) = poster_columns(w)
+    let poster_h = std.f32.round(poster_w * 1.5)
+    // The last poster of a full row ends where the line above it does.
+    let gap = if n > 1 { (w - n.to_f32() * poster_w) / (n - 1).to_f32() } else { 0.0 }
+    v.spacer("head", .Fill, .Fixed { pt: 20.0 })
+    let row: u64 = 0
+    while row * n < films.len() {
+        v.row_ix(row, ui.Box { h: .Fixed { pt: poster_row_height(poster_w) }, gap }) { mut v =>
+            for i in row * n..std.num.min((row + 1) * n, films.len()) { poster_card(s, films[i], t, poster_w, poster_h, mut v) }
+        }
+        row += 1
+    }
+    let say = if !d.note.is_empty() { d.note.clone() } else if d.loading { if films.is_empty() { "Looking through the catalog." } else { "" } } else if films.is_empty() {
+        if d.query.is_empty() { "Nothing here fits. Try another genre or year." } else { "Nothing matches “${std.text.trim(d.query)}”." }
+    } else { "" }
+    if !say.is_empty() { v.text_box("say", say, .Fixed { pt: std.num.min(w, 520.0) }, .Hug, type_in(mut v, t.muted, 14.0, ui.FACE_REGULAR)); v.spacer("air", .Fill, .Fixed { pt: 16.0 }) }
+    let failed = !d.note.is_empty() && films.is_empty() && d.query.is_empty()
+    if d.more || failed {
+        v.row("more", ui.Box { h: .Fixed { pt: 58.0 }, align: .Center }) { mut v =>
+            let label = if d.loading { "LOADING" } else if d.note.is_empty() { "LOAD MORE" } else { "TRY AGAIN" }
+            command(mut v, t, "load", "", label, if d.loading || !d.note.is_empty() { "" } else { "${films.len()} SHOWN" }, .Outline, .DiscoverMore)
+        }
+    }
+    v.spacer("foot", .Fill, .Fixed { pt: 32.0 })
+}
+
+/// An upright poster in a hairline frame, its title and year beneath.
+priv fn poster_card(s: AppState, f: FilmCard, t: Theme, w: f32, h: f32, mut v: ui.View<AppMsg>) {
+    let own = Theme.from_world(f.world)
+    let frame = v.style(ui.Style { bg: .Some(own.surface), border: .Some(t.hairline), border_w: 1.0, clip_children: true, snap_children: true })
+    let edge = v.style(ui.Style { border: .Some(ui.Color.clear()), hover_border: .Some(t.accent), pressed_border: .Some(t.accent), border_w: 1.0, inherit_hover: true })
+    let year = if f.year > 0 { "${f.year}" } else { "" }
+    v.col(f.id, ui.Box { w: .Fixed { pt: w }, gap: 3.0 }) { mut v =>
+        v.on_click(.OpenFilm { id: f.id.clone() })
+        v.describe_label(dotted([f.title.clone(), year.clone()]))
+        v.stack("picture", ui.Box.fixed(w, h)) { mut v =>
+            v.stack("poster", ui.Box.fixed(w, h).with_style(frame)) { mut v =>
+                if s.artwork(f.id).poster is .Some(id) { v.image("image", ui.Size { w, h }, id) } else { dark_screen(mut v, own, w, h) }
+            }
+            v.rect("edge", ui.Box.fill().with_style(edge))
+        }
+        v.spacer("air", .Fill, .Fixed { pt: 4.0 })
+        line_of(mut v, "title", f.title, t.ink, 13.0, ui.FACE_MEDIUM, w)
+        line_of(mut v, "year", dotted([year, if f.series { "SERIES" } else { "" }]), t.muted, 10.0, ui.FACE_MONO, w)
+    }
+}

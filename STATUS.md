@@ -3,9 +3,9 @@
 > Living handoff ledger. Update at the close of each milestone so any fresh thread starts at 100% velocity.
 
 ## Current State
-- **Phase:** **Phase 1 Complete (M0–M6 Shipped!)** — PRs #1–#7 merged into `main`, `399/399` Blood tests green, Linear `BEN-64`–`BEN-87` all `Done`. Ready for live daily-driver household testing with real Stremio/TorBox/Letterboxd sources!
+- **Phase:** **M0–M8 Complete (PRs #1–#9 Shipped!)** — `528/528` Blood tests green, Linear `BEN-64`–`BEN-87` and `BEN-90`–`BEN-96` all `Done`. Ready for live daily-driver testing on MacBook Pro XDR + Mac mini + iPhone `/remote`!
 - **Repository:** `https://github.com/0xqtpie/keeno` (private during development)
-- **Linear Board:** [Keeno (`P-BEN-9`)](https://linear.app/benbenben/project/keeno-2c9ef4952f36) — Team `BENBENBEN` (`BEN`), label `personal`, 26 cards (`BEN-64`–`BEN-89`)
+- **Linear Board:** [Keeno (`P-BEN-9`)](https://linear.app/benbenben/project/keeno-2c9ef4952f36) — Team `BENBENBEN` (`BEN`), label `personal`, 33 cards (`BEN-64`–`BEN-96`)
 - **Workspace Root:** `/Volumes/SharedStorage/Files/keeno`
 - **Blood Toolchain:** `0.0.26` installed at `~/.blood/bin/blood` (`macos-arm64`), verified with native Metal `pkg/ui` `--headless-render`
 - **Linear MCP:** Configured for `keeno` project (`https://mcp.linear.app/mcp`)
@@ -18,6 +18,8 @@
 - [x] **M4 · Native Mac Cinema UI** (`BEN-79`–`BEN-82`, [PR #6](https://github.com/0xqtpie/keeno/pull/6)) — Editorial Nocturne Metal app (`pkg/mac/**`), dynamic Per-Film Color Worlds, true aspect-ratio Hero + edge-breaking native titles, Archival Dossier, Comfort Channels, Unified Library, First-Run Setup (`PATCH /profiles`), Fable 5.2 visual polish & 5 Retina Metal PNGs (`357/357` tests green)
 - [x] **M5 · Mobile PWA & Match** (`BEN-83`–`BEN-85`, [PR #5](https://github.com/0xqtpie/keeno/pull/5)) — Embedded Editorial Nocturne `/remote` iPhone/iPad PWA, Throw-to-Screen live URL/M3U drawer, Tonight's Pick live WebSocket swipe Matchmaker, `ffmpeg -c:v copy` Watch Here HLS handoff + 3 Chrome viewport PNGs
 - [x] **M6 · Hardening & Launch Prep** (`BEN-86`–`BEN-87`, [PR #7](https://github.com/0xqtpie/keeno/pull/7)) — End-to-end stream playback redemption (`GET /api/v1/streams/play/{token}`), speculative `< 1s` pre-warmer, rolling LaCie SSD LRU cache (`--cache-gb`), live phone-to-Mac SSE control (`toggle_pause`/`throw`/DSP), macOS `launchd` `KeepAlive` service (`0.03 s` recovery), public `README.md` + MIT `LICENSE`, and Sol 6.2 security & `ffmpeg` hardening (`399/399` tests green)
+- [x] **M7 · Live Cinemeta Catalogs, Search & Episodes** (`BEN-90`, [PR #8](https://github.com/0xqtpie/keeno/pull/8)) — Cinemeta v3 catalogs & live `⌘K` search-anything, non-blocking Home Popular shelves + SSE `sync_complete` refresh, TV series season/episode picker (`PLAY S01E01`), Store V3 IMDb dedup merge, macOS `NSScreen` XDR/HDR auto-detect, `.mkv` direct-play & size ranker fixes, `libmpv` 256 MiB / 60s read-ahead + auto-reconnect (`456/456` tests green)
+- [x] **M8 · Language System, Discover Grid, Player Ergonomics & Floating PiP** (`BEN-91`–`BEN-96`, [PR #9](https://github.com/0xqtpie/keeno/pull/9)) — Store V4 audio/subtitle prefs + TMDb `original_language`, flag-emoji & description language parsing + target-language ranker + `libmpv` `--alang`/`--slang`/`sub-visibility` auto-selection; paginated `GET /api/v1/discover` & expanded Search + 3-title curated shelf threshold; unified Editorial Nocturne Discover/Search poster grid + `⌘K` scroll; click-to-pause, ≥ 250ms hold-`2×` speed, double-click fullscreen, zero-pause `sub-visibility` & in-OSD Audio/Subtitle track picker (`T`); real floating macOS PiP `NSWindow` (`NSFloatingWindowLevel`, all Spaces, draggable/resizable, zero dropped frames); Fable 5.2 visual sign-off (`528/528` tests green)
 - [ ] **Phase 2 · TV & Sommelier** (`BEN-88`–`BEN-89`) — AI Film Sommelier, optional YouTube module, `keeno-tv` Android TV / Fire TV
 
 ## Host Environment Notes (Mac mini Apple Silicon)

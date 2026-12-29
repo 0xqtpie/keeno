@@ -303,6 +303,7 @@ priv fn describe_release(
     let quality_tag = read_quality(words)
     let subs: Vec<str> = ["esub", "esubs", "msub", "msubs", "multisub", "multisubs", "multi sub", "multi subs"]
     let title = if filename.is_empty() { first_line(details) } else { filename.clone() }
+    let voices = read_voices([filename.clone(), details.clone(), badge.clone()])
     keeno.core.models.StreamCandidate {
         id: ""
         source_kind: .StremioAddon
@@ -320,52 +321,237 @@ priv fn describe_release(
         seeders: read_seeders(details, badge)
         has_embedded_subs: has_any(words, subs)
         is_direct_play: false
-        is_foreign_dub: is_foreign_dub(if filename.is_empty() { first_line(details) } else { filename.clone() })
+        languages: voices.languages
+        multi_audio: voices.multi_audio
     }
 }
 
-/// How release names mark a voice track in English, and in the languages that films are dubbed into.
-priv const ENGLISH_TAGS: [str; 3] = ["eng", "english", "en"]
-priv const DUB_TAGS: [str; 38] = [
-    "dubbed", "dub", "pl", "polish", "pldub", "lektor", "ita", "italian", "rus", "russian", "fre", "french", "truefrench", "vff", "vfq", "ger", "german"
-    "spa", "spanish", "esp", "latino", "castellano", "hindi", "hin", "tamil", "tam", "telugu", "tel", "malayalam", "kannada", "bengali", "ukr", "ukrainian"
-    "tur", "turkish", "dublado", "portuguese", "hungarian"
+/// The voice tracks that a release is said to have.
+@derive(std.Eq, std.Show)
+pub struct Voices {
+    /// Codes such as `en`, in the order they were named, each once.
+    pub languages: Vec<str> = []
+    /// Whether it says to have several, as `MULTi` does.
+    pub multi_audio: bool = false
+}
+
+/// How release names and addons spell the languages of voice tracks.
+priv const VOICE_TAGS: [(str, str); 29] = [
+    ("en", " eng english en "), ("it", " ita italian "), ("es", " spa spanish esp lat latino castellano "), ("fr", " fre french truefrench vff vfq ")
+    ("de", " ger german deu "), ("pl", " pl pol polish pldub lektor "), ("hu", " hun hungarian "), ("ru", " rus russian ")
+    ("pt", " por portuguese dublado ptbr "), ("ja", " jpn japanese "), ("ko", " kor korean "), ("zh", " chi chinese cantonese mandarin ")
+    ("hi", " hin hindi "), ("ta", " tam tamil "), ("te", " tel telugu "), ("ml", " malayalam "), ("kn", " kannada "), ("bn", " bengali ")
+    ("tr", " tur turkish "), ("uk", " ukr ukrainian "), ("cs", " cze czech "), ("nl", " dut dutch "), ("sv", " swe swedish ")
+    ("no", " nor norwegian "), ("da", " dan danish "), ("fi", " fin finnish "), ("ar", " ara arabic "), ("he", " heb hebrew "), ("ro", " rum romanian ")
 ]
 
-/// Whether the first voice track that a release name mentions is a foreign dub: `ITA.ENG` is one,
-/// `ENG.ITA`, `MULTi` and a name without any language are not. Languages count only after the year, the
-/// episode or the resolution, because films are called `The Italian Job` too.
-pub fn is_foreign_dub(name: str) -> bool {
-    let words = std.text.split(release_words([name.clone()]).trim(), " ")
-    let start = words.len()
-    for i in 0..words.len() { if i > 0 && is_year_or_episode(words[i]) { start = i + 1 } }
-    if start >= words.len() {
-        start = words.len()
-        for i in 0..words.len() { if read_resolution(" ${words[i]} ").1 > 0 { start = i + 1; break } }
-    }
-    let tags = words[start..].to_vec()
-    let leads = false
-    let known = false
-    for i in 0..tags.len() {
-        let tag = tags[i].clone()
-        let next = tags.get_cloned(i + 1) ?? ""
-        // `MULTi SUBS` and `Sub ITA` say nothing about the voices.
-        if is_subtitle_word(next) || (i > 0 && is_subtitle_word(tags[i - 1])) { continue }
-        if tag == "multi" { return false }
-        if known { continue }
-        let english = ENGLISH_TAGS.any({ t => t == tag })
-        known = english || DUB_TAGS.any({ t => t == tag })
-        leads = known && !english
-    }
-    leads
+/// Countries whose flags stand for a language, by the two letters that a flag is made of.
+priv const FLAGS: [(str, str); 24] = [
+    ("en", " us gb au "), ("it", " it "), ("es", " es mx ar "), ("fr", " fr "), ("de", " de at "), ("pl", " pl "), ("hu", " hu "), ("ru", " ru ")
+    ("pt", " br pt "), ("ja", " jp "), ("ko", " kr "), ("zh", " cn hk tw "), ("hi", " in "), ("tr", " tr "), ("uk", " ua "), ("cs", " cz ")
+    ("nl", " nl "), ("sv", " se "), ("no", " no "), ("da", " dk "), ("fi", " fi "), ("ro", " ro "), ("ar", " sa "), ("he", " il ")
+]
+
+/// Words that never belong to the title of an episode, so its title ends before the first of them.
+priv const RELEASE_WORDS: str = " web webrip webdl webmux dl bluray bdrip brrip bdmux bdremux dvd dvdrip dvdmux hdtv pdtv satrip remux x264 x265 h264 h265 hevc avc av1 xvid divx 8bit 10bit hdr hdr10 dovi uhd aac ac3 eac3 ddp dd5 ddp5 dts truehd nf amzn dsnp hmax hulu atvp pcok proper repack internal mkv mp4 m4v avi ts "
+
+priv const SUBTITLE_WORDS: str = " sub subs subbed subtitle subtitles "
+
+/// What may stand between `Subs` and the languages they are in.
+priv const SUBTITLE_KINDS: str = " and forced full sdh srt ass pgs "
+
+/// What else a line that only lists voices says.
+priv const VOICE_WORDS: str = " multi dual audio audios and dub dubbed lang language languages original track tracks voice voices "
+
+/// The code in `table` whose spellings include `word`, which is of ASCII letters and digits.
+priv fn code_for(table: [(str, str)], word: str) -> Option<str> {
+    for (code, spellings) in table { if spellings.contains(" $word ") { return .Some(code.clone()) } }
+    .None
 }
 
-priv fn is_subtitle_word(word: str) -> bool { word == "sub" || word == "subs" || word == "subbed" || word == "subtitles" }
+@derive(Copy, std.Eq)
+priv enum TokenKind { Word, Flag, VoiceMark, SubtitleMark }
 
-/// `2014`, `s01`, `s01e02` or `s01e02e03`.
-priv fn is_year_or_episode(word: str) -> bool {
-    let digits = std.bytes.of_str(word).all({ b => std.text.is_ascii_digit(b) })
-    if digits { return word.len() == 4 && (word.starts_with("19") || word.starts_with("20")) }
+/// A word, flag or telling emoji of a line.
+priv struct Token {
+    kind: TokenKind
+    /// A word in lowercase.
+    word: str = ""
+    /// The language it stands for, if it can.
+    language: Option<str> = .None
+    /// Whether it follows a dash, as the name of a release group does.
+    is_dashed: bool = false
+    /// Whether only its first letter is a capital, as in a title.
+    is_capitalized: bool = false
+}
+
+priv fn Token.is_one_of(token: Token, words: str) -> bool { token.kind == .Word && words.contains(" ${token.word} ") }
+
+priv fn Token.is_several(token: Token) -> bool { token.is_one_of(" multi dual ") }
+
+/// Whether it is the name of a language, or stands for several.
+priv fn Token.names_voices(token: Token) -> bool { token.kind == .Word && (token.language is .Some(_) || token.is_several()) }
+
+priv fn push_word(mut tokens: Vec<Token>, mut word: str, is_dashed: bool) {
+    if word.is_empty() { return }
+    let lower = std.text.ascii_lower_str(word)
+    let is_capitalized = std.text.is_ascii_upper(word.byte(0)) && word[1..] == lower[1..]
+    tokens.push(Token { kind: .Word, language: code_for(VOICE_TAGS, lower), word: lower, is_dashed, is_capitalized })
+    word = ""
+}
+
+priv fn tokens_of(line: str) -> Vec<Token> {
+    let tokens: Vec<Token> = []
+    let word = ""
+    let is_dashed = false
+    // A flag is two letters of an alphabet of its own.
+    let half = ""
+    for c in line.chars() {
+        if c < 128 && std.text.is_ascii_alnum(c.to_u8()) {
+            word.push_byte(c.to_u8())
+            half = ""
+            continue
+        }
+        // An accented letter is part of its word, and no tag has one.
+        if c >= 0xc0 && c < 0x2000 {
+            word.push_byte('?')
+            half = ""
+            continue
+        }
+        push_word(mut tokens, mut word, is_dashed)
+        is_dashed = c == 0x2d
+        if c >= 0x1f1e6 && c <= 0x1f1ff {
+            half.push_byte(('a' + (c - 0x1f1e6).to_u8()) & 127)
+            if half.len() == 2 {
+                if code_for(FLAGS, half) is .Some(code) { tokens.push(Token { kind: .Flag, language: .Some(code) }) }
+                half = ""
+            }
+            continue
+        }
+        half = ""
+        match c {
+            // Globes, headphones, a speaker, a microphone and a talking head.
+            0x1f30d | 0x1f30e | 0x1f30f | 0x1f310 | 0x1f3a7 | 0x1f50a | 0x1f399 | 0x1f5e3 => tokens.push(Token { kind: .VoiceMark })
+            // A speech bubble, a memo and letters.
+            0x1f4ac | 0x1f4dd | 0x1f524 => tokens.push(Token { kind: .SubtitleMark })
+            _ => {}
+        }
+    }
+    push_word(mut tokens, mut word, is_dashed)
+    tokens
+}
+
+/// The voice tracks that `texts` name in words or flags: a release's name first, then whatever else is
+/// said about it. Subtitles don't count, nor do words of a title.
+pub fn read_voices(texts: Vec<str>) -> Voices {
+    let voices = Voices {}
+    for text in texts { for line in text.lines() { read_voices_of_line(mut voices, line) } }
+    voices
+}
+
+priv fn read_voices_of_line(mut voices: Voices, line: str) {
+    let tokens = tokens_of(line)
+    let start = tags_start(tokens)
+    let group = group_index(tokens)
+    let is_told = false
+    let in_subtitles = false
+    for i in 0..tokens.len() {
+        let .Some(token) = tokens.get_view(i) else { break }
+        match token.kind {
+            .VoiceMark => { is_told = true; in_subtitles = false; continue }
+            .SubtitleMark => { in_subtitles = true; continue }
+            .Flag => { if !in_subtitles { add_language(mut voices, token.language) }; continue }
+            .Word => {}
+        }
+        if token.is_one_of(SUBTITLE_WORDS) { in_subtitles = true; continue }
+        let next = tokens.get_cloned(i + 1) ?? Token { kind: .VoiceMark }
+        let is_brazilian = token.word == "pt" && next.word == "br"
+        if !token.names_voices() && !is_brazilian {
+            if !token.is_one_of(SUBTITLE_KINDS) { in_subtitles = false }
+            continue
+        }
+        if in_subtitles { continue }
+        if token.is_several() {
+            // `Dual Audio` is plain wherever it stands, and `MULTi SUBS` says nothing about the voices.
+            let is_plain = next.is_one_of(" audio audios ")
+            if (i >= start || is_told || is_plain) && !next.is_one_of(SUBTITLE_WORDS) { voices.multi_audio = true }
+            continue
+        }
+        if i < start && !is_told { continue }
+        // In `ENG SUBS` the language belongs to the subtitles, but in `ITA SUB ENG` only the second does.
+        let after_next = tokens.get_cloned(i + 2) ?? Token { kind: .VoiceMark }
+        if next.is_one_of(SUBTITLE_WORDS) && !after_next.names_voices() { continue }
+        // Groups go by short names, such as `x264-FiN`. `ITA-ENG` are two languages.
+        let follows_voices = i > 0 && tokens.get_view(i - 1) is .Some(before) && before.names_voices()
+        if i == group && token.word.len() <= 3 && !follows_voices { continue }
+        add_language(mut voices, if is_brazilian { .Some("pt") } else { token.language.clone() })
+    }
+}
+
+priv fn add_language(mut voices: Voices, language: Option<str>) {
+    if language is .Some(code) && !voices.languages.contains(code) { voices.languages.push(code.clone()) }
+}
+
+/// Where a line stops being a title and starts to describe the release: after the last year or episode,
+/// or else after the resolution, because films are called `The Italian Job` too. A line that only
+/// lists voices has no title, and in any other line no word can be trusted.
+priv fn tags_start(tokens: Vec<Token>) -> u64 {
+    let len = tokens.len()
+    for back in 0..len {
+        let i = len - 1 - back
+        let .Some(token) = tokens.get_view(i) else { break }
+        if token.kind != .Word { continue }
+        if is_episode(token.word) { return after_episode_title(tokens, i + 1) }
+        if i > 0 && is_year(token.word) { return i + 1 }
+    }
+    for i in 0..len {
+        if tokens.get_view(i) is .Some(token) && read_resolution(" ${token.word} ").1 > 0 { return i + 1 }
+    }
+    let lists_voices = tokens.all({ t => t.kind != .Word || t.names_voices() || t.is_one_of(VOICE_WORDS) || t.is_one_of(SUBTITLE_WORDS) || t.is_one_of(SUBTITLE_KINDS) })
+    if lists_voices { 0 } else { len }
+}
+
+/// Where the tags start in what follows an episode's number, which may be its title. Of the words before
+/// the first that only describes a release, the languages at the end are tags: `Pilot.ITA.1080p`.
+/// `Learning.French.1080p` is a title, since tags are rarely written like that.
+priv fn after_episode_title(tokens: Vec<Token>, from: u64) -> u64 {
+    let end = from
+    while tokens.get_view(end) is .Some(token) {
+        if token.kind != .Word || token.is_one_of(RELEASE_WORDS) || read_resolution(" ${token.word} ").1 > 0 { break }
+        end += 1
+    }
+    let start = end
+    while start > from {
+        let .Some(token) = tokens.get_view(start - 1) else { break }
+        if !token.names_voices() && !token.is_one_of(SUBTITLE_WORDS) { break }
+        start -= 1
+    }
+    if start == from || start + 1 != end { return start }
+    let .Some(only) = tokens.get_view(start) else { return start }
+    // Germans write `German.DL` for a dub that comes with the original.
+    let is_german_tag = tokens.get_view(end) is .Some(next) && next.word == "dl"
+    if only.is_capitalized && only.word.len() > 3 && !is_german_tag { end } else { start }
+}
+
+/// Where the name of the release group is, as in `x264-GROUP.mkv`, or past the end.
+priv fn group_index(tokens: Vec<Token>) -> u64 {
+    let len = tokens.len()
+    let last = len
+    if len > 0 { last = len - 1 }
+    if last > 0 && tokens.get_view(last) is .Some(ending) && ending.is_one_of(" mkv mp4 m4v avi ts ") { last -= 1 }
+    if tokens.get_view(last) is .Some(token) && token.is_dashed { last } else { len }
+}
+
+priv fn are_digits(text: str) -> bool { std.bytes.of_str(text).all({ b => std.text.is_ascii_digit(b) }) }
+
+/// `1931` or `2014`.
+priv fn is_year(word: str) -> bool { word.len() == 4 && are_digits(word) && (word.starts_with("19") || word.starts_with("20")) }
+
+/// `s01`, `s01e02`, `s01e02e03` or `1x02`.
+priv fn is_episode(word: str) -> bool {
+    if (try { word.split_once("x")? }) is .Ok(parts) {
+        return (parts.before.len() == 1 || parts.before.len() == 2) && (parts.after.len() == 2 || parts.after.len() == 3) && are_digits(parts.before) && are_digits(parts.after)
+    }
     word.len() >= 3 && word.starts_with("s") && std.text.is_ascii_digit(word.byte(1)) && std.bytes.of_str(word[1..]).all({ b => std.text.is_ascii_digit(b) || b == 'e' })
 }
 

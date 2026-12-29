@@ -11,6 +11,14 @@ const OSD_LINGER_NS: u64 = 2_000_000_000
 /// How long after hiding one more frame is drawn. The fade itself takes about 200 ms.
 const OSD_SWEEP_NS: u64 = 500_000_000
 
+/// How long a press on the picture is held before the film runs at twice its speed. A shorter one is a click.
+const HOLD_NS: u64 = 250_000_000
+const HOLD_SPEED: f64 = 2.0
+
+/// How soon after a click, and how near to it in points, a press is the second of a double click.
+const DOUBLE_NS: u64 = 400_000_000
+const DOUBLE_REACH: f32 = 4.0
+
 @derive(Copy, std.Eq, std.Show)
 pub enum Msg {
     /// The pointer moved, or a key without a meaning of its own was pressed.
@@ -35,6 +43,20 @@ pub enum Msg {
     DragCancel
     CycleAudio
     CycleSubtitles
+    /// Opens or closes the list of audio and subtitle tracks.
+    TogglePicker
+    PickAudio { id: i64 }
+    /// 0 for no subtitles.
+    PickSubtitles { id: i64 }
+    /// The picture is pressed, at a moment and a place in the window. Whether that is the second press
+    /// of a double click is for `Screen` to say: `pkg/ui` counts a hold as a click.
+    Press { at_ns: u64, x: f32, y: f32 }
+    Release { at_ns: u64 }
+    /// The press ended elsewhere, as when the window lost the keyboard.
+    PressLost
+    /// The press has lasted `HOLD_NS`.
+    HoldDue
+    /// To the floating window and back, or without one to the Mini-Player.
     ToggleMini
     /// Closes the film and goes back to browsing.
     Leave
@@ -46,12 +68,36 @@ pub struct Screen {
     pub play: keeno.player.Playback
     pub codec: str = ""
     pub hwdec: str = ""
-    /// Ids of the film's subtitle tracks.
-    pub subtitles: Vec<i64> = []
-    /// Subtitle size, `.None` while they are off.
-    pub sub_scale: Option<f64> = .None
+    /// The film's audio and subtitle tracks.
+    pub tracks: Vec<keeno.player.Track> = []
+    /// Whether subtitles are drawn, and how large. Both are this screen's to say, and never read back:
+    /// the player answers a little later, and would undo a second press in the meantime.
+    pub sub_visible: bool = true
+    pub sub_scale: f64 = 1.0
+    /// The list of tracks is open.
+    pub picker: bool = false
+    /// The picture is held down with the pointer.
+    pub pressed: bool = false
+    /// Where it was pressed last.
+    pub pressed_x: f32 = 0.0
+    pub pressed_y: f32 = 0.0
+    /// The press followed a click closely enough to make it a double click.
+    pub second: bool = false
+    /// The hold's timer is to be set.
+    pub arming: bool = false
+    pub hold_at_ns: u64 = 0
+    /// The film runs at twice its speed until the pointer is let go.
+    pub holding_2x: bool = false
+    /// When the last click ended, while a second one may still follow it. A hold is no click, and
+    /// clears this, as do a press that was lost and the second click itself.
+    pub last_short_click_ns: Option<u64> = .None
+    /// Whether the film was paused before that click, for the second one to put back.
+    pub pre_click_paused: Option<bool> = .None
     pub audio: keeno.core.models.AudioPreset = .Flat
+    /// The film leaves the window to the browsing screens.
     pub mini: bool = false
+    /// It plays in the floating window meanwhile. Otherwise it is the Mini-Player in the corner.
+    pub pip: bool = false
     pub osd: bool = true
     /// Input arrived since the hide timer was last set.
     pub stirred: bool = true
@@ -74,6 +120,9 @@ pub struct Screen {
     pub left: bool = false
     /// The part of the film to skip once its length is known, 0 to 1.
     pub resume_at: f64 = 0.0
+    /// Tracks asked for that the player hasn't confirmed yet.
+    priv asked_audio: Option<i64> = .None
+    priv asked_sub: Option<i64> = .None
     priv tracks_rev: u64 = 0
     priv placed: Option<keeno.player.VideoFrame> = .None
     priv frosted: Option<keeno.player.VideoFrame> = .None
@@ -97,6 +146,15 @@ pub fn Screen.position(s: Screen) -> f64 {
     s.seeking_to ?? s.play.time_pos ?? 0.0
 }
 
+pub fn Screen.tracks_of(s: Screen, kind: keeno.player.TrackKind) -> Vec<keeno.player.Track> { [t.clone() for t in s.tracks if t.kind == kind] }
+
+/// The tracks in use, 0 for none.
+pub fn Screen.audio_now(s: Screen) -> i64 { s.asked_audio ?? s.play.audio_track }
+pub fn Screen.sub_now(s: Screen) -> i64 { s.asked_sub ?? s.play.sub_track }
+
+/// Whether subtitles are on screen when somebody speaks.
+pub fn Screen.subs_on(s: Screen) -> bool { s.sub_visible && s.sub_now() != 0 }
+
 /// Whether the clock on the controls is moving, and so needs a timer.
 pub fn Screen.ticking(s: Screen) -> bool { s.osd && !s.mini && !s.play.paused && s.play.time_pos.is_some() }
 
@@ -111,7 +169,8 @@ fn Screen.wake_ups<M>(s: Screen, mut sh: ui.app.Shell<ui.app.Main, M>, event_fd:
     if event_fd is .Some(fd) { sh.fd(fd, wrap(.News)) }
     if s.ticking() { sh.every("clock", std.time.millis(250), wrap(.Tick)) }
     // Until `stirred` is taken, `hide_at_ns` is from an earlier appearance.
-    if s.osd && !s.mini && !s.stirred && s.drag.is_none() { sh.at("hide", s.hide_at_ns, wrap(.HideOsd)) }
+    if s.osd && !s.mini && !s.stirred && s.drag.is_none() && !s.picker { sh.at("hide", s.hide_at_ns, wrap(.HideOsd)) }
+    if s.pressed && !s.arming && !s.holding_2x { sh.at("hold2x", s.hold_at_ns, wrap(.HoldDue)) }
     if s.fading { sh.at("sweep", s.hide_at_ns + OSD_SWEEP_NS, wrap(.Sweep)) }
 }
 
@@ -130,6 +189,17 @@ pub fn Screen.on(mut s: Screen, msg: Msg) -> () needs { keeno.player.Mpv, std.sy
         .HideOsd => { s.osd = false; s.fading = true; return }
         .Sweep => { s.fading = false; return }
         .Leave => { s.left = true; return }
+        // A press says nothing until it ends or lasts, and a hold leaves hidden controls hidden.
+        .Press { at_ns, x, y } => { s.press(at_ns, x, y); return }
+        .HoldDue => { s.hold(); return }
+        .PressLost => { s.let_go(); s.forget_click(); return }
+        .Release { .. } => {
+            let click = s.pressed && !s.holding_2x
+            s.let_go()
+            if !click { return }
+        }
+        // The film was paused or started some other way, which a second click must not undo.
+        .PlayPause | .Resume | .Pause => s.forget_click()
         _ => {}
     }
     // Nothing reads the player while the controls are hidden, so what the screen knows is old.
@@ -153,7 +223,11 @@ pub fn Screen.on(mut s: Screen, msg: Msg) -> () needs { keeno.player.Mpv, std.sy
             .NightMode => .Flat
         })
         .CycleSubtitles => s.cycle_subtitles()
-        .ToggleMini => s.mini = !s.mini
+        .TogglePicker => s.picker = !s.picker
+        .PickAudio { id } => s.pick_audio(id)
+        .PickSubtitles { id } => s.pick_subtitles(id)
+        .Release { at_ns } => s.click(at_ns)
+        .ToggleMini => s.toggle_mini()
         _ => {}
     }
     s.stir()
@@ -205,17 +279,111 @@ priv fn Screen.skip(mut s: Screen, seconds: f64) -> () needs { keeno.player.Mpv 
 
 /// Off, then the script's own size, then two larger ones.
 priv fn Screen.cycle_subtitles(mut s: Screen) -> () needs { keeno.player.Mpv } {
-    let .Some(first) = s.subtitles.get_cloned(0) else { return }
-    let next: Option<f64> = match s.sub_scale {
-        .None => .Some(1.0)
-        .Some(x) => if x < 1.2 { .Some(1.25) } else if x < 1.4 { .Some(1.5) } else { .None }
-    }
-    let was_off = s.sub_scale.is_none()
-    s.sub_scale = next
+    let .Some(first) = s.tracks_of(.Subtitle).get_cloned(0) else { return }
+    if !s.subs_on() {
+        s.size_subtitles(1.0)
+        s.pick_subtitles(if s.sub_now() == 0 { first.id } else { s.sub_now() })
+    } else if s.sub_scale < 1.2 { s.size_subtitles(1.25) } else if s.sub_scale < 1.4 { s.size_subtitles(1.5) } else { s.pick_subtitles(0) }
+}
+
+priv fn Screen.size_subtitles(mut s: Screen, scale: f64) -> () needs { keeno.player.Mpv } {
+    s.sub_scale = scale
+    if s.player is .Some(p) { let r = try p.set_sub_scale(scale); s.note(r) }
+}
+
+/// Shows a subtitle track, or none. Turning them off only hides them: without its track selected the
+/// player would stop reading it, and stall the film to catch up when it comes back.
+priv fn Screen.pick_subtitles(mut s: Screen, id: i64) -> () needs { keeno.player.Mpv } {
+    s.sub_visible = id != 0
+    let other = id != 0 && id != s.sub_now()
+    if other { s.asked_sub = .Some(id) }
     let .Some(p) = s.player else { return }
-    if was_off { let r = try p.set_subtitle_track(first); s.note(r) }
-    if next is .Some(scale) { let r = try p.set_sub_scale(scale); s.note(r) }
-    else { let r = try p.set_subtitle_track(0); s.note(r) }
+    if other { let r = try p.set_subtitle_track(id); s.note(r) }
+    let r = try p.set_sub_visibility(id != 0)
+    s.note(r)
+}
+
+priv fn Screen.pick_audio(mut s: Screen, id: i64) -> () needs { keeno.player.Mpv } {
+    if id == s.audio_now() { return }
+    s.asked_audio = .Some(id)
+    if s.player is .Some(p) { let r = try p.set_audio_track(id); s.note(r) }
+}
+
+/// The pointer went down on the picture.
+priv fn Screen.press(mut s: Screen, at_ns: u64, x: f32, y: f32) {
+    let near = std.num.max(std.f32.abs(x - s.pressed_x), std.f32.abs(y - s.pressed_y)) <= DOUBLE_REACH
+    s.second = near && s.last_short_click_ns is .Some(last) && at_ns >= last && at_ns - last <= DOUBLE_NS
+    if !s.second { s.forget_click() }
+    s.pressed = true
+    s.arming = true
+    s.pressed_x = x
+    s.pressed_y = y
+}
+
+/// The next press is a first one.
+priv fn Screen.forget_click(mut s: Screen) {
+    s.second = false
+    s.last_short_click_ns = .None
+    s.pre_click_paused = .None
+}
+
+/// The press lasted: the film runs until it ends.
+priv fn Screen.hold(mut s: Screen) -> () needs { keeno.player.Mpv } {
+    if !s.pressed || s.holding_2x { return }
+    s.holding_2x = true
+    // The click just before was the start of this, and not a wish to pause.
+    if s.second { s.undo_click() }
+    s.forget_click()
+    if s.player is .Some(p) { let r = try p.set_speed(HOLD_SPEED); s.note(r) }
+}
+
+/// Ends a press, and the hold it may have become.
+priv fn Screen.let_go(mut s: Screen) -> () needs { keeno.player.Mpv } {
+    s.pressed = false
+    s.arming = false
+    if !s.holding_2x { return }
+    s.holding_2x = false
+    // The `2×` has to go from the screen, as the controls do after their fade.
+    if !s.osd { s.fading = true }
+    if s.player is .Some(p) { let r = try p.set_speed(1.0); s.note(r) }
+}
+
+/// A click pauses or plays at once. If a second one follows, it was for full screen, and the film goes
+/// on as it was.
+priv fn Screen.click(mut s: Screen, at_ns: u64) -> () needs { keeno.player.Mpv } {
+    if s.second {
+        s.undo_click()
+        s.forget_click()
+        if s.player is .Some(p) { let r = try p.toggle_fullscreen(); s.note(r) }
+        return
+    }
+    // A film that has ended starts over, which a second click can't take back.
+    s.pre_click_paused = if s.play.ended { .None } else { .Some(s.play.paused) }
+    s.last_short_click_ns = .Some(at_ns)
+    s.play_pause()
+}
+
+priv fn Screen.undo_click(mut s: Screen) -> () needs { keeno.player.Mpv } {
+    let .Some(paused) = s.pre_click_paused else { return }
+    s.play.paused = paused
+    if s.player is .Some(p) { let r = if paused { try p.pause() } else { try p.play() }; s.note(r) }
+}
+
+/// Out of the window and back. Without a window to float, as in a preview, the film shrinks into the corner.
+fn Screen.toggle_mini(mut s: Screen) -> () needs { keeno.player.Mpv } {
+    s.let_go()
+    s.forget_click()
+    s.picker = false
+    if s.mini { s.come_back(); return }
+    s.mini = true
+    if s.player is .Some(p) { s.pip = (try p.set_pip(true)).is_ok() }
+}
+
+/// Fills the window again, from wherever the film was.
+priv fn Screen.come_back(mut s: Screen) -> () needs { keeno.player.Mpv } {
+    if s.pip && s.player is .Some(p) { let r = try p.set_pip(false); s.note(r) }
+    s.pip = false
+    s.mini = false
 }
 
 priv fn Screen.read_events(mut s: Screen) -> () needs { keeno.player.Mpv, std.sys.Clock } {
@@ -229,7 +397,8 @@ priv fn Screen.read_events(mut s: Screen) -> () needs { keeno.player.Mpv, std.sy
             .FileLoaded => { s.problem = ""; show = true }
             .PlaybackRestart => s.seeking_to = .None
             .EndFile { reason: .Failed, .. } => { s.problem = "This film can't be played."; show = true }
-            .RequestFailed { error } => { s.problem = error.message(); s.seeking_to = .None; show = true }
+            .RequestFailed { error } => { s.problem = error.message(); s.seeking_to = .None; s.asked_audio = .None; s.asked_sub = .None; show = true }
+            .PipReturned | .PipClosed => { if s.after_pip(e) { show = true } }
             _ => {}
         }
     }
@@ -242,6 +411,16 @@ priv fn Screen.read_events(mut s: Screen) -> () needs { keeno.player.Mpv, std.sy
     if show || (s.play.ended && !had_ended) { s.stir() }
 }
 
+/// The floating window was closed with one of its own buttons, and is gone already. Returns whether the
+/// film is back in this window. Otherwise it was closed for good, and the app notes how far it got.
+fn Screen.after_pip(mut s: Screen, e: keeno.player.Event) -> bool {
+    if !s.pip { return false }
+    s.pip = false
+    if e is .PipClosed { s.left = true; return false }
+    s.mini = false
+    true
+}
+
 /// Reads the player's cached state.
 fn Screen.refresh(mut s: Screen) -> () needs { keeno.player.Mpv, std.sys.Clock } {
     let .Some(p) = s.player else { return }
@@ -250,14 +429,12 @@ fn Screen.refresh(mut s: Screen) -> () needs { keeno.player.Mpv, std.sys.Clock }
     if s.play.tracks_rev != s.tracks_rev {
         s.tracks_rev = s.play.tracks_rev
         let tracks: Vec<keeno.player.Track> = (try p.list_tracks()).ok() ?? []
-        s.subtitles = []
         s.codec = ""
-        for t in tracks {
-            if t.kind is .Subtitle { s.subtitles.push(t.id) }
-            if t.kind is .Video && t.selected { s.codec = t.codec.clone() ?? "" }
-        }
+        for t in tracks { if t.kind is .Video && t.selected { s.codec = t.codec.clone() ?? "" } }
+        s.tracks = [t.clone() for t in tracks if !(t.kind is .Video)]
     }
-    if s.play.sub_track == 0 { s.sub_scale = .None } else if s.sub_scale.is_none() { s.sub_scale = .Some(s.play.sub_scale) }
+    if s.asked_audio == .Some(s.play.audio_track) { s.asked_audio = .None }
+    if s.asked_sub == .Some(s.play.sub_track) { s.asked_sub = .None }
     s.ends = ends_at((s.play.duration ?? 0.0) - s.position())
 }
 
@@ -273,12 +450,13 @@ priv fn ends_at(seconds: f64) -> str needs { std.sys.Clock } {
 /// Puts the video, and the blur behind the controls, where this state wants them.
 priv fn Screen.arrange(mut s: Screen) -> () needs { keeno.player.Mpv } {
     let .Some(p) = s.player else { return }
-    let want = if s.mini { s.mini_frame() } else { keeno.player.VideoFrame.fill() }
+    let want = if s.mini && !s.pip { s.mini_frame() } else { keeno.player.VideoFrame.fill() }
     if s.placed != .Some(want) {
         // Only `P` animates. A resize must keep up with the window.
-        let was_mini = if s.placed is .Some(f) { f.w > 0.0 } else { s.mini }
+        let small = s.mini && !s.pip
+        let was_small = if s.placed is .Some(f) { f.w > 0.0 } else { small }
         s.placed = .Some(want)
-        let r = try p.set_frame(want, was_mini != s.mini)
+        let r = try p.set_frame(want, was_small != small)
         s.note(r)
     }
     let bar = osd_bar(s.window.w.to_f64(), s.window.h.to_f64())
@@ -300,13 +478,15 @@ pub fn play_film(film: str) -> u8 needs { ui.WindowHost, keeno.player.Mpv, std.s
     defer { if s.player is .Some(p) { p.close() } }
     while r.next(mut s, { s, mut sh => s.shell(mut sh, wake) }, { _id, s, mut v => draw_player(s, mut v) }, { mut s, move m, mut c => s.update(m, mut c) }) {
         if s.player.is_none() {
-            let opened = try start(film)
+            let opened = try start(film, .None)
             match opened {
                 .Ok((p, fd)) => { s.player = .Some(p); wake = .Some(fd) }
                 .Err(e) => { std.sys.Stdio.eprintln("keeno-mac: ${e.message()}"); return 1 }
             }
         }
         s.tend(mut r, mut was_fading)
+        // With nothing to go back to, closing the floating window ends the evening.
+        if s.left { break }
     }
     if s.player.is_none() { 2 } else { 0 }
 }
@@ -323,12 +503,26 @@ fn Screen.tend<M>(mut s: Screen, mut r: ui.app.Runner<ui.app.Main, M>, mut was_f
         s.stirred = false
         s.hide_at_ns = r.now_ns() + OSD_LINGER_NS
     }
+    if s.arming {
+        s.arming = false
+        s.hold_at_ns = r.now_ns() + HOLD_NS
+    }
     s.arrange()
 }
 
-fn start(film: str) -> (keeno.player.Player, i32) needs { keeno.player.Mpv } fails { keeno.player.Error } {
+/// `speech` says which languages to pick; without it `libmpv` takes the film's own first choice.
+fn start(film: str, speech: Option<Speech>) -> (keeno.player.Player, i32) needs { keeno.player.Mpv } fails { keeno.player.Error } {
     let p = keeno.player.Player.attach(.On)?
+    if speech is .Some(want) { prefer(p, want) }
     (p, load(p, film)?)
+}
+
+/// Sets the languages of the films loaded next. A film in another language is better than none, so a
+/// player that refuses plays on.
+fn prefer(p: keeno.player.Player, want: Speech) -> () needs { keeno.player.Mpv } {
+    let _ = try p.set_audio_language(want.audio)
+    let _ = try p.set_sub_language(want.subs)
+    let _ = try p.set_sub_visibility(want.subs_shown)
 }
 
 /// Starts `film` and returns the player's event descriptor. Closes the player if that fails: nobody

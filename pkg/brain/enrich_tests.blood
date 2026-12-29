@@ -92,3 +92,27 @@ test "a picture is fetched through known hosts only, however it is redirected" {
         assert fetch_image(.None) is .None
     }
 }
+
+test "a title's original language is stored, whether it is looked up alone or with the library" {
+    let api = "https://api.themoviedb.org/3"
+    let details: fn(u64, str) -> keeno.net.Canned = { id, more =>
+        keeno.net.Canned {
+            url: "https://api.themoviedb.org/3/movie/$id?append_to_response=credits,images,external_ids,recommendations"
+            response: keeno.net.Response { status: 200, body: std.bytes.of_str("{\"id\":$id,\"title\":\"Film\"$more}") }
+        }
+    }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, keeno.net.FakeHttps([details(1, ",\"original_language\":\"ja\""), details(2, ",\"original_language\":\"cn\""), details(3, "")]) } {
+        let store = keeno.store.Store.open_memory()?
+        defer keeno.store.Store.close(move store)
+        let tmdb = keeno.net.tmdb.TmdbConfig { bearer_token: std.Redacted.new("t"), base_url: api }
+        for (id, tmdb_id) in [("car", 1i64), ("mood", 2), ("known", 3)] {
+            store.upsert_media(keeno.store.MediaItem { id: id.clone(), tmdb_id: .Some(tmdb_id), original_language: if id == "known" { .Some("fr") } else { .None }, ..titled(id, .None) })?
+        }
+        enrich_title(mut store, "/nowhere", .Some(tmdb.clone()), "car", .None, .None, 1_000)?
+        assert (store.get_media("car")? ?? fail std.NotFound {}).original_language == .Some("ja")
+        assert enrich_library(mut store, "/nowhere", tmdb, 1_000)?.enriched == 2
+        assert (store.get_media("mood")? ?? fail std.NotFound {}).original_language == .Some("zh")
+        // What TMDb leaves out stays as it was.
+        assert (store.get_media("known")? ?? fail std.NotFound {}).original_language == .Some("fr")
+    }
+}

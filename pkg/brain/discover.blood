@@ -1,0 +1,145 @@
+namespace keeno.brain.api
+
+// Discover: Cinemeta's catalogs page by page, for a client that keeps scrolling.
+
+/// How long a page is good for: 15 minutes.
+priv const PAGE_NS: u64 = 900_000_000_000
+
+/// Pages kept at a time.
+priv const MAX_PAGES: u64 = 64
+
+/// Titles in one answer without `limit`.
+priv const PAGE_LEN: u64 = 40
+
+/// Cinemeta sends about 50 titles at a time, some of which may be unusable. With this many there are
+/// likely more, and with fewer that was the end.
+priv const FULL_PAGE: u64 = 30
+
+/// One page as Cinemeta told it. What the library knows is added to each answer.
+priv struct DiscoverPage {
+    titles: Vec<keeno.net.cinemeta.CinemetaMeta>
+    has_more: bool
+    /// How many of Cinemeta's titles were gone through for it, repeats included.
+    consumed: u64
+}
+
+@derive(std.Json)
+priv struct DiscoverReply {
+    kind: str
+    catalog: str
+    genre: Option<str>
+    skip: u64
+    /// Whether to ask again, with `next_skip` as `skip`.
+    has_more: bool
+    /// Where the next page starts. A page that came only in part ends before `skip + limit`, and
+    /// nothing between the two may be passed over. The same as `skip` if the catalog didn't answer.
+    next_skip: u32
+    items: Vec<Card>
+    /// Why something may be missing, ready to show.
+    note: Option<str>
+}
+
+/// The cache for pages, or nothing if it refused its bounds, and then every page is asked for.
+priv fn new_pages() -> Vec<cache.Cache<str, DiscoverPage>> {
+    let pages: Vec<cache.Cache<str, DiscoverPage>> = []
+    pages.push(cache.Cache.new<str, DiscoverPage>(cache.Config { max_entries: MAX_PAGES, max_weight: 0, ttl_ns: PAGE_NS, tti_ns: 0, policy: .Lru }) catch { cache.Error.InvalidConfig => return pages })
+    pages
+}
+
+fn Catalog.kept_page(catalog: Catalog, key: str, now_ns: u64) -> Option<DiscoverPage> {
+    catalog.pages.with { mut pages =>
+        for kept in mut pages { return kept.get_at(key, now_ns) }
+        .None
+    }
+}
+
+fn Catalog.keep_page(catalog: Catalog, key: str, page: DiscoverPage, now_ns: u64) {
+    catalog.pages.with { mut pages => for kept in mut pages { let _ = kept.put_at(key.clone(), page.clone(), now_ns) } }
+}
+
+/// A whole number in the query, or `fallback` without one.
+priv fn query_number(req: http.Request, name: str, fallback: u64, least: u64, most: u64) -> u64 fails { Refusal } {
+    let given = query_param(req, name) ?? return fallback
+    let n = std.num.parse_u64(given) catch { _ => fail bad("`$name` should be a number from $least to $most") }
+    if n < least || n > most { fail bad("`$name` should be a number from $least to $most") }
+    n
+}
+
+/// Answers `GET /api/v1/discover?kind=movie&catalog=top&genre=Drama&skip=40&limit=40`. `catalog` may also
+/// be `year`, whose `genre` is a year, or `imdbRating`. With `profile_id`, titles of the library have that
+/// profile's progress. Without an answer from Cinemeta the first page is the library's.
+priv fn get_discover(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
+    keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs
+} fails { Refusal, keeno.store.Error } {
+    let kind = checked_media_kind(query_param(req, "kind") ?? "movie")?
+    let catalog = query_param(req, "catalog") ?? "top"
+    if !["top", "year", "imdbRating"].any({ known => known == catalog }) { fail bad("`catalog` should be `top`, `year` or `imdbRating`") }
+    let genre = query_param(req, "genre")
+    if genre is .Some(name) && !keeno.net.cinemeta.is_genre(name) { fail bad("that is not a genre") }
+    let skip = query_number(req, "skip", 0, 0, std.u32.MAX.to_u64())?
+    let limit = query_number(req, "limit", PAGE_LEN, 1, keeno.net.cinemeta.MAX_PAGE)?
+    let viewer: Option<str> = if query_param(req, "profile_id") is .Some(id) { .Some(find_profile(mut store, id)?.id) } else { .None }
+
+    let library = store.list_media()?
+    let page = find_page(config, state, kind, catalog, genre, skip, limit)
+    let items: Vec<Card> = []
+    let has_more = false
+    let next_skip = skip
+    let note: Option<str> = .None
+    if page is .Some(p) {
+        // Again for a page from the cache, since its pictures may be forgotten by now.
+        state.catalog.remember(p.titles)
+        items = catalog_cards(p.titles, library)
+        has_more = p.has_more
+        next_skip = std.num.min(skip + p.consumed, std.u32.MAX.to_u64())
+    } else {
+        if skip == 0 && genre is .None {
+            for m in library { if m.kind == kind && items.len() < limit { items.push(card(m, .None, .None)) } }
+        }
+        let why = if config.enable_cinemeta { "The online catalog didn't answer." } else { "The online catalog is switched off." }
+        note = .Some(if items.is_empty() { why.clone() } else { "$why These titles are from your library." })
+    }
+    if viewer is .Some(id) { add_progress(mut store, id, mut items)? }
+    http.Response.json(200, DiscoverReply { kind: media_kind_name(kind), catalog, genre, skip, has_more, next_skip: next_skip.to_u32(), items, note })
+}
+
+/// The latest the profile watched of each title. Those outside the library have none.
+priv fn add_progress(mut store: keeno.store.Store, profile_id: str, mut items: Vec<Card>) needs { std.sys.Fs } fails { keeno.store.Error } {
+    let latest: Map<str, ProgressView> = []
+    for w in store.list_watch_history(profile_id, HISTORY_LEN)? {
+        if !latest.contains(w.media_id) { latest.insert(w.media_id.clone(), progress_view(w)) }
+    }
+    for c in mut items { c.progress = latest.get_cloned(c.id) }
+}
+
+/// A page from the cache or else from Cinemeta. `.None` if Cinemeta is switched off or didn't answer,
+/// which is not remembered, so that trying again helps.
+priv fn find_page(
+    config: Config, state: State, kind: keeno.core.MediaKind, catalog: str, genre: Option<str>, skip: u64, limit: u64
+) -> Option<DiscoverPage> needs { keeno.net.HttpsClient, std.sys.Clock } {
+    if !config.enable_cinemeta { return .None }
+    let key = "${media_kind_name(kind)}/$catalog/${genre ?? ""}/$skip/$limit"
+    if state.catalog.kept_page(key, std.sys.Clock.now()) is .Some(page) { return .Some(page) }
+    let titles = match try keeno.net.cinemeta.fetch_catalog_page(config.cinemeta, kind, catalog, genre, skip.to_u32(), limit) { .Ok(found) => found.clone(), .Err(_) => return .None }
+    let is_whole = true
+    let consumed = titles.len()
+    let next = skip + consumed
+    if titles.len() >= FULL_PAGE && titles.len() < limit && next <= std.u32.MAX.to_u64() {
+        // One answer is shorter than the page asked for, and the client goes on after the whole page.
+        match try keeno.net.cinemeta.fetch_catalog_page(config.cinemeta, kind, catalog, genre, next.to_u32(), limit) {
+            .Ok(more) => {
+                let seen: Set<str> = []
+                for t in titles { seen.insert(t.imdb_id.clone()) }
+                for t in more {
+                    if titles.len() >= limit { break }
+                    consumed += 1
+                    if seen.insert(t.imdb_id.clone()) { titles.push(t.clone()) }
+                }
+            }
+            .Err(_) => { is_whole = false }
+        }
+    }
+    let page = DiscoverPage { has_more: titles.len() >= limit || !is_whole, titles, consumed }
+    if is_whole { state.catalog.keep_page(key, page, std.sys.Clock.now()) }
+    .Some(page)
+}

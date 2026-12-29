@@ -24,6 +24,8 @@ priv struct PrewarmRequest {
     episode: Option<u32>
     /// Left out, the screen that last asked for streams.
     client_caps: Option<CapsBody>
+    /// Whose taste in languages counts.
+    profile_id: Option<str>
 }
 
 @derive(Copy, std.Json)
@@ -47,7 +49,8 @@ priv struct WarmShelf {
     caps: Option<CapsBody>
 }
 
-priv struct WarmJob { key: str, body: ResolveRequest }
+/// `language` is what `key` was made with. The profile may prefer another by the time a job's turn comes.
+priv struct WarmJob { key: str, body: ResolveRequest, language: keeno.core.models.Language }
 
 /// Streams found ahead of time. Has to be closed.
 pub struct Warmer {
@@ -65,9 +68,9 @@ pub fn Warmer.close(move warmer: Warmer) {
     let _ = std.sync.Mutex.into_inner(move shelf)
 }
 
-/// Equal for the same title on the same screen.
+/// Equal for the same title on the same screen and in the same language, whoever chose that.
 priv fn warm_key(wanted: Wanted, caps: CapsBody) -> str {
-    let text = "${wanted.kind} ${wanted.imdb_id} ${wanted.season} ${wanted.episode} ${std.json.encode(caps)}"
+    let text = "${wanted.kind} ${wanted.imdb_id} ${wanted.season} ${wanted.episode} ${wanted.language.code()} ${std.json.encode(CapsBody { preferred_audio_lang: .None, ..caps.clone() })}"
     std.text.to_hex(std.hash.blake3(std.bytes.of_str(text)).to_vec())
 }
 
@@ -79,13 +82,17 @@ priv fn find_warm(warmer: Warmer, key: str, now_ns: u64) -> Option<Warm> {
 /// Forgets every stream found so far, and those being looked for. For when the sources changed.
 priv fn forget_warm(warmer: Warmer) { warmer.shelf.with { mut shelf => shelf.generation += 1; shelf.entries.clear() } }
 
-priv fn remember_caps(warmer: Warmer, caps: CapsBody) { warmer.shelf.with { mut shelf => shelf.caps = .Some(caps) } }
+/// Only the screen counts: the language may have been meant for one title.
+priv fn remember_caps(warmer: Warmer, caps: CapsBody) {
+    let screen = CapsBody { preferred_audio_lang: .None, ..caps.clone() }
+    warmer.shelf.with { mut shelf => shelf.caps = .Some(screen) }
+}
 
 /// The screen that last asked for streams, or one that suits any.
-priv fn last_caps(warmer: Warmer) -> CapsBody { warmer.shelf.with { shelf => shelf.caps } ?? CapsBody {} }
+priv fn last_caps(warmer: Warmer) -> CapsBody { warmer.shelf.with { shelf => shelf.caps.clone() } ?? CapsBody {} }
 
 /// Lines a title up. False if too many wait.
-priv fn Warmer.queue(warmer: Warmer, wanted: Wanted, body: ResolveRequest, now_ns: u64) -> bool {
+fn Warmer.queue(warmer: Warmer, wanted: Wanted, body: ResolveRequest, now_ns: u64) -> bool {
     let key = warm_key(wanted, body.client_caps)
     // Nothing on the internet has a title without an IMDb id.
     if wanted.imdb_id.is_empty() || find_warm(warmer, key, now_ns) is .Some(_) { return true }
@@ -94,7 +101,7 @@ priv fn Warmer.queue(warmer: Warmer, wanted: Wanted, body: ResolveRequest, now_n
         if shelf.pending.len() >= MAX_WARM_WAITING { return (false, true) }
         (shelf.pending.insert(key.clone()), false)
     }
-    if is_new && warmer.jobs.try_send(WarmJob { key: key.clone(), body: body.clone() }) is .Err(_) {
+    if is_new && warmer.jobs.try_send(WarmJob { key: key.clone(), body: body.clone(), language: wanted.language }) is .Err(_) {
         warmer.shelf.with { mut shelf => shelf.pending.remove(key) }
         return false
     }
@@ -106,7 +113,7 @@ priv fn prewarm_streams(state: State, mut store: keeno.store.Store, req: http.Re
     let asked = read_json<PrewarmRequest>(req)?
     let body = ResolveRequest {
         media_id: asked.media_id.clone(), episode_id: asked.episode_id.clone(), imdb_id: asked.imdb_id.clone(), kind: asked.kind.clone()
-        season: asked.season, episode: asked.episode, client_caps: asked.client_caps ?? last_caps(state.warmer)
+        season: asked.season, episode: asked.episode, client_caps: asked.client_caps.clone() ?? last_caps(state.warmer), profile_id: asked.profile_id.clone()
     }
     body = name_title(state, mut store, body)?
     let wanted = what_to_find(mut store, body)?
@@ -153,7 +160,9 @@ priv fn warm(config: Config, state: State, job: WarmJob) needs {
     let found = try {
         let store = keeno.store.Store.open(keeno.store.db_path(config.data_dir))?
         defer keeno.store.Store.close(move store)
-        let wanted = what_to_find(mut store, job.body)?
+        let wanted = Wanted { language: job.language, ..what_to_find(mut store, job.body)? }
+        // The library may have learned meanwhile that this is another title. Its streams don't belong under this key.
+        if warm_key(wanted, job.body.client_caps) != job.key { return }
         find_streams(config, state, mut store, job.body, wanted)?.result
     } catch {
         // The title is gone.

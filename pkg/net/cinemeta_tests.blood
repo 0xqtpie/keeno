@@ -74,9 +74,54 @@ test "a search is percent-encoded, trimmed and capped" {
         assert found.len() == 1 && found[0].title == "Amélie" && found[0].year == .Some(2001) && found[0].episodes.is_empty()
         assert search(CinemetaConfig {}, .Series, "nothing")?.is_empty()
         assert search(CinemetaConfig {}, .Movie, " \n ")?.is_empty()
-        assert search(CinemetaConfig {}, .Movie, "many")?.len() == MAX_FOUND
+        assert search(CinemetaConfig {}, .Movie, "many")?.len() == MAX_SEARCH_ITEMS && MAX_SEARCH_ITEMS == 50
         assert search(CinemetaConfig {}, .Movie, "a".repeat(400))?.is_empty()
         assert fetch_catalog(CinemetaConfig {}, .Movie, "top")?.len() == MAX_CATALOG
+    }
+}
+
+/// `count` films, with ids from `tt$from` on.
+priv fn page(from: u64, count: u64) -> str {
+    "{\"metas\":[${std.text.join(["{\"id\":\"tt${from + i}\",\"type\":\"movie\",\"name\":\"Film $i\"}" for i in 0..count], ",")}]}"
+}
+
+test "a page of a catalog is asked for by genre and by how many titles to skip" {
+    let replies: Vec<keeno.net.Canned> = [
+        reply("/catalog/movie/top.json", 200, page(1_000, 80)), reply("/catalog/movie/top/skip=40.json", 200, page(2_000, 50))
+        reply("/catalog/movie/top/genre=Sci-Fi.json", 200, page(3_000, 1)), reply("/catalog/movie/top/genre=Sci-Fi&skip=40.json", 200, page(4_000, 1))
+        reply("/catalog/movie/year/genre=2024.json", 200, page(5_000, 1)), reply("/catalog/movie/imdbRating/genre=Film%20Noir.json", 200, page(6_000, 1))
+        reply("/catalog/series/top/skip=4294967295.json", 200, "{\"metas\":[]}")
+    ]
+    provide { keeno.net.FakeHttps(replies) } {
+        let config = CinemetaConfig {}
+        let second = fetch_catalog_page(config, .Movie, "top", .None, 40, 40)?
+        assert second.len() == 40 && second[0].imdb_id == "tt2000"
+        assert fetch_catalog_page(config, .Movie, "top", .None, 0, 1_000)?.len() == MAX_PAGE
+        assert fetch_catalog_page(config, .Movie, "top", .None, 0, 0)?.is_empty()
+        assert fetch_catalog_page(config, .Movie, "top", .Some("Sci-Fi"), 0, 40)?[0].imdb_id == "tt3000"
+        assert fetch_catalog_page(config, .Movie, "top", .Some("Sci-Fi"), 40, 40)?[0].imdb_id == "tt4000"
+        assert fetch_catalog_page(config, .Movie, "year", .Some("2024"), 0, 40)?[0].imdb_id == "tt5000"
+        assert fetch_catalog_page(config, .Movie, "imdbRating", .Some("Film Noir"), 0, 40)?[0].imdb_id == "tt6000"
+        assert fetch_catalog_page(config, .Series, "top", .None, std.u32.MAX, 40)?.is_empty()
+    }
+}
+
+test "pictures on a page of a catalog come from known hosts alone" {
+    let metas = "{\"metas\":[{\"id\":\"tt1\",\"name\":\"A\",\"poster\":\"https://127.0.0.1/x\",\"background\":\"https://nas.local/x\"},{\"id\":\"tt2\",\"name\":\"B\",\"poster\":\"https://images.metahub.space/x\"}]}"
+    provide { keeno.net.FakeHttps([reply("/catalog/movie/top/genre=Drama&skip=40.json", 200, metas)]) } {
+        let films = fetch_catalog_page(CinemetaConfig {}, .Movie, "top", .Some("Drama"), 40, 40)?
+        assert films[0].poster_url == .None && films[0].backdrop_url == .None && films[1].poster_url == .Some("https://images.metahub.space/x")
+    }
+}
+
+test "a genre that could change the address is refused before anything is sent" {
+    provide { keeno.net.FakeHttps([]) } {
+        for genre in ["", " ", "a/b", "../x", "Drama&skip=9", "Drama\n", "Drama.json", "Sci%2DFi", "Comédie", "20245", "202", "R2D2", "x".repeat(41)] {
+            assert !is_genre(genre)
+            assert failure(try fetch_catalog_page(CinemetaConfig {}, .Movie, "top", .Some(genre.clone()), 0, 40)) == .Some(.InvalidRequest)
+        }
+        assert failure(try fetch_catalog_page(CinemetaConfig {}, .Movie, "top/skip=9", .None, 0, 40)) == .Some(.InvalidRequest)
+        assert is_genre("Sci-Fi") && is_genre("Reality-TV") && is_genre("2024") && is_genre("x".repeat(40))
     }
 }
 
@@ -130,7 +175,7 @@ test "an id or a catalog name that could change the address is refused before an
             assert !is_imdb_id(id)
             assert failure(try fetch_meta(CinemetaConfig {}, .Movie, id)) == .Some(.InvalidRequest)
         }
-        for name in ["", "top/../x", "a b", "top?x"] { assert failure(try fetch_catalog(CinemetaConfig {}, .Movie, name)) == .Some(.InvalidRequest) }
+        for name in ["", "top/../x", "a b", "top?x", "top.json", "a".repeat(33)] { assert failure(try fetch_catalog(CinemetaConfig {}, .Movie, name)) == .Some(.InvalidRequest) }
         assert is_imdb_id("tt123456789012345678")
     }
 }

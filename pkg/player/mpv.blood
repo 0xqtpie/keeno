@@ -24,6 +24,8 @@ pub extern service Mpv {
     fn player_error_text(code: i32, mut buf: [u8]) -> i64 = "keeno_mpv_error_text"
     fn player_set_frame(id: u64, x: f64, y: f64, w: f64, h: f64, corner_radius: f64, animated: u32) -> i32 = "keeno_mpv_set_frame"
     fn player_set_frost(id: u64, x: f64, y: f64, w: f64, h: f64, corner_radius: f64, shown: u32) -> i32 = "keeno_mpv_set_frost"
+    fn player_set_pip(id: u64, enabled: u32) -> i32 = "keeno_mpv_set_pip"
+    fn player_toggle_fullscreen(id: u64) -> i32 = "keeno_mpv_toggle_fullscreen"
     fn player_event_fd(id: u64) -> i32 = "keeno_mpv_event_fd"
     fn main_screen(mut out: RawScreen) -> i32 = "keeno_mpv_screen"
 }
@@ -42,6 +44,7 @@ pub struct RawSnapshot {
     volume: f64 = 0.0
     sub_delay: f64 = 0.0
     sub_scale: f64 = 0.0
+    speed: f64 = 0.0
     width: i64 = 0
     height: i64 = 0
     cache_percent: i64 = 0
@@ -149,6 +152,12 @@ pub enum Event {
     RequestFailed { error: Error }
     /// `libmpv` stopped. Close the player.
     Shutdown
+    /// The viewer chose to go on watching in the app: Picture in Picture is over, and the app's
+    /// window is in front. Not sent for `Player.set_pip`.
+    PipReturned
+    /// The viewer closed Picture in Picture. The film plays on behind the UI until the app stops it.
+    /// Not sent for `Player.set_pip`.
+    PipClosed
 }
 
 fn Event.from_raw(raw: RawEvent) -> Option<Event> {
@@ -169,6 +178,8 @@ fn Event.from_raw(raw: RawEvent) -> Option<Event> {
         4 => .Some(Event.PropertyChanged)
         5 => .Some(Event.RequestFailed { error: Error.from_code(raw.error) })
         6 => .Some(Event.Shutdown)
+        7 => .Some(Event.PipReturned)
+        8 => .Some(Event.PipClosed)
         _ => .None
     }
 }
@@ -199,9 +210,13 @@ pub struct Playback {
     pub sub_track: i64
     pub sub_delay: f64
     pub sub_scale: f64
+    /// Whether the selected subtitle track is drawn: see `Player.set_sub_visibility`.
+    pub sub_visible: bool = true
+    /// `1.0` is normal: see `Player.set_speed`.
+    pub speed: f64 = 1.0
     /// Changes whenever `Player.list_tracks` does.
     pub tracks_rev: u64
-    /// Video is showing inside the app's window.
+    /// Video is showing inside the app's window, or in Picture in Picture.
     pub on_screen: bool
     /// Events lost because nobody called `Player.next_event`.
     pub events_dropped: u32
@@ -211,7 +226,7 @@ priv fn known(x: f64) -> Option<f64> { if x == x { .Some(x) } else { .None } }
 
 /// The state of a player before anything is loaded.
 pub fn Playback.nothing() -> Playback {
-    let raw = RawSnapshot { flags: 16, cache_percent: 100 }
+    let raw = RawSnapshot { flags: 16 | 128, cache_percent: 100, speed: 1.0 }
     Playback { time_pos: .None, duration: .None, fps: .None, volume: .None, ..Playback.from_raw(raw) }
 }
 
@@ -234,6 +249,8 @@ fn Playback.from_raw(raw: RawSnapshot) -> Playback {
         sub_track: raw.sub_track
         sub_delay: raw.sub_delay
         sub_scale: raw.sub_scale
+        sub_visible: raw.flags & 128 != 0
+        speed: raw.speed
         tracks_rev: raw.tracks_rev
         on_screen: raw.flags & 64 != 0
         events_dropped: raw.events_dropped
@@ -315,7 +332,9 @@ pub fn Player.attach(sound: Sound) -> Player needs { Mpv } fails { Error } {
 pub fn Player.close(p: Player) -> () needs { Mpv } { Mpv.player_destroy(p.id) }
 
 /// Replaces what is playing with a path or URL. Success means the request was accepted: the file
-/// then reports `Event.FileLoaded`, or `Event.EndFile` with `EndReason.Failed`.
+/// then reports `Event.FileLoaded`, or `Event.EndFile` with `EndReason.Failed`. Its tracks are chosen
+/// afresh, by `Player.set_audio_language` and `Player.set_sub_language`: a track selected for the last
+/// film says nothing about this one.
 pub fn Player.load_url(p: Player, url: str) -> () needs { Mpv } fails { Error } {
     if url.is_empty() { fail .BadArgument }
     check(Mpv.player_command(p.id, "loadfile", url, ""))?
@@ -345,6 +364,14 @@ pub fn Player.seek_abs(p: Player, seconds: f64) -> () needs { Mpv } fails { Erro
 /// Skips `seconds` forward, or back when negative.
 pub fn Player.seek_rel(p: Player, seconds: f64) -> () needs { Mpv } fails { Error } {
     check(Mpv.player_seek(p.id, seconds, 0))?
+}
+
+/// Plays at `rate` times normal speed, from `0.25` to `4.0`, keeping the pitch of voices. It stays
+/// for the next film.
+pub fn Player.set_speed(p: Player, rate: f64) -> () needs { Mpv } fails { Error } {
+    // NaN is in no range.
+    if !(rate >= 0.25 && rate <= 4.0) { fail .BadArgument }
+    check(Mpv.player_set_number(p.id, "speed", rate))?
 }
 
 /// Sets the volume, clamped to `0` to `100`.
@@ -378,6 +405,24 @@ pub fn Player.set_audio_track(p: Player, track_id: i64) -> () needs { Mpv } fail
 /// Selects a subtitle track by id, `0` for none.
 pub fn Player.set_subtitle_track(p: Player, track_id: i64) -> () needs { Mpv } fails { Error } {
     set_track(p, "sid", track_id)?
+}
+
+/// Shows or hides subtitles at once. The track stays selected and keeps being read, so unlike
+/// `Player.set_subtitle_track` this never makes playback wait. It stays for the next film.
+pub fn Player.set_sub_visibility(p: Player, visible: bool) -> () needs { Mpv } fails { Error } {
+    check(Mpv.player_set_flag(p.id, "sub-visibility", if visible { 1 } else { 0 }))?
+}
+
+/// Prefers audio in these languages, best first, such as `jpn,ja,eng,en`; empty for no preference.
+/// Applies to films loaded from now on.
+pub fn Player.set_audio_language(p: Player, langs: str) -> () needs { Mpv } fails { Error } {
+    check(Mpv.player_set_text(p.id, "alang", langs))?
+}
+
+/// Prefers subtitles in these languages, best first, such as `eng,en`; empty for no preference.
+/// Applies to films loaded from now on.
+pub fn Player.set_sub_language(p: Player, langs: str) -> () needs { Mpv } fails { Error } {
+    check(Mpv.player_set_text(p.id, "slang", langs))?
 }
 
 /// Loads a subtitle file for the current film and selects it.
@@ -425,6 +470,23 @@ pub fn Player.set_frame(p: Player, frame: VideoFrame, animated: bool) -> () need
 /// it drew itself. The area keeps its distance to the window's left, right and bottom edges.
 pub fn Player.set_frost(p: Player, area: VideoFrame, shown: bool) -> () needs { Mpv } fails { Error } {
     check(Mpv.player_set_frost(p.id, area.x, area.y, area.w, area.h, area.corner_radius, if shown { 1 } else { 0 }))?
+}
+
+/// Moves the video into a small window that floats over every app and space, or back behind the UI,
+/// without interrupting playback. The viewer can drag it anywhere and resize it, and it reopens where
+/// they left it. Its buttons work while another app is in front: one pauses, the others end Picture
+/// in Picture and send `Event.PipReturned` or `Event.PipClosed`.
+///
+/// Repeating a call is harmless, and so is one after the app's window closed. `Player.set_frame` still
+/// decides where the video returns to. A headless player has no video to move: `Error.NoWindow`.
+pub fn Player.set_pip(p: Player, enabled: bool) -> () needs { Mpv } fails { Error } {
+    check(Mpv.player_set_pip(p.id, if enabled { 1 } else { 0 }))?
+}
+
+/// Takes the app's window into or out of full screen, just after this returns. Does nothing for a
+/// headless player.
+pub fn Player.toggle_fullscreen(p: Player) -> () needs { Mpv } fails { Error } {
+    check(Mpv.player_toggle_fullscreen(p.id))?
 }
 
 /// The player's state, from a cache that `libmpv` keeps current. Cheap enough for every frame.

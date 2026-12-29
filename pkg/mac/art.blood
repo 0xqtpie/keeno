@@ -2,8 +2,11 @@
 /// film's own shape here, so a frame on screen shows exactly what it frames.
 namespace keeno.mac
 
-/// A picture to fetch.
-pub struct ArtWant { pub id: str, pub key: str, pub aspect: f64, pub wide: bool }
+/// A picture to fetch. A `poster` is upright, whatever the film's shape, and then `wide` is false.
+pub struct ArtWant { pub id: str, pub key: str, pub aspect: f64, pub wide: bool, pub poster: bool = false }
+
+/// Width over height of a cinema poster.
+pub const POSTER_ASPECT: f64 = 2.0 / 3.0
 
 /// Straight RGBA, ready to upload.
 pub struct Pixels { pub w: u64, pub h: u64, pub rgba: Vec<u8> }
@@ -13,33 +16,98 @@ priv const MAX_FILE: u64 = 33_554_432
 
 /// Height of a shelf still's texture: sharp on a Retina display at any size a small still is drawn.
 priv const CARD_LINES: u32 = 320
+priv const POSTER_LINES: u32 = 480
+
+/// The most textures to have at once, wide ones, stills and posters together. `pkg/ui` has 256 places
+/// for a window's images and turns away what comes after. A wide one takes about 8 MB, others under 1.
+const MAX_LIVE_TEXTURES: u64 = 160
+const MAX_WIDE: u64 = 10
+/// The most pictures one state keeps from being thrown away. The rest of the room is for what was on
+/// screen lately, and for a new picture to come in.
+const MAX_PINNED: u64 = 140
+
+@derive(Copy, std.Eq)
+enum ArtKind { Wide, Card, Poster }
+
+fn ArtWant.kind(w: ArtWant) -> ArtKind { if w.poster { .Poster } else if w.wide { .Wide } else { .Card } }
+
+/// One name for one picture of one title.
+fn slot_name(kind: ArtKind, id: str) -> str { match kind { .Wide => "wide $id", .Card => "card $id", .Poster => "poster $id" } }
+
+fn ArtWant.slot(w: ArtWant) -> str { slot_name(w.kind(), w.id) }
+
+fn Artwork.texture(a: Artwork, kind: ArtKind) -> Option<ui.ImageId> { match kind { .Wide => a.wide, .Card => a.card, .Poster => a.poster } }
+
+fn Artwork.asked(a: Artwork, kind: ArtKind) -> bool { match kind { .Wide => a.asked_wide, .Card => a.asked_card, .Poster => a.asked_poster } }
+
+fn Artwork.set(mut a: Artwork, kind: ArtKind, id: Option<ui.ImageId>, asked: bool) {
+    match kind {
+        .Wide => { a.wide = id; a.asked_wide = asked }
+        .Card => { a.card = id; a.asked_card = asked }
+        .Poster => { a.poster = id; a.asked_poster = asked }
+    }
+}
 
 /// The pictures this state shows and does not have yet, most prominent first.
 pub fn wanted_art(s: AppState) -> Vec<ArtWant> {
-    let want: Vec<ArtWant> = []
-    for w in shown_art(s) {
-        let have = s.artwork(w.id)
-        if (if w.wide { have.asked_wide } else { have.asked_card }) { continue }
-        if !want.any({ x => x.id == w.id && x.wide == w.wide }) { want.push(w.clone()) }
-    }
-    want
+    [w.clone() for w in shown_art(s) if !s.artwork(w.id).asked(w.kind()) && !s.no_room.contains(w.slot())]
 }
 
-/// Every picture this state shows, some more than once. Whatever is here must never be thrown away
-/// to make room: it would be asked for again at once, and so on for ever.
+/// The pictures on screen and next to it, each once, most prominent first. These are never thrown away
+/// to make room: they would be asked for again at once, and so on for ever. So there is an end to them,
+/// however long the list on screen is.
 fn shown_art(s: AppState) -> Vec<ArtWant> {
-    let out: Vec<ArtWant> = []
-    if s.dossier is .Some(d) { show_one(mut out, d.film, true) }
-    if s.featured() is .Some(f) { show_one(mut out, f, true) }
-    if s.tab is .Channels && s.film_on_air() is .Some(f) { show_one(mut out, f, true) }
-    for shelf in s.homes[s.profile.index()].shelves { for f in shelf.items { show_one(mut out, f, false) } }
-    // Of a library of thousands, only what is on screen: a picture takes most of a megabyte.
-    if s.tab is .Library { for f in s.listed() { show_one(mut out, f, false) } }
-    if s.tab is .Match {
-        if s.match_night.found is .Some(f) { show_one(mut out, f, false) }
-        for f in s.on_table() { if out.len() >= MAX_CARDS { break }; show_one(mut out, f, false) }
+    let all: Vec<ArtWant> = []
+    if s.dossier is .Some(d) { show_one(mut all, d.film, true) }
+    if s.featured() is .Some(f) { show_one(mut all, f, true) }
+    if s.tab is .Channels && s.film_on_air() is .Some(f) { show_one(mut all, f, true) }
+    if s.search is .Some(o) { for hit in s.hits(o.query) { if hit is .Film { film } { show_one(mut all, film, false) } } }
+    if s.tab is .Library {
+        let films = s.listed()
+        for i in in_view(films.len(), 1, LIBRARY_ROW, s.rows_scroll, s.window_h) { show_one(mut all, films[i], false) }
     }
-    if s.search is .Some(o) { for hit in s.hits(o.query) { if hit is .Film { film } { show_one(mut out, film, false) } } }
+    if s.tab is .Discover {
+        let films = s.discover.shown()
+        let (n, poster_w) = poster_columns(s.window_w - COLUMN - MARGIN)
+        for i in in_view(films.len(), n, poster_row_height(poster_w), s.wall_scroll, s.window_h) { show_poster(mut all, films[i]) }
+    }
+    if s.tab is .Match {
+        if s.match_night.found is .Some(f) { show_one(mut all, f, false) }
+        for f in s.on_table() { show_one(mut all, f, false) }
+    }
+    // Home's pages in view stay ready on every tab: Home is where Esc leads. The pages after them can
+    // wait until Home is there.
+    let shelves = s.homes[s.profile.index()].shelves.clone()
+    let rest: Vec<ArtWant> = []
+    for shelf in shelves {
+        let pages = shelf_pages(shelf.items, s.window_w - COLUMN - MARGIN)
+        if pages.is_empty() { continue }
+        let (start, end) = pages[std.num.min(shelf.page, pages.len() - 1)]
+        for i in start..end { show_one(mut all, shelf.items[i], false) }
+        if s.tab is .Home { for f in shelf.items { show_one(mut rest, f, false) } }
+    }
+    all.append_move(move rest)
+    let out: Vec<ArtWant> = []
+    let have: Set<str> = []
+    for w in all {
+        if out.len() >= MAX_PINNED { break }
+        if have.insert(w.slot()) { out.push(w.clone()) }
+    }
+    out
+}
+
+/// Which of `n` titles are in view in a list `across` titles wide, then those a window further down,
+/// then those a window further up.
+priv fn in_view(n: u64, across: u64, row_h: f32, scroll: f32, window_h: f32) -> Vec<u64> {
+    let rows = (n + across - 1) / across
+    // A row can be cut at both ends. The list is less tall than the window, so this is never too few.
+    let tall = (std.num.max(window_h, 0.0) / row_h).to_u64() + 1
+    let first = std.num.min((std.num.max(scroll, 0.0) / row_h).to_u64(), rows - std.num.min(rows, tall))
+    let above = first - std.num.min(first, tall)
+    let out: Vec<u64> = []
+    for (from, to) in [(first, first + 2 * tall), (above, first)] {
+        for i in std.num.min(from * across, n)..std.num.min(to * across, n) { out.push(i) }
+    }
     out
 }
 
@@ -54,32 +122,140 @@ priv fn show_one(mut out: Vec<ArtWant>, f: FilmCard, wide: bool) {
     out.push(ArtWant { id: f.id.clone(), key: if f.art_key.is_empty() { f.id.clone() } else { f.art_key.clone() }, aspect: usable_aspect(f.aspect), wide })
 }
 
+priv fn show_poster(mut out: Vec<ArtWant>, f: FilmCard) {
+    out.push(ArtWant { id: f.id.clone(), key: if f.art_key.is_empty() { f.id.clone() } else { f.art_key.clone() }, aspect: POSTER_ASPECT, wide: false, poster: true })
+}
+
 /// Notes that a picture is on its way.
 fn AppState.mark_asked(mut s: AppState, want: ArtWant) {
+    let kind = want.kind()
     for i in 0..s.art.len() {
         if s.art[i].id != want.id { continue }
-        if want.wide { s.art[i].art.asked_wide = true } else { s.art[i].art.asked_card = true }
+        s.art[i].art.set(kind, s.art[i].art.texture(kind), true)
         return
     }
-    s.art.push(ArtEntry { id: want.id.clone(), art: Artwork { asked_wide: want.wide, asked_card: !want.wide } })
+    let art = Artwork {}
+    art.set(kind, .None, true)
+    s.art.push(ArtEntry { id: want.id.clone(), art })
+}
+
+/// What `hang` needs of a window.
+enum GpuCall { Upload { picture: Pixels }, Release { id: ui.ImageId } }
+
+/// Uploads a picture and remembers it, or that there is none. Older ones make room first, so there are
+/// never more than `MAX_LIVE_TEXTURES`. `gpu` returns the new texture, or `ui.ImageId.none()` if it has
+/// no place for one: then more is thrown away, and if that doesn't help the picture is left for later.
+fn AppState.hang(mut s: AppState, want: ArtWant, move found: Option<Pixels>, gpu: |GpuCall| -> ui.ImageId) {
+    let .Some(p) = move found else { s.keep_art(want, .None); return }
+    s.see_shown()
+    let call = GpuCall.Upload { picture: move p }
+    for old in s.make_room(want) { let _ = gpu(.Release { id: old }) }
+    let up = gpu(call)
+    if up.is_none() {
+        for old in s.shed(ROOM_TO_RETRY, false) { let _ = gpu(.Release { id: old }) }
+        up = gpu(call)
+    }
+    if up.is_none() { s.put_off(want); return }
+    if s.keep_art(want, .Some(up)) is .Some(old) { let _ = gpu(.Release { id: old }) }
+}
+
+/// Textures to throw away when the graphics card is full before `MAX_LIVE_TEXTURES` is reached.
+priv const ROOM_TO_RETRY: u64 = 8
+
+/// Remembers a picture as the newest, or that there is none. Returns the one it replaces, to release.
+fn AppState.keep_art(mut s: AppState, want: ArtWant, id: Option<ui.ImageId>) -> Option<ui.ImageId> {
+    let art = s.artwork(want.id)
+    // One asked for twice, as after a sync, replaces the first, unless the second try found nothing.
+    let old = art.texture(want.kind())
+    if id.is_none() && old.is_some() { return .None }
+    art.set(want.kind(), id, true)
+    s.art = [e.clone() for e in s.art if e.id != want.id]
+    s.art.push(ArtEntry { id: want.id.clone(), art })
+    old
+}
+
+/// Leaves a picture that had no place unasked. Asking at once would fetch it over and over, so it waits
+/// until something else was thrown away, or a minute.
+priv fn AppState.put_off(mut s: AppState, want: ArtWant) {
+    let kind = want.kind()
+    for i in 0..s.art.len() { if s.art[i].id == want.id && s.art[i].art.texture(kind).is_none() { s.art[i].art.set(kind, .None, false) } }
+    if !s.no_room.contains(want.slot()) { s.no_room.push(want.slot()) }
+}
+
+/// Counts what is on screen as used just now: it goes last.
+priv fn AppState.see_shown(mut s: AppState) {
+    let shown: Set<str> = []
+    for w in shown_art(s) { let _ = shown.insert(w.id.clone()) }
+    let (away, here) = ([e.clone() for e in s.art if !shown.contains(e.id)], [e.clone() for e in s.art if shown.contains(e.id)])
+    away.append_move(move here)
+    s.art = away
+}
+
+/// How many textures there are, or how many wide ones.
+fn AppState.live_art(s: AppState, wide_only: bool) -> u64 {
+    let n: u64 = 0
+    for e in s.art {
+        if e.art.wide.is_some() { n += 1 }
+        if !wide_only && e.art.card.is_some() { n += 1 }
+        if !wide_only && e.art.poster.is_some() { n += 1 }
+    }
+    n
+}
+
+/// Forgets enough of the oldest pictures for `want` to come in, and returns them, to release.
+priv fn AppState.make_room(mut s: AppState, want: ArtWant) -> Vec<ui.ImageId> {
+    let wide = s.live_art(true)
+    let out = if want.wide && wide >= MAX_WIDE { s.shed(wide + 1 - MAX_WIDE, true) } else { [] }
+    let live = s.live_art(false)
+    if live >= MAX_LIVE_TEXTURES { out.append_move(s.shed(live + 1 - MAX_LIVE_TEXTURES, false)) }
+    out
+}
+
+/// Forgets up to `n` pictures, the oldest first, and returns them. What is on screen stays, and so does
+/// the open channel's picture, to be there on the way back from a dossier.
+priv fn AppState.shed(mut s: AppState, n: u64, wide_only: bool) -> Vec<ui.ImageId> {
+    let pinned: Set<str> = []
+    for w in shown_art(s) { let _ = pinned.insert(w.slot()) }
+    if s.film_on_air() is .Some(f) { let _ = pinned.insert(slot_name(.Wide, f.id)) }
+    let kinds: Vec<ArtKind> = if wide_only { [.Wide] } else { [.Wide, .Card, .Poster] }
+    let out: Vec<ui.ImageId> = []
+    for i in 0..s.art.len() {
+        for kind in kinds {
+            if out.len() >= n { break }
+            let .Some(id) = s.art[i].art.texture(kind) else { continue }
+            if pinned.contains(slot_name(kind, s.art[i].id)) { continue }
+            out.push(id)
+            s.art[i].art.set(kind, .None, false)
+        }
+    }
+    if !out.is_empty() {
+        s.art = [e.clone() for e in s.art if e.art.asked_wide || e.art.asked_card || e.art.asked_poster]
+        s.no_room = []
+    }
+    out
 }
 
 /// Whether `key` is a plain file name. It can come from the brain, and must not lead elsewhere.
 fn is_plain_name(key: str) -> bool { !key.is_empty() && !key.starts_with(".") && !key.contains("/") && !key.contains("\0") }
 
-/// Reads a film's picture from `dir`: `KEY_bg.jpg` first, then `KEY.jpg` and the same as PNG.
+/// Reads a film's picture from `dir`: `KEY_bg.jpg` first, then `KEY.jpg` and the same as PNG. A poster
+/// is `KEY_poster.jpg`, or cut from one of those.
 pub fn art_from_dir(dir: str, want: ArtWant) -> Option<Pixels> needs { std.sys.Fs } {
     if !is_plain_name(want.key) { return .None }
+    let upright: Vec<str> = if want.poster { ["${want.key}_poster.jpg", "${want.key}_poster.png"] } else { [] }
+    for name in upright {
+        if (try std.sys.Fs.read_regular_bounded("$dir/$name", MAX_FILE)) is .Ok(bytes) { return framed(bytes.view_of(), want) }
+    }
     for name in ["${want.key}_bg.jpg", "${want.key}.jpg", "${want.key}_bg.png", "${want.key}.png"] {
         if (try std.sys.Fs.read_regular_bounded("$dir/$name", MAX_FILE)) is .Ok(bytes) { return framed(bytes.view_of(), want) }
     }
     .None
 }
 
-/// Asks the brain for a film's picture: its backdrop, or for a film without one its poster.
-/// `framed` makes a thumbnail of either.
+/// Asks the brain for a film's picture: its backdrop, or for a film without one its poster. For the
+/// grid it is the other way round. `framed` makes a thumbnail of either.
 pub fn art_from_brain(base: str, want: ArtWant) -> Option<Pixels> needs { keeno.net.HttpsClient } {
-    for variant in ["backdrop_hd", "poster_md"] {
+    for variant in if want.poster { ["poster_md", "backdrop_hd"] } else { ["backdrop_hd", "poster_md"] } {
         let req = keeno.net.Request.get(art_url(base, want.id, variant))
         req.max_bytes = MAX_FILE
         let .Ok(res) = (try keeno.net.HttpsClient.send(req)) else { return .None }
@@ -92,17 +268,19 @@ pub fn art_from_brain(base: str, want: ArtWant) -> Option<Pixels> needs { keeno.
 pub fn framed(bytes: [u8], want: ArtWant) -> Option<Pixels> {
     let .Ok(whole) = (try image.decode(bytes, image.Caps.default())) else { return .None }
     let cut = cut_to(whole.pixels.view_of(), whole.w.to_u64(), whole.h.to_u64(), want.aspect) ?? return .None
-    if want.wide || cut.h <= CARD_LINES.to_u64() { return .Some(cut) }
-    let small_w = std.num.max(std.f64.round(CARD_LINES.to_f64() * want.aspect).to_u32(), 1)
+    let lines = if want.poster { POSTER_LINES } else { CARD_LINES }
+    if want.wide || cut.h <= lines.to_u64() { return .Some(cut) }
+    let small_w = std.num.max(std.f64.round(lines.to_f64() * want.aspect).to_u32(), 1)
     let source = image.Image { w: cut.w.to_u32(), h: cut.h.to_u32(), pixels: cut.rgba }
-    let .Ok(small) = (try image.resample(source, small_w, CARD_LINES, .Lanczos)) else { return .None }
+    let .Ok(small) = (try image.resample(source, small_w, lines, .Lanczos)) else { return .None }
     .Some(Pixels { w: small.w.to_u64(), h: small.h.to_u64(), rgba: small.pixels })
 }
 
 /// The largest centred part of an RGBA picture with this shape.
 pub fn cut_to(rgba: [u8], w: u64, h: u64, aspect: f64) -> Option<Pixels> {
     if w == 0 || h == 0 || rgba.len() < w * h * 4 { return .None }
-    let shape = usable_aspect(aspect)
+    // The one upright shape. For a film, less than square is a mistake.
+    let shape = if aspect == POSTER_ASPECT { aspect } else { usable_aspect(aspect) }
     let to_w = w
     let to_h = h
     if w.to_f64() / h.to_f64() > shape { to_w = std.num.clamp(std.f64.round(h.to_f64() * shape).to_u64(), 1, w) }

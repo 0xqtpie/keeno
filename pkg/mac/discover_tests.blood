@@ -1,0 +1,465 @@
+namespace keeno.mac
+
+// The poster grid: the catalog page by page, a search in full, and the ways in and out of both.
+
+/// `n` titles only the catalog has, from number `at` on.
+priv fn batch(at: u64, n: u64) -> Vec<FilmCard> { [far("imdb:tt$i", "Title $i") for i in at..at + n] }
+
+priv fn page(films: Vec<FilmCard>, more: bool, skip: u64, gen: u64) -> AppMsg { .Brain { reply: .Page { films: films.clone(), more, note: "", skip, gen } } }
+
+/// The pages asked for since the last look, as `kind catalog genre skip profile`.
+priv fn pages(mut s: AppState) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in questions(mut s) { if a is .Discover { kind, catalog, genre, skip, profile_id, .. } { out.push("$kind $catalog [$genre] $skip $profile_id") } }
+    out
+}
+
+/// The searches asked for in full since the last look.
+priv fn full_searches(mut s: AppState) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in questions(mut s) { if a is .SearchAll { query, .. } { out.push(query.clone()) } }
+    out
+}
+
+test "Discover opens at popular films, and LOAD MORE goes on where the page ended" {
+    let s = household([])
+    let _ = act(mut s, [.Go { tab: .Discover }])
+    assert s.discover.title() == "Popular Movies" && s.discover.loading && pages(mut s) == ["movie top [] 0 p2"]
+    let gen = s.discover.gen
+    let _ = act(mut s, [page(batch(0, 48), true, 0, gen)])
+    assert s.discover.items.len() == 48 && s.discover.more && !s.discover.loading
+    // A second press while the page is on its way asks nothing.
+    let _ = act(mut s, [.DiscoverMore, .DiscoverMore])
+    assert s.discover.loading && pages(mut s) == ["movie top [] 48 p2"]
+    // The catalog moved on between the two: eight of these are here already, and one comes twice.
+    let next = batch(40, 48)
+    next.push(far("imdb:tt87", "Title 87"))
+    let _ = act(mut s, [page(next, true, 48, gen)])
+    assert s.discover.items.len() == 88 && s.discover.items[87].id == "imdb:tt87"
+    // The same answer again, as after a retry, adds nothing and moves nothing.
+    let _ = act(mut s, [page(batch(200, 48), true, 48, gen)])
+    assert s.discover.items.len() == 88 && s.discover.skip == 96
+    // A page of repeats alone still leads to the next one, and the last one ends it.
+    let _ = act(mut s, [.DiscoverMore, page(batch(0, 48), true, 96, gen), .DiscoverMore])
+    assert pages(mut s) == ["movie top [] 96 p2", "movie top [] 144 p2"]
+    let _ = act(mut s, [page(batch(300, 3), false, 144, gen), .DiscoverMore])
+    assert s.discover.items.len() == 91 && !s.discover.more && pages(mut s).is_empty()
+    // Back from another tab it is as it was left.
+    let _ = act(mut s, [.Go { tab: .Home }, .Go { tab: .Discover }])
+    assert s.discover.items.len() == 91 && pages(mut s).is_empty()
+}
+
+test "each filter asks from the top, and a late answer to the last one never shows" {
+    let s = household([])
+    let _ = act(mut s, [.Go { tab: .Discover }])
+    let old = s.discover.gen
+    let _ = act(mut s, [.DiscoverKindTo { to: .Series }, .DiscoverGenre { to: "Sci-Fi" }, .DiscoverListTo { to: .TopRated }])
+    assert pages(mut s) == ["movie top [] 0 p2", "series top [] 0 p2", "series top [Sci-Fi] 0 p2", "series imdbRating [Sci-Fi] 0 p2"]
+    let _ = act(mut s, [page(batch(0, 5), true, 0, old)])
+    assert s.discover.items.is_empty() && s.discover.loading && s.discover.title() == "Top Rated Series"
+    // Choosing what is chosen asks nothing.
+    let _ = act(mut s, [.DiscoverKindTo { to: .Series }, .DiscoverGenre { to: "Sci-Fi" }, .DiscoverListTo { to: .TopRated }])
+    assert pages(mut s).is_empty()
+    // A genre is no year, and a year no genre.
+    let _ = act(mut s, [.DiscoverListTo { to: .ByYear }])
+    let latest = "${s.discover_years()[0]}"
+    assert pages(mut s) == ["series year [$latest] 0 p2"] && s.discover.title() == "Series of $latest"
+    let _ = act(mut s, [.DiscoverGenre { to: "2010" }, .DiscoverListTo { to: .Popular }])
+    assert pages(mut s) == ["series year [2010] 0 p2", "series top [] 0 p2"]
+    // Another person's evening has its own list.
+    let _ = act(mut s, [.SwitchProfile { to: .You }])
+    assert pages(mut s).contains("series top [] 0 p0")
+}
+
+test "the years on offer start at this one, and go back without repeats" {
+    let s = AppState.sample()
+    for (now, first) in [(0i64, 2026u32), (1_782_000_000, 2026), (1_900_000_000, 2030), (-5, 2026), (std.i64.MAX, 2096)] {
+        s.now_sec = now
+        let years = s.discover_years()
+        assert years[0] == first && years.contains(2010)
+        for i in 1..years.len() { assert years[i] < years[i - 1] }
+    }
+    s.now_sec = 0
+    for year in [2026u32, 2025, 2024, 2023, 2022, 2020, 2010] { assert s.discover_years().contains(year) }
+}
+
+test "a page that fails says why, and can be asked for again" {
+    let s = household([])
+    let _ = act(mut s, [.Go { tab: .Discover }])
+    let failed: fn(u64) -> AppMsg = { gen => .Brain { reply: .Failed { topic: .Discover, reason: "Too slow.", gen } } }
+    let _ = pages(mut s)
+    let _ = act(mut s, [failed(s.discover.gen)])
+    assert !s.discover.loading && s.discover.note == "Too slow." && drawn(s, 1280.0, 800.0) > 20
+    let _ = act(mut s, [.DiscoverMore])
+    assert pages(mut s) == ["movie top [] 0 p2"] && s.discover.note.is_empty()
+    let _ = act(mut s, [page(batch(0, 48), true, 0, s.discover.gen), .DiscoverMore, failed(s.discover.gen)])
+    assert s.discover.items.len() == 48 && s.discover.note == "Too slow."
+    let _ = pages(mut s)
+    let _ = act(mut s, [.DiscoverMore])
+    assert pages(mut s) == ["movie top [] 48 p2"]
+    // The brain answers, but its catalog didn't: the same page is still to come.
+    let _ = act(mut s, [.Brain { reply: .Page { films: [], more: false, note: "The catalog is away.", skip: 48, gen: s.discover.gen } }, .DiscoverMore])
+    assert pages(mut s) == ["movie top [] 48 p2"] && s.discover.items.len() == 48
+}
+
+test "SEE ALL on a shelf opens its catalog, whatever Discover showed before" {
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let item = card_json("m", "")
+    let home = "{\"profile_id\":\"p2\",\"hero\":[],\"shelves\":[{\"kind\":\"popular_movies\",\"title\":\"Popular Movies\",\"items\":[$item]},{\"kind\":\"popular_series\",\"title\":\"Popular Series\",\"items\":[$item]},{\"kind\":\"watchlist_overlap\",\"title\":\"Overlap\",\"items\":[$item]}]}"
+    provide { std.sys.Host, Recorder(log, [canned("home?profile_id=p2", 200, home)]) } {
+        let s = household([])
+        let _ = act(mut s, [.Brain { reply: ask_brain(BRAIN, .Home { profile_id: "p2" }) }])
+        assert [shelf.see_all for shelf in s.home().shelves] == [.Some(DiscoverKind.Movies), .Some(.Series), .None]
+        // The link under each name draws more than the same shelves without it.
+        let with = drawn(s, 1280.0, 4000.0)
+        let plain = s.clone()
+        let who = s.profile.index()
+        for i in 0..2u64 { plain.homes[who].shelves[i].see_all = .None }
+        assert with >= drawn(plain, 1280.0, 4000.0) + 4
+        s.outbox = []
+        let _ = act(mut s, [.Go { tab: .Discover }, .DiscoverGenre { to: "Horror" }, .Go { tab: .Home }])
+        let _ = pages(mut s)
+        let _ = act(mut s, [.OpenDiscover { kind: .Series, list: .Popular }])
+        assert s.tab is .Discover && s.discover.genre.is_empty() && pages(mut s) == ["series top [] 0 p2"]
+    }
+}
+
+test "⇧↩ takes a search to the grid, with what was found and everything else there is" {
+    let s = household([title("m1", "Heat")])
+    let _ = act(mut s, act(mut s, [.OpenSearch, .SearchType { text: "heat" }]))
+    let _ = act(mut s, [answer_to([far("imdb:tt1", "Heat Wave")], s.search_gen)])
+    let _ = questions(mut s)
+    type_into(mut s, [.Focus { id: search_field_id() }, .Key { key: .Enter, mods: ui.Mods { shift: true } }])
+    assert s.search.is_none() && s.tab is .Discover && s.dossier.is_none() && s.discover.query == "heat" && s.discover.kind is .All
+    // What ⌘K had is there at once.
+    assert ids(s.discover.shown()) == ["m1", "imdb:tt1"] && s.discover.loading && full_searches(mut s) == ["heat"]
+    let gen = s.discover.gen
+    let show = FilmCard { series: true, ..far("imdb:tt3", "Heat: The Series") }
+    let _ = act(mut s, [.Brain { reply: .FoundAll { films: [far("imdb:tt2", "Dead Heat"), show, title("m1", "Heat"), far("imdb:tt2", "Dead Heat")], note: "", gen } }])
+    assert ids(s.discover.shown()) == ["imdb:tt2", "imdb:tt3", "m1"] && !s.discover.loading
+    // Films and series are told apart without asking again.
+    let _ = act(mut s, [.DiscoverKindTo { to: .Series }])
+    assert ids(s.discover.shown()) == ["imdb:tt3"]
+    let _ = act(mut s, [.DiscoverKindTo { to: .Movies }])
+    assert ids(s.discover.shown()) == ["imdb:tt2", "m1"] && questions(mut s).is_empty()
+    for (w, h) in [(1280.0f32, 800.0f32), (700.0, 460.0), (2560.0, 1440.0)] { assert drawn(s, w, h) > 15 }
+    // Nothing typed is nothing to show in a grid.
+    let _ = act(mut s, [.OpenSearch, .SearchType { text: "  " }, .SearchExpand])
+    assert s.search.is_some() && questions(mut s).is_empty()
+}
+
+test "the grid's own field refines the search, and emptied gives the catalog back" {
+    let s = household([title("m1", "Heat")])
+    let _ = act(mut s, [.Go { tab: .Discover }, .DiscoverKindTo { to: .Series }, .DiscoverGenre { to: "Crime" }])
+    let _ = questions(mut s)
+    let later = act(mut s, [.GridType { text: "he" }, .GridType { text: "heat" }])
+    assert ids(s.discover.shown()) == ["m1"] && s.discover.kind is .All && questions(mut s).is_empty()
+    // Enter doesn't wait for the pause, which then asks nothing more.
+    let _ = act(mut s, [.GridAsk { gen: s.discover.gen }])
+    let _ = act(mut s, later)
+    assert full_searches(mut s) == ["heat"]
+    let old = s.discover.gen
+    let _ = act(mut s, act(mut s, [.GridType { text: "heat w" }]))
+    assert full_searches(mut s) == ["heat w"]
+    let _ = act(mut s, [.Brain { reply: .FoundAll { films: batch(0, 3), note: "", gen: old } }])
+    assert s.discover.shown().is_empty() && s.discover.loading
+    // A failure is said once, and Enter tries again.
+    let _ = act(mut s, [.Brain { reply: .Failed { topic: .SearchAll, reason: "", gen: s.discover.gen } }])
+    assert !s.discover.note.is_empty() && !s.discover.loading
+    let _ = act(mut s, [.GridAsk { gen: s.discover.gen }])
+    assert full_searches(mut s) == ["heat w"]
+    // CLEAR, Esc and an empty field all lead back to where the catalog was.
+    for way in [AppMsg.GridClear, .Back, .GridType { text: "" }] {
+        let there = s.clone()
+        let _ = act(mut there, [way.clone()])
+        assert there.tab is .Discover && there.discover.query.is_empty() && pages(mut there) == ["series top [Crime] 0 p2"]
+    }
+    // One more Esc is Home.
+    let _ = act(mut s, [.Back, .Back])
+    assert s.tab is .Home
+}
+
+test "without a brain the grid keeps to what is here" {
+    let s = AppState.sample()
+    let _ = act(mut s, [.Go { tab: .Discover }])
+    let all = s.discover.shown()
+    assert !all.is_empty() && !all.any({ f => f.series }) && s.outbox.is_empty() && !s.discover.loading
+    let _ = act(mut s, [.DiscoverGenre { to: "Sci-Fi" }])
+    let some = s.discover.shown().len()
+    assert some > 0 && some < all.len()
+    let _ = act(mut s, [.DiscoverListTo { to: .ByYear }, .DiscoverGenre { to: "2015" }])
+    assert ids(s.discover.shown()) == ["sicario"]
+    let _ = act(mut s, [.GridType { text: "villeneuve" }])
+    assert s.discover.shown().len() == 4 && s.outbox.is_empty() && !s.discover.loading
+}
+
+test "a poster opens its dossier over the grid, and Esc leaves the grid as it was" {
+    let s = household([])
+    let _ = act(mut s, [.Go { tab: .Discover }])
+    let _ = act(mut s, [page(batch(0, 48), true, 0, s.discover.gen)])
+    assert s.discover.items.len() == 48
+    let _ = questions(mut s)
+    let w = ui.Scene.open<AppMsg>(4096, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_browse)
+    // The second poster of the first row.
+    for input in tap(480.0, 300.0) {
+        w.input_with(mut s, input, draw_browse, { mut s, move m, move c => update(mut s, move m, mut c); c })
+    }
+    assert sheet(s)?.film.id == "imdb:tt1"
+    let asks = questions(mut s)
+    assert asks.any({ a => a is .Media { media_id, .. } && media_id == "imdb:tt1" })
+    assert asks.any({ a => a is .Streams { media_id, profile_id, .. } && media_id == "imdb:tt1" && profile_id == "p2" })
+    let _ = act(mut s, [.Back])
+    assert s.dossier.is_none() && s.tab is .Discover && s.discover.items.len() == 48 && pages(mut s).is_empty()
+}
+
+test "posters fill the width at any size, and are cut upright" {
+    for w in [-10.0f32, 0.0, 100.0, 420.0, 1000.0, 2280.0, 5000.0] {
+        let (n, poster) = poster_columns(w)
+        assert n >= 1 && poster >= 1.0
+        if w > 200.0 { assert poster >= 142.0 && n.to_f32() * poster + (n - 1).to_f32() * 18.0 <= w }
+    }
+    let s = household([])
+    let _ = act(mut s, [.Go { tab: .Discover }])
+    let _ = act(mut s, [page(batch(0, 3), false, 0, s.discover.gen)])
+    let wants = wanted_art(s)
+    assert [w.id.clone() for w in wants if w.poster] == ["imdb:tt0", "imdb:tt1", "imdb:tt2"]
+    let want = wants.find({ w => w.poster }) ?? fail std.NotFound {}
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let poster = keeno.net.Canned { url: "$BRAIN/api/v1/art/imdb%3Att0/poster_md", response: keeno.net.Response { status: 200, body: picture(500, 750)? } }
+    let still = keeno.net.Canned { url: "$BRAIN/api/v1/art/imdb%3Att1/backdrop_hd", response: keeno.net.Response { status: 200, body: picture(1280, 720)? } }
+    provide { std.sys.Host, Recorder(log, [poster, still, canned("art/imdb%3Att1/poster_md", 404, "{}")]) } {
+        let p = art_from_brain(BRAIN, want) ?? fail std.NotFound {}
+        assert p.w == 320 && p.h == 480 && wire(log).len() == 1
+        // Without a poster the backdrop does, cut to the same shape.
+        let q = art_from_brain(BRAIN, ArtWant { id: "imdb:tt1", ..want.clone() }) ?? fail std.NotFound {}
+        assert q.w == 320 && q.h == 480
+    }
+    // A poster and a still of one title are two pictures.
+    s.mark_asked(want)
+    assert !wanted_art(s).any({ w => w.poster && w.id == want.id })
+    assert !s.artwork(want.id).asked_card
+}
+
+/// A grid of `n` titles, all pages of it read.
+priv fn long_wall(n: u64) -> AppState {
+    let s = household([title("m1", "Heat")])
+    let _ = act(mut s, [.Go { tab: .Discover }])
+    let _ = act(mut s, [page(batch(0, n), true, 0, s.discover.gen)])
+    s.outbox = []
+    s
+}
+
+test "hundreds of posters share one budget: those in view stay, the oldest go, and a dossier still gets its picture" {
+    let s = long_wall(336)
+    let g = FakeGpu {}
+    let (n, poster_w) = poster_columns(1280.0 - COLUMN - MARGIN)
+    let row = poster_row_height(poster_w)
+    let rows = (336 + n - 1) / n
+    for at in 0..rows {
+        s.wall_scroll = at.to_f32() * row
+        assert load_onto(mut s, mut g) <= MAX_PINNED
+        // What the window shows from here, which is less than three rows and a half.
+        let top = std.num.min(at, rows - 4)
+        for i in top * n..std.num.min((top + 4) * n, 336) { assert s.artwork("imdb:tt$i").poster.is_some() }
+        assert g.live == s.live_art(false) && g.live <= MAX_LIVE_TEXTURES
+    }
+    assert g.peak <= MAX_LIVE_TEXTURES && g.refused == 0
+    // The top of the wall is long out of sight, and what was seen last is still there.
+    assert s.artwork("imdb:tt0").poster.is_none() && !s.artwork("imdb:tt0").asked_poster && s.artwork("imdb:tt335").poster.is_some()
+    // With the budget spent, a dossier's picture comes in all the same.
+    assert g.live == MAX_LIVE_TEXTURES
+    let _ = act(mut s, [.OpenFilm { id: "imdb:tt330" }])
+    assert load_onto(mut s, mut g) == 1 && s.artwork("imdb:tt330").wide.is_some() && g.live <= MAX_LIVE_TEXTURES
+    // Back at the top, the first posters are fetched again.
+    let _ = act(mut s, [.Back])
+    s.wall_scroll = 0.0
+    assert load_onto(mut s, mut g) > 0 && s.artwork("imdb:tt0").poster.is_some() && g.peak <= MAX_LIVE_TEXTURES
+}
+
+test "posters, stills and backdrops count together, and a window of any size settles" {
+    let s = long_wall(336)
+    s.homes[s.profile.index()].shelves = [Shelf { kind: .Other, title: "A", items: [title("a$i", "A $i") for i in 0..20u64] }, Shelf { kind: .Other, title: "B", items: [title("b$i", "B $i") for i in 0..20u64] }]
+    s.homes[s.profile.index()].library = [title("l$i", "L $i") for i in 0..LIBRARY_PAGE]
+    let g = FakeGpu {}
+    for (w, h) in [(1280.0f32, 800.0f32), (3840.0, 2160.0), (400.0, 300.0), (0.0, 0.0), (2560.0, 1440.0)] {
+        s.window_w = w
+        s.window_h = h
+        for tab in [Tab.Home, .Discover, .Library, .Match, .Channels, .Discover] {
+            let _ = act(mut s, [.Go { tab }])
+            s.outbox = []
+            assert shown_art(s).len() <= MAX_PINNED && load_onto(mut s, mut g) <= MAX_PINNED
+            assert wanted_art(s).is_empty() && g.live == s.live_art(false) && g.peak <= MAX_LIVE_TEXTURES
+        }
+    }
+    assert g.refused == 0
+}
+
+test "a picture the graphics card has no place for is asked for again, not given up" {
+    // A card that is full long before the budget is spent: older pictures go, and the new one comes in.
+    let s = long_wall(336)
+    let g = FakeGpu { room: 60 }
+    let _ = load_onto(mut s, mut g)
+    s.wall_scroll = 4000.0
+    let _ = load_onto(mut s, mut g)
+    assert g.refused > 0 && g.peak == 60 && g.live == s.live_art(false)
+    let (n, poster_w) = poster_columns(1280.0 - COLUMN - MARGIN)
+    let first = (4000.0f32 / poster_row_height(poster_w)).to_u64() * n
+    for i in first..first + 3 * n { assert s.artwork("imdb:tt$i").poster.is_some() }
+
+    // One without any place at all. The picture isn't marked as there, or as one that doesn't exist.
+    let other = long_wall(3)
+    let none_free = FakeGpu { room: 0 }
+    let wants = wanted_art(other)
+    let want = wants.find({ w => w.poster }) ?? fail std.NotFound {}
+    for w in wants { other.mark_asked(w); other.hang(w, dot()) { call => none_free.answer(call) } }
+    assert other.live_art(false) == 0 && !other.artwork(want.id).asked_poster && none_free.live == 0
+    // It isn't fetched over and over meanwhile: asking waits for a minute, or for room.
+    assert wanted_art(other).is_empty()
+    none_free.room = 256
+    let _ = act(mut other, [.Minute { now_min: 1301, now_sec: other.now_sec + 60 }])
+    assert wanted_art(other).len() == wants.len() && load_onto(mut other, mut none_free) == wants.len()
+    assert other.artwork(want.id).poster.is_some()
+    // Throwing something away is room as well.
+    other.no_room = ["poster imdb:tt77"]
+    let _ = act(mut other, [.Go { tab: .Home }])
+    for i in 0..MAX_LIVE_TEXTURES { other.hang(ArtWant { id: "x$i", key: "x", aspect: 1.85, wide: false }, dot()) { call => none_free.answer(call) } }
+    assert other.no_room.is_empty() && none_free.peak <= MAX_LIVE_TEXTURES
+    // A title that has no picture is another matter, and isn't asked for again.
+    let none = long_wall(3)
+    for w in wanted_art(none) { none.mark_asked(w); none.hang(w, .None) { _call => ui.ImageId.none() } }
+    assert wanted_art(none).is_empty() && none.no_room.is_empty()
+}
+
+test "the pictures in view follow the wheel, on the wall and in the Library" {
+    let s = long_wall(200)
+    s.homes[s.profile.index()].library = [title("l$i", "L $i") for i in 0..LIBRARY_PAGE]
+    let sh = ui.FakeShell {}
+    for (tab, id) in [(Tab.Discover, wall_id(s.discover.gen)), (.Library, library_id())] {
+        let _ = act(mut s, [.Go { tab }])
+        let w = ui.Scene.open<AppMsg>(8192, 1280.0, 800.0)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_browse)
+        assert w.scroll_of(id) == 0.0
+        w.input_with(mut s, .Wheel { x: 700.0, y: 500.0, dy: 900.0, dx: 0.0, phase: .None, momentum_phase: .None, precise: true }, draw_browse, { mut s, move m, move c => update(mut s, move m, mut c); c })
+        assert w.scroll_of(id) == 900.0
+    }
+}
+
+/// A page with more to come, which starts at `next`.
+priv fn short_page(films: Vec<FilmCard>, skip: u64, next: u64, gen: u64) -> AppMsg { .Brain { reply: .Page { films: films.clone(), more: true, note: "", skip, gen, next } } }
+
+test "LOAD MORE goes on where a page that came only in part ended" {
+    let s = household([])
+    let _ = act(mut s, [.Go { tab: .Discover }])
+    let gen = s.discover.gen
+    let _ = pages(mut s)
+    // 38 of the 48 asked for.
+    let _ = act(mut s, [short_page(batch(0, 38), 0, 38, gen), .DiscoverMore])
+    assert s.discover.items.len() == 38 && pages(mut s) == ["movie top [] 38 p2"]
+    let _ = act(mut s, [short_page(batch(38, 48), 38, 86, gen)])
+    assert ids(s.discover.items) == ids(batch(0, 86)) && s.discover.skip == 86
+    // Repeats the brain left out count as read.
+    let _ = act(mut s, [.DiscoverMore, short_page(batch(90, 44), 86, 134, gen), .DiscoverMore])
+    assert pages(mut s) == ["movie top [] 86 p2", "movie top [] 134 p2"]
+    // A brain that doesn't say where it ended: no title is passed over.
+    let _ = act(mut s, [short_page(batch(200, 30), 134, 0, gen), .DiscoverMore])
+    assert pages(mut s) == ["movie top [] 164 p2"]
+    // The brain says so in its answer.
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let body: fn(str) -> str = { more => "{\"items\":[${card_json("m", "")}],\"has_more\":true$more}" }
+    for (more, want) in [(",\"next_skip\":38", 38u64), ("", 0), (",\"next_skip\":null", 0)] {
+        provide { std.sys.Host, Recorder(log, [canned("discover?kind=movie&catalog=top&skip=0&limit=48", 200, body(more))]) } {
+            assert ask_brain(BRAIN, .Discover { kind: "movie", catalog: "top", genre: "", skip: 0, gen: 1, profile_id: "" }) is .Page { next, .. } && next == want
+        }
+    }
+}
+
+test "one person's place in a film is never another's, wherever the title is still listed" {
+    let s = household([])
+    let _ = act(mut s, [.SwitchProfile { to: .You }, .Go { tab: .Discover }])
+    // Ada is 40 minutes into a film of 100 that only the catalog lists.
+    let half = FilmCard { progress: 0.4, left_min: 60, language: "ja", ..far("imdb:tt1", "Heat") }
+    let _ = act(mut s, [page([half], false, 0, s.discover.gen)])
+    s.outbox = []
+    let resumes: fn(AppState) -> Option<(str, f64, str)> = { s => if s.pending_play is .Some(p) { .Some((p.profile_id.clone(), p.resume_at, p.language.clone())) } else { .None } }
+    let _ = act(mut s, [.PlayFilm { id: "imdb:tt1" }])
+    let hers = resumes(s) ?? fail std.NotFound {}
+    assert hers.0 == "p0" && hers.1 > 0.39 && s.progress_of("p0", "imdb:tt1") > 0.39
+    // Bo's evening, with Ada's page still in Discover: the title is known, and starts at the beginning.
+    let _ = act(mut s, [.Go { tab: .Home }, .SwitchProfile { to: .Partner }])
+    assert s.discover.items.len() == 1
+    let seen = s.find("imdb:tt1") ?? fail std.NotFound {}
+    assert seen.title == "Heat" && seen.language == "ja" && seen.progress == 0.0 && seen.left_min == 0
+    assert s.progress_of("p1", "imdb:tt1") == 0.0 && s.progress_of("p2", "imdb:tt1") == 0.0 && s.progress_of("p0", "imdb:tt1") > 0.39
+    let _ = act(mut s, [.PlayFilm { id: "imdb:tt1" }])
+    assert resumes(s) == .Some(("p1", 0.0, "ja"))
+    // Nor when a phone throws it for Bo while Ada is chosen.
+    let _ = act(mut s, [.SwitchProfile { to: .You }, .Feed { event: .ThrowTitle { media_id: "imdb:tt1", episode_id: .None, title: "", profile_id: "p1" } }])
+    assert resumes(s) == .Some(("p1", 0.0, "ja"))
+    // Bo's own Home says where Bo is.
+    let own = FilmCard { progress: 0.7, ..title("imdb:tt1", "Heat") }
+    let _ = act(mut s, [.Brain { reply: .Home { profile_id: "p1", data: HomeData { library: [own], loaded: true } } }])
+    assert s.progress_of("p1", "imdb:tt1") > 0.69
+    // A film Match Night found on Ada's evening, played on Bo's.
+    let _ = act(mut s, [.Go { tab: .Match }])
+    s.match_night.found = .Some(FilmCard { progress: 0.4, ..title("m9", "Found") })
+    let _ = act(mut s, [.SwitchProfile { to: .Partner }, .PlayMatch])
+    let match_at = resumes(s) ?? fail std.NotFound {}
+    assert match_at.0 == "p1" && match_at.1 == 0.0
+}
+
+test "the wheel scrolls ⌘K's results, and the arrows keep the selected one in view" {
+    let s = household([])
+    let _ = act(mut s, act(mut s, [.OpenSearch, .SearchType { text: "title" }]))
+    let _ = act(mut s, [answer_to(batch(0, 20), s.search_gen)])
+    let n = s.hits("title").len()
+    let room = hits_room(s.window_h)
+    assert n > room && overlay(s)?.scroll == 0.0
+    let w = ui.Scene.open<AppMsg>(4096, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_browse)
+    let roll: fn(f32) -> ui.Input = { dy => .Wheel { x: 640.0, y: 300.0, dy, dx: 0.0, phase: .None, momentum_phase: .None, precise: true } }
+    w.input_with(mut s, roll(30.0), draw_browse, { mut s, move m, move c => update(mut s, move m, mut c); c })
+    assert overlay(s)?.scroll == 30.0 && overlay(s)?.selected == 0
+    // It stops at both ends.
+    let end = (n - room).to_f32() * HIT_HEIGHT
+    let _ = act(mut s, [.SearchScroll { by: 90_000.0 }])
+    assert overlay(s)?.scroll == end
+    let _ = act(mut s, [.SearchScroll { by: -90_000.0 }])
+    assert overlay(s)?.scroll == 0.0
+    // Down through all of them and round again, the selected one is always whole on screen.
+    for _i in 0..n + 2 {
+        let _ = act(mut s, [.SearchMove { by: 1 }])
+        let o = overlay(s)?
+        let top = o.selected.to_f32() * HIT_HEIGHT - o.scroll
+        assert top >= 0.0 && top + HIT_HEIGHT <= room.to_f32() * HIT_HEIGHT
+        assert drawn(s, 1280.0, 800.0) > 10
+    }
+    // Other words start at the top.
+    let _ = act(mut s, [.SearchMove { by: -3 }, .SearchType { text: "title 1" }])
+    assert overlay(s)?.scroll == 0.0
+}
+
+test "the grid's requests say what is wanted, and nothing from outside can bend them" {
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let item = card_json("imdb:tt1", ",\"in_library\":false,\"original_language\":\"ja\"")
+    let replies = [
+        canned("discover?kind=movie&catalog=top&skip=48&limit=48&genre=Sci-Fi&profile_id=p2", 200, "{\"items\":[$item],\"has_more\":true}")
+        canned("discover?kind=series&catalog=year&skip=0&limit=48&genre=20%2610", 200, "nonsense")
+        canned("search?q=a%26b%20c&limit=60", 200, "{\"results\":[$item]}")
+    ]
+    provide { std.sys.Host, Recorder(log, replies.to_vec()) } {
+        let first = ask_brain(BRAIN, .Discover { kind: "movie", catalog: "top", genre: "Sci-Fi", skip: 48, gen: 7, profile_id: "p2" })
+        let .Page { films, more, skip, gen, .. } = first else { fail std.NotFound {} }
+        assert ids(films) == ["imdb:tt1"] && films[0].language == "ja" && more && skip == 48 && gen == 7
+        assert ask_brain(BRAIN, .Discover { kind: "series", catalog: "year", genre: "20&10", skip: 0, gen: 8, profile_id: "" }) is .Failed { topic: .Discover, gen: 8, .. }
+        let .FoundAll { films: found, gen: of, .. } = ask_brain(BRAIN, .SearchAll { query: "a&b c", gen: 9 }) else { fail std.NotFound {} }
+        assert ids(found) == ["imdb:tt1"] && of == 9
+        assert wire(log).len() == 3
+    }
+}

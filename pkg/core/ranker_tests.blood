@@ -247,19 +247,61 @@ test "an HDR screen gets the disc before a smaller encode with a richer format, 
     assert best_id([remux, encode, sdr], keeno.core.models.ClientCaps.dell_sdr()) == "sdr"
 }
 
-test "a foreign dub loses to any clean stream that plays at once, but not to one that must download or was filmed in a cinema" {
+test "a dub loses to anything in the right language that plays at once, but not to what must download, won't stream or was filmed in a cinema" {
     let caps = keeno.core.models.ClientCaps.macbook_xdr()
-    let dub = keeno.core.models.StreamCandidate { is_foreign_dub: true, source_kind: .Local, quality_tag: .Remux, ..sample_4k("dub", .DvProfile8) }
-    let poor = keeno.core.models.StreamCandidate { width: 640, height: 360, quality_tag: .Hdtv, bitrate_kbps: 250_000, ..sample("poor") }
+    let dub = keeno.core.models.StreamCandidate { languages: ["it"], quality_tag: .Remux, ..sample_4k("dub", .DvProfile8) }
+    let poor = keeno.core.models.StreamCandidate { width: 640, height: 360, quality_tag: .Hdtv, ..sample("poor") }
+    let choking = keeno.core.models.StreamCandidate { id: "choking", bitrate_kbps: 250_000, ..poor.clone() }
     let waiting = keeno.core.models.StreamCandidate { cached: false, ..sample_4k("waiting", .Hdr10) }
     let cam = keeno.core.models.StreamCandidate { quality_tag: .Cam, ..sample_4k("cam", .Hdr10) }
-    assert ranked_ids([cam, waiting, dub, poor], caps) == ["poor", "dub", "waiting", "cam"]
+    assert ranked_ids([cam, waiting, choking, dub, poor], caps) == ["poor", "dub", "choking", "waiting", "cam"]
+}
+
+priv fn voiced(id: str, languages: Vec<str>, multi_audio: bool) -> keeno.core.models.StreamCandidate {
+    keeno.core.models.StreamCandidate { languages: languages.clone(), multi_audio, ..sample(id) }
+}
+
+priv fn hearing(code: str) -> keeno.core.models.ClientCaps {
+    keeno.core.models.ClientCaps { preferred_audio_lang: keeno.core.models.Language.from_code(code) ?? .english(), ..keeno.core.models.ClientCaps.macbook_xdr() }
+}
+
+test "the wanted language leads, then releases that may have it, then the rest" {
+    // Backwards by id, so that ties can't pass for the right order.
+    let offered: Vec<keeno.core.models.StreamCandidate> = [
+        voiced("d-ita", ["it"], false), voiced("c-ita-eng", ["it", "en"], false), voiced("b-multi", [], true), voiced("z-eng", ["en"], false), voiced("y-untagged", [], false)
+    ]
+    assert ranked_ids(offered, hearing("en")) == ["y-untagged", "z-eng", "b-multi", "c-ita-eng", "d-ita"]
+    assert ranked_ids(offered, hearing("it")) == ["c-ita-eng", "d-ita", "b-multi", "y-untagged", "z-eng"]
+    // Nothing says it is Japanese, but the untagged one may well be.
+    assert ranked_ids(offered, hearing("ja")) == ["b-multi", "y-untagged", "c-ita-eng", "d-ita", "z-eng"]
+    assert [voiced("", [], true).audio_match(.english()), voiced("", ["en", "it"], true).audio_match(.english()), voiced("", ["en", "it"], false).audio_match(.english())] == [.Possible, .Possible, .Leading]
+}
+
+test "a sharper picture never makes up for the wrong language, but does for a second track" {
+    let dub = keeno.core.models.StreamCandidate { languages: ["it"], quality_tag: .Remux, audio_channels: 8, has_embedded_subs: true, is_direct_play: true, ..sample_4k("dub", .DvProfile8) }
+    let small = keeno.core.models.StreamCandidate { width: 640, height: 360, video_codec: .Unknown, audio_channels: 0, quality_tag: .Unknown, multi_audio: true, ..sample("small") }
+    assert ranked_ids([dub.clone(), small.clone()], hearing("en")) == ["small", "dub"]
+    let mixed_4k = keeno.core.models.StreamCandidate { multi_audio: true, ..sample_4k("mixed-4k", .Sdr) }
+    assert ranked_ids([small, sample("clean"), mixed_4k], hearing("en")) == ["mixed-4k", "clean", "small"]
+    // Better a dub than nothing.
+    assert best_id([dub], hearing("en")) == "dub"
+}
+
+test "language codes are two or three lowercase letters" {
+    for code in ["en", "ja", "yue"] { assert (keeno.core.models.Language.from_code(code) ?? fail std.NotFound {}).code() == code }
+    for code in ["", "e", "EN", "e1", "en-US", "é", "日", "original"] { assert keeno.core.models.Language.from_code(code) is .None }
+    assert keeno.core.models.is_known_language("ja") && !keeno.core.models.is_known_language("xx") && !keeno.core.models.is_known_language("")
+    assert keeno.core.models.language_label("th") == "TH"
 }
 
 test "the reason reads as a UI line" {
     let caps = keeno.core.models.ClientCaps.macbook_xdr()
     let ranked = rank_streams([sample_4k("a", .DvProfile8)], caps)
     assert ranked[0].reason == "4K DV · TorBox · Instant"
+    let cases: Vec<(Vec<str>, bool, str)> = [(["en"], false, "ENG"), (["it"], false, "ITA"), (["it", "en"], false, "ITA+ENG"), ([], true, "MULTI"), (["fr"], true, "MULTI"), (["it", "en", "es"], false, "MULTI")]
+    for (languages, multi_audio, badge) in cases {
+        assert rank_streams([voiced("a", languages, multi_audio)], caps)[0].reason == "1080p SDR · $badge · TorBox · Instant"
+    }
 }
 
 // ---------------------------------------------------------------- properties
@@ -279,6 +321,7 @@ priv fn draw_candidate(mut t: std.Tape, id: str) -> keeno.core.models.StreamCand
     let tags: Vec<keeno.core.models.QualityTag> = [
         .Remux, .WebDl, .Bluray, .WebRip, .Hdtv, .Cam, .Unknown,
     ]
+    let voices: Vec<Vec<str>> = [[], ["en"], ["it"], ["it", "en"], ["ja"]]
     let size = sizes[t.pick(sizes.len())]
     keeno.core.models.StreamCandidate {
         id: id.clone()
@@ -297,7 +340,8 @@ priv fn draw_candidate(mut t: std.Tape, id: str) -> keeno.core.models.StreamCand
         seeders: t.draw<u32>()
         has_embedded_subs: t.bool()
         is_direct_play: t.bool()
-        is_foreign_dub: t.bool()
+        languages: voices[t.pick(voices.len())].clone()
+        multi_audio: t.bool()
     }
 }
 
@@ -322,6 +366,7 @@ priv fn draw_caps(mut t: std.Tape) -> keeno.core.models.ClientCaps {
         supports_av1: t.bool()
         max_audio_channels: t.draw<u8>()
         max_bitrate_kbps: t.pick(250_000).to_u32()
+        preferred_audio_lang: keeno.core.models.Language.from_code(["en", "ja", "th"][t.pick(3)]) ?? .english()
     }
 }
 
@@ -362,6 +407,21 @@ test "property: an instant stream beats any uncached one unless it is a cam or u
         t.assume(instant.is_instant() && !waiting.is_instant())
         t.assume(instant.quality_tag != .Cam && blocker(instant, caps).is_none())
         best_id([waiting, instant], caps) == "z-instant"
+    }
+}
+
+test "property: whatever fits the screen in the wanted language beats whatever lacks it" {
+    verify.property(seed: 677, trials: 500) { mut t =>
+        let caps = keeno.core.models.ClientCaps { max_width: 3840, max_height: 2160, ..draw_caps(mut t) }
+        let dub = draw_candidate(mut t, "a-dub")
+        let right = draw_candidate(mut t, "z-right")
+        for c in [dub.clone(), right.clone()] {
+            t.assume(blocker(c, caps).is_none() && c.quality_tag != .Cam && c.bitrate_kbps <= caps.max_bitrate_kbps && c.height > 0 && c.height < 4000)
+            t.assume(!(c.source_kind is .Local | .CachedLocal))
+        }
+        t.assume(dub.is_instant() == right.is_instant())
+        t.assume(dub.audio_match(caps.preferred_audio_lang) == .Wrong && right.audio_match(caps.preferred_audio_lang) != .Wrong)
+        best_id([dub, right], caps) == "z-right"
     }
 }
 
