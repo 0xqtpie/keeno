@@ -1,5 +1,5 @@
 /// `keeno.net`: the one way Keeno makes authenticated requests. Code that fetches says
-/// `needs { HttpsClient }`; tests provide `FakeHttps`.
+/// `needs { HttpsClient }`; programs provide `LiveHttps` and tests provide `FakeHttps`.
 namespace keeno.net
 
 @derive(Copy, std.Eq, std.Show)
@@ -13,27 +13,56 @@ pub struct Header {
 }
 
 /// One request. The URL is redacted because Stremio addon URLs carry account tokens in their path.
-@derive(std.Show)
+/// Printing a request shows the size of its body, never the bytes.
 pub struct Request {
     pub method: Method = .Get
     pub url: std.Redacted<str>
     pub headers: Vec<Header> = []
     pub body: Vec<u8> = []
+    /// Limit on the whole exchange, from connecting to the last body byte.
+    pub timeout_ms: u32 = 10_000
+    /// Largest response body to accept, after decompression.
+    pub max_bytes: u64 = 16_777_216
 }
 
 pub fn Request.get(url: str) -> Request {
     Request { url: std.Redacted.new(url.clone()) }
 }
 
-@derive(std.Eq, std.Show)
+impl std.Show for Request {
+    fn show(x: Self, mut out: str) {
+        out.push("Request { method: ${x.method}, url: ${x.url}, headers: ${x.headers}, body_len: ${x.body.len()}, ")
+        out.push("timeout_ms: ${x.timeout_ms}, max_bytes: ${x.max_bytes} }")
+    }
+}
+
+/// What the server answered. Bodies can hold signed CDN links, so printing shows only the size.
+@derive(std.Eq)
 pub struct Response {
     pub status: u16
     pub body: Vec<u8>
 }
 
-/// The request got no response. A 4xx or 5xx status is a `Response`, not an error.
+impl std.Show for Response {
+    fn show(x: Self, mut out: str) {
+        out.push("Response { status: ${x.status}, body_len: ${x.body.len()} }")
+    }
+}
+
+/// The request got no usable response. A 4xx or 5xx status is a `Response`, not an error.
 @derive(Copy, std.Eq, std.Show)
-pub enum HttpsError { Unreachable, TimedOut }
+pub enum HttpsError {
+    /// No connection, no trusted certificate, or the connection broke off.
+    Unreachable
+    /// `Request.timeout_ms` passed, or the surrounding task scope was cancelled.
+    TimedOut
+    /// Not an absolute `http` or `https` URL.
+    InvalidUrl
+    /// A header name or value HTTP can't carry, such as a token pasted with its line break.
+    InvalidHeader
+    /// The body is larger than `Request.max_bytes`.
+    BodyTooLarge
+}
 
 /// Sends requests over TLS checked by the operating system.
 pub service HttpsClient {
@@ -51,10 +80,22 @@ pub struct Canned {
 
 /// Answers from `replies` without a network. Any other URL fails `HttpsError.Unreachable`.
 pub layer FakeHttps(replies: [Canned]): HttpsClient {
-    fn send(req: Request) -> Response fails { HttpsError } {
-        for canned in replies {
-            if std.Redacted.eq_str(req.url, canned.url) { return canned.response.clone() }
-        }
-        fail .Unreachable
+    fn send(req: Request) -> Response fails { HttpsError } { canned_reply(replies, req)? }
+}
+
+/// `FakeHttps` for code that sends from forked tasks, which can't share a borrowed slice.
+pub layer FakeHttpsShared(replies: Vec<Canned>): HttpsClient {
+    fn send(req: Request) -> Response fails { HttpsError } { canned_reply(replies, req)? }
+}
+
+priv fn canned_reply(replies: [Canned], req: Request) -> Response fails { HttpsError } {
+    for canned in replies {
+        if std.Redacted.eq_str(req.url, canned.url) { return canned.response.clone() }
     }
+    fail .Unreachable
+}
+
+/// Fails every request with `error`, for testing how callers handle an outage.
+pub layer FakeHttpsError(error: HttpsError): HttpsClient {
+    fn send(_req: Request) -> Response fails { HttpsError } { fail error }
 }
