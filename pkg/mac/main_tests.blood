@@ -1826,7 +1826,7 @@ test "a phone throws an address or a title, and a match is one tap from playing"
     let other = s.pending_play.clone() ?? fail std.NotFound {}
     assert other.title == "New" && other.profile_id == "p2" && other.episode_id == .Some("e")
     // A series without an episode is for the shuffle.
-    send(mut s, [.Feed { event: .ThrowTitle { media_id: "s1", episode_id: .None, title: "", profile_id: "p0" } }])
+    send(mut s, [.Feed { event: .ThrowTitle { media_id: "s1", episode_id: .None, title: "", profile_id: "p2" } }])
     assert s.tab is .Channels && s.channels.len() == 1
     send(mut s, [.Feed { event: .ThrowChannel { title: "News" } }])
     assert s.notice.starts_with("News")
@@ -1850,6 +1850,60 @@ test "a phone throws an address or a title, and a match is one tap from playing"
     let w = ui.Scene.open<AppMsg>(2048, 1280.0, 800.0)
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_browse)
+}
+
+test "a film thrown for somebody else starts where they are, not where this Mac's profile is" {
+    let s = at_home([card("m")])
+    let home_of: fn(str, f32) -> AppMsg = { who, progress =>
+        let films = [FilmCard { progress, ..card("m") }].to_vec()
+        .Brain { reply: .Home { profile_id: who.clone(), data: HomeData { heroes: films.clone(), library: films, loaded: true } } }
+    }
+    let thrown = AppMsg.Feed { event: .ThrowTitle { media_id: "m", episode_id: .None, title: "", profile_id: "p1" } }
+    let found: fn(u64) -> AppMsg = { gen => .Brain { reply: .Streams { media_id: "m", episode_id: .None, streams: [afar("t")], quick: true, gen } } }
+    let started: fn(AppState) -> Option<Playable> = { s => for e in s.outbox { if e is .Play { film } { return .Some(film.clone()) } }; .None }
+
+    // Together is 40 minutes into a film of 100, and Partner hasn't begun.
+    send(mut s, [home_of("p2", 0.4)])
+    assert s.profile is .Together
+    send(mut s, [thrown.clone()])
+    assert asked(mut s).any({ a => a is .Home { profile_id } && profile_id == "p1" })
+    send(mut s, [found(s.play_gen)])
+    let film = started(s) ?? fail std.NotFound {}
+    assert film.profile_id == "p1" && film.resume_at == 0.0 && s.profile is .Together
+
+    // Their own place counts, also when it only arrives while the film is looked for.
+    s.outbox = []
+    send(mut s, [thrown, home_of("p2", 0.4), home_of("p1", 0.5)])
+    send(mut s, [found(s.play_gen)])
+    let later = started(s) ?? fail std.NotFound {}
+    assert later.profile_id == "p1" && later.resume_at == 0.5
+}
+
+test "a series thrown for somebody else is shuffled in their channels" {
+    let thrown = AppMsg.Feed { event: .ThrowTitle { media_id: "s1", episode_id: .None, title: "", profile_id: "p1" } }
+    let theirs = AppMsg.Brain { reply: .Channels { profile_id: "p1", channels: [ChannelItem { id: "c1", name: "C", shows: [ShowMix { series_id: "s1", title: "Show", seasons: [1] }] }] } }
+    let s = at_home([show("s1"), card("m")])
+    send(mut s, [thrown.clone()])
+    // Nothing is made or played before it is known which channels they have.
+    assert s.profile is .Partner && s.channels.is_empty() && s.pending_play.is_none()
+    assert asked(mut s).any({ a => a is .Channels { profile_id } && profile_id == "p1" })
+    send(mut s, [theirs.clone()])
+    let wait = s.pending_play.clone() ?? fail std.NotFound {}
+    assert wait.profile_id == "p1" && wait.channel == "c1" && s.channels.len() == 1
+    assert nexts(asked(mut s)) == 1
+
+    // Without one it is made, as theirs.
+    s = at_home([show("s1"), card("m")])
+    send(mut s, [thrown.clone(), .Brain { reply: .Channels { profile_id: "p1", channels: [] } }])
+    assert asked(mut s).any({ a => a is .SaveChannel { profile_id, .. } && profile_id == "p1" })
+
+    // Something newer wins, and so does another evening.
+    s = at_home([show("s1"), card("m")])
+    send(mut s, [thrown.clone(), .PlayFilm { id: "m" }, theirs.clone()])
+    assert (s.pending_play.clone() ?? fail std.NotFound {}).media_id == "m"
+    s = at_home([show("s1"), card("m")])
+    send(mut s, [thrown, .SwitchProfile { to: .You }, theirs, .Brain { reply: .Channels { profile_id: "p0", channels: [] } }])
+    assert s.pending_play.is_none() && s.channels.is_empty()
 }
 
 @target(os: "macos")
@@ -1881,8 +1935,12 @@ test "a phone pauses, seeks and changes the sound of the film that plays" {
         a.update(.Feed { event: .Play }, mut c)
         a.update(.Feed { event: .Play }, mut c)
         assert pauses(p, false)?
-        a.update(.Feed { event: .TogglePause }, mut c)
-        assert pauses(p, true)?
+        // As the brain passes on a tap on the phone's one button, however long the film has played.
+        let tap = feed_event("remote_command", "{\"command\":\"toggle_pause\",\"target\":\"mac\",\"profile_id\":\"p0\"}") ?? fail std.NotFound {}
+        for want in [true, false, true] {
+            a.update(.Feed { event: tap.clone() }, mut c)
+            assert pauses(p, want)?
+        }
         a.update(.Feed { event: .Next }, mut c)
         assert nexts(asked(mut a.state)) == 1
         // Without a film there is nothing to do any of it to.

@@ -71,7 +71,9 @@ priv fn add_to_cache(config: Config, state: State, mut store: keeno.store.Store,
             let title = title_of(mut store, id, body.episode_id)?
             if title.media_id is .Some(_) {
                 for e in store.list_cache_entries()? {
-                    if is_copy_of(e, title) && keeno.brain.ssd_cache.media_path(config.data_dir, e.id) is .Some(_) { return keep(mut store, e, body.pinned)? }
+                    if is_copy_of(e, title) && keeno.brain.ssd_cache.media_path(config.data_dir, e.id) is .Some(_) {
+                        if keep(mut store, e, body.pinned)? is .Some(kept) { return kept }
+                    }
                 }
             }
             best_offer(config, state, mut store, id, body.episode_id)?
@@ -79,11 +81,13 @@ priv fn add_to_cache(config: Config, state: State, mut store: keeno.store.Store,
         _ => fail bad("say what to cache with `stream_token` or `media_id`")
     }
     if offered(offer.stream) is .Cached(id) {
-        for e in store.list_cache_entries()? { if e.id == id { return keep(mut store, e, body.pinned)? } }
+        for e in store.list_cache_entries()? { if e.id == id && keep(mut store, e, body.pinned)? is .Some(kept) { return kept } }
         fail missing("stream")
     }
     let key = stream_key(offer)
-    if store.get_cache_entry(key)? is .Some(e) && keeno.brain.ssd_cache.media_path(config.data_dir, e.id) is .Some(_) { return keep(mut store, e, body.pinned)? }
+    if store.get_cache_entry(key)? is .Some(e) && keeno.brain.ssd_cache.media_path(config.data_dir, e.id) is .Some(_) {
+        if keep(mut store, e, body.pinned)? is .Some(kept) { return kept }
+    }
 
     if config.cache_bytes == 0 { fail Refusal { status: 409, message: "the cache is switched off, start keeno-brain with --cache-gb" } }
     let c = offer.stream.candidate
@@ -126,11 +130,13 @@ priv fn copy_refusal(why: keeno.brain.ssd_cache.Failure) -> Refusal {
     }
 }
 
-/// Answers with a copy that exists, after pinning or unpinning it.
-priv fn keep(mut store: keeno.store.Store, entry: keeno.store.CacheEntry, pinned: Option<bool>) -> http.Response needs { std.sys.Fs } fails { keeno.store.Error } {
-    let kept = pinned ?? entry.pinned
-    if kept != entry.pinned { store.upsert_cache_entry(keeno.store.CacheEntry { pinned: kept, ..entry.clone() })? }
-    http.Response.json(200, CacheReply { id: entry.id.clone(), size_bytes: std.num.max(entry.size_bytes, 0).to_u64(), pinned: kept, state: "cached" })
+/// Answers with a copy that exists, after pinning or unpinning it. `.None` if it had to make room
+/// since `entry` was read.
+priv fn keep(mut store: keeno.store.Store, entry: keeno.store.CacheEntry, pinned: Option<bool>) -> Option<http.Response> needs { std.sys.Fs } fails { keeno.store.Error } {
+    if pinned is .Some(pin) && !store.pin_cache_entry(entry.id, pin)? { return .None }
+    .Some(http.Response.json(200, CacheReply {
+        id: entry.id.clone(), size_bytes: std.num.max(entry.size_bytes, 0).to_u64(), pinned: pinned ?? entry.pinned, state: "cached"
+    }))
 }
 
 priv fn delete_cached(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
@@ -174,10 +180,11 @@ priv fn best_offer(config: Config, state: State, mut store: keeno.store.Store, m
         client_caps: last_caps(state.warmer)
     }
     let wanted = what_to_find(mut store, body)?
+    let edits = state.source_changes.load(.Acquire)
     let found = find_streams(config, state, mut store, body, wanted)?
-    remember_offers(config, state, found.title, found.result.streams, std.sys.Clock.now())
+    remember_offers(config, state, found.title, found.result.streams, edits, std.sys.Clock.now())
     for s in found.result.streams {
-        if s.candidate.is_instant() && !(offered(s) is .Nowhere) { return find_offer(state, stream_token(config, s), std.sys.Clock.now())? }
+        if s.candidate.is_instant() && !(offered(s) is .Nowhere) { return find_offer(state, stream_token(config, found.title, s), std.sys.Clock.now())? }
     }
     fail Refusal { status: 404, message: "no source has that title ready" }
 }

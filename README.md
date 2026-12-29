@@ -140,7 +140,9 @@ Open `https://<your-mac>.<your-tailnet>.ts.net/remote` in Safari, then Share →
 ./keeno-mac --brain https://<your-mac>.<your-tailnet>.ts.net
 ```
 
-`KEENO_BRAIN_URL` does the same. It's also how you run `keeno-mac` on a different Mac from `keeno-brain`.
+For now the phone can only control a Mac app that reaches the brain over `http://` (this Mac, a LAN or a Tailscale IP): with an `https://` address `keeno-mac` gets no live events.
+
+`KEENO_BRAIN_URL` does the same as `--brain`. It's also how you run `keeno-mac` on a different Mac from `keeno-brain`.
 
 Without Tailscale, on a home network you trust, pass `--host 0.0.0.0` to `keeno-brain serve` or to the installer and open `http://<your-mac's-address>:7878/remote`. Read [Security and privacy](#security-and-privacy) first.
 
@@ -195,7 +197,7 @@ To play one file without a server: `./keeno-mac --play film.mkv`.
 ## Security and privacy
 
 - **There is no sign-in.** Anyone who can reach `keeno-brain` can use it and change its settings. It listens on `127.0.0.1` unless you say otherwise. **Never expose its plain HTTP to the internet**, and don't forward its port. Use Tailscale, or Caddy on the same Mac (`reverse_proxy 127.0.0.1:7878`), reachable only from your LAN or VPN.
-- **Keys stay on your Mac.** They are stored in `keeno.db`, which only your user can read (`0600`). It isn't encrypted, so treat backups of it as secret. The API never returns a key or addon address, and the Mac app keeps no copy. Setup refuses to send keys over plain HTTP to another machine.
+- **Keys stay on your Mac.** They are stored in `keeno.db`, which only your user can read (`0600`). It isn't encrypted, so treat backups of it as secret. The API never returns a key or addon address, and the Mac app keeps no copy. To play a remote stream, `GET /api/v1/streams/play/{token}` redirects the player straight to the link the addon or TorBox gave for that film, usually on a CDN. Addon manifest addresses and TorBox keys stay with `keeno-brain`. Setup refuses to send keys over plain HTTP to another machine.
 - **The TMDb token** comes from the environment. The `launchd` installer stores it in the installed agent (`0600`), never in this repository.
 - **What leaves your Mac:** requests to TMDb, Letterboxd, TorBox and the addons and playlists you add. Nothing else.
 

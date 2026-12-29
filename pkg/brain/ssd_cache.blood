@@ -294,8 +294,9 @@ priv fn copy_one(copier: Copier, readers: keeno.brain.media.Readers, data_dir: s
     // It may have been finished since somebody asked for it again.
     let known = store.get_cache_entry(job.stream_key) catch { _ => fail .Library }
     if known is .Some(entry) && media_path(data_dir, entry.id) is .Some(_) {
-        if job.pinned { store.upsert_cache_entry(keeno.store.CacheEntry { pinned: true, ..entry.clone() }) catch { _ => fail .Library } }
-        return size_of(entry)
+        // Unless it goes to make room at this very moment. Then it is copied again.
+        let is_there = if job.pinned { store.pin_cache_entry(entry.id, true) catch { _ => fail .Library } } else { true }
+        if is_there { return size_of(entry) }
     } else if known is .Some(entry) {
         // Its file was deleted by hand.
         delete(mut store, data_dir, entry.id) catch { _ => fail .Library }
@@ -331,7 +332,7 @@ priv fn copy_one(copier: Copier, readers: keeno.brain.media.Readers, data_dir: s
     copier.set_stage(job.id, .Done(size))
     // A pin that came while the entry was being written.
     if !job.pinned && copier.report(job.id) is .Some(report) && report.pinned {
-        if (store.get_cache_entry(job.stream_key) ?? .None) is .Some(entry) { store.upsert_cache_entry(keeno.store.CacheEntry { pinned: true, ..entry.clone() }) ?? () }
+        let _ = store.pin_cache_entry(job.id, true) ?? false
     }
     size
 }
@@ -370,6 +371,8 @@ priv fn fill(
             .File(path) => read_step(path, done)?
             .Address(address) => fetch_step(address, done, stop)?
         }
+        // An address that has expired may answer with a page that says so.
+        if done == 0 && is_web_page(bytes) { fail .Unreachable }
         if !bytes.is_empty() {
             let now = std.sys.Clock.now()
             let has_room = make_room(mut store, data_dir, quota, done + bytes.len(), { path => readers.is_playing(path, now) }) catch { _ => fail .Library }
@@ -380,6 +383,12 @@ priv fn fill(
         }
         if is_last { return done }
     }
+}
+
+/// Whether a file starts the way web pages do, and no film does.
+priv fn is_web_page(bytes: Vec<u8>) -> bool {
+    let start = std.text.ascii_lower_str(std.text.trim(std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len(), 64)])))
+    start.starts_with("<!doctype html") || start.starts_with("<html")
 }
 
 /// The next bytes of a file, and whether they are the last.

@@ -80,6 +80,12 @@ ask() {
   printf '%s' "${answer:-$2}"
 }
 
+# is_ipv4 ADDR: four numbers from 0 to 255, without leading zeros, which some programs read as octal.
+is_ipv4() {
+  local octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+  [[ $1 =~ ^$octet\.$octet\.$octet\.$octet$ ]]
+}
+
 absolute() { case "$1" in /*) printf '%s' "$1" ;; *) printf '%s' "$PWD/${1#./}" ;; esac; }
 
 if [ -z "$bin" ]; then
@@ -108,9 +114,11 @@ case "$bin$data_dir$HOME" in *[[:cntrl:]]*) die "paths can't contain control cha
 case "$port" in *[!0-9]* | ??????*) die_usage "--port should be a number from 1 to 65535" ;; esac
 if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then die_usage "--port should be a number from 1 to 65535"; fi
 case "$cache_gb" in *[!0-9]* | ???????*) die_usage "--cache-gb should be a whole number" ;; esac
+if [ "$host" != localhost ] && ! is_ipv4 "$host"; then
+  die_usage "--host should be localhost or an IPv4 address, four numbers from 0 to 255, but it is: $host"
+fi
 case "$host" in
   127.0.0.1 | localhost) ;;
-  *[!0-9.]*) die_usage "--host should be an IPv4 address" ;;
   *) notes+=("There is no sign-in: anyone who can reach $host:$port is in charge. Trusted networks only.") ;;
 esac
 

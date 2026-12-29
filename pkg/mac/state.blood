@@ -378,6 +378,9 @@ pub struct Playable {
 /// Whether this waits for its channel to pick an episode.
 fn Playable.awaits_channel(p: Playable) -> bool { p.path.is_empty() && p.media_id.is_empty() }
 
+/// A series a phone threw for somebody who wasn't chosen. `gen` is `AppState.play_gen` at that moment.
+pub struct ThrownSeries { pub series: FilmCard, pub profile_id: str, pub gen: u64 }
+
 /// A change to a channel that waits its turn: a new version, or its end.
 pub struct UnsavedChannel { pub profile_id: str, pub channel: ChannelItem, pub delete: bool = false }
 
@@ -417,6 +420,8 @@ pub struct AppState {
     pub pending_play: Option<Playable> = .None
     /// Counts presses of Play. Only the answer to the latest one may start or stop anything.
     pub play_gen: u64 = 0
+    /// Waits for its profile's channels, which may include one for it.
+    pub thrown_series: Option<ThrownSeries> = .None
     /// Counts opened dossiers, so that an answer for an earlier one is told from the current one's.
     pub dossier_gen: u64 = 0
     /// Counts requests for a channel's next episode.
@@ -552,12 +557,22 @@ fn HomeData.mark_local(mut h: HomeData, id: str, local: bool) {
 }
 
 /// Looks a title up in everything the current profile has on screen.
-pub fn AppState.find(s: AppState, id: str) -> Option<FilmCard> {
-    let who = s.profile.index()
+pub fn AppState.find(s: AppState, id: str) -> Option<FilmCard> { s.find_for(s.profile.index(), id) }
+
+/// Looks a title up in everything known for one profile, by `ProfileTab.index`.
+fn AppState.find_for(s: AppState, who: u64, id: str) -> Option<FilmCard> {
     for f in s.homes[who].library { if f.id == id { return .Some(f.clone()) } }
     for f in s.homes[who].heroes { if f.id == id { return .Some(f.clone()) } }
     for shelf in s.homes[who].shelves { for f in shelf.items { if f.id == id { return .Some(f.clone()) } } }
     .None
+}
+
+/// How far into a film somebody is, from 0 to 1. 0 if this Mac doesn't know.
+fn AppState.progress_of(s: AppState, profile_id: str, id: str) -> f64 {
+    for i in 0..s.people.len() {
+        if s.people[i].id == profile_id && s.find_for(i, id) is .Some(f) && !f.series { return f.progress.to_f64() }
+    }
+    0.0
 }
 
 pub fn AppState.artwork(s: AppState, id: str) -> Artwork {
@@ -1023,14 +1038,16 @@ fn AppState.told(mut s: AppState, event: FeedEvent, mut c: ui.Cmds<AppMsg>) {
         }
         .ThrowTitle { media_id, episode_id, title, profile_id } => {
             let f = s.named(media_id, title)
-            if f.series && episode_id.is_none() { s.shuffle_series(f.id, mut c); return }
             let whose = if s.people.any({ p => !p.id.is_empty() && p.id == profile_id }) { profile_id.clone() } else { s.who() }
+            if f.series && episode_id.is_none() { s.shuffle_for(whose, f, mut c); return }
             let gen = s.await_play(Playable {
                 path: "", media_id: media_id.clone(), episode_id: episode_id.clone(), title: if title.is_empty() { f.title.clone() } else { title.clone() }
                 original: if episode_id.is_none() { f.pairing() } else { .None }
                 // For a series, Home's progress may be another episode's.
-                resume_at: if episode_id.is_none() { f.progress.to_f64() } else { 0.0 }, profile_id: whose
+                resume_at: if episode_id.is_none() { s.progress_of(whose, media_id) } else { 0.0 }, profile_id: whose.clone()
             })
+            // Their Home may be old, or not here at all. A new one that comes before the film starts counts.
+            if whose != s.who() { s.ask(.Home { profile_id: whose }) }
             s.ask(.Streams { media_id: media_id.clone(), episode_id: episode_id.clone(), quick: true, gen })
         }
         .ThrowChannel { title } => s.tell("${if title.is_empty() { "Live channels" } else { title }} can't be sent to this Mac yet.", mut c)
@@ -1045,6 +1062,27 @@ fn AppState.told(mut s: AppState, event: FeedEvent, mut c: ui.Cmds<AppMsg>) {
         // For the film that plays, if one does.
         .Play | .Pause | .TogglePause | .SeekBy { .. } | .SeekTo { .. } | .Audio { .. } | .Next => {}
     }
+}
+
+/// Shuffles a series for `profile_id`, whose evening it then is on this Mac too: channels and what
+/// they played belong to one profile.
+fn AppState.shuffle_for(mut s: AppState, profile_id: str, f: FilmCard, mut c: ui.Cmds<AppMsg>) {
+    if profile_id == s.who() { s.shuffle_title(f, mut c); return }
+    for tab in [ProfileTab.You, .Partner, .Together] {
+        if s.people[tab.index()].id != profile_id { continue }
+        s.supersede_play()
+        update(mut s, .SwitchProfile { to: tab }, mut c)
+        s.thrown_series = .Some(ThrownSeries { series: f.clone(), profile_id: profile_id.clone(), gen: s.play_gen })
+        return
+    }
+}
+
+/// The channels of whoever is chosen are here: shuffles the series that waited for them, unless
+/// something newer was pressed.
+fn AppState.shuffle_thrown(mut s: AppState, mut c: ui.Cmds<AppMsg>) {
+    let .Some(t) = s.thrown_series.clone() else { return }
+    s.thrown_series = .None
+    if t.gen == s.play_gen && t.profile_id == s.who() { s.shuffle_title(t.series, mut c) }
 }
 
 /// A short code that is easy to read out: no letters or digits that look alike.
@@ -1213,8 +1251,12 @@ fn AppState.play_on_air(mut s: AppState, mini: bool, mut c: ui.Cmds<AppMsg>) {
 
 /// Any series in one tap: its own channel, made the first time.
 fn AppState.shuffle_series(mut s: AppState, id: str, mut c: ui.Cmds<AppMsg>) {
-    let .Some(f) = s.find(id) else { return }
+    if s.find(id) is .Some(f) { s.shuffle_title(f, mut c) }
+}
+
+fn AppState.shuffle_title(mut s: AppState, f: FilmCard, mut c: ui.Cmds<AppMsg>) {
     if !f.series { return }
+    let id = f.id.clone()
     // What was picked in the dossier goes with it.
     let audio = if s.dossier is .Some(d) { d.audio } else { keeno.core.models.AudioPreset.Flat }
     s.dossier = .None
