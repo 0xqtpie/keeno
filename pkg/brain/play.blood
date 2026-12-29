@@ -1,0 +1,117 @@
+namespace keeno.brain.api
+
+// Playing what a token stands for: a file is sent, and everything else is one redirect away.
+
+/// How long a TorBox link is used again: ten minutes. A player asks once for every seek.
+priv const LINK_NS: u64 = 600_000_000_000
+
+/// Answers `GET /api/v1/streams/play/{token}`. Unlike other answers, a film is not held in memory.
+pub fn play(config: Config, state: State, meta: http.RequestMeta, req: http.Request) -> http.Outcome needs { Services } {
+    let outcome = try {
+        try { play_stream(config, state, meta, req)? } catch {
+            Refusal { status, message } => http.Outcome.Reply(error_reply(status, message))
+            _ => ?
+        }
+    }
+    match move outcome {
+        .Ok(answer) => answer
+        .Err(error) => .Reply(store_reply(error))
+    }
+}
+
+priv fn play_stream(config: Config, state: State, meta: http.RequestMeta, req: http.Request) -> http.Outcome needs { Services } fails { Refusal, keeno.store.Error } {
+    let token = path_param(req, 0)?
+    let offer = find_offer(state, token, std.sys.Clock.now())?
+    let answer = match offered(offer.stream) {
+        .Address(address) => redirect(address)
+        .Torrent(hash) => redirect(torrent_link(config, state, offer, hash)?)
+        .LocalFile(id) => {
+            let store = keeno.store.Store.open(keeno.store.db_path(config.data_dir))?
+            defer keeno.store.Store.close(move store)
+            // Whether the file left or its folder was switched off is nobody's business.
+            let path = checked_file(mut store, id) catch {
+                Refusal { .. } => fail missing("stream")
+                _ => ?
+            }
+            state.readers.answer(meta, req, path) ?? fail missing("stream")
+        }
+        .Cached(id) => {
+            let path = keeno.brain.ssd_cache.media_path(config.data_dir, id) ?? fail missing("stream")
+            let outcome = state.readers.answer(meta, req, path) ?? fail missing("stream")
+            note_cache_use(config, id)
+            move outcome
+        }
+        .Nowhere => fail missing("stream")
+    }
+    renew_offer(state, token, std.sys.Clock.now())
+    move answer
+}
+
+priv fn redirect(address: std.Redacted<str>) -> http.Outcome {
+    let location = "${address.expose()}"
+    .Reply(http.Response.status(302).with_header("Location", location).with_header("Cache-Control", "no-store"))
+}
+
+/// Marks a copy as used, which keeps it from being the next to go. A busy library only costs the note.
+priv fn note_cache_use(config: Config, id: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let store = keeno.store.Store.open(keeno.store.db_path(config.data_dir))?
+        defer keeno.store.Store.close(move store)
+        let _ = store.touch_cache_entry(id, now_ms())?
+    } catch {
+        e => std.sys.Stdio.eprintln("keeno-brain: couldn't note that a cached film was played: $e")
+    }
+}
+
+/// A direct link to the torrent's file, from TorBox.
+priv fn torrent_link(config: Config, state: State, offer: Offer, hash: str) -> std.Redacted<str> needs { keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let now = std.sys.Clock.now()
+    let edits = state.source_changes.load(.Acquire)
+    if offer.link is .Some(link) && link.since_ns + LINK_NS > now { return link.address.clone() }
+    let torbox = {
+        let store = keeno.store.Store.open(keeno.store.db_path(config.data_dir))?
+        defer keeno.store.Store.close(move store)
+        stream_sources(mut store)?.torbox ?? fail missing("stream")
+    }
+    let address = ask_torbox(torbox, hash, offer) catch {
+        TorBoxProblem.NotThere => fail Refusal { status: 409, message: "that film isn't in your TorBox library" }
+        TorBoxProblem.Failed => fail Refusal { status: 502, message: "TorBox didn't give a link" }
+    }
+    state.offers.with { mut offers =>
+        // The account may have been switched off while it was asked.
+        if state.source_changes.load(.Acquire) != edits { return }
+        for o in mut offers { if o.token == offer.token { o.link = .Some(Link { address: address.clone(), since_ns: now }) } }
+    }
+    address
+}
+
+@derive(Copy)
+priv enum TorBoxProblem { NotThere, Failed }
+
+priv fn ask_torbox(torbox: keeno.net.torbox.TorBoxConfig, hash: str, offer: Offer) -> std.Redacted<str> needs { keeno.net.HttpsClient } fails { TorBoxProblem } {
+    let library = keeno.net.torbox.list_cloud(torbox) catch { _ => fail .Failed }
+    for torrent in library {
+        if torrent.info_hash != hash || !torrent.ready { continue }
+        let file_id = file_to_play(torrent.files, offer) ?? continue
+        let link = keeno.net.torbox.request_download_link(torbox, torrent.id, file_id) catch { _ => fail .Failed }
+        if !keeno.brain.m3u.is_web_address(link.expose()) { fail .Failed }
+        return link
+    }
+    fail .NotThere
+}
+
+/// Which of a torrent's files to play. For an episode its name decides, since a season pack holds
+/// them all and the wrong one would be a spoiler.
+priv fn file_to_play(files: Vec<keeno.net.torbox.CloudFile>, offer: Offer) -> Option<u64> {
+    let films = [f.clone() for f in files if keeno.brain.scanner.is_video_path(f.name)]
+    films.sort_by { a, b => b.size_bytes.cmp(a.size_bytes) }
+    if offer.title.episode is .Some(episode) {
+        for f in films {
+            let name = keeno.brain.scanner.parse_media_filename(file_name(f.name))
+            if name.episode == .Some(episode) && name.season == offer.title.season { return .Some(f.id) }
+        }
+    }
+    if offer.stream.file_index is .Some(index) { for f in films { if f.id == index { return .Some(index) } } }
+    if offer.title.episode is .Some(_) && films.len() != 1 { return .None }
+    if films.get_view(0) is .Some(largest) { .Some(largest.id) } else { .None }
+}

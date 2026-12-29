@@ -1,0 +1,618 @@
+/// Playing by token, pre-warming, the rolling SSD cache, deleting channels and the library list.
+/// Nothing leaves the machine.
+namespace keeno.brain.api
+
+priv const HEAT_STREAMS: str = "https://addon.test/s3cret-config/stream/movie/tt0113277.json"
+priv const CDN: str = "https://cdn.test/heat?sig=abc"
+
+/// `size` bytes that differ from place to place, all of them letters.
+priv fn film_bytes(size: u64) -> Vec<u8> { [('a' + ((i * 7 + i / 251) % 26).to_u8()) for i in 0..size] }
+
+/// Two films on disk, `heat` (1000 bytes) and `mood` (300), in a folder that is source `disk`.
+priv fn seed_disk(dir: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error, std.sys.IoError } {
+    seed(dir)?
+    let films = std.path.join(dir, "films")
+    std.sys.Fs.make_dir_all(films)?
+    let store = keeno.store.Store.open(keeno.store.db_path(dir))?
+    defer keeno.store.Store.close(move store)
+    store.upsert_source(keeno.store.Source {
+        id: "disk", kind: .Local, name: "Films", config_json: std.Redacted.new("{\"path\":\"$films\"}"), enabled: true, priority: 0, created_at: 1
+    })?
+    for (id, size) in [("heat", 1_000u64), ("mood", 300u64)] {
+        let path = std.path.join(films, "$id.1080p.mp4")
+        std.sys.Fs.write(path, film_bytes(size))?
+        store.upsert_local_file(keeno.store.LocalFile {
+            id: "file-$id", source_id: "disk", media_id: .Some(id.clone()), episode_id: .None, path, size_bytes: size.to_i64()
+            video_codec: .Some("h264"), hdr_format: .None, audio_codec: .Some("aac"), width: .Some(1920), height: .Some(1080), mtime: 1
+        })?
+    }
+    films
+}
+
+priv fn add_addon(server: http.TestServer) -> str needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    post(server, "/api/v1/sources", "{\"kind\":\"stremio_addon\",\"name\":\"Addon\",\"config\":{\"manifest_url\":\"$ADDON_URL\"}}").json<SourceView>()?.id
+}
+
+/// The first stream of a title that comes from `source`.
+priv fn stream_from(server: http.TestServer, media_id: str, source: str) -> StreamView needs { http.Exchange } fails { std.Malformed, std.json.Bad, std.NotFound } {
+    let streams = post(server, "/api/v1/streams/resolve", "{\"media_id\":\"$media_id\",\"fast\":false}").json<ResolveReply>()?.streams
+    streams.find({ s => s.source == source }) ?? fail std.NotFound {}
+}
+
+priv fn get_range(server: http.TestServer, path: str, range: str) -> http.TestRes needs { http.Exchange } {
+    server.call(http.TestReq.get(path).header("Range", range))
+}
+
+test "a token plays a file on disk, whole or in ranges" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m6")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let films = seed_disk(temp.path())?
+        let film = film_bytes(1_000)
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let s = stream_from(server, "heat", "local")?
+                assert s.stream_token == s.token && s.play_path == "/api/v1/streams/play/${s.token}"
+
+                let whole = server.get(s.play_path)
+                assert whole.status == 200 && whole.body == film
+                assert whole.header("accept-ranges") == .Some("bytes") && whole.header("content-length") == .Some("1000")
+                assert whole.header("content-type") == .Some("video/mp4") && !whole.has_header("content-range")
+
+                let first = get_range(server, s.play_path, "bytes=0-15")
+                assert first.status == 206 && first.body == film.slice(0, 16)
+                assert first.header("content-range") == .Some("bytes 0-15/1000") && first.header("content-length") == .Some("16")
+                let rest = get_range(server, s.play_path, "bytes=990-")
+                assert rest.status == 206 && rest.body == film.slice(990, 1_000) && rest.header("content-range") == .Some("bytes 990-999/1000")
+                let tail = get_range(server, s.play_path, "bytes=-5")
+                assert tail.status == 206 && tail.body == film.slice(995, 1_000)
+                let past = get_range(server, s.play_path, "bytes=1000-")
+                assert past.status == 416 && past.header("content-range") == .Some("bytes */1000")
+                assert get_range(server, s.play_path, "lines=1-2").status == 200
+
+                // A film that was deleted, and one in a folder that was switched off, are both gone.
+                assert is_error(server.get("/api/v1/streams/play/0123456789abcdef0123456789abcdef"), 404)
+                assert post(server, "/api/v1/sources", "{\"id\":\"disk\",\"enabled\":false}").status == 200
+                assert is_error(server.get(s.play_path), 404)
+                assert post(server, "/api/v1/sources", "{\"id\":\"disk\",\"enabled\":true}").status == 200
+                assert server.get(s.play_path).status == 200
+                std.sys.Fs.remove(std.path.join(films, "heat.1080p.mp4"))?
+                assert is_error(server.get(s.play_path), 404)
+            }
+        }
+    }
+}
+
+priv fn play_a_long_film(dir: str, state: State, film: Vec<u8>) needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad, std.NotFound } {
+    provide { keeno.brain.server.ApiWorker(config_for(dir), state) } {
+        provide { keeno.brain.server.ApiExchange, keeno.brain.media.Files(state.readers) } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            let path = stream_from(server, "heat", "local")?.play_path
+            let from = 100_001u64
+            let answer = get_range(server, path, "bytes=$from-")
+            assert answer.status == 206 && answer.body == film.slice(from, film.len())
+            assert (answer.header("content-range") ?? "") == "bytes $from-${film.len() - 1}/${film.len()}"
+            assert server.get(path).body == film
+            assert state.readers.count() == 0
+            // A token only lasts so long.
+            let token = path.strip_prefix("/api/v1/streams/play/") ?? ""
+            let now = std.sys.Clock.now()
+            assert (try { find_offer(state, token, now)? }) is .Ok(_)
+            assert (try { find_offer(state, token, now + PLAYED_NS)? }) is .Err(Refusal { status: 404, .. })
+        }
+    }
+}
+
+/// Lets `ns` pass for every stream that was offered.
+priv fn wait_out(state: State, ns: u64) { state.offers.with { mut offers => for o in mut offers { o.until_ns = if o.until_ns > ns { o.until_ns - ns } else { 0 } } } }
+
+priv fn seek_for_hours(dir: str, state: State, film: Vec<u8>) needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad, std.NotFound } {
+    let minute: u64 = 60_000_000_000
+    provide { keeno.brain.server.ApiWorker(config_for(dir), state) } {
+        provide { keeno.brain.server.ApiExchange, keeno.brain.media.Files(state.readers) } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            let (heat, mood) = (stream_from(server, "heat", "local")?, stream_from(server, "mood", "local")?)
+            // Started an hour and a half after it was offered, and sought in for hours.
+            wait_out(state, 90 * minute)
+            assert get_range(server, heat.play_path, "bytes=0-").status == 206
+            for _ in 0..4 {
+                wait_out(state, 60 * minute)
+                let seek = get_range(server, heat.play_path, "bytes=700-")
+                assert seek.status == 206 && seek.body == film.slice(700, film.len())
+            }
+            // One that nobody played is no longer good.
+            assert is_error(server.get(mood.play_path), 404)
+            // A player that read on without asking again can still seek, three hours in, even if
+            // somebody looked the film up meanwhile.
+            wait_out(state, 150 * minute)
+            assert stream_from(server, "heat", "local")?.token == heat.token
+            wait_out(state, 150 * minute)
+            assert get_range(server, heat.play_path, "bytes=900-").status == 206
+            // What fails doesn't count as playing, and in the end every token goes.
+            wait_out(state, PLAYED_NS)
+            assert is_error(get_range(server, heat.play_path, "bytes=900-"), 404)
+        }
+    }
+}
+
+test "a film that plays can be sought in long after its token would have run out" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m6")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_disk(temp.path())?
+        let state = State.new()
+        defer State.close(move state)
+        seek_for_hours(temp.path(), state, film_bytes(1_000))?
+    }
+}
+
+/// `heat` from the addon as a link and as a torrent, which TorBox has in its library. `cached` is
+/// whether TorBox also vouches for the torrent, which makes it a stream of TorBox's.
+priv fn heat_replies(cached: bool) -> Vec<keeno.net.Canned> {
+    [
+        page(HEAT_STREAMS, "{\"streams\":[{\"name\":\"1080p WEB-DL x264\",\"url\":\"$CDN\"},{\"name\":\"2160p REMUX x265\",\"infoHash\":\"$HASH\"}]}")
+        page("https://api.torbox.app/v1/api/torrents/checkcached?hash=$HASH&format=list", if cached { "{\"success\":true,\"data\":[{\"hash\":\"$HASH\"}]}" } else { "{\"success\":true,\"data\":[]}" })
+        page("https://api.torbox.app/v1/api/torrents/mylist", "{\"success\":true,\"data\":[{\"id\":7,\"name\":\"Heat\",\"hash\":\"$HASH\",\"size\":9,\"download_finished\":true,\"download_present\":true,\"files\":[{\"id\":1,\"name\":\"Heat/Heat.mkv\",\"size\":9}]}]}")
+        page("https://api.torbox.app/v1/api/torrents/requestdl?token=$TORBOX_KEY&torrent_id=7&file_id=1", "{\"success\":true,\"data\":\"https://store.test/heat.mkv\"}")
+    ]
+}
+
+test "a source that is switched off or changed takes its streams with it" {
+    for cached in [true, false] {
+        provide { Bench, keeno.net.FakeHttps(heat_replies(cached)), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+            let temp = std.r#test.TempDir.with_prefix("keeno-m6")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            seed(temp.path())?
+            provide { Api(config_for(temp.path())) } {
+                provide { keeno.brain.server.ApiExchange } {
+                    let server = http.TestServer.new(keeno.brain.server.http_config())?
+                    let sources = "/api/v1/sources"
+                    let addon = add_addon(server)?
+                    let torbox = post(server, sources, "{\"kind\":\"torbox\",\"name\":\"TorBox\",\"config\":{\"api_key\":\"$TORBOX_KEY\"}}").json<SourceView>()?.id
+                    // What each edit leaves of the addon's link and of the torrent.
+                    for (edit, link_stays, torrent_stays) in [
+                        ("{\"id\":\"$addon\",\"name\":\"Renamed\",\"priority\":4,\"config\":{\"manifest_url\":\"$ADDON_URL\"}}", true, true)
+                        ("{\"id\":\"$torbox\",\"enabled\":false}", true, false)
+                        ("{\"id\":\"$torbox\",\"config\":{\"api_key\":\"another-fake-key\"}}", true, false)
+                        ("{\"id\":\"$addon\",\"enabled\":false}", false, false)
+                        ("{\"id\":\"$addon\",\"config\":{\"manifest_url\":\"https://addon.test/other/manifest.json\"}}", false, false)
+                    ] {
+                        assert post(server, sources, "{\"id\":\"$addon\",\"enabled\":true,\"config\":{\"manifest_url\":\"$ADDON_URL\"}}").status == 200
+                        assert post(server, sources, "{\"id\":\"$torbox\",\"enabled\":true,\"config\":{\"api_key\":\"$TORBOX_KEY\"}}").status == 200
+                        let streams = post(server, "/api/v1/streams/resolve", "{\"media_id\":\"heat\",\"fast\":false}").json<ResolveReply>()?.streams
+                        let link = streams.find({ s => s.watch_here_ready }) ?? fail std.NotFound {}
+                        let torrent = streams.find({ s => !s.watch_here_ready }) ?? fail std.NotFound {}
+                        assert torrent.source == (if cached { "torbox" } else { "stremio_addon" })
+                        // TorBox's link is kept from here on.
+                        for s in [link.clone(), torrent.clone()] { assert server.get(s.play_path).status == 302 }
+
+                        assert post(server, sources, edit).status == 200
+                        for (s, stays) in [(link.clone(), link_stays), (torrent.clone(), torrent_stays)] {
+                            let res = server.get(s.play_path)
+                            if stays { assert res.status == 302; continue }
+                            assert !res.has_header("location") && res.status >= 400
+                            for path in ["/api/v1/cache", "/api/v1/hls/start"] { assert post(server, path, "{\"stream_token\":\"${s.token}\"}").status >= 400 }
+                        }
+                        // The addon's own streams are unknown from then on.
+                        if !link_stays { for s in [link.clone(), torrent] { assert is_error(server.get(s.play_path), 404) } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a search that was under way when a source changed leaves no streams behind" {
+    provide { Bench } {
+        let state = State.new()
+        defer State.close(move state)
+        let config = config_for("/nowhere")
+        let title = TitleRef { media_id: .Some("heat"), episode_id: .None, season: .None, episode: .None }
+        let s = keeno.net.stremio.ResolvedStream { url: std.Redacted.new(CDN.clone()), addon_id: "addon", ..an_offer().stream }
+        let token = stream_token(config, title, s)
+        let _ = state.source_changes.fetch_add(1, .AcqRel)
+        remember_offers(config, state, title, [s.clone()], 0, 5)
+        assert (try { find_offer(state, token, 5)? }) is .Err(_)
+        remember_offers(config, state, title, [s], 1, 5)
+        assert (try { find_offer(state, token, 5)? }) is .Ok(_)
+    }
+}
+
+test "episodes of one torrent keep streams of their own" {
+    let addon: fn(u64) -> keeno.net.Canned = { n => page("https://addon.test/s3cret-config/stream/series/tt0098904%3A4%3A$n.json", "{\"streams\":[{\"name\":\"1080p WEB-DL x264\",\"infoHash\":\"$HASH\"}]}") }
+    let link: fn(u64) -> keeno.net.Canned = { n => page("https://api.torbox.app/v1/api/torrents/requestdl?token=$TORBOX_KEY&torrent_id=7&file_id=$n", "{\"success\":true,\"data\":\"https://store.test/e$n.mkv\"}") }
+    let pack = "{\"success\":true,\"data\":[{\"id\":7,\"name\":\"Seinfeld S04\",\"hash\":\"$HASH\",\"size\":9,\"download_finished\":true,\"download_present\":true,\"files\":[{\"id\":1,\"name\":\"S/Seinfeld.S04E01.mkv\",\"size\":9},{\"id\":2,\"name\":\"S/Seinfeld.S04E02.mkv\",\"size\":8}]}]}"
+    let replies: Vec<keeno.net.Canned> = [
+        addon(1), addon(2), link(1), link(2), page("https://api.torbox.app/v1/api/torrents/mylist", pack)
+        page("https://api.torbox.app/v1/api/torrents/checkcached?hash=$HASH&format=list", "{\"success\":true,\"data\":[{\"hash\":\"$HASH\"}]}")
+    ]
+    provide { Bench, keeno.net.FakeHttps(replies), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m6")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                add_addon(server)?
+                assert post(server, "/api/v1/sources", "{\"kind\":\"torbox\",\"name\":\"TorBox\",\"config\":{\"api_key\":\"$TORBOX_KEY\"}}").status == 201
+                // In the library by its episode's id, and outside of it by number alone.
+                for title in ["\"media_id\":\"seinfeld\",\"imdb_id\":\"tt0098904\",\"episode_id\":\"sf-", "\"media_id\":\"unknown\",\"imdb_id\":\"tt0098904\",\"kind\":\"series\",\"season\":4,\"episode\":"] {
+                    let found: Vec<StreamView> = []
+                    for n in 1..=2 {
+                        let body = if title.contains("unknown") { "{$title$n}" } else { "{$title$n\"}" }
+                        let streams = post(server, "/api/v1/streams/resolve", body).json<ResolveReply>()?.streams
+                        found.push(streams.get_cloned(0) ?? fail std.NotFound {})
+                    }
+                    assert found[0].token != found[1].token
+                    for n in 1u64..=2 {
+                        let res = server.get(found[n - 1].play_path)
+                        assert res.status == 302 && (res.header("location") ?? "") == "https://store.test/e$n.mkv"
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn an_offer() -> Offer {
+    Offer {
+        token: "t", until_ns: 0, title: TitleRef { media_id: .None, episode_id: .None, season: .Some(1), episode: .Some(2) }
+        stream: local_stream(keeno.store.LocalFile {
+            id: "f", source_id: "s", media_id: .None, episode_id: .None, path: "/f.mkv", size_bytes: 1, video_codec: .None, hdr_format: .None
+            audio_codec: .None, width: .None, height: .None, mtime: 1
+        })
+    }
+}
+
+test "a film too long for memory is sent piece by piece, and its file is closed after" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m6")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let films = seed_disk(temp.path())?
+        let film = film_bytes(keeno.brain.media.MAX_WHOLE + 200_003)
+        std.sys.Fs.write(std.path.join(films, "heat.1080p.mp4"), film)?
+        let state = State.new()
+        defer State.close(move state)
+        play_a_long_film(temp.path(), state, film)?
+    }
+}
+
+test "other streams are one redirect away, through TorBox if need be" {
+    let cloud = "{\"success\":true,\"data\":[{\"id\":7,\"name\":\"Heat\",\"hash\":\"$HASH\",\"size\":9,\"download_finished\":true,\"download_present\":true,\"files\":[{\"id\":0,\"name\":\"Heat/sample.txt\",\"size\":99},{\"id\":1,\"name\":\"Heat/Heat.mkv\",\"size\":9},{\"id\":2,\"name\":\"Heat/extra.mkv\",\"size\":2}]}]}"
+    let replies: Vec<keeno.net.Canned> = [
+        page(HEAT_STREAMS, "{\"streams\":[{\"name\":\"1080p WEB-DL x264\",\"url\":\"$CDN\"},{\"name\":\"2160p REMUX x265\",\"infoHash\":\"$HASH\"}]}")
+        page("https://api.torbox.app/v1/api/torrents/checkcached?hash=$HASH&format=list", "{\"success\":true,\"data\":[{\"hash\":\"$HASH\"}]}")
+        page("https://api.torbox.app/v1/api/torrents/mylist", cloud)
+        page("https://api.torbox.app/v1/api/torrents/requestdl?token=$TORBOX_KEY&torrent_id=7&file_id=1", "{\"success\":true,\"data\":\"https://store.test/heat.mkv\"}")
+    ]
+    provide { Bench, keeno.net.FakeHttps(replies), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m6")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                add_addon(server)?
+                assert post(server, "/api/v1/sources", "{\"kind\":\"torbox\",\"name\":\"TorBox\",\"config\":{\"api_key\":\"$TORBOX_KEY\"}}").status == 201
+                let direct = server.get(stream_from(server, "heat", "stremio_addon")?.play_path)
+                assert direct.status == 302 && direct.header("location") == .Some(CDN) && direct.header("cache-control") == .Some("no-store")
+                let torrent = stream_from(server, "heat", "torbox")?.play_path
+                for _ in 0..2 {
+                    let res = server.get(torrent)
+                    assert res.status == 302 && res.header("location") == .Some("https://store.test/heat.mkv")
+                }
+            }
+        }
+    }
+}
+
+test "the episode asked for is picked from a season pack, or none" {
+    let pack = [keeno.net.torbox.CloudFile { id: n, name: "Show.S01E0${n + 1}.mkv", size_bytes: 10 + n } for n in 0u64..3]
+    let offer = an_offer()
+    assert file_to_play(pack, offer) == .Some(1)
+    offer.title.episode = .Some(9)
+    assert file_to_play(pack, offer) == .None
+    offer.stream.file_index = .Some(2)
+    assert file_to_play(pack, offer) == .Some(2)
+    offer.title.episode = .None
+    offer.stream.file_index = .None
+    assert file_to_play(pack, offer) == .Some(2)
+}
+
+// ---------------------------------------------------------------- pre-warming
+
+/// Asks until `n` requests have gone out. Gives up after five seconds.
+priv fn wait_for_sent(sent: std.sync.Shared<std.sync.Atomic<u64>>, n: u64) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < deadline {
+        if sent.with({ s => s.load(.Relaxed) }) >= n { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+priv fn count_of(sent: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 { sent.with { s => s.load(.Relaxed) } }
+
+priv fn warm_up(port: u16, sent: std.sync.Shared<std.sync.Atomic<u64>>) -> str needs { std.sys.Clock, std.sys.Net } {
+    let resolve = "/api/v1/streams/resolve"
+    if !ask(port, "POST", "/api/v1/streams/prewarm", "{\"media_id\":\"nothing\"}").starts_with("HTTP/1.1 404") { return "warmed a title that doesn't exist" }
+    let started = std.sys.Clock.now()
+    let queued = ask(port, "POST", "/api/v1/streams/prewarm", "{\"media_id\":\"heat\"}")
+    if !queued.starts_with("HTTP/1.1 202") || !queued.contains("\"queued\":true") { return "not queued: $queued" }
+    if std.sys.Clock.now() - started > 250_000_000 { return "waited for the addon" }
+    // Asked while the addon is still thinking, Play joins that search.
+    if !wait_for_sent(sent, 1) { return "never asked the addon" }
+    if !ask(port, "POST", resolve, "{\"media_id\":\"heat\"}").contains("\"play_path\":") || count_of(sent) != 1 { return "didn't join the search: ${count_of(sent)}" }
+    std.sys.Clock.sleep(std.time.millis(50))
+    let again = std.sys.Clock.now()
+    let warm = ask(port, "POST", resolve, "{\"media_id\":\"heat\"}")
+    let took_ms = (std.sys.Clock.now() - again) / 1_000_000
+    if !warm.contains("1080p WEB-DL") || count_of(sent) != 1 { return "asked again, ${count_of(sent)} times: $warm" }
+    // The addon takes 300 ms.
+    if took_ms > 150 { return "took $took_ms ms" }
+    // Another screen may want another stream, and a list wants every source.
+    let _ = ask(port, "POST", resolve, "{\"media_id\":\"heat\",\"fast\":false}")
+    if count_of(sent) != 2 { return "a full list came from the shelf" }
+
+    // An edit to the sources empties the shelf.
+    if !ask(port, "POST", "/api/v1/sources", "{\"id\":\"slow\",\"priority\":3}").starts_with("HTTP/1.1 200") { return "can't edit" }
+    let _ = ask(port, "POST", resolve, "{\"media_id\":\"heat\"}")
+    if count_of(sent) != 3 { return "kept streams of the old sources" }
+
+    // A channel looks for the episode after the one it plays, and says nothing about it.
+    let channel = quoted_after(ask(port, "POST", "/api/v1/channels", "{\"profile_id\":\"ada\",\"name\":\"Diner\",\"shows\":[{\"series_id\":\"seinfeld\"}]}"), "\"id\":\"")
+    let first = ask(port, "POST", "/api/v1/channels/$channel/next", "{}")
+    if !first.contains("\"upcoming\":[]") { return "one episode was asked for: $first" }
+    if !wait_for_sent(sent, 4) { return "the next episode wasn't looked for" }
+    std.sys.Clock.sleep(std.time.millis(400))
+    let next = quoted_after(ask(port, "POST", "/api/v1/channels/$channel/next", "{}"), "\"id\":\"sf-")
+    let before = count_of(sent)
+    if !ask(port, "POST", resolve, "{\"media_id\":\"seinfeld\",\"episode_id\":\"sf-$next\"}").contains("720p") { return "episode $next has no stream" }
+    // The second call looked for one more, whose request may arrive at any time.
+    if count_of(sent) > before + 1 || before > 5 { return "the episode was looked for again" }
+    "ok"
+}
+
+test "streams looked for ahead of time are there when somebody presses Play" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    let replies: Vec<Timed> = [Timed { url: SLOW_ADDON, body: std.bytes.of_str("{\"streams\":[{\"name\":\"1080p WEB-DL x264 cached\",\"url\":\"$CDN\",\"behaviorHints\":{\"cached\":true}}]}"), after_ms: 300 }]
+    for n in 1..=3 { replies.push(Timed { url: "https://slow.test/s3cret-config/stream/series/tt0098904%3A4%3A$n.json", body: std.bytes.of_str("{\"streams\":[{\"name\":\"[TB+] 720p\",\"url\":\"https://cdn.test/$n\"}]}"), after_ms: 100 }) }
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m6")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        {
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            store.upsert_media(keeno.store.MediaItem { kind: .Series, imdb_id: .Some("tt0098904"), ..film("seinfeld", "Seinfeld") })?
+            store.upsert_profile(keeno.store.Profile { id: "ada", name: "Ada", kind: .Solo, letterboxd_handle: .None, avatar_color: "#c8a45c", created_at: 1 })?
+            store.upsert_source(keeno.store.Source {
+                id: "slow", kind: .StremioAddon, name: "Slow", config_json: std.Redacted.new("{\"manifest_url\":\"https://slow.test/s3cret-config/manifest.json\"}")
+                enabled: true, priority: 1, created_at: 1
+            })?
+        }
+        let signals = std.sys.Signals.open([])?
+        defer { signals.close() ?? () }
+        let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
+        let port = bound.port()
+        let outcome: str = scope {
+            let token = std.tasks.scope_token()
+            let client = fork { let result = warm_up(port, sent); std.tasks.CancelToken.cancel(token); result }
+            let _ = try (move bound).serve(config_for(temp.path()), signals)
+            match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => "the client task died" }
+        }
+        assert outcome == "ok"
+    }
+}
+
+test "streams are forgotten after five minutes, and when the sources changed meanwhile" {
+    let warmer = Warmer.new()
+    defer Warmer.close(move warmer)
+    warmer.shelf.with { mut shelf => shelf.entries.push(Warm { key: "k", streams: [], source_errors: [], since_ns: 100 }) }
+    assert find_warm(warmer, "k", 100 + WARM_NS - 1) is .Some(_)
+    assert find_warm(warmer, "k", 100 + WARM_NS) is .None && find_warm(warmer, "other", 100) is .None
+    forget_warm(warmer)
+    assert find_warm(warmer, "k", 100) is .None && warmer.shelf.with { shelf => shelf.generation } == 1
+}
+
+// ---------------------------------------------------------------- the SSD cache
+
+priv fn is_kept(dir: str, id: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(std.path.join(dir, "cache/$id.media")) ?? false }
+
+/// Caches four films of 200 bytes in 500 bytes.
+priv fn fill_cache(port: u16, dir: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let ids: Vec<str> = []
+    for (n, extra) in [("1", ",\"pinned\":true"), ("2", ""), ("3", "")] {
+        let made = ask(port, "POST", "/api/v1/cache", "{\"media_id\":\"film-$n\"$extra}")
+        if !made.starts_with("HTTP/1.1 201") || !made.contains("\"size_bytes\":200") { return "film $n wasn't cached: $made" }
+        ids.push(quoted_after(made, "\"id\":\""))
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+    let (one, two, three) = (ids.get_cloned(0) ?? "", ids.get_cloned(1) ?? "", ids.get_cloned(2) ?? "")
+    // 200 + 200 + 200 > 500: the oldest that isn't pinned made room, though the pinned one is older.
+    if !is_kept(dir, one) || is_kept(dir, two) || !is_kept(dir, three) { return "the wrong film went" }
+    let list = ask(port, "GET", "/api/v1/cache", "")
+    if !list.contains("\"quota_bytes\":500") || !list.contains("\"used_bytes\":400") { return "wrong sizes: $list" }
+    if !list.contains(one) || list.contains(two) || !list.contains(three) { return "wrong entries: $list" }
+    for ending in ["media", "json"] {
+        let mode = (std.sys.Fs.stat(std.path.join(dir, "cache/$one.$ending")) catch { std.sys.IoError { .. } => return "no $ending" }).mode
+        if mode & 0o077 != 0 { return "others can read the $ending" }
+    }
+
+    // A copy comes first, plays, and counts as used.
+    let found = ask(port, "POST", "/api/v1/streams/resolve", "{\"media_id\":\"film-3\",\"fast\":false}")
+    if quoted_after(found, "\"source\":\"") != "ssd_cache" { return "the copy isn't first: $found" }
+    let played = ask(port, "GET", quoted_after(found, "\"play_path\":\""), "")
+    if !played.starts_with("HTTP/1.1 200") || !played.ends_with(std.bytes.to_str(film_bytes(200)) ?? "?") { return "the copy doesn't play: $played" }
+
+    // The one that was just playing stays, so there is no room left.
+    let refused = ask(port, "POST", "/api/v1/cache", "{\"media_id\":\"film-4\"}")
+    if !refused.starts_with("HTTP/1.1 507") || !is_kept(dir, one) || !is_kept(dir, three) { return "a film that was playing went: $refused" }
+    // Asked for again, a copy is only pinned or unpinned.
+    let unpinned = ask(port, "POST", "/api/v1/cache", "{\"media_id\":\"film-1\",\"pinned\":false}")
+    if !unpinned.starts_with("HTTP/1.1 200") || !unpinned.contains("\"pinned\":false") { return "not unpinned: $unpinned" }
+    let fourth = ask(port, "POST", "/api/v1/cache", "{\"media_id\":\"film-4\"}")
+    if !fourth.starts_with("HTTP/1.1 201") || is_kept(dir, one) || !is_kept(dir, three) { return "no room after unpinning: $fourth" }
+    // Larger than the whole cache, and nothing goes for it.
+    if !ask(port, "POST", "/api/v1/cache", "{\"media_id\":\"big\"}").starts_with("HTTP/1.1 507") || !is_kept(dir, three) { return "made room in vain" }
+
+    let four = quoted_after(fourth, "\"id\":\"")
+    if !ask(port, "DELETE", "/api/v1/cache/$four", "").contains("\"deleted\":true") || is_kept(dir, four) { return "not deleted" }
+    if !ask(port, "DELETE", "/api/v1/cache/$four", "").starts_with("HTTP/1.1 404") { return "deleted twice" }
+    if !ask(port, "POST", "/api/v1/cache/$three/delete", "{}").contains("\"deleted\":true") || is_kept(dir, three) { return "not deleted by POST" }
+    if !ask(port, "GET", "/api/v1/cache", "").contains("\"used_bytes\":0") { return "something is left" }
+    if !ask(port, "DELETE", "/api/v1/cache/..%2e", "").starts_with("HTTP/1.1 404") { return "a strange id was taken" }
+    "ok"
+}
+
+test "the cache keeps to its quota, and never drops what is pinned or playing" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m6")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let films = seed_disk(temp.path())?
+        {
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            for (id, size) in [("film-1", 200u64), ("film-2", 200u64), ("film-3", 200u64), ("film-4", 200u64), ("big", 501u64)] {
+                store.upsert_media(film(id, id))?
+                let path = std.path.join(films, "$id.mkv")
+                std.sys.Fs.write(path, film_bytes(size))?
+                store.upsert_local_file(keeno.store.LocalFile {
+                    id: "file-$id", source_id: "disk", media_id: .Some(id.clone()), episode_id: .None, path, size_bytes: size.to_i64()
+                    video_codec: .Some("h264"), hdr_format: .None, audio_codec: .None, width: .Some(1920), height: .Some(1080), mtime: 1
+                })?
+            }
+        }
+        let dir = temp.path().clone()
+        let config = Config { cache_bytes: 500, ..config_for(dir) }
+        let signals = std.sys.Signals.open([])?
+        defer { signals.close() ?? () }
+        let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
+        let port = bound.port()
+        let outcome: str = scope {
+            let token = std.tasks.scope_token()
+            let client = fork { let result = fill_cache(port, dir); std.tasks.CancelToken.cancel(token); result }
+            let _ = try (move bound).serve(config, signals)
+            match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => "the client task died" }
+        }
+        assert outcome == "ok"
+    }
+}
+
+test "pinning a copy that just made room doesn't bring it back" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m6")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+        defer keeno.store.Store.close(move store)
+        let entry = keeno.store.CacheEntry {
+            id: HASH[..32].clone(), stream_key: "k", media_id: .None, episode_id: .None, file_path: "x", size_bytes: 9, pinned: false, last_accessed_at: 1
+        }
+        store.upsert_cache_entry(entry)?
+        assert (keep(mut store, entry, .Some(true))? ?? fail std.NotFound {}).status == 200
+        assert store.list_cache_entries()? == [keeno.store.CacheEntry { pinned: true, ..entry.clone() }]
+        assert keep(mut store, entry, .Some(false))? is .Some(_) && store.evict_unpinned_cache_entry(entry.id)?
+        // `entry` was read before it went.
+        assert keep(mut store, entry, .Some(true))? is .None
+        assert store.list_cache_entries()?.is_empty() && store.total_cache_bytes()? == 0
+    }
+}
+
+test "a cache that is switched off takes nothing" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m6")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_disk(temp.path())?
+        provide { Api(Config { cache_bytes: 0, ..config_for(temp.path()) }) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                assert is_error(post(server, "/api/v1/cache", "{\"media_id\":\"heat\"}"), 409)
+                assert is_error(post(server, "/api/v1/cache", "{}"), 400)
+                assert is_error(post(server, "/api/v1/cache", "{\"stream_token\":\"nope\"}"), 404)
+                assert is_error(post(server, "/api/v1/cache", "{\"media_id\":\"nope\"}"), 404)
+                assert is_error(post(server, "/api/v1/cache", "{\"media_id\":\"seinfeld\"}"), 400)
+                assert server.get("/api/v1/cache").json<CacheView>()?.entries.is_empty()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- channels and the library
+
+priv fn delete_by(server: http.TestServer, id: str, by_post: bool) -> http.TestRes needs { http.Exchange } {
+    if by_post { post(server, "/api/v1/channels/$id/delete", "{}") } else { server.call(http.TestReq.delete("/api/v1/channels/$id")) }
+}
+
+test "a channel can be deleted either way, once" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m6")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let ada = new_profile(server, "{\"name\":\"Ada\"}")?
+                for by_post in [false, true] {
+                    let id = post(server, "/api/v1/channels", "{\"profile_id\":\"$ada\",\"name\":\"Diner\",\"shows\":[{\"series_id\":\"seinfeld\"}]}").json<ChannelView>()?.id
+                    assert post(server, "/api/v1/channels/$id/next", "{}").status == 200
+                    let res = delete_by(server, id, by_post)
+                    assert res.status == 200 && res.body_text()? == "{\"deleted\":true}"
+                    assert is_error(delete_by(server, id, by_post), 404)
+                    assert is_error(post(server, "/api/v1/channels/$id/next", "{}"), 404)
+                }
+                assert server.get("/api/v1/channels?profile_id=$ada").json<ChannelList>()?.channels.is_empty()
+            }
+        }
+    }
+}
+
+/// What the library says about one title.
+priv fn row(items: Vec<LibraryItem>, id: str) -> str {
+    let i = items.find({ i => i.media_id == id }) ?? return "none"
+    "${i.kind} ${i.has_local} ${i.in_watchlist} ${i.in_overlap} ${i.cached_4k} ${i.cached_ssd}"
+}
+
+test "the library lists every title and what is known about it" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m6")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_disk(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let ada = new_profile(server, "{\"name\":\"Ada\"}")?
+                let bob = new_profile(server, "{\"name\":\"Bob\"}")?
+                let us = new_profile(server, "{\"name\":\"Us\",\"kind\":\"together\"}")?
+                for who in [ada.clone(), bob.clone()] { assert post(server, "/api/v1/profiles/$us/members", "{\"member_id\":\"$who\"}").status == 200 }
+                {
+                    let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+                    defer keeno.store.Store.close(move store)
+                    for (who, what) in [(ada.clone(), "mood"), (bob.clone(), "mood"), (ada.clone(), "heat")] {
+                        store.upsert_letterboxd_entry(keeno.store.LetterboxdEntry {
+                            profile_id: who.clone(), media_id: what.clone(), in_watchlist: true, watched: false, rating_half_stars: .None, lists_json: "[]", synced_at: 1
+                        })?
+                    }
+                    store.upsert_cache_entry(keeno.store.CacheEntry {
+                        id: HASH[..32].clone(), stream_key: "k", media_id: .Some("mood"), episode_id: .None, file_path: "x", size_bytes: 1, pinned: false, last_accessed_at: 1
+                    })?
+                    std.sys.Fs.make_dir_all(std.path.join(temp.path(), "cache"))?
+                    std.sys.Fs.write(std.path.join(temp.path(), "cache/${HASH[..32]}.media"), b"x")?
+                }
+                let ours = server.get("/api/v1/library?profile_id=$us").json<LibraryView>()?.items
+                assert ours.len() == 3
+                assert row(ours, "heat") == "movie true true false false false"
+                assert row(ours, "mood") == "movie true true true false true"
+                assert row(ours, "seinfeld") == "series false false false false false"
+                let bobs = server.get("/api/v1/library?profile_id=$bob").json<LibraryView>()?.items
+                assert row(bobs, "heat") == "movie true false false false false" && row(bobs, "mood") == "movie true true true false true"
+                let mood = bobs.find({ i => i.media_id == "mood" }) ?? fail std.NotFound {}
+                assert mood.original_title == .Some("Fa yeung nin wah") && mood.aspect_ratio == .Some(1.66) && mood.director == .Some("Michael Mann")
+                assert is_error(server.get("/api/v1/library?profile_id=nobody"), 404)
+                assert post(server, "/api/v1/sources", "{\"id\":\"disk\",\"enabled\":false}").status == 200
+                assert row(server.get("/api/v1/library").json<LibraryView>()?.items, "heat") == "movie false false false false false"
+            }
+        }
+    }
+}

@@ -169,6 +169,7 @@ test "a phone's orders reach whoever listens, and nothing else gets through" {
                     ("{\"media_id\":\"heat\"}", "\"command\":\"throw\"", "\"title\":\"Heat\"")
                     ("{\"action\":\"play\",\"media_id\":\"seinfeld\",\"episode_id\":\"sf-2\"}", "\"command\":\"throw\"", "\"episode_id\":\"sf-2\"")
                     ("{\"action\":\"play\"}", "\"command\":\"play\"", "\"url\":null"), ("{\"action\":\"pause\"}", "\"command\":\"pause\"", "")
+                    ("{\"action\":\"toggle_pause\",\"target\":\"mac\"}", "\"command\":\"toggle_pause\"", "\"target\":\"mac\"")
                     ("{\"action\":\"seek\",\"value\":-10}", "\"command\":\"seek\"", "\"seek_by_sec\":-10"), ("{\"action\":\"next\"}", "\"command\":\"next\"", "")
                     ("{\"action\":\"audio_preset\",\"value\":\"night_mode\"}", "\"command\":\"audio_preset\"", "\"audio_preset\":\"night_mode\"")
                 ]
@@ -214,6 +215,9 @@ test "the app and what it needs come from the daemon alone" {
                     // Nothing from elsewhere: no address of another server anywhere.
                     assert text.contains(needle) && !text.contains("http://") && !text.contains("https://…") == (path != "/remote" && !path.starts_with("/remote/match"))
                 }
+                // The phone hears from the Mac too seldom to know whether it plays, so its button only toggles.
+                let app = server.get("/remote/app.js").body_text()?
+                assert app.contains("order({ action: 'toggle_pause' })") && !app.contains("action: isPlaying()")
                 assert (server.get("/remote").header("content-security-policy") ?? "").contains("default-src 'none'")
                 assert (server.get("/remote/sw.js").header("service-worker-allowed") ?? "") == "/remote"
                 let icon = server.get("/remote/icon.png")
@@ -552,6 +556,37 @@ test "a film on disk becomes a stream a phone can play, and nothing of it stays 
         let state = State.new()
         defer State.close(move state)
         stream_a_film(temp.path(), state)?
+    }
+}
+
+/// Asks for a session's playlist until it is there or `ffmpeg` gave up. Gives up after ten seconds.
+priv fn outcome_of(hls: keeno.brain.hls.HlsManager, id: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < deadline {
+        match move hls.read(id, "index.m3u8") {
+            .Ready(_) => return "ready"
+            .Failed => return "failed"
+            .Missing => return "missing"
+            .NotYet => std.sys.Clock.sleep(std.time.millis(20))
+        }
+    }
+    "too late"
+}
+
+test "a list of other files that calls itself a film isn't followed" {
+    provide { Bench } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        make_film(temp.join("other.mkv")?, 2)?
+        std.sys.Fs.write(temp.join("fake.mkv")?, std.bytes.of_str("ffconcat version 1.0\nfile 'other.mkv'\n"))?
+        let hls = keeno.brain.hls.HlsManager.new()
+        defer keeno.brain.hls.HlsManager.close(move hls)
+        for (name, expected) in [("other.mkv", "ready"), ("fake.mkv", "failed")] {
+            let id = hls.start(temp.path(), FFMPEG, .File(temp.join(name)?), .Flat)?
+            assert outcome_of(hls, id) == expected
+            assert std.sys.Fs.exists(temp.join("hls/$id/seg_00000.ts")?)? == (expected == "ready")
+            assert hls.stop(id)
+        }
     }
 }
 

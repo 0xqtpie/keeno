@@ -65,23 +65,35 @@ pub enum Error {
     Unavailable
 }
 
+/// The containers of the files Keeno indexes, and their kin. Without this a "film" that is really a
+/// `concat` list or a playlist would have `ffmpeg` open the files it names.
+priv const FILE_FORMATS: str = "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,asf,flv,ogg"
+
+/// What a stream may be fetched with. Only an address that is `http` itself may use `http`, so that
+/// no redirect takes a signed `https` link out into the open.
+priv fn stream_protocols(address: str) -> str {
+    let http = if std.text.ascii_lower_str(address).starts_with("http://") { "http," } else { "" }
+    "pipe,fd,${http}https,tcp,tls,crypto"
+}
+
 /// `ffmpeg` with everything but its input, which `argv` of the running process must not reveal.
 priv fn arguments(input: Input, preset: keeno.core.models.AudioPreset, from_sec: u64) -> Vec<str> {
     let args: Vec<str> = ["-hide_banner", "-loglevel", "error"]
-    // Ten times as fast as it plays: a phone that wanders off leaves minutes on the disk, not a film.
-    args.append_cloned(["-readrate", "10", "-readrate_initial_burst", "60"])
+    // A minute ahead, then as fast as it plays. Any faster, and the window below would leave behind
+    // the phone that is watching.
+    args.append_cloned(["-readrate", "1", "-readrate_initial_burst", "60"])
     match input {
         // Files may open only files, and streams only the web: neither can pull in the other.
-        .File(path) => args.append_cloned(["-nostdin", "-ss", "$from_sec", "-protocol_whitelist", "file", "-i", "file:$path"])
-        .Address(_) => args.append_cloned(["-f", "concat", "-safe", "0", "-protocol_whitelist", "pipe,fd,http,https,tcp,tls,crypto", "-i", "pipe:0"])
+        .File(path) => args.append_cloned(["-nostdin", "-ss", "$from_sec", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS.clone(), "-i", "file:$path"])
+        .Address(address) => args.append_cloned(["-f", "concat", "-safe", "0", "-protocol_whitelist", stream_protocols(address.expose()), "-i", "pipe:0"])
     }
     // `V` leaves out cover art, which also counts as video.
     args.append_cloned(["-map", "0:V:0", "-map", "0:a:0?", "-sn", "-dn", "-c:v", "copy", "-c:a", "aac", "-ac", "2", "-b:a", "192k"])
     let filter = audio_filter(preset)
     if !filter.is_empty() { args.append_cloned(["-af", filter]) }
-    // An `event` playlist only ever grows, so a phone can seek back to any segment.
-    args.append_cloned(["-f", "hls", "-hls_time", "4", "-hls_list_size", "0", "-hls_playlist_type", "event"])
-    args.append_cloned(["-hls_flags", "independent_segments+temp_file", "-hls_segment_filename", "seg_%05d.ts", "index.m3u8"])
+    // Two minutes of film, which a phone can seek in. Older segments go, or a UHD film would fill the disk.
+    args.append_cloned(["-f", "hls", "-hls_time", "4", "-hls_list_size", "30"])
+    args.append_cloned(["-hls_flags", "independent_segments+temp_file+delete_segments", "-hls_segment_filename", "seg_%05d.ts", "index.m3u8"])
     args
 }
 

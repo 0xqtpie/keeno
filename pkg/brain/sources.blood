@@ -90,7 +90,7 @@ priv fn list_sources(mut store: keeno.store.Store) -> http.Response needs { std.
 
 priv fn save_source(state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Refusal, keeno.store.Error } {
     let draft = read_json<SourceDraft>(req)?
-    let source = match draft.id {
+    let source: keeno.store.Source = match draft.id {
         .Some(id) => find_source(mut store, id)?
         .None => keeno.store.Source {
             id: new_id("source")?
@@ -102,6 +102,7 @@ priv fn save_source(state: State, mut store: keeno.store.Store, req: http.Reques
             created_at: now_ms()
         }
     }
+    let before = source.clone()
     if draft.kind is .Some(kind) && kind != source_kind_name(source.kind) { fail bad("a source can't change its kind") }
     if draft.name is .Some(_) || draft.id is .None { source.name = checked_name(draft.name ?? "")? }
     if draft.enabled is .Some(enabled) { source.enabled = enabled }
@@ -112,11 +113,15 @@ priv fn save_source(state: State, mut store: keeno.store.Store, req: http.Reques
     }
     store.upsert_source(source)?
     if source.kind == .Live { forget_playlist(state, source.id) }
+    forget_warm(state.warmer)
+    // In this order, a search under way either sees the new count or has its streams dropped here.
+    let _ = state.source_changes.fetch_add(1, .AcqRel)
+    // A new name or place in the list stops nobody's film.
+    if source.enabled != before.enabled || source.config_json.expose() != before.config_json.expose() { forget_offers(state, source) }
     if source.kind is .StremioAddon | .TorBox && (draft.id is .None || draft.enabled is .Some(_) || draft.config is .Some(_)) {
         // What it offers may have changed, and it may have what nobody else did.
         store.forget_stream_checks(source.id)?
     }
-    let _ = state.source_changes.fetch_add(1, .AcqRel)
     http.Response.json(if draft.id is .None { 201 } else { 200 }, source_view(source))
 }
 

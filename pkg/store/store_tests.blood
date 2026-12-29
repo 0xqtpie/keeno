@@ -689,6 +689,50 @@ test "channels round-trip with their play log" {
     }
 }
 
+test "deleting a channel takes its play log along" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        for id in ["gone", "kept"] {
+            s.upsert_channel(Channel {
+                id: id.clone(), profile_id: "you", name: "C", shows_json: "[]", season_filters_json: "{}"
+                audio_preset: .Flat, sleep_min: .None, created_at: 1
+            })?
+            s.record_channel_play(ChannelPlay { channel_id: id.clone(), episode_id: "tng-1-1", played_at: 1 })?
+        }
+        assert s.delete_channel("gone")? && !s.delete_channel("gone")?
+        assert [c.id.clone() for c in s.list_channels("you")?] == ["kept"]
+        assert s.count_channel_plays("gone")? == 0 && s.count_channel_plays("kept")? == 1
+    }
+}
+
+test "an entry that was pinned meanwhile is not evicted" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        s.upsert_cache_entry(a_cached("film", 100, false, 10))?
+        s.upsert_cache_entry(a_cached("newer", 100, false, 20))?
+        assert s.list_lru_eviction_candidates(1)?.any({ c => c.id == "film" })
+        s.upsert_cache_entry(a_cached("film", 100, true, 10))?
+        assert !s.evict_unpinned_cache_entry("film")?
+        assert s.evict_unpinned_cache_entry("newer")? && !s.evict_unpinned_cache_entry("newer")?
+        assert [c.id.clone() for c in s.list_cache_entries()?] == ["film"]
+    }
+}
+
+test "pinning changes the pin alone, and never brings back an entry that is gone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        s.upsert_cache_entry(a_cached("film", 100, false, 10))?
+        assert s.touch_cache_entry("film", 20)? && s.pin_cache_entry("film", true)?
+        assert s.list_cache_entries()? == [a_cached("film", 100, true, 20)]
+        assert s.pin_cache_entry("film", false)? && s.evict_unpinned_cache_entry("film")?
+        assert !s.pin_cache_entry("film", true)? && s.list_cache_entries()?.is_empty()
+    }
+}
+
 test "eviction takes the oldest unpinned files first" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let s = Store.open_memory()?

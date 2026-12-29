@@ -18,6 +18,8 @@ pub struct Config {
     pub tmdb: Option<keeno.net.tmdb.TmdbConfig>
     /// The `ffmpeg` that Watch Here runs: a path, or a name to look up in `$PATH`.
     pub ffmpeg: str
+    /// Most the rolling SSD cache may hold, in bytes. 0 switches it off.
+    pub cache_bytes: u64
 }
 
 /// What requests running at the same time share. Make one for the whole daemon. Not marked `linear`,
@@ -40,6 +42,12 @@ pub struct State {
     priv offers: std.sync.Mutex<Vec<Offer>>
     /// Live channels, as last read.
     priv playlists: std.sync.Mutex<Vec<Playlist>>
+    /// Streams found before anybody asked.
+    pub warmer: Warmer
+    /// Films being copied to the SSD cache.
+    pub copier: keeno.brain.ssd_cache.Copier
+    /// Film files being sent to players.
+    pub readers: keeno.brain.media.Readers
 }
 
 pub fn State.new() -> State {
@@ -48,13 +56,17 @@ pub fn State.new() -> State {
         races: keeno.net.racer.SharedRaces.new(), source_changes: std.sync.Atomic.new<u64>(0)
         matches: keeno.brain.matchmaker.MatchHub.new(), hls: keeno.brain.hls.HlsManager.new()
         offers: std.sync.Mutex.new<Vec<Offer>>([]), playlists: std.sync.Mutex.new<Vec<Playlist>>([])
+        warmer: Warmer.new(), copier: keeno.brain.ssd_cache.Copier.new(), readers: keeno.brain.media.Readers.new()
     }
 }
 
 /// Also ends every film being watched on a phone.
 pub fn State.close(move state: State) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
-    let State { syncing: _, advancing, races, source_changes: _, matches, hls, offers, playlists } = move state
+    let State { syncing: _, advancing, races, source_changes: _, matches, hls, offers, playlists, warmer, copier, readers } = move state
     hls.close()
+    readers.close()
+    copier.close()
+    warmer.close()
     matches.close()
     std.sync.Mutex.into_inner(move offers)
     std.sync.Mutex.into_inner(move playlists)
@@ -92,6 +104,7 @@ pub enum Route {
     Health, ListProfiles, CreateProfile, UpdateProfile, AddMember, Home, Media, ResolveStreams, WatchProgress
     ListChannels, CreateChannel, NextEpisode, ListSources, SaveSource, SyncSources, Art, Events
     ListLiveChannels, Throw, CreateRoom, GetRoom, Swipe, MatchSocket, StartHls, HlsFile, StopHls, Pwa
+    PlayStream, PrewarmStreams, ListCache, AddToCache, DeleteCached, DeleteChannel, Library
 }
 
 /// Every route with its method and path. A route's id is its position here.
@@ -105,10 +118,19 @@ pub fn routes() -> Vec<(http.Method, str, Route)> {
         (.Get, "/api/v1/home", .Home)
         (.Get, "/api/v1/media/{id}", .Media)
         (.Post, "/api/v1/streams/resolve", .ResolveStreams)
+        (.Get, "/api/v1/streams/play/{token}", .PlayStream)
+        (.Post, "/api/v1/streams/prewarm", .PrewarmStreams)
+        (.Get, "/api/v1/cache", .ListCache)
+        (.Post, "/api/v1/cache", .AddToCache)
+        (.Delete, "/api/v1/cache/{id}", .DeleteCached)
+        (.Post, "/api/v1/cache/{id}/delete", .DeleteCached)
+        (.Get, "/api/v1/library", .Library)
         (.Post, "/api/v1/watch/progress", .WatchProgress)
         (.Get, "/api/v1/channels", .ListChannels)
         (.Post, "/api/v1/channels", .CreateChannel)
         (.Post, "/api/v1/channels/{id}/next", .NextEpisode)
+        (.Delete, "/api/v1/channels/{id}", .DeleteChannel)
+        (.Post, "/api/v1/channels/{id}/delete", .DeleteChannel)
         (.Get, "/api/v1/sources", .ListSources)
         (.Post, "/api/v1/sources", .SaveSource)
         (.Post, "/api/v1/sources/sync", .SyncSources)
@@ -133,7 +155,7 @@ pub fn routes() -> Vec<(http.Method, str, Route)> {
     ]
 }
 
-/// Answers one request.
+/// Answers one request, other than [[play]]'s.
 pub fn respond(config: Config, state: State, route: Route, req: http.Request) -> http.Response needs { Services } {
     if answer_without_library(config, state, route, req) is .Some(reply) { return move reply }
     match move (try answer(config, state, route, req)) {
@@ -173,6 +195,12 @@ priv fn answer(config: Config, state: State, route: Route, req: http.Request) ->
             .Home => get_home(mut store, req)?
             .Media => get_media(mut store, req)?
             .ResolveStreams => resolve_streams(config, state, mut store, req)?
+            .PrewarmStreams => prewarm_streams(state, mut store, req)?
+            .ListCache => list_cache(config, state, mut store)?
+            .AddToCache => add_to_cache(config, state, mut store, req)?
+            .DeleteCached => delete_cached(config, state, mut store, req)?
+            .Library => get_library(config, mut store, req)?
+            .DeleteChannel => delete_channel(mut store, req)?
             .WatchProgress => save_progress(mut store, req)?
             .ListChannels => list_channels(mut store, req)?
             .CreateChannel => save_channel(mut store, req)?
@@ -184,7 +212,7 @@ priv fn answer(config: Config, state: State, route: Route, req: http.Request) ->
             .Throw => throw_to_player(state, mut store, req)?
             .CreateRoom => create_room(state, mut store, req)?
             .StartHls => start_hls(config, state, mut store, req)?
-            .Art | .Events | .GetRoom | .Swipe | .MatchSocket | .HlsFile | .StopHls | .Pwa => error_reply(404, "not found")
+            .Art | .Events | .GetRoom | .Swipe | .MatchSocket | .HlsFile | .StopHls | .Pwa | .PlayStream => error_reply(404, "not found")
         }
     } catch {
         Refusal { status, message } => error_reply(status, message)

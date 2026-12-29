@@ -39,7 +39,11 @@ priv struct ResolveRequest {
 priv struct StreamView {
     /// Names this stream without revealing its address, which may carry a debrid token.
     token: str
-    /// `local`, `torbox`, `stremio_addon` and so on.
+    /// The same as `token`.
+    stream_token: str
+    /// Where any player can open the stream, on this daemon.
+    play_path: str
+    /// `local`, `ssd_cache`, `torbox`, `stremio_addon` and so on.
     source: str
     /// The addon that offered it.
     source_id: Option<str>
@@ -116,17 +120,59 @@ priv fn stream_sources(mut store: keeno.store.Store) -> StreamSources needs { st
 
 priv fn resolve_streams(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Refusal, keeno.store.Error } {
     let body = read_json<ResolveRequest>(req)?
+    remember_caps(state.warmer, body.client_caps)
     let wanted = what_to_find(mut store, body)?
-    let files = playable_files(mut store, body, wanted)?
-    let sources = stream_sources(mut store)?
-    if wanted.imdb_id.is_empty() { sources.addons.clear() }
-    let c = body.client_caps
-    let caps = keeno.core.models.ClientCaps {
+    let edits = state.source_changes.load(.Acquire)
+    let Found { result, title, files, problems } = find_streams(config, state, mut store, body, wanted)?
+    remember_offers(config, state, title, result.streams, edits, std.sys.Clock.now())
+    for e in result.source_errors {
+        problems.push(SourceProblem { source_id: e.addon_id.clone(), reason: source_failure(e.failure) })
+    }
+    let caps = client_caps(body.client_caps)
+    http.Response.json(200, ResolveReply { streams: [stream_view(config, title, s, files, caps) for s in result.streams], source_errors: problems })
+}
+
+priv fn client_caps(c: CapsBody) -> keeno.core.models.ClientCaps {
+    keeno.core.models.ClientCaps {
         max_width: c.max_width, max_height: c.max_height, supports_hdr10: c.supports_hdr10, supports_dv: c.supports_dv
         can_tonemap_dv_p5: c.can_tonemap_dv_p5, supports_hevc: c.supports_hevc, supports_av1: c.supports_av1
         max_audio_channels: c.max_audio_channels, max_bitrate_kbps: c.max_bitrate_kbps
     }
-    let local = [local_stream(f) for f in files]
+}
+
+/// Every way to play a title, and what stood in the way of more.
+priv struct Found {
+    result: keeno.net.racer.RaceResult
+    title: TitleRef
+    /// The files on disk among the streams.
+    files: Vec<keeno.store.LocalFile>
+    problems: Vec<SourceProblem>
+}
+
+/// Asks the disks, the SSD cache and the sources. With `fast`, a copy in the cache or streams found
+/// ahead of time answer without asking a source again.
+priv fn find_streams(config: Config, state: State, mut store: keeno.store.Store, body: ResolveRequest, wanted: Wanted) -> Found needs {
+    keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
+} fails { keeno.store.Error } {
+    let title = title_wanted(mut store, body, wanted)?
+    let files = playable_files(mut store, body, wanted, title.episode_id)?
+    let sources = stream_sources(mut store)?
+    if wanted.imdb_id.is_empty() { sources.addons.clear() }
+    let caps = client_caps(body.client_caps)
+    let local = cached_streams(config, mut store, title)?
+    let has_copy = keeno.core.ranker.pick_best([s.candidate.clone() for s in local], caps) is .Some(_)
+    for f in files { local.push(local_stream(f)) }
+    if body.fast {
+        let warm = find_warm(state.warmer, warm_key(wanted, body.client_caps), std.sys.Clock.now())
+        if warm is .Some(w) { local.append_cloned(w.streams) }
+        if warm is .Some(_) || has_copy {
+            // Only ranks them, since nobody is asked.
+            let ranked = state.races.race_to_play([], .None, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps)
+            if warm is .Some(w) { ranked.source_errors = w.source_errors.clone() }
+            copies_first(mut ranked.streams, caps)
+            return Found { result: ranked, title, files, problems: sources.problems.clone() }
+        }
+    }
     let result = if body.fast {
         state.races.race_to_play(sources.addons, sources.torbox, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps)
     } else {
@@ -139,12 +185,35 @@ priv fn resolve_streams(config: Config, state: State, mut store: keeno.store.Sto
             _ => std.sys.Stdio.eprintln("keeno-brain: couldn't note where a film streams in 4K")
         }
     }
-    remember_offers(config, state, result.streams, std.sys.Clock.now())
-    let problems = sources.problems.clone()
-    for e in result.source_errors {
-        problems.push(SourceProblem { source_id: e.addon_id.clone(), reason: source_failure(e.failure) })
+    copies_first(mut result.streams, caps)
+    Found { result, title, files, problems: sources.problems.clone() }
+}
+
+/// Puts copies in the SSD cache before everything else, if the client can play them: they start at
+/// once, and somebody chose to have them.
+priv fn copies_first(mut streams: Vec<keeno.net.stremio.ResolvedStream>, caps: keeno.core.models.ClientCaps) {
+    let copies: Vec<keeno.net.stremio.ResolvedStream> = []
+    let others: Vec<keeno.net.stremio.ResolvedStream> = []
+    for s in streams {
+        let is_copy = s.candidate.source_kind == .CachedLocal && keeno.core.ranker.pick_best([s.candidate.clone()], caps) is .Some(_)
+        if is_copy { copies.push(s.clone()) } else { others.push(s.clone()) }
     }
-    http.Response.json(200, ResolveReply { streams: [stream_view(config, s, files, caps) for s in result.streams], source_errors: problems })
+    copies.append_cloned(others)
+    streams = copies
+}
+
+/// The title in the library that is wanted, as far as it is there.
+priv fn title_wanted(mut store: keeno.store.Store, body: ResolveRequest, wanted: Wanted) -> TitleRef needs { std.sys.Fs } fails { keeno.store.Error } {
+    let title = TitleRef { media_id: .None, episode_id: body.episode_id.clone(), season: wanted.season, episode: wanted.episode }
+    if wanted.kind == .Movie { title.episode_id = .None } else if title.episode_id is .None {
+        for e in store.list_episodes(body.media_id)? {
+            if wanted.season == Option.Some(small(e.season)) && wanted.episode == Option.Some(small(e.episode)) { title.episode_id = .Some(e.id.clone()) }
+        }
+        // Nothing may pass for a copy of an episode that isn't known.
+        if title.episode_id is .None { return title }
+    }
+    if store.get_media(body.media_id)? is .Some(_) { title.media_id = .Some(body.media_id.clone()) }
+    title
 }
 
 /// The library knows best. The request only fills its gaps, or stands alone for a title that isn't
@@ -257,14 +326,8 @@ priv fn check_watchlist_streams(mut store: keeno.store.Store) -> u64 needs { kee
 
 /// Files of the film or episode that are there right now, in folders still in use: rows outlive both
 /// an unplugged drive and a source that was switched off.
-priv fn playable_files(mut store: keeno.store.Store, body: ResolveRequest, wanted: Wanted) -> Vec<keeno.store.LocalFile> needs { std.sys.Fs } fails { keeno.store.Error } {
-    let episode_id = body.episode_id.clone()
-    if wanted.kind == .Series && episode_id is .None {
-        for e in store.list_episodes(body.media_id)? {
-            if wanted.season == Option.Some(small(e.season)) && wanted.episode == Option.Some(small(e.episode)) { episode_id = .Some(e.id.clone()) }
-        }
-        if episode_id is .None { return [] }
-    }
+priv fn playable_files(mut store: keeno.store.Store, body: ResolveRequest, wanted: Wanted, episode_id: Option<str>) -> Vec<keeno.store.LocalFile> needs { std.sys.Fs } fails { keeno.store.Error } {
+    if wanted.kind == .Series && episode_id is .None { return [] }
     let folders = keeno.brain.scanner.active_folders(mut store)?
     let files: Vec<keeno.store.LocalFile> = []
     for f in store.list_local_files_for_media(body.media_id)? {
@@ -288,15 +351,9 @@ priv fn local_stream(f: keeno.store.LocalFile) -> keeno.net.stremio.ResolvedStre
             height: small(f.height ?? 0)
             bitrate_kbps: 0
             size_bytes: std.num.max(f.size_bytes, 0).to_u64()
-            video_codec: match f.video_codec ?? "" { "h264" => .H264, "hevc" => .Hevc, "av1" => .Av1, "vp9" => .Vp9, _ => .Unknown }
-            hdr_format: match f.hdr_format ?? "" {
-                "hdr10" => .Hdr10, "hdr10+" => .Hdr10Plus, "hlg" => .Hlg
-                "dv5" => .DvProfile5, "dv7" => .DvProfile7, "dv8" => .DvProfile8, _ => .Sdr
-            }
-            audio_codec: match f.audio_codec ?? "" {
-                "aac" => .Aac, "ac3" => .Ac3, "eac3" => .Eac3, "truehd" => .TrueHd
-                "dts" => .Dts, "flac" => .Flac, "opus" => .Opus, _ => .Unknown
-            }
+            video_codec: video_codec_of(f.video_codec ?? "")
+            hdr_format: hdr_format_of(f.hdr_format ?? "")
+            audio_codec: audio_codec_of(f.audio_codec ?? "")
             audio_channels: 0
             quality_tag: keeno.brain.scanner.parse_media_filename(name).quality_tag
             seeders: 0
@@ -317,7 +374,7 @@ priv fn file_name(path: str) -> str {
 
 // ---------------------------------------------------------------- replies
 
-priv fn stream_view(config: Config, s: keeno.net.stremio.ResolvedStream, files: Vec<keeno.store.LocalFile>, caps: keeno.core.models.ClientCaps) -> StreamView {
+priv fn stream_view(config: Config, title: TitleRef, s: keeno.net.stremio.ResolvedStream, files: Vec<keeno.store.LocalFile>, caps: keeno.core.models.ClientCaps) -> StreamView {
     let c = s.candidate
     let (summary, playable) = match keeno.core.ranker.rank_streams([c.clone()], caps).get_view(0) {
         .Some(ranked) => (ranked.reason.clone(), ranked.playable)
@@ -327,8 +384,11 @@ priv fn stream_view(config: Config, s: keeno.net.stremio.ResolvedStream, files: 
     if c.source_kind == .Local {
         for f in files { if f.id == c.id { local_path = .Some(f.path.clone()) } }
     }
+    let token = stream_token(config, title, s)
     StreamView {
-        token: stream_token(config, s)
+        stream_token: token.clone()
+        play_path: "/api/v1/streams/play/$token"
+        token
         source: match c.source_kind { .Local => "local", other => source_kind_name(other) }
         source_id: if s.addon_id.is_empty() { .None } else { .Some(s.addon_id.clone()) }
         local_path
@@ -341,30 +401,75 @@ priv fn stream_view(config: Config, s: keeno.net.stremio.ResolvedStream, files: 
         height: c.height
         bitrate_kbps: c.bitrate_kbps
         size_bytes: c.size_bytes
-        video_codec: match c.video_codec { .H264 => "h264", .Hevc => "hevc", .Av1 => "av1", .Vp9 => "vp9", .Unknown => "unknown" }
-        hdr_format: match c.hdr_format {
-            .Sdr => "sdr", .Hdr10 => "hdr10", .Hdr10Plus => "hdr10+", .Hlg => "hlg"
-            .DvProfile5 => "dv5", .DvProfile7 => "dv7", .DvProfile8 => "dv8"
-        }
-        audio_codec: match c.audio_codec {
-            .Aac => "aac", .Ac3 => "ac3", .Eac3 => "eac3", .TrueHd => "truehd"
-            .Dts => "dts", .Flac => "flac", .Opus => "opus", .Unknown => "unknown"
-        }
+        video_codec: video_codec_name(c.video_codec)
+        hdr_format: hdr_format_name(c.hdr_format)
+        audio_codec: audio_codec_name(c.audio_codec)
         audio_channels: c.audio_channels
-        quality: match c.quality_tag {
-            .Remux => "remux", .WebDl => "web_dl", .Bluray => "bluray", .WebRip => "web_rip"
-            .Hdtv => "hdtv", .Cam => "cam", .Unknown => "unknown"
-        }
+        quality: quality_name(c.quality_tag)
         seeders: c.seeders
         has_embedded_subs: c.has_embedded_subs
         is_direct_play: c.is_direct_play
     }
 }
 
+// Names of formats, as the API and the store spell them.
+
+priv fn video_codec_name(codec: keeno.core.models.VideoCodec) -> str {
+    match codec { .H264 => "h264", .Hevc => "hevc", .Av1 => "av1", .Vp9 => "vp9", .Unknown => "unknown" }
+}
+
+priv fn video_codec_of(name: str) -> keeno.core.models.VideoCodec {
+    match name { "h264" => .H264, "hevc" => .Hevc, "av1" => .Av1, "vp9" => .Vp9, _ => .Unknown }
+}
+
+priv fn hdr_format_name(format: keeno.core.models.HdrFormat) -> str {
+    match format {
+        .Sdr => "sdr", .Hdr10 => "hdr10", .Hdr10Plus => "hdr10+", .Hlg => "hlg"
+        .DvProfile5 => "dv5", .DvProfile7 => "dv7", .DvProfile8 => "dv8"
+    }
+}
+
+priv fn hdr_format_of(name: str) -> keeno.core.models.HdrFormat {
+    match name {
+        "hdr10" => .Hdr10, "hdr10+" => .Hdr10Plus, "hlg" => .Hlg
+        "dv5" => .DvProfile5, "dv7" => .DvProfile7, "dv8" => .DvProfile8, _ => .Sdr
+    }
+}
+
+priv fn audio_codec_name(codec: keeno.core.models.AudioCodec) -> str {
+    match codec {
+        .Aac => "aac", .Ac3 => "ac3", .Eac3 => "eac3", .TrueHd => "truehd"
+        .Dts => "dts", .Flac => "flac", .Opus => "opus", .Unknown => "unknown"
+    }
+}
+
+priv fn audio_codec_of(name: str) -> keeno.core.models.AudioCodec {
+    match name {
+        "aac" => .Aac, "ac3" => .Ac3, "eac3" => .Eac3, "truehd" => .TrueHd
+        "dts" => .Dts, "flac" => .Flac, "opus" => .Opus, _ => .Unknown
+    }
+}
+
+priv fn quality_name(tag: keeno.core.models.QualityTag) -> str {
+    match tag {
+        .Remux => "remux", .WebDl => "web_dl", .Bluray => "bluray", .WebRip => "web_rip"
+        .Hdtv => "hdtv", .Cam => "cam", .Unknown => "unknown"
+    }
+}
+
+priv fn quality_of(name: str) -> keeno.core.models.QualityTag {
+    match name {
+        "remux" => .Remux, "web_dl" => .WebDl, "bluray" => .Bluray, "web_rip" => .WebRip
+        "hdtv" => .Hdtv, "cam" => .Cam, _ => .Unknown
+    }
+}
+
 /// Equal for the same stream while this daemon runs. Keyed, so that nobody can test a guess at the
-/// address against it.
-priv fn stream_token(config: Config, s: keeno.net.stremio.ResolvedStream) -> str {
-    let identity = "${s.addon_id}\n${s.candidate.id}\n${s.url.expose()}"
+/// address against it. What it is a stream of counts too: every episode of a season pack may come as
+/// the same torrent.
+priv fn stream_token(config: Config, title: TitleRef, s: keeno.net.stremio.ResolvedStream) -> str {
+    let of = "${title.media_id ?? ""}\n${title.episode_id ?? ""}\n${title.season ?? 0} ${title.episode ?? 0}"
+    let identity = "$of\n${s.candidate.source_kind}\n${s.addon_id}\n${s.candidate.id}\n${s.info_hash ?? ""} ${s.file_index ?? 0}\n${s.url.expose()}"
     let digest = std.hash.blake3_keyed(config.token_key, std.bytes.of_str(identity))
     std.text.to_hex(digest[..16].to_vec())
 }

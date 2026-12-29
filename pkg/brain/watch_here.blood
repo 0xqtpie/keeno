@@ -9,42 +9,93 @@ priv const MAX_OFFERS: u64 = 2_048
 /// How long a stream can be started after it was offered: two hours. Debrid links last longer.
 priv const OFFER_NS: u64 = 7_200_000_000_000
 
+/// How long it can be played on after a player last asked for it: twelve hours. A player that reads a
+/// film in one go, or is paused over dinner, asks for nothing until somebody seeks.
+priv const PLAYED_NS: u64 = 43_200_000_000_000
+
 /// A stream some client was offered, by the token it got.
-priv struct Offer { token: str, stream: Offered, since_ns: u64 }
+priv struct Offer {
+    token: str
+    stream: keeno.net.stremio.ResolvedStream
+    /// What it is a stream of.
+    title: TitleRef
+    /// When the token stops working.
+    until_ns: u64
+    /// Where TorBox last said the stream is.
+    link: Option<Link> = .None
+}
+
+priv struct Link { address: std.Redacted<str>, since_ns: u64 }
 
 priv enum Offered {
     /// A file's id, looked up again when it is used: its folder may be switched off by then.
     LocalFile(str)
+    /// The id of a copy in the SSD cache.
+    Cached(str)
     Address(std.Redacted<str>)
-    /// Only a torrent's hash, which nothing here can open.
+    /// Only a torrent's hash, which TorBox can turn into an address.
+    Torrent(str)
     Nowhere
 }
 
 priv fn offered(s: keeno.net.stremio.ResolvedStream) -> Offered {
     if s.candidate.source_kind == .Local { return .LocalFile(s.candidate.id.clone()) }
-    if keeno.brain.m3u.is_web_address(s.url.expose()) { .Address(s.url.clone()) } else { .Nowhere }
+    if s.candidate.source_kind == .CachedLocal { return .Cached(s.candidate.id.clone()) }
+    if keeno.brain.m3u.is_web_address(s.url.expose()) { return .Address(s.url.clone()) }
+    if !s.has_url() && s.info_hash is .Some(hash) { .Torrent(hash.clone()) } else { .Nowhere }
 }
 
 /// Whether [[start_hls]] has something to open for the stream's token.
-priv fn is_watchable_here(s: keeno.net.stremio.ResolvedStream) -> bool { !(offered(s) is .Nowhere) }
+priv fn is_watchable_here(s: keeno.net.stremio.ResolvedStream) -> bool { !(offered(s) is .Torrent(_) | .Nowhere) }
 
-/// Remembers what the tokens in a reply stand for.
-priv fn remember_offers(config: Config, state: State, streams: Vec<keeno.net.stremio.ResolvedStream>, now_ns: u64) {
+/// Remembers what the tokens in a reply stand for. `edits` is `source_changes` from before the sources
+/// were read: if one was edited since, its streams may be the ones [[forget_offers]] just dropped.
+priv fn remember_offers(config: Config, state: State, title: TitleRef, streams: Vec<keeno.net.stremio.ResolvedStream>, edits: u64, now_ns: u64) {
     let fresh: Vec<Offer> = []
     let tokens: Set<str> = []
     for s in streams {
-        let token = stream_token(config, s)
+        let token = stream_token(config, title, s)
         if !tokens.insert(token.clone()) { continue }
-        fresh.push(Offer { token, stream: offered(s), since_ns: now_ns })
+        fresh.push(Offer { token, stream: s.clone(), title: title.clone(), until_ns: now_ns + OFFER_NS })
     }
     state.offers.with { mut offers =>
-        offers.retain { o => o.since_ns + OFFER_NS > now_ns && !tokens.contains(o.token) }
+        if state.source_changes.load(.Acquire) != edits { return }
+        // Looking for a film again while it plays doesn't cut its time short.
+        for old in offers { for o in mut fresh { if o.token == old.token { o.until_ns = std.num.max(o.until_ns, old.until_ns) } } }
+        offers.retain { o => o.until_ns > now_ns && !tokens.contains(o.token) }
         offers.append_cloned(fresh)
         if offers.len() > MAX_OFFERS {
             offers.reverse()
             offers.truncate(MAX_OFFERS)
             offers.reverse()
         }
+    }
+}
+
+/// What a token stands for, unless it is unknown or too old.
+priv fn find_offer(state: State, token: str, now_ns: u64) -> Offer fails { Refusal } {
+    let found = state.offers.with { offers => offers.find({ o => o.token == token && o.until_ns > now_ns }) }
+    found ?? fail Refusal { status: 404, message: "no such stream, look for streams again" }
+}
+
+/// Keeps a stream that is playing, also from being the next to go when there are too many.
+priv fn renew_offer(state: State, token: str, now_ns: u64) {
+    state.offers.with { mut offers =>
+        let .Some(found) = offers.find({ o => o.token == token }) else { return }
+        let next = found.clone()
+        next.until_ns = std.num.max(next.until_ns, now_ns + PLAYED_NS)
+        offers.retain { o => o.token != token }
+        offers.push(next)
+    }
+}
+
+/// Drops every stream the changed source gave, and every link a changed TorBox account gave. Files on
+/// the host's disks are left out: whether their folder is in use is looked up each time.
+priv fn forget_offers(state: State, source: keeno.store.Source) {
+    let is_torbox = source.kind == .TorBox
+    state.offers.with { mut offers =>
+        offers.retain { o => o.stream.addon_id != source.id && !(is_torbox && o.stream.candidate.source_kind == .TorBox) }
+        if is_torbox { for o in mut offers { o.link = .None } }
     }
 }
 
@@ -82,7 +133,7 @@ priv fn start_hls(config: Config, state: State, mut store: keeno.store.Store, re
     let input = match (body.media_id, body.local_file_id, body.stream_token) {
         (.Some(id), .None, .None) => keeno.brain.hls.Input.File(file_of_film(mut store, id)?)
         (.None, .Some(id), .None) => keeno.brain.hls.Input.File(checked_file(mut store, id)?)
-        (.None, .None, .Some(token)) => offered_input(state, mut store, token)?
+        (.None, .None, .Some(token)) => offered_input(config, state, mut store, token)?
         _ => fail bad("say what to watch with one of `media_id`, `local_file_id` and `stream_token`")
     }
     let id = state.hls.start(config.data_dir, config.ffmpeg, input, preset, body.start_sec.to_u64()) catch {
@@ -92,17 +143,16 @@ priv fn start_hls(config: Config, state: State, mut store: keeno.store.Store, re
     http.Response.json(201, HlsReply { session_id: id, playlist: "/api/v1/hls/$id/index.m3u8", audio_preset: preset_name(preset) })
 }
 
-priv fn offered_input(state: State, mut store: keeno.store.Store, token: str) -> keeno.brain.hls.Input needs { std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
-    let now = std.sys.Clock.now()
-    let stream: Option<Offered> = state.offers.with { offers =>
-        let offer = offers.find({ o => o.token == token && o.since_ns + OFFER_NS > now }) ?? return .None
-        .Some(offer.stream)
-    }
-    let .Some(offered) = stream else { fail Refusal { status: 404, message: "no such stream, look for streams again" } }
-    match offered {
+priv fn offered_input(config: Config, state: State, mut store: keeno.store.Store, token: str) -> keeno.brain.hls.Input needs { std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    match offered(find_offer(state, token, std.sys.Clock.now())?.stream) {
         .LocalFile(id) => .File(checked_file(mut store, id)?)
+        .Cached(id) => {
+            let path = keeno.brain.ssd_cache.media_path(config.data_dir, id) ?? fail missing("stream")
+            let _ = store.touch_cache_entry(id, now_ms())?
+            .File(path)
+        }
         .Address(address) => .Address(address)
-        .Nowhere => fail Refusal { status: 409, message: "that stream can only be played through TorBox" }
+        .Torrent(_) | .Nowhere => fail Refusal { status: 409, message: "that stream can only be played through TorBox" }
     }
 }
 

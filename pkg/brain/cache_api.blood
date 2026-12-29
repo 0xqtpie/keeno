@@ -1,0 +1,219 @@
+namespace keeno.brain.api
+
+// The rolling SSD cache, as clients see it. `keeno.brain.ssd_cache` does the work.
+
+/// How long a request waits for its copy. A film takes minutes, and there are only so many workers.
+priv const COPY_WAIT_NS: u64 = 3_000_000_000
+
+/// `stream_token` names one stream. `media_id`, with `episode_id` for a series, takes the best there is.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CacheRequest {
+    stream_token: Option<str>
+    media_id: Option<str>
+    episode_id: Option<str>
+    /// Left out, a copy that exists keeps its pin or lack of one, and a new one isn't pinned.
+    pinned: Option<bool>
+}
+
+@derive(std.Json)
+priv struct CacheReply {
+    id: str
+    /// While the copy is being made, about how large it will be. 0 when its source doesn't say.
+    size_bytes: u64
+    pinned: bool
+    /// `cached`, or `copying` with a 202.
+    state: str
+}
+
+@derive(std.Json)
+priv struct CacheEntryView {
+    id: str
+    media_id: Option<str>
+    episode_id: Option<str>
+    title: str
+    size_bytes: i64
+    pinned: bool
+    last_accessed_at: i64
+}
+
+/// A copy being made.
+@derive(std.Json)
+priv struct CopyView { id: str, media_id: Option<str>, episode_id: Option<str>, copied_bytes: u64, pinned: bool }
+
+@derive(std.Json)
+priv struct CacheView { quota_bytes: u64, used_bytes: u64, entries: Vec<CacheEntryView>, copying: Vec<CopyView> }
+
+@derive(Copy, std.Json)
+priv struct DeletedReply { deleted: bool }
+
+/// A film or episode of the library. Both ids are `.None` for a title that isn't in it.
+priv struct TitleRef { media_id: Option<str>, episode_id: Option<str>, season: Option<u32>, episode: Option<u32> }
+
+priv fn list_cache(config: Config, state: State, mut store: keeno.store.Store) -> http.Response needs { std.sys.Fs } fails { keeno.store.Error } {
+    let entries = [CacheEntryView {
+        id: e.id.clone(), media_id: e.media_id.clone(), episode_id: e.episode_id.clone(), title: keeno.brain.ssd_cache.read_details(config.data_dir, e.id).title.clone()
+        size_bytes: e.size_bytes, pinned: e.pinned, last_accessed_at: e.last_accessed_at
+    } for e in store.list_cache_entries()?]
+    let copying = [CopyView {
+        id: r.id.clone(), media_id: r.media_id.clone(), episode_id: r.episode_id.clone(), pinned: r.pinned
+        copied_bytes: match r.stage { .Running(n) => n, _ => 0 }
+    } for r in state.copier.unfinished()]
+    http.Response.json(200, CacheView { quota_bytes: config.cache_bytes, used_bytes: keeno.brain.ssd_cache.bytes_used(mut store)?, entries, copying })
+}
+
+priv fn add_to_cache(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { Services } fails { Refusal, keeno.store.Error } {
+    let body = read_json<CacheRequest>(req)?
+    let offer = match (body.stream_token, body.media_id) {
+        (.Some(token), _) => find_offer(state, token, std.sys.Clock.now())?
+        (.None, .Some(id)) => {
+            // Any copy of the title will do then.
+            let title = title_of(mut store, id, body.episode_id)?
+            if title.media_id is .Some(_) {
+                for e in store.list_cache_entries()? {
+                    if is_copy_of(e, title) && keeno.brain.ssd_cache.media_path(config.data_dir, e.id) is .Some(_) {
+                        if keep(mut store, e, body.pinned)? is .Some(kept) { return kept }
+                    }
+                }
+            }
+            best_offer(config, state, mut store, id, body.episode_id)?
+        }
+        _ => fail bad("say what to cache with `stream_token` or `media_id`")
+    }
+    if offered(offer.stream) is .Cached(id) {
+        for e in store.list_cache_entries()? { if e.id == id && keep(mut store, e, body.pinned)? is .Some(kept) { return kept } }
+        fail missing("stream")
+    }
+    let key = stream_key(offer)
+    if store.get_cache_entry(key)? is .Some(e) && keeno.brain.ssd_cache.media_path(config.data_dir, e.id) is .Some(_) {
+        if keep(mut store, e, body.pinned)? is .Some(kept) { return kept }
+    }
+
+    if config.cache_bytes == 0 { fail Refusal { status: 409, message: "the cache is switched off, start keeno-brain with --cache-gb" } }
+    let c = offer.stream.candidate
+    let origin = match offered(offer.stream) {
+        .LocalFile(id) => keeno.brain.ssd_cache.Origin.File(checked_file(mut store, id)?)
+        .Address(address) => keeno.brain.ssd_cache.Origin.Address(address)
+        .Torrent(hash) => keeno.brain.ssd_cache.Origin.Address(torrent_link(config, state, offer, hash)?)
+        .Cached(_) | .Nowhere => fail missing("stream")
+    }
+    let random = std.sys.Random.bytes(16) catch { _ => fail Refusal { status: 500, message: "the system gave no random bytes" } }
+    let id = state.copier.add(keeno.brain.ssd_cache.Job {
+        id: std.text.to_hex(random), stream_key: key.clone(), media_id: offer.title.media_id.clone(), episode_id: offer.title.episode_id.clone()
+        pinned: body.pinned ?? false, origin, expected_bytes: c.size_bytes, details: details_of(c)
+    }) ?? fail Refusal { status: 503, message: "too many films are waiting to be cached" }
+
+    let deadline = std.sys.Clock.now() + COPY_WAIT_NS
+    loop {
+        let report = state.copier.report(id) ?? fail missing("copy")
+        match report.stage {
+            .Done(_) => {
+                let entry = store.get_cache_entry(key)? ?? fail missing("copy")
+                return http.Response.json(201, CacheReply { id: entry.id.clone(), size_bytes: std.num.max(entry.size_bytes, 0).to_u64(), pinned: entry.pinned, state: "cached" })
+            }
+            .Failed(why) => fail copy_refusal(why)
+            .Waiting | .Running(_) => {
+                if std.sys.Clock.now() >= deadline { return http.Response.json(202, CacheReply { id: id.clone(), size_bytes: c.size_bytes, pinned: report.pinned, state: "copying" }) }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+        }
+    }
+}
+
+priv fn copy_refusal(why: keeno.brain.ssd_cache.Failure) -> Refusal {
+    match why {
+        .NoRoom => Refusal { status: 507, message: "it doesn't fit in the cache next to what is pinned or playing" }
+        .Unreachable => Refusal { status: 502, message: "its source didn't give the file" }
+        .Disk => Refusal { status: 507, message: "the cache's disk is full or can't be written to" }
+        .Library => Refusal { status: 503, message: "the library is busy, try again" }
+        .Cancelled => Refusal { status: 409, message: "caching it was cancelled" }
+    }
+}
+
+/// Answers with a copy that exists, after pinning or unpinning it. `.None` if it had to make room
+/// since `entry` was read.
+priv fn keep(mut store: keeno.store.Store, entry: keeno.store.CacheEntry, pinned: Option<bool>) -> Option<http.Response> needs { std.sys.Fs } fails { keeno.store.Error } {
+    if pinned is .Some(pin) && !store.pin_cache_entry(entry.id, pin)? { return .None }
+    .Some(http.Response.json(200, CacheReply {
+        id: entry.id.clone(), size_bytes: std.num.max(entry.size_bytes, 0).to_u64(), pinned: pinned ?? entry.pinned, state: "cached"
+    }))
+}
+
+priv fn delete_cached(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let id = path_param(req, 0)?
+    if !keeno.brain.ssd_cache.is_cache_id(id) { fail missing("copy") }
+    let was_running = state.copier.cancel(id)
+    if !keeno.brain.ssd_cache.delete(mut store, config.data_dir, id)? && !was_running { fail missing("copy") }
+    http.Response.json(200, DeletedReply { deleted: true })
+}
+
+/// Names a stream for as long as its source has it, unlike a token.
+priv fn stream_key(offer: Offer) -> str {
+    let s = offer.stream
+    let from = match s.info_hash { .Some(hash) => "$hash ${s.file_index ?? 0}", .None => "${s.url.expose()}" }
+    let what = if s.candidate.source_kind == .Local { s.candidate.id.clone() } else { from }
+    let text = "${offer.title.media_id ?? ""}\n${offer.title.season ?? 0} ${offer.title.episode ?? 0}\n${s.addon_id}\n$what"
+    std.text.to_hex(std.hash.blake3(std.bytes.of_str(text)).to_vec())
+}
+
+/// The title a client names, which has to be in the library.
+priv fn title_of(mut store: keeno.store.Store, media_id: str, episode_id: Option<str>) -> TitleRef needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let media = store.get_media(media_id)? ?? fail missing("title")
+    let title = TitleRef { media_id: .Some(media.id.clone()), episode_id: .None, season: .None, episode: .None }
+    if media.kind == .Movie { return title }
+    let e = store.get_episode(episode_id ?? fail bad("say which episode with `episode_id`"))? ?? fail bad("no such episode")
+    if e.series_id != media.id { fail bad("that episode doesn't belong to that series") }
+    TitleRef { episode_id: .Some(e.id.clone()), season: .Some(small(e.season)), episode: .Some(small(e.episode)), ..title }
+}
+
+/// Whether `entry` is of that very film or episode.
+priv fn is_copy_of(entry: keeno.store.CacheEntry, title: TitleRef) -> bool {
+    title.media_id is .Some(_) && entry.media_id == title.media_id && entry.episode_id == title.episode_id
+}
+
+/// The best stream of a title that can be copied right now.
+priv fn best_offer(config: Config, state: State, mut store: keeno.store.Store, media_id: str, episode_id: Option<str>) -> Offer needs {
+    keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
+} fails { Refusal, keeno.store.Error } {
+    let body = ResolveRequest {
+        media_id: media_id.clone(), episode_id: episode_id.clone(), imdb_id: .None, kind: .None, season: .None, episode: .None
+        client_caps: last_caps(state.warmer)
+    }
+    let wanted = what_to_find(mut store, body)?
+    let edits = state.source_changes.load(.Acquire)
+    let found = find_streams(config, state, mut store, body, wanted)?
+    remember_offers(config, state, found.title, found.result.streams, edits, std.sys.Clock.now())
+    for s in found.result.streams {
+        if s.candidate.is_instant() && !(offered(s) is .Nowhere) { return find_offer(state, stream_token(config, found.title, s), std.sys.Clock.now())? }
+    }
+    fail Refusal { status: 404, message: "no source has that title ready" }
+}
+
+// ---------------------------------------------------------------- copies as streams
+
+priv fn details_of(c: keeno.core.models.StreamCandidate) -> keeno.brain.ssd_cache.Details {
+    keeno.brain.ssd_cache.Details {
+        title: c.title.clone(), width: c.width, height: c.height, bitrate_kbps: c.bitrate_kbps
+        video_codec: video_codec_name(c.video_codec), hdr_format: hdr_format_name(c.hdr_format), audio_codec: audio_codec_name(c.audio_codec)
+        audio_channels: c.audio_channels, quality: quality_name(c.quality_tag), has_embedded_subs: c.has_embedded_subs, is_direct_play: c.is_direct_play
+    }
+}
+
+/// The copies of a title that are there.
+priv fn cached_streams(config: Config, mut store: keeno.store.Store, title: TitleRef) -> Vec<keeno.net.stremio.ResolvedStream> needs { std.sys.Fs } fails { keeno.store.Error } {
+    let streams: Vec<keeno.net.stremio.ResolvedStream> = []
+    for e in store.list_cache_entries()? {
+        if !is_copy_of(e, title) || keeno.brain.ssd_cache.media_path(config.data_dir, e.id) is .None { continue }
+        let d = keeno.brain.ssd_cache.read_details(config.data_dir, e.id)
+        streams.push(keeno.net.stremio.ResolvedStream {
+            candidate: keeno.core.models.StreamCandidate {
+                id: e.id.clone(), source_kind: .CachedLocal, title: d.title.clone(), cached: true, width: d.width, height: d.height
+                bitrate_kbps: d.bitrate_kbps, size_bytes: std.num.max(e.size_bytes, 0).to_u64(), video_codec: video_codec_of(d.video_codec)
+                hdr_format: hdr_format_of(d.hdr_format), audio_codec: audio_codec_of(d.audio_codec), audio_channels: d.audio_channels
+                quality_tag: quality_of(d.quality), seeders: 0, has_embedded_subs: d.has_embedded_subs, is_direct_play: d.is_direct_play
+            }
+            url: std.Redacted.new(""), info_hash: .None, addon_id: "", binge_group: .None
+        })
+    }
+    streams
+}
