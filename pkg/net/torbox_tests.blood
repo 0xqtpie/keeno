@@ -1,0 +1,127 @@
+namespace keeno.net.torbox
+
+const HASH_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const HASH_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+/// Answers one URL, and only when the request carries the expected key.
+priv layer KeyedHttps(url: str, status: u16, body: str): keeno.net.HttpsClient {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        if !std.Redacted.eq_str(req.url, url) { fail .Unreachable }
+        for header in req.headers {
+            if header.name == "Authorization" && std.Redacted.eq_str(header.value, "Bearer hunter2+") {
+                return keeno.net.Response { status, body: std.bytes.of_str(body) }
+            }
+        }
+        keeno.net.Response { status: 401, body: [] }
+    }
+}
+
+priv fn account() -> TorBoxConfig { TorBoxConfig { api_key: std.Redacted.new("hunter2+") } }
+
+test "cached hashes are reported in lowercase and the rest as not cached" {
+    let url = "https://api.torbox.app/v1/api/torrents/checkcached?hash=$HASH_A,$HASH_B&format=list"
+    let body = "{\"success\":true,\"error\":null,\"detail\":\"ok\",\"data\":[{\"name\":\"Dune\",\"size\":5,\"hash\":\"${std.text.ascii_upper_str(HASH_A)}\"},{\"hash\":\"cccccccccccccccccccccccccccccccccccccccc\"},{\"hash\":7},3]}"
+    provide { KeyedHttps(url, 200, body) } {
+        // The duplicate and the invalid one are not sent.
+        let cached = check_cached(account(), [std.text.ascii_upper_str(HASH_A), HASH_B, HASH_A, "x&format=object"])?
+        assert cached.len() == 2
+        assert cached.get_cloned_str(HASH_A) == .Some(true)
+        assert cached.get_cloned_str(HASH_B) == .Some(false)
+    }
+}
+
+test "a null answer means nothing is cached" {
+    let url = "https://api.torbox.app/v1/api/torrents/checkcached?hash=$HASH_A&format=list"
+    provide { KeyedHttps(url, 200, "{\"success\":true,\"data\":null}") } {
+        assert check_cached(account(), [HASH_A])?.get_cloned_str(HASH_A) == .Some(false)
+    }
+}
+
+test "without a valid hash TorBox is not asked" {
+    provide { keeno.net.FakeHttps([]) } { assert check_cached(account(), ["", "nope"])?.is_empty() }
+}
+
+test "many hashes are asked about in batches" {
+    let hashes: Vec<str> = []
+    for i in 0..150 {
+        let hash = ""
+        std.text.push_u64_pad_start(mut hash, i, 40, std.text.Char('0'))
+        hashes.push(hash)
+    }
+    let base = "https://api.torbox.app/v1/api/torrents/checkcached?hash="
+    let replies: Vec<keeno.net.Canned> = []
+    for part in [hashes.slice(0, 100), hashes.slice(100, 150)] {
+        replies.push(keeno.net.Canned {
+            url: "$base${std.text.join(part, ",")}&format=list"
+            response: keeno.net.Response {
+                status: 200
+                body: std.bytes.of_str("{\"success\":true,\"data\":[{\"hash\":\"${part[0]}\"}]}")
+            }
+        })
+    }
+    provide { keeno.net.FakeHttps(replies) } {
+        let cached = check_cached(account(), hashes)?
+        assert cached.len() == 150
+        assert cached.get_cloned_str(hashes[0]) == .Some(true)
+        assert cached.get_cloned_str(hashes[100]) == .Some(true)
+        assert cached.get_cloned_str(hashes[149]) == .Some(false)
+    }
+}
+
+test "the cloud library lists torrents with their files" {
+    let url = "https://api.torbox.app/v1/api/torrents/mylist"
+    let body = "{\"success\":true,\"data\":[{\"id\":42,\"hash\":\"${std.text.ascii_upper_str(HASH_A)}\",\"name\":\"Dune\",\"size\":900,\"download_finished\":true,\"download_present\":true,\"files\":[{\"id\":0,\"name\":\"Dune/Dune.mkv\",\"size\":899},{\"name\":\"no id\"}]},{\"id\":43,\"name\":\"Waiting\",\"download_finished\":false,\"files\":null},{\"name\":\"no id\"},null]}"
+    provide { KeyedHttps(url, 200, body) } {
+        let torrents = list_cloud(account())?
+        assert torrents.len() == 2
+        assert torrents[0] == CloudTorrent {
+            id: 42
+            name: "Dune"
+            info_hash: HASH_A
+            size_bytes: 900
+            ready: true
+            files: [CloudFile { id: 0, name: "Dune/Dune.mkv", size_bytes: 899 }]
+        }
+        assert !torrents[1].ready
+    }
+    provide { KeyedHttps(url, 200, "{\"success\":true,\"data\":null}") } {
+        assert list_cloud(account())?.is_empty()
+    }
+}
+
+test "a download link comes back redacted" {
+    let url = "https://api.torbox.app/v1/api/torrents/requestdl?token=hunter2%2B&torrent_id=42&file_id=7"
+    provide { KeyedHttps(url, 200, "{\"success\":true,\"data\":\"https://cdn.test/s3cret\"}") } {
+        let link = request_download_link(account(), 42, 7)?
+        assert std.Redacted.eq_str(link, "https://cdn.test/s3cret")
+        assert !"$link".contains("s3cret")
+    }
+    provide { KeyedHttps(url, 200, "{\"success\":true,\"data\":\"file:///etc/passwd\"}") } {
+        assert (try request_download_link(account(), 42, 7)).err() == .Some(Error.BadJson)
+    }
+}
+
+test "failures are typed and never show the key or the answer" {
+    let url = "https://api.torbox.app/v1/api/torrents/mylist"
+    for (status, body, want) in [
+        (403u16, "hunter2+", Error.Status { code: 403 }),
+        (200u16, "{\"success\":false,\"detail\":\"bad key hunter2+\"}", Error.Rejected),
+        (200u16, "{\"data\":[]}", Error.BadJson),
+        (200u16, "{\"success\":true,\"data\":[", Error.BadJson),
+        (200u16, "", Error.BadJson),
+    ] {
+        provide { KeyedHttps(url, status, body) } {
+            let got = (try list_cloud(account())).err()
+            assert got == .Some(want)
+            assert !"$got".contains("hunter2")
+        }
+    }
+    assert !"${account()}".contains("hunter2")
+}
+
+test "the key is never sent without TLS" {
+    provide { keeno.net.FakeHttps([]) } {
+        let config = TorBoxConfig { base_url: "http://api.torbox.app", ..account() }
+        assert (try list_cloud(config)) == .Err(Error.BadBaseUrl)
+    }
+}

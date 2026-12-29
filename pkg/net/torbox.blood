@@ -1,0 +1,193 @@
+/// Client for the TorBox debrid API: what it has cached, the user's cloud library, and direct
+/// download links.
+///
+/// The API key goes out in headers and, for one endpoint, in the query. Both are redacted, and no
+/// error here repeats them or anything TorBox answered.
+namespace keeno.net.torbox
+
+/// Hashes asked about in one request. TorBox takes them in the URL, which must stay short.
+const HASHES_PER_REQUEST: u64 = 100
+
+@derive(std.Show)
+pub struct TorBoxConfig {
+    pub api_key: std.Redacted<str>
+    /// Must be `https://`, because every request carries the key.
+    pub base_url: str = "https://api.torbox.app"
+}
+
+/// Why TorBox gave no answer. Never holds the key or a link.
+@derive(Copy, std.Eq, std.Show)
+pub enum Error {
+    /// `base_url` is not `https://`.
+    BadBaseUrl
+    Unreachable
+    TimedOut
+    /// 401 and 403 mean the key is wrong or the plan lacks API access.
+    Status { code: u16 }
+    /// TorBox answered `success: false`.
+    Rejected
+    /// The answer was cut short, was not JSON, or lacks a required field.
+    BadJson
+}
+
+/// One file of a cloud torrent. `id` is what `request_download_link` takes.
+@derive(std.Eq, std.Show)
+pub struct CloudFile {
+    pub id: u64
+    pub name: str
+    pub size_bytes: u64
+}
+
+/// One torrent in the user's TorBox library.
+@derive(std.Eq, std.Show)
+pub struct CloudTorrent {
+    pub id: u64
+    pub name: str
+    /// Lowercase hex, or "" if TorBox gave none.
+    pub info_hash: str
+    pub size_bytes: u64
+    /// Whether TorBox holds the whole torrent, so its files can be played.
+    pub ready: bool
+    pub files: Vec<CloudFile>
+}
+
+/// Which of `hashes` TorBox can play at once. Every valid hash is in the result, in lowercase;
+/// anything that is not 40 hex digits is left out.
+pub fn check_cached(config: TorBoxConfig, hashes: Vec<str>) -> std.SecureMap<str, bool>
+    needs { keeno.net.HttpsClient } fails { Error } {
+    let cached = keyed_map<bool>(config.api_key.expose())
+    let wanted: Vec<str> = []
+    for given in hashes {
+        let .Some(hash) = keeno.net.stremio.normal_hash(given) else { continue }
+        if cached.contains_str(hash) { continue }
+        cached.insert(hash.clone(), false)
+        wanted.push(hash)
+    }
+    let from: u64 = 0
+    while from < wanted.len() {
+        let to = std.num.min(from + HASHES_PER_REQUEST, wanted.len())
+        let batch = std.text.join(wanted.slice(from, to), ",")
+        let body = fetch(config, "torrents/checkcached?hash=$batch&format=list")?
+        let doc = read_json(body)?
+        // `data` is null when nothing is cached.
+        if doc.root().get("data") is .Some(data) {
+            let it = data.elems()
+            while it.next(data) is .Some(entry) {
+                let .Some(hash) = keeno.net.stremio.normal_hash(text_field(entry, "hash")) else { continue }
+                if cached.contains_str(hash) { cached.insert(hash, true) }
+            }
+        }
+        from = to
+    }
+    cached
+}
+
+/// The user's cloud library. Entries without an id are left out.
+pub fn list_cloud(config: TorBoxConfig) -> Vec<CloudTorrent>
+    needs { keeno.net.HttpsClient } fails { Error } {
+    let body = fetch(config, "torrents/mylist")?
+    let doc = read_json(body)?
+    let torrents: Vec<CloudTorrent> = []
+    // `data` is null when the library is empty.
+    let .Some(data) = doc.root().get("data") else { return torrents }
+    let it = data.elems()
+    while it.next(data) is .Some(entry) {
+        let .Some(id) = number_field(entry, "id") else { continue }
+        torrents.push(CloudTorrent {
+            id
+            name: text_field(entry, "name")
+            info_hash: std.text.ascii_lower_str(text_field(entry, "hash"))
+            size_bytes: number_field(entry, "size") ?? 0
+            ready: flag_field(entry, "download_finished") && flag_field(entry, "download_present")
+            files: read_files(entry)
+        })
+    }
+    torrents
+}
+
+/// A direct link to one file. The link itself grants access, so it is redacted too.
+pub fn request_download_link(config: TorBoxConfig, torrent_id: u64, file_id: u64) -> std.Redacted<str>
+    needs { keeno.net.HttpsClient } fails { Error } {
+    // This endpoint wants the key as `token` even when the header has it.
+    let resource = "torrents/requestdl?token="
+    std.enc.push_percent(mut resource, config.api_key.expose(), .Component)
+    resource.push("&torrent_id=$torrent_id&file_id=$file_id")
+    let body = fetch(config, resource)?
+    let doc = read_json(body)?
+    let link = text_field(doc.root(), "data")
+    if !link.starts_with("https://") { fail .BadJson }
+    std.Redacted.new(link)
+}
+
+/// An empty map for keys that came off the network. `std.SecureMap.new` needs the random service,
+/// so the hash key comes from `secret` instead, which whoever chose the keys doesn't know.
+pub fn keyed_map<V>(secret: str) -> std.SecureMap<str, V> {
+    let digest = [0u8; 16]
+    let hasher = std.hash.Blake3.derive_key("keeno.net keyed_map v1")
+    hasher.update(std.bytes.of_str(secret))
+    hasher.finish_into(mut digest)
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(digest))
+}
+
+/// Sends an authorized GET for `resource`, a path under `/v1/api/`.
+priv fn fetch(config: TorBoxConfig, resource: str) -> Vec<u8>
+    needs { keeno.net.HttpsClient } fails { Error } {
+    let base = config.base_url.strip_suffix("/") ?? config.base_url.clone()
+    if !base.starts_with("https://") { fail .BadBaseUrl }
+    let bearer = "Bearer ${config.api_key.expose()}"
+    let request = keeno.net.Request {
+        headers: [keeno.net.Header { name: "Authorization", value: std.Redacted.new(bearer) }]
+        ..keeno.net.Request.get("$base/v1/api/$resource")
+    }
+    let response = keeno.net.HttpsClient.send(request) catch {
+        keeno.net.HttpsError.Unreachable => fail .Unreachable
+        keeno.net.HttpsError.TimedOut => fail .TimedOut
+    }
+    if response.status < 200 || response.status > 299 { fail .Status { code: response.status } }
+    response.body
+}
+
+/// Reads TorBox's envelope, `{"success": .., "data": ..}`, and refuses it unless it succeeded.
+priv fn read_json(body: [u8]) -> std.json.Doc fails { Error } {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => fail .BadJson }
+    let succeeded: Option<bool> = match doc.root().get("success") {
+        .Some(flag) => flag.as_bool()
+        .None => .None
+    }
+    match succeeded {
+        .Some(true) => doc
+        .Some(false) => fail .Rejected
+        .None => fail .BadJson
+    }
+}
+
+priv fn read_files(torrent: std.json.DocNode) -> Vec<CloudFile> {
+    let files: Vec<CloudFile> = []
+    let .Some(list) = torrent.get("files") else { return files }
+    let it = list.elems()
+    while it.next(list) is .Some(entry) {
+        let .Some(id) = number_field(entry, "id") else { continue }
+        files.push(CloudFile {
+            id
+            name: text_field(entry, "name")
+            size_bytes: number_field(entry, "size") ?? 0
+        })
+    }
+    files
+}
+
+/// The field's text, or "" when it is missing or not text.
+priv fn text_field(node: std.json.DocNode, key: str) -> str {
+    let .Some(value) = node.get(key) else { return "" }
+    value.as_str() ?? ""
+}
+
+priv fn number_field(node: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(value) = node.get(key) else { return .None }
+    value.as_u64()
+}
+
+priv fn flag_field(node: std.json.DocNode, key: str) -> bool {
+    let .Some(value) = node.get(key) else { return false }
+    value.as_bool() ?? false
+}
