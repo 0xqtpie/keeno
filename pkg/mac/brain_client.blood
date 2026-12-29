@@ -11,19 +11,25 @@ pub enum BrainAsk {
     Profiles
     Home { profile_id: str }
     Channels { profile_id: str }
-    Media { media_id: str, profile_id: str }
-    /// `quick` settles for the first version that starts at once. Otherwise every source answers.
-    Streams { media_id: str, episode_id: Option<str>, quick: bool }
-    /// Puts a channel's next episode on air.
-    Next { channel_id: str }
+    /// `gen` here and below comes back with the answer, and says which request it belongs to:
+    /// answers can overtake each other. For a dossier it is `AppState.dossier_gen`, otherwise 0.
+    Media { media_id: str, profile_id: str, gen: u64 }
+    /// `quick` settles for the first version that starts at once, to play it: `gen` is
+    /// `AppState.play_gen`. Otherwise every source answers, for the dossier `gen` names.
+    Streams { media_id: str, episode_id: Option<str>, quick: bool, gen: u64 }
+    /// Puts a channel's next episode on air. `gen` is `ChannelItem.tuning`.
+    Next { channel_id: str, gen: u64 }
     SaveChannel { profile_id: str, channel: ChannelItem }
     /// How far a title was watched, so that it can go on from there.
     Progress { profile_id: str, media_id: str, episode_id: Option<str>, position_sec: i64, duration_sec: i64 }
     Setup { form: SetupState }
+    /// Has the brain read its folders, Letterboxd and TMDb. It answers once that is done.
+    Sync
 }
 
+/// `Resolve` is `BrainAsk.Streams` for playing, and `Streams` the same for a dossier.
 @derive(Copy, std.Eq, std.Show)
-pub enum Topic { Profiles, Home, Channels, Media, Streams, Next, SaveChannel, Progress, Setup }
+pub enum Topic { Profiles, Home, Channels, Media, Streams, Resolve, Next, SaveChannel, Progress, Setup, Sync }
 
 /// What one person's Letterboxd says about a title.
 pub struct Rating { pub profile_id: str, pub half_stars: u8, pub wants: bool }
@@ -33,14 +39,16 @@ pub enum BrainReply {
     Profiles { people: Vec<Person> }
     Home { profile_id: str, data: HomeData }
     Channels { profile_id: str, channels: Vec<ChannelItem> }
-    Media { film: FilmCard, seasons: Vec<u32>, ratings: Vec<Rating> }
-    Streams { media_id: str, episode_id: Option<str>, streams: Vec<StreamOption>, quick: bool }
-    OnAir { channel_id: str, on_air: Airing, up_next: Vec<Airing> }
+    Media { film: FilmCard, seasons: Vec<u32>, ratings: Vec<Rating>, gen: u64 }
+    Streams { media_id: str, episode_id: Option<str>, streams: Vec<StreamOption>, quick: bool, gen: u64 }
+    OnAir { channel_id: str, on_air: Airing, up_next: Vec<Airing>, gen: u64 }
     ChannelSaved { profile_id: str, channel: ChannelItem }
     /// Progress is stored, so Home has changed.
     Noted { profile_id: str }
     SetUp { people: Vec<Person> }
-    Failed { topic: Topic, reason: str }
+    /// The brain has read all its sources.
+    Synced
+    Failed { topic: Topic, reason: str, gen: u64 }
 }
 
 @derive(std.Eq, std.Show)
@@ -76,6 +84,15 @@ priv struct ProfilesWire { profiles: Vec<ProfileWire> }
 priv struct NewProfileWire {
     name: str
     kind: str
+    @std.Json(omit_empty)
+    letterboxd_handle: Option<str>
+}
+
+/// What to change about a person. An empty handle disconnects the account.
+@derive(std.Json)
+priv struct ProfileChangesWire {
+    @std.Json(omit_empty)
+    name: Option<str>
     @std.Json(omit_empty)
     letterboxd_handle: Option<str>
 }
@@ -223,6 +240,8 @@ priv struct NewSourceWire {
 const ANSWER_MS: u32 = 6_000
 /// Addons and TorBox may take this long to list what they have.
 const SOURCES_MS: u32 = 25_000
+/// A first sync looks up a whole library.
+const SYNC_MS: u32 = 1_800_000
 
 priv fn exchange(req: keeno.net.Request) -> Vec<u8> needs { keeno.net.HttpsClient } fails { BrainError } {
     let sent = try keeno.net.HttpsClient.send(req)
@@ -242,8 +261,12 @@ priv fn get(base: str, path: str) -> Vec<u8> needs { keeno.net.HttpsClient } fai
 }
 
 priv fn post(base: str, path: str, json: str, timeout_ms: u32) -> Vec<u8> needs { keeno.net.HttpsClient } fails { BrainError } {
+    send_json(.Post, base, path, json, timeout_ms)?
+}
+
+priv fn send_json(method: keeno.net.Method, base: str, path: str, json: str, timeout_ms: u32) -> Vec<u8> needs { keeno.net.HttpsClient } fails { BrainError } {
     let req = keeno.net.Request.get("$base/api/v1/$path")
-    req.method = .Post
+    req.method = method
     req.timeout_ms = timeout_ms
     req.headers = [keeno.net.Header { name: "Content-Type", value: std.Redacted.new("application/json") }]
     req.body = std.bytes.of_str(json)
@@ -260,15 +283,21 @@ fn escaped(id: str) -> str {
 pub fn BrainAsk.topic(a: BrainAsk) -> Topic {
     match a {
         .Profiles => .Profiles, .Home { .. } => .Home, .Channels { .. } => .Channels, .Media { .. } => .Media
-        .Streams { .. } => .Streams, .Next { .. } => .Next, .SaveChannel { .. } => .SaveChannel, .Progress { .. } => .Progress, .Setup { .. } => .Setup
+        .Streams { quick, .. } => if quick { .Resolve } else { .Streams }
+        .Next { .. } => .Next, .SaveChannel { .. } => .SaveChannel, .Progress { .. } => .Progress, .Setup { .. } => .Setup, .Sync => .Sync
     }
+}
+
+/// The request's `gen`, 0 for a kind that has none.
+fn BrainAsk.gen_of(a: BrainAsk) -> u64 {
+    match a { .Media { gen, .. } => gen, .Streams { gen, .. } => gen, .Next { gen, .. } => gen, _ => 0 }
 }
 
 /// Asks the brain at `base`. A failure is an answer too.
 pub fn ask_brain(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsClient, std.sys.Random } {
     match try answer(base, a) {
         .Ok(reply) => reply
-        .Err(e) => .Failed { topic: a.topic(), reason: e.message() }
+        .Err(e) => .Failed { topic: a.topic(), reason: e.message(), gen: a.gen_of() }
     }
 }
 
@@ -283,25 +312,25 @@ priv fn answer(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsClie
             let w = std.json.decode_bytes<ChannelsWire>(get(base, "channels?profile_id=${escaped(profile_id)}")?) ?? fail BrainError.Garbled
             .Channels { profile_id: profile_id.clone(), channels: [channel_of(ch) for ch in w.channels] }
         }
-        .Media { media_id, profile_id } => {
+        .Media { media_id, profile_id, gen } => {
             let w = std.json.decode_bytes<DossierWire>(get(base, "media/${escaped(media_id)}?profile_id=${escaped(profile_id)}")?) ?? fail BrainError.Garbled
-            media_of(w)
+            media_of(w, gen)
         }
-        .Streams { media_id, episode_id, quick } => {
+        .Streams { media_id, episode_id, quick, gen } => {
             let body = std.json.encode(ResolveWire { media_id: media_id.clone(), episode_id: episode_id.clone(), fast: quick })
             let w = std.json.decode_bytes<StreamsWire>(post(base, "streams/resolve", body, SOURCES_MS)?) ?? fail BrainError.Garbled
-            .Streams { media_id: media_id.clone(), episode_id: episode_id.clone(), streams: [stream_of(x) for x in w.streams], quick }
+            .Streams { media_id: media_id.clone(), episode_id: episode_id.clone(), streams: [stream_of(x) for x in w.streams], quick, gen }
         }
-        .Next { channel_id } => {
+        .Next { channel_id, gen } => {
             let w = std.json.decode_bytes<OnAirWire>(post(base, "channels/${escaped(channel_id)}/next", std.json.encode(NextWire { count: 3 }), ANSWER_MS)?) ?? fail BrainError.Garbled
-            .OnAir { channel_id: w.channel_id, on_air: airing_of(w.next), up_next: [airing_of(p) for p in w.upcoming] }
+            .OnAir { channel_id: w.channel_id, on_air: airing_of(w.next), up_next: [airing_of(p) for p in w.upcoming], gen }
         }
         .SaveChannel { profile_id, channel } => {
             let draft = ChannelDraftWire {
                 id: if channel.id.is_empty() { .None } else { .Some(channel.id.clone()) }
                 profile_id: profile_id.clone()
                 name: channel.name.clone()
-                shows: [ShowWire { series_id: m.series_id.clone(), weight: m.weight.to_i64(), allowed_seasons: m.allowed.clone(), blocked_seasons: [] } for m in channel.shows]
+                shows: [ShowWire { series_id: m.series_id.clone(), weight: m.weight.to_i64(), allowed_seasons: m.allowed.clone(), blocked_seasons: m.blocked.clone() } for m in channel.shows]
                 audio_preset: match channel.audio { .Flat => "flat", .DialogueBoost => "dialogue_boost", .NightMode => "night_mode" }
                 sleep_min: if channel.sleep_min > 0 { .Some(channel.sleep_min.to_i64()) } else { .None }
             }
@@ -314,6 +343,10 @@ priv fn answer(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsClie
             .Noted { profile_id: profile_id.clone() }
         }
         .Setup { form } => .SetUp { people: set_up(base, form)? }
+        .Sync => {
+            let _ = post(base, "sources/sync", "{}", SYNC_MS)?
+            .Synced
+        }
     }
 }
 
@@ -322,15 +355,29 @@ priv fn profiles(base: str) -> Vec<ProfileWire> needs { keeno.net.HttpsClient } 
     w.profiles
 }
 
-/// Creates whoever and whatever the form names and the brain lacks. Running it again changes
-/// nothing twice: people are found by their place, sources by their kind and name.
+/// Creates whoever and whatever the form names and the brain lacks, and stores what was typed over
+/// somebody it knows. Running it again changes nothing twice: people are found by their place,
+/// sources by their kind and name.
 priv fn set_up(base: str, form: SetupState) -> Vec<Person> needs { keeno.net.HttpsClient } fails { BrainError } {
     let known = profiles(base)?
     let solo = [p.clone() for p in known if p.kind == "solo"]
     let members: Vec<str> = []
     for (i, name, handle) in [(0u64, form.your_name.clone(), form.your_handle.clone()), (1, form.their_name.clone(), form.their_handle.clone())] {
-        if solo.get_cloned(i) is .Some(p) { members.push(p.id.clone()); continue }
         let trimmed = std.text.trim(handle)
+        if solo.get_cloned(i) is .Some(p) {
+            let (name_field, handle_field) = if i == 0 { (SetupField.YourName, SetupField.YourHandle) } else { (SetupField.TheirName, SetupField.TheirHandle) }
+            let new_name = form.touched.contains(name_field) && std.text.trim(name) != p.name
+            let new_handle = form.touched.contains(handle_field) && trimmed != (p.letterboxd_handle ?? "")
+            if new_name || new_handle {
+                let changes = ProfileChangesWire {
+                    name: if new_name { .Some(std.text.trim(name)) } else { .None }
+                    letterboxd_handle: if new_handle { .Some(trimmed.clone()) } else { .None }
+                }
+                let _ = send_json(.Patch, base, "profiles/${escaped(p.id)}", std.json.encode(changes), ANSWER_MS)?
+            }
+            members.push(p.id.clone())
+            continue
+        }
         let draft = NewProfileWire { name: std.text.trim(name), kind: "solo", letterboxd_handle: if trimmed.is_empty() { .None } else { .Some(trimmed) } }
         let made = std.json.decode_bytes<ProfileWire>(post(base, "profiles", std.json.encode(draft), ANSWER_MS)?) ?? fail BrainError.Garbled
         members.push(made.id)
@@ -364,8 +411,9 @@ priv fn set_up(base: str, form: SetupState) -> Vec<Person> needs { keeno.net.Htt
     people_of(profiles(base)?)
 }
 
-/// The address of a title's picture, for `keeno.net.HttpsClient`.
-fn art_url(base: str, media_id: str, wide: bool) -> str { "$base/api/v1/art/${escaped(media_id)}/${if wide { "backdrop_hd" } else { "still_md" }}" }
+/// The address of a title's picture, for `keeno.net.HttpsClient`. `variant` is one the brain makes
+/// for every title it finds on TMDb: `backdrop_hd` or `poster_md`.
+fn art_url(base: str, media_id: str, variant: str) -> str { "$base/api/v1/art/${escaped(media_id)}/$variant" }
 
 // ---------------------------------------------------------------- answers
 
@@ -374,6 +422,9 @@ priv fn small(n: Option<i64>) -> u32 {
     let v = n ?? 0
     if v > 0 && v < 1_000_000_000 { v.to_u32() } else { 0 }
 }
+
+/// The longest running time to believe, in seconds.
+priv const LONGEST_SEC: i64 = 86_400 * 30
 
 /// The first two people, then the couple.
 priv fn people_of(profiles: Vec<ProfileWire>) -> Vec<Person> {
@@ -405,7 +456,8 @@ priv fn film_of(w: CardWire) -> FilmCard {
         reason: w.reason.clone() ?? ""
     }
     if !(f.aspect >= 1.0 && f.aspect <= 3.0) { f.aspect = 0.0 }
-    if w.progress is .Some(p) && !p.completed && p.duration_sec > 0 && p.position_sec > 0 && p.position_sec < p.duration_sec {
+    // Bounded before any arithmetic: these numbers are whatever the server sent.
+    if w.progress is .Some(p) && !p.completed && p.duration_sec <= LONGEST_SEC && p.position_sec > 0 && p.position_sec < p.duration_sec {
         f.progress = (p.position_sec.to_f64() / p.duration_sec.to_f64()).to_f32()
         f.left_min = small(.Some((p.duration_sec - p.position_sec + 59) / 60))
     }
@@ -414,6 +466,7 @@ priv fn film_of(w: CardWire) -> FilmCard {
 
 priv fn home_of(w: HomeWire) -> HomeData needs { std.sys.Random } {
     let data = HomeData { heroes: [film_of(x) for x in w.hero], loaded: true }
+    let local: Vec<str> = []
     for shelf in w.shelves {
         let kind: ShelfKind = match shelf.kind {
             "continue_watching" => .ContinueWatching
@@ -427,6 +480,8 @@ priv fn home_of(w: HomeWire) -> HomeData needs { std.sys.Random } {
             if kind is .WatchlistOverlap { items[i].on_yours = true; items[i].on_theirs = true }
             if shelf.kind == "now_in_4k" { items[i].quality = "4K" }
         }
+        // What was added is files in the household's own folders.
+        if shelf.kind == "recently_added" { local.append_move([f.id.clone() for f in items]) }
         data.shelves.push(Shelf { kind, title: shelf.title.clone(), items })
     }
     // The library is everything Home mentions: the brain has no list of its own to ask for yet.
@@ -443,10 +498,11 @@ priv fn home_of(w: HomeWire) -> HomeData needs { std.sys.Random } {
         if f.on_yours { data.library[i].on_yours = true; data.library[i].on_theirs = true }
         if !f.quality.is_empty() { data.library[i].quality = f.quality.clone() }
     }
+    for id in local { data.mark_local(id, true) }
     data
 }
 
-priv fn media_of(w: DossierWire) -> BrainReply {
+priv fn media_of(w: DossierWire, gen: u64) -> BrainReply {
     let f = film_of(w.media)
     f.cinematographer = w.cinematographer.clone() ?? ""
     f.overview = w.overview.clone() ?? ""
@@ -458,14 +514,14 @@ priv fn media_of(w: DossierWire) -> BrainReply {
     }
     seasons.sort()
     let ratings = [Rating { profile_id: r.profile_id.clone(), half_stars: std.num.min(small(r.rating_half_stars), 10).to_u8(), wants: r.in_watchlist } for r in w.letterboxd]
-    .Media { film: f, seasons, ratings }
+    .Media { film: f, seasons, ratings, gen }
 }
 
 priv fn channel_of(w: ChannelWire) -> ChannelItem {
     ChannelItem {
         id: w.id.clone()
         name: w.name.clone()
-        shows: [ShowMix { series_id: x.series_id.clone(), title: "", weight: std.num.max(small(.Some(x.weight)), 1), allowed: x.allowed_seasons.clone() } for x in w.shows]
+        shows: [ShowMix { series_id: x.series_id.clone(), title: "", weight: std.num.max(small(.Some(x.weight)), 1), allowed: x.allowed_seasons.clone(), blocked: x.blocked_seasons.clone() } for x in w.shows]
         audio: match w.audio_preset { "dialogue_boost" => .DialogueBoost, "night_mode" => .NightMode, _ => .Flat }
         sleep_min: small(w.sleep_min)
     }
@@ -520,18 +576,25 @@ fn AppState.heard(mut s: AppState, move reply: BrainReply, mut c: ui.Cmds<AppMsg
         .SetUp { people } => {
             s.setup = .None
             s.meet(people, true)
+            // Watchlists, folders and artwork come in only when asked for.
+            s.ask(.Sync)
             s.tell("Setup is saved. keeno-brain is getting your films ready.", mut c)
         }
+        .Synced => s.see_synced()
         .Home { profile_id, data } => {
-            for i in 0..s.people.len() { if s.people[i].id == profile_id { s.homes[i] = data.clone() } }
+            let next = data.clone()
+            for id in s.on_disk { next.mark_local(id, true) }
+            for i in 0..s.people.len() { if s.people[i].id == profile_id { s.homes[i] = next.clone() } }
         }
         .Channels { profile_id, channels } => {
             if s.people[s.profile.index()].id != profile_id { return }
             s.channels = channels
             s.channel = 0
+            s.drop_lost_wait()
             s.know_shows()
         }
-        .Media { film, seasons, ratings } => {
+        .Media { film, seasons, ratings, gen } => {
+            s.note_files(film.id, film.place is .Ssd)
             for i in 0..s.channels.len() {
                 for j in 0..s.channels[i].shows.len() {
                     if s.channels[i].shows[j].series_id == film.id {
@@ -541,7 +604,7 @@ fn AppState.heard(mut s: AppState, move reply: BrainReply, mut c: ui.Cmds<AppMsg
                 }
             }
             let .Some(d) = s.dossier.clone() else { return }
-            if d.film.id != film.id { return }
+            if d.film.id != film.id || gen != s.dossier_gen { return }
             let next = d.clone()
             let fuller = film.clone()
             // Home knew these; the dossier's answer leaves them out.
@@ -556,13 +619,14 @@ fn AppState.heard(mut s: AppState, move reply: BrainReply, mut c: ui.Cmds<AppMsg
             if film.series { next.seeking_streams = false }
             s.dossier = .Some(next)
         }
-        .Streams { media_id, episode_id, streams, quick } => s.heard_streams(media_id, episode_id, streams, quick, mut c)
-        .OnAir { channel_id, on_air, up_next } => {
+        .Streams { media_id, episode_id, streams, quick, gen } => s.heard_streams(media_id, episode_id, streams, quick, gen, mut c)
+        .OnAir { channel_id, on_air, up_next, gen } => {
             for i in 0..s.channels.len() {
-                if s.channels[i].id != channel_id { continue }
+                if s.channels[i].id != channel_id || s.channels[i].tuning != gen { continue }
+                s.channels[i].tuning = 0
                 s.channels[i].on_air = .Some(on_air.clone())
                 s.channels[i].up_next = up_next.clone()
-                if s.pending_play is .Some(p) && p.media_id.is_empty() && p.channel == channel_id {
+                if s.pending_play is .Some(p) && p.awaits_channel() && p.channel == channel_id {
                     let mini = p.mini
                     s.channel = i
                     s.play_on_air(mini, mut c)
@@ -571,8 +635,25 @@ fn AppState.heard(mut s: AppState, move reply: BrainReply, mut c: ui.Cmds<AppMsg
         }
         .ChannelSaved { profile_id, channel } => s.channel_saved(profile_id, channel)
         .Noted { profile_id } => s.ask(.Home { profile_id })
-        .Failed { topic, reason } => s.heard_failure(topic, reason, mut c)
+        .Failed { topic, reason, gen } => s.heard_failure(topic, reason, gen, mut c)
     }
+}
+
+/// Remembers whether a title has files on this Mac, for everybody's screens.
+fn AppState.note_files(mut s: AppState, id: str, local: bool) {
+    s.on_disk = [x.clone() for x in s.on_disk if x != id]
+    if local { s.on_disk.push(id.clone()) }
+    for i in 0..s.homes.len() { s.homes[i].mark_local(id, local) }
+}
+
+/// Shows what a sync found: a new Home, and pictures that weren't there before.
+fn AppState.see_synced(mut s: AppState) {
+    for i in 0..s.art.len() {
+        if s.art[i].art.wide.is_none() { s.art[i].art.asked_wide = false }
+        if s.art[i].art.card.is_none() { s.art[i].art.asked_card = false }
+    }
+    let id = s.who()
+    if !id.is_empty() { s.ask(.Home { profile_id: id }) }
 }
 
 /// The household is known: shows whoever was chosen, or the couple.
@@ -587,6 +668,7 @@ fn AppState.meet(mut s: AppState, people: Vec<Person>, fresh: bool) {
         s.channel = 0
         s.hero = 0
         s.dossier = .None
+        s.on_disk = []
     }
     if s.people[0].id.is_empty() || s.people[1].id.is_empty() || s.people[2].id.is_empty() {
         // A new household. The form is where it starts.
@@ -601,10 +683,10 @@ fn AppState.meet(mut s: AppState, people: Vec<Person>, fresh: bool) {
     s.refresh_profile()
 }
 
-fn AppState.heard_streams(mut s: AppState, media_id: str, episode_id: Option<str>, streams: Vec<StreamOption>, quick: bool, mut c: ui.Cmds<AppMsg>) {
+fn AppState.heard_streams(mut s: AppState, media_id: str, episode_id: Option<str>, streams: Vec<StreamOption>, quick: bool, gen: u64, mut c: ui.Cmds<AppMsg>) {
     if !quick {
         let .Some(d) = s.dossier.clone() else { return }
-        if d.film.id != media_id { return }
+        if d.film.id != media_id || gen != s.dossier_gen { return }
         let next = d.clone()
         next.streams = streams.clone()
         next.seeking_streams = false
@@ -616,7 +698,7 @@ fn AppState.heard_streams(mut s: AppState, media_id: str, episode_id: Option<str
         return
     }
     let .Some(p) = s.pending_play.clone() else { return }
-    if p.media_id != media_id || p.episode_id != episode_id { return }
+    if p.gen != gen || p.media_id != media_id || p.episode_id != episode_id { return }
     s.pending_play = .None
     for o in streams {
         if o.path is .Some(path) && o.playable {
@@ -629,7 +711,7 @@ fn AppState.heard_streams(mut s: AppState, media_id: str, episode_id: Option<str
     s.tell(if streams.is_empty() { "No source has ${p.title} right now." } else { "${p.title} isn't saved on this Mac. Streaming it needs an address keeno-brain doesn't give out yet." }, mut c)
 }
 
-fn AppState.heard_failure(mut s: AppState, topic: Topic, reason: str, mut c: ui.Cmds<AppMsg>) {
+fn AppState.heard_failure(mut s: AppState, topic: Topic, reason: str, gen: u64, mut c: ui.Cmds<AppMsg>) {
     match topic {
         .Profiles => {
             s.brain = .Offline
@@ -648,18 +730,34 @@ fn AppState.heard_failure(mut s: AppState, topic: Topic, reason: str, mut c: ui.
                 s.setup = .Some(next)
             }
         }
+        // Only the dossier that asked. What Play waits for is another request's to end.
         .Streams => {
-            s.pending_play = .None
-            if s.dossier is .Some(d) {
+            if s.dossier is .Some(d) && gen == s.dossier_gen {
                 let next = d.clone()
                 next.seeking_streams = false
                 next.problem = reason.clone()
                 s.dossier = .Some(next)
-            } else { s.tell(reason, mut c) }
+            }
+        }
+        .Resolve => {
+            if s.pending_play is .Some(p) && p.gen == gen { s.pending_play = .None; s.tell(reason, mut c) }
         }
         .Media | .Progress => {}
-        .Next => { s.pending_play = .None; s.tell(reason, mut c) }
-        .SaveChannel => { s.save_waiting(); s.tell(reason, mut c) }
+        .Next => {
+            for i in 0..s.channels.len() {
+                if s.channels[i].tuning != gen { continue }
+                s.channels[i].tuning = 0
+                if s.pending_play is .Some(p) && p.awaits_channel() && p.channel == s.channels[i].id { s.pending_play = .None }
+                s.tell(reason, mut c)
+            }
+        }
+        .SaveChannel => {
+            // A channel without an id can't play, and must not start by itself after a later edit.
+            if s.pending_play is .Some(p) && p.awaits_channel() && p.channel.is_empty() { s.pending_play = .None }
+            s.save_waiting()
+            s.tell(reason, mut c)
+        }
+        .Sync => { s.see_synced(); s.tell("Not all of your films are here yet: $reason", mut c) }
         .Home | .Channels => s.tell(reason, mut c)
     }
 }

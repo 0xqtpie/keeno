@@ -118,8 +118,15 @@ pub struct ShowMix {
     pub weight: u32 = 1
     /// Seasons to draw from. Empty means all.
     pub allowed: Vec<u32> = []
+    /// Seasons never to draw from, whatever `allowed` says.
+    pub blocked: Vec<u32> = []
     /// Seasons that exist, once known.
     pub seasons: Vec<u32> = []
+}
+
+/// Whether the shuffle may pick from `season`.
+pub fn ShowMix.draws_from(m: ShowMix, season: u32) -> bool {
+    !m.blocked.contains(season) && (m.allowed.is_empty() || m.allowed.contains(season))
 }
 
 /// An episode on a channel.
@@ -147,6 +154,10 @@ pub struct ChannelItem {
     /// Plays so far, for the shuffle that runs here while there is no brain.
     pub history: Vec<keeno.core.shuffle.PlayRecord> = []
     pub seed: u64 = 1
+    /// The request for its next episode that is under way, 0 for none. Answers to older ones are late.
+    pub tuning: u64 = 0
+    /// For a channel the brain hasn't stored yet: the `Playable.gen` that waits for it, 0 for none.
+    pub play_once_stored: u64 = 0
 }
 
 /// The part of `show` in the channel's mix, in percent.
@@ -221,6 +232,9 @@ pub struct SetupState {
     pub addon: std.Redacted<str>
     pub torbox: std.Redacted<str>
     pub ssd_path: str = ""
+    /// What was typed into. A name nobody touched may be a stand-in, and must not reach the brain
+    /// as somebody's new name.
+    pub touched: Vec<SetupField> = []
     pub problem: str = ""
     pub saving: bool = false
 }
@@ -293,7 +307,14 @@ pub struct Playable {
     pub resume_at: f64 = 0.0
     /// The channel it came from, which goes on when it ends. Empty for a film.
     pub channel: str = ""
+    /// Whose evening it was when Play was pressed. Progress goes to them, whoever is chosen later.
+    pub profile_id: str = ""
+    /// Which press of Play this is, by `AppState.play_gen`.
+    pub gen: u64 = 0
 }
+
+/// Whether this waits for its channel to pick an episode.
+fn Playable.awaits_channel(p: Playable) -> bool { p.path.is_empty() && p.media_id.is_empty() }
 
 pub struct UnsavedChannel { pub profile_id: str, pub channel: ChannelItem }
 
@@ -321,6 +342,14 @@ pub struct AppState {
     /// What Play is waiting for. Without a path, for a version to play; without a `media_id` either,
     /// for its channel to pick an episode.
     pub pending_play: Option<Playable> = .None
+    /// Counts presses of Play. Only the answer to the latest one may start or stop anything.
+    pub play_gen: u64 = 0
+    /// Counts opened dossiers, so that an answer for an earlier one is told from the current one's.
+    pub dossier_gen: u64 = 0
+    /// Counts requests for a channel's next episode.
+    pub tune_gen: u64 = 0
+    /// Titles whose dossier listed files on this Mac. Home only knows the newest of them.
+    pub on_disk: Vec<str> = []
     /// A channel is on its way to the brain. Edits made meanwhile wait in `unsaved`: requests that
     /// overtook each other would leave an older version stored.
     pub saving: bool = false
@@ -423,6 +452,16 @@ pub fn AppState.world(s: AppState) -> keeno.core.color_world.ColorWorld {
         if s.channels.get_view(s.channel) is .Some(c) && c.on_air is .Some(a) && s.find(a.series_id) is .Some(f) { return f.world }
     }
     if s.featured() is .Some(f) { f.world } else { keeno.core.color_world.default_world() }
+}
+
+/// Notes on every card of a title whether it has files on this Mac.
+fn HomeData.mark_local(mut h: HomeData, id: str, local: bool) {
+    let place: fn(Place, bool) -> Place = { was, here => if here { .Ssd } else if was is .Ssd { .Unknown } else { was } }
+    for i in 0..h.library.len() { if h.library[i].id == id { h.library[i].place = place(h.library[i].place, local) } }
+    for i in 0..h.heroes.len() { if h.heroes[i].id == id { h.heroes[i].place = place(h.heroes[i].place, local) } }
+    for i in 0..h.shelves.len() {
+        for j in 0..h.shelves[i].items.len() { if h.shelves[i].items[j].id == id { h.shelves[i].items[j].place = place(h.shelves[i].items[j].place, local) } }
+    }
 }
 
 /// Looks a title up in everything the current profile has on screen.
@@ -550,26 +589,27 @@ pub fn update(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
             s.tab = .Channels
             s.channel = ix
             s.search = .None
-            if s.channels[ix].on_air.is_none() { s.advance(ix) }
+            // The brain is asked for an episode by `play_on_air`, once.
+            if s.channels[ix].on_air.is_none() && !(s.brain is .Online) { s.advance(ix) }
             s.play_on_air(false, mut c)
         }
         .PickChannel { ix } => { if ix < s.channels.len() { s.channel = ix; s.know_shows() } }
         .ShuffleNext => { if s.channel < s.channels.len() { s.advance(s.channel) } }
         .PlayOnAir { mini } => s.play_on_air(mini, mut c)
         .ChannelGoesOn { id, mini } => {
-            for ch in s.channels.clone() {
-                if ch.id != id { continue }
-                s.pending_play = .Some(Playable { path: "", media_id: "", title: ch.name.clone(), audio: ch.audio, mini, channel: id.clone() })
-                s.ask(.Next { channel_id: id.clone() })
-                return
-            }
+            // Something else was chosen while the credits ran.
+            if s.pending_play.is_some() { return }
+            for i in 0..s.channels.len() { if s.channels[i].id == id { s.play_next(i, mini); return } }
         }
         .ToggleSeason { show, season } => {
             s.edit_mix { ch =>
                 if show >= ch.shows.len() { return }
                 let m = ch.shows[show].clone()
                 // The first tap narrows "all seasons" to one; clearing the last one means all again.
-                if m.allowed.contains(season) { m.allowed = [x for x in m.allowed if x != season] } else { m.allowed.push(season) }
+                if m.blocked.contains(season) {
+                    m.blocked = [x for x in m.blocked if x != season]
+                    if !m.allowed.is_empty() && !m.allowed.contains(season) { m.allowed.push(season) }
+                } else if m.allowed.contains(season) { m.allowed = [x for x in m.allowed if x != season] } else { m.allowed.push(season) }
                 if m.allowed.len() == m.seasons.len() { m.allowed = [] }
                 ch.shows[show] = m
             }
@@ -644,6 +684,7 @@ pub fn update(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
             let old_addon = std.Redacted.into_inner(f.addon.clone())
             let old_torbox = std.Redacted.into_inner(f.torbox.clone())
             next.problem = ""
+            if !next.touched.contains(field) { next.touched.push(field) }
             match field {
                 .BrainUrl => next.brain_url = text
                 .YourName => next.your_name = text
@@ -707,18 +748,42 @@ fn AppState.refresh_profile(mut s: AppState) {
     if id.is_empty() { return }
     s.ask(.Home { profile_id: id.clone() })
     s.ask(.Channels { profile_id: id })
-    if s.brain is .Online { s.channels = []; s.channel = 0 }
+    if s.brain is .Online { s.channels = []; s.channel = 0; s.drop_lost_wait() }
 }
+
+/// Makes `p` what Play waits for, in place of anything pressed earlier. Returns its `gen`.
+fn AppState.await_play(mut s: AppState, p: Playable) -> u64 {
+    s.play_gen += 1
+    let next = p.clone()
+    next.gen = s.play_gen
+    s.pending_play = .Some(next)
+    s.play_gen
+}
+
+/// Forgets what Play was waiting for: something newer was pressed.
+fn AppState.supersede_play(mut s: AppState) {
+    s.play_gen += 1
+    s.pending_play = .None
+}
+
+/// Stops waiting for a channel that is no longer listed.
+fn AppState.drop_lost_wait(mut s: AppState) {
+    if s.pending_play is .Some(p) && p.awaits_channel() && !s.channels.any({ ch => ch.id == p.channel }) { s.pending_play = .None }
+}
+
+/// The brain's id for whoever is chosen.
+fn AppState.who(s: AppState) -> str { s.people[s.profile.index()].id.clone() }
 
 fn AppState.open_dossier(mut s: AppState, id: str) {
     let .Some(f) = s.find(id) else { return }
     s.search = .None
     let live = s.brain is .Online
+    s.dossier_gen += 1
     s.dossier = .Some(DossierState { film: f.clone(), streams: if live { [] } else { sample_streams(f) }, seeking_streams: live })
     if live {
-        s.ask(.Media { media_id: id.clone(), profile_id: s.people[s.profile.index()].id.clone() })
+        s.ask(.Media { media_id: id.clone(), profile_id: s.who(), gen: s.dossier_gen })
         // Which episode of a series to play is the shuffle's to say.
-        if !f.series { s.ask(.Streams { media_id: id.clone(), episode_id: .None, quick: false }) }
+        if !f.series { s.ask(.Streams { media_id: id.clone(), episode_id: .None, quick: false, gen: s.dossier_gen }) }
     }
 }
 
@@ -726,8 +791,8 @@ fn AppState.open_dossier(mut s: AppState, id: str) {
 fn AppState.play_title(mut s: AppState, f: FilmCard, audio: keeno.core.models.AudioPreset, mut c: ui.Cmds<AppMsg>) {
     if !(s.brain is .Online) { s.tell("${f.title} is part of the sample library. Start keeno-brain to play your own films.", mut c); return }
     if f.series { s.shuffle_series(f.id, mut c); return }
-    s.pending_play = .Some(Playable { path: "", media_id: f.id.clone(), title: f.title.clone(), original: f.pairing(), audio, resume_at: f.progress.to_f64() })
-    s.ask(.Streams { media_id: f.id.clone(), episode_id: .None, quick: true })
+    let gen = s.await_play(Playable { path: "", media_id: f.id.clone(), title: f.title.clone(), original: f.pairing(), audio, resume_at: f.progress.to_f64(), profile_id: s.who() })
+    s.ask(.Streams { media_id: f.id.clone(), episode_id: .None, quick: true, gen })
 }
 
 /// Plays the version picked in the dossier.
@@ -735,9 +800,10 @@ fn AppState.play_selected(mut s: AppState, mut c: ui.Cmds<AppMsg>) {
     let .Some(d) = s.dossier.clone() else { return }
     if d.film.series { s.shuffle_series(d.film.id, mut c); return }
     if !(s.brain is .Online) { s.play_title(d.film, d.audio, mut c); return }
+    s.supersede_play()
     let .Some(o) = d.streams.get_cloned(d.selected) else { s.tell("Still looking for versions of ${d.film.title}.", mut c); return }
     if o.path is .Some(path) {
-        s.outbox.push(.Play { film: Playable { path: path.clone(), media_id: d.film.id.clone(), title: d.film.title.clone(), original: d.film.pairing(), audio: d.audio, resume_at: d.film.progress.to_f64() } })
+        s.outbox.push(.Play { film: Playable { path: path.clone(), media_id: d.film.id.clone(), title: d.film.title.clone(), original: d.film.pairing(), audio: d.audio, resume_at: d.film.progress.to_f64(), profile_id: s.who(), gen: s.play_gen } })
     } else {
         s.tell("Only versions saved on this Mac can play so far. ${o.source} playback needs an address keeno-brain doesn't give out yet.", mut c)
     }
@@ -795,7 +861,7 @@ fn AppState.edit_mix(mut s: AppState, edit: |mut ChannelItem| -> ()) {
 /// Stores a channel at the brain, one request at a time.
 fn AppState.save_channel(mut s: AppState, ix: u64) {
     if !(s.brain is .Online) { return }
-    let next = UnsavedChannel { profile_id: s.people[s.profile.index()].id.clone(), channel: s.channels[ix].clone() }
+    let next = UnsavedChannel { profile_id: s.who(), channel: s.channels[ix].clone() }
     if s.saving {
         // One without an id is being created. Its answer is compared with what it is by then.
         if next.channel.id.is_empty() { return }
@@ -821,7 +887,15 @@ fn AppState.channel_saved(mut s: AppState, profile_id: str, saved: ChannelItem) 
         for i in 0..s.channels.len() {
             if !s.channels[i].id.is_empty() { continue }
             s.channels[i].id = saved.id.clone()
-            s.ask(.Next { channel_id: saved.id.clone() })
+            // Play was pressed before there was an id to ask with.
+            let waited = s.channels[i].play_once_stored
+            s.channels[i].play_once_stored = 0
+            if s.pending_play is .Some(p) && waited > 0 && p.gen == waited {
+                let next = p.clone()
+                next.channel = saved.id.clone()
+                s.pending_play = .Some(next)
+            }
+            s.ask_next(i)
             if !s.channels[i].same_as(saved) { s.unsaved.push(UnsavedChannel { profile_id: profile_id.clone(), channel: s.channels[i].clone() }) }
             break
         }
@@ -837,7 +911,7 @@ fn ChannelItem.same_as(a: ChannelItem, b: ChannelItem) -> bool {
     if a.name != b.name || a.shows.len() != b.shows.len() { return false }
     for i in 0..a.shows.len() {
         let (x, y) = (a.shows[i].clone(), b.shows[i].clone())
-        if x.series_id != y.series_id || x.weight != y.weight || x.allowed != y.allowed { return false }
+        if x.series_id != y.series_id || x.weight != y.weight || x.allowed != y.allowed || x.blocked != y.blocked { return false }
     }
     true
 }
@@ -847,7 +921,7 @@ fn AppState.seasons_of(s: AppState, id: str) -> Vec<u32> { if s.brain is .Online
 
 /// Puts the next episode on air.
 fn AppState.advance(mut s: AppState, ix: u64) {
-    if s.brain is .Online { s.ask(.Next { channel_id: s.channels[ix].id.clone() }); return }
+    if s.brain is .Online { s.ask_next(ix); return }
     let ch = s.channels[ix].clone()
     refill(mut ch, s.now_sec)
     if ch.up_next.try_remove(0) is .Some(first) {
@@ -861,6 +935,26 @@ fn AppState.advance(mut s: AppState, ix: u64) {
     s.channels[ix] = ch
 }
 
+/// Asks the brain for a channel's next episode, which the brain then counts as played. One that is
+/// still being stored gets its first episode as soon as it has an id.
+fn AppState.ask_next(mut s: AppState, ix: u64) {
+    if s.channels[ix].id.is_empty() { return }
+    s.tune_gen += 1
+    s.channels[ix].tuning = s.tune_gen
+    s.ask(.Next { channel_id: s.channels[ix].id.clone(), gen: s.tune_gen })
+}
+
+/// Plays the next episode the brain picks. One on its way already will do: asking twice would skip it.
+fn AppState.play_next(mut s: AppState, ix: u64, mini: bool) {
+    let ch = s.channels[ix].clone()
+    let gen = s.await_play(Playable { path: "", media_id: "", title: ch.name.clone(), audio: ch.audio, mini, channel: ch.id.clone(), profile_id: s.who() })
+    if ch.id.is_empty() {
+        s.channels[ix].play_once_stored = gen
+        // Storing it may have failed the first time.
+        if !s.saving { s.save_channel(ix) }
+    } else if ch.tuning == 0 { s.ask_next(ix) }
+}
+
 /// How many episodes are lined up behind the one on air.
 const LINED_UP: u64 = 3
 
@@ -869,7 +963,7 @@ fn refill(mut ch: ChannelItem, now_sec: i64) {
     if ch.up_next.len() >= LINED_UP { return }
     let shows: Vec<keeno.core.shuffle.ShowWeight> = []
     for m in ch.shows {
-        shows.push(keeno.core.shuffle.ShowWeight { series_id: m.series_id.clone(), weight: m.weight, allowed_seasons: m.allowed.clone(), blocked_seasons: [] })
+        shows.push(keeno.core.shuffle.ShowWeight { series_id: m.series_id.clone(), weight: m.weight, allowed_seasons: m.allowed.clone(), blocked_seasons: m.blocked.clone() })
     }
     let plays = ch.history.clone()
     for a in ch.up_next {
@@ -886,12 +980,12 @@ fn AppState.play_on_air(mut s: AppState, mini: bool, mut c: ui.Cmds<AppMsg>) {
     let .Some(ch) = s.channels.get_cloned(s.channel) else { return }
     let .Some(a) = ch.on_air else {
         // Tuning in to a channel nothing has played on yet: the answer to `Next` starts it.
-        if s.brain is .Online { s.pending_play = .Some(Playable { path: "", media_id: "", title: ch.name.clone(), audio: ch.audio, mini, channel: ch.id.clone() }); s.ask(.Next { channel_id: ch.id.clone() }) }
+        if s.brain is .Online { s.play_next(s.channel, mini) }
         return
     }
     if !(s.brain is .Online) { s.tell("${a.series} is part of the sample library. Start keeno-brain to play your own channels.", mut c); return }
-    s.pending_play = .Some(Playable { path: "", media_id: a.series_id.clone(), episode_id: .Some(a.episode_id.clone()), title: "${a.series} ${a.code}", audio: ch.audio, mini, channel: ch.id.clone() })
-    s.ask(.Streams { media_id: a.series_id.clone(), episode_id: .Some(a.episode_id.clone()), quick: true })
+    let gen = s.await_play(Playable { path: "", media_id: a.series_id.clone(), episode_id: .Some(a.episode_id.clone()), title: "${a.series} ${a.code}", audio: ch.audio, mini, channel: ch.id.clone(), profile_id: s.who() })
+    s.ask(.Streams { media_id: a.series_id.clone(), episode_id: .Some(a.episode_id.clone()), quick: true, gen })
 }
 
 /// Any series in one tap: its own channel, made the first time.
@@ -919,8 +1013,12 @@ fn AppState.shuffle_series(mut s: AppState, id: str, mut c: ui.Cmds<AppMsg>) {
     }
     s.channels.push(ch)
     s.channel = s.channels.len() - 1
-    // A brain first has to store the channel. Its answer carries the id to shuffle with.
-    if s.brain is .Online { s.save_channel(s.channel); s.know_shows() } else { s.advance(s.channel) }
+    if !(s.brain is .Online) { s.advance(s.channel); return }
+    // A brain first has to store the channel. Its answer carries the id to shuffle with, and the
+    // first episode then plays.
+    s.save_channel(s.channel)
+    s.know_shows()
+    s.play_on_air(false, mut c)
 }
 
 fn AppState.new_channel(mut s: AppState) {
@@ -947,9 +1045,9 @@ fn AppState.delete_channel(mut s: AppState, mut c: ui.Cmds<AppMsg>) {
 /// Asks for the names and seasons of shows the open channel only has ids for.
 fn AppState.know_shows(mut s: AppState) {
     if !(s.brain is .Online) || s.channel >= s.channels.len() { return }
-    let who = s.people[s.profile.index()].id.clone()
+    let who = s.who()
     for m in s.channels[s.channel].shows.clone() {
-        if m.seasons.is_empty() { s.ask(.Media { media_id: m.series_id.clone(), profile_id: who.clone() }) }
+        if m.seasons.is_empty() { s.ask(.Media { media_id: m.series_id.clone(), profile_id: who.clone(), gen: 0 }) }
     }
 }
 
