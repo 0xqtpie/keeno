@@ -3,7 +3,7 @@
 > Living handoff ledger. Update at the close of each milestone so any fresh thread starts at 100% velocity.
 
 ## Current State
-- **Phase:** **M0–M5 Complete** (PRs #1–#6 merged, `357/357` tests green) → Final Milestone **M6 · Hardening & Launch Prep** (`milestone/m6-hardening-launch`, `BEN-86`–`BEN-87`) + End-to-End Live Playback Wiring for User Testing!
+- **Phase:** **Phase 1 Complete (M0–M6 Shipped!)** — PRs #1–#7 merged into `main`, `399/399` Blood tests green, Linear `BEN-64`–`BEN-87` all `Done`. Ready for live daily-driver household testing with real Stremio/TorBox/Letterboxd sources!
 - **Repository:** `https://github.com/0xqtpie/keeno` (private during development)
 - **Linear Board:** [Keeno (`P-BEN-9`)](https://linear.app/benbenben/project/keeno-2c9ef4952f36) — Team `BENBENBEN` (`BEN`), label `personal`, 26 cards (`BEN-64`–`BEN-89`)
 - **Workspace Root:** `/Volumes/SharedStorage/Files/keeno`
@@ -17,7 +17,7 @@
 - [x] **M3 · Native Player Spike** (`BEN-76`–`BEN-78`, [PR #4](https://github.com/0xqtpie/keeno/pull/4)) — `libmpv` `vo=gpu-next` + VideoToolbox Metal sublayer (`keeno_mpv_layer.m`), live zero-pause `Flat`/`Dialogue Boost`/`Night Mode` DSP, ASS subtitle scaling, frosted Metal OSD + corner Mini-Player (`0` idle `CADisplayLink` wakeups, `0` dropped 4K frames)
 - [x] **M4 · Native Mac Cinema UI** (`BEN-79`–`BEN-82`, [PR #6](https://github.com/0xqtpie/keeno/pull/6)) — Editorial Nocturne Metal app (`pkg/mac/**`), dynamic Per-Film Color Worlds, true aspect-ratio Hero + edge-breaking native titles, Archival Dossier, Comfort Channels, Unified Library, First-Run Setup (`PATCH /profiles`), Fable 5.2 visual polish & 5 Retina Metal PNGs (`357/357` tests green)
 - [x] **M5 · Mobile PWA & Match** (`BEN-83`–`BEN-85`, [PR #5](https://github.com/0xqtpie/keeno/pull/5)) — Embedded Editorial Nocturne `/remote` iPhone/iPad PWA, Throw-to-Screen live URL/M3U drawer, Tonight's Pick live WebSocket swipe Matchmaker, `ffmpeg -c:v copy` Watch Here HLS handoff + 3 Chrome viewport PNGs
-- [ ] **M6 · Hardening & Launch Prep** (`BEN-86`–`BEN-87`) — End-to-end stream playback proxy/redemption, speculative `< 1s` pre-warmer, rolling LaCie SSD LRU cache, `launchd`, public README & Sol 6.2 security sweep
+- [x] **M6 · Hardening & Launch Prep** (`BEN-86`–`BEN-87`, [PR #7](https://github.com/0xqtpie/keeno/pull/7)) — End-to-end stream playback redemption (`GET /api/v1/streams/play/{token}`), speculative `< 1s` pre-warmer, rolling LaCie SSD LRU cache (`--cache-gb`), live phone-to-Mac SSE control (`toggle_pause`/`throw`/DSP), macOS `launchd` `KeepAlive` service (`0.03 s` recovery), public `README.md` + MIT `LICENSE`, and Sol 6.2 security & `ffmpeg` hardening (`399/399` tests green)
 - [ ] **Phase 2 · TV & Sommelier** (`BEN-88`–`BEN-89`) — AI Film Sommelier, optional YouTube module, `keeno-tv` Android TV / Fire TV
 
 ## Host Environment Notes (Mac mini Apple Silicon)
@@ -42,4 +42,5 @@
 - `design/` contains early HTML visual explorations (`visual-directions.html`, `visual-directions-v2.html`) and local poster assets; do not ship copyrighted film posters in public release builds.
 
 ## Next Step
-1. Complete **M6 (`BEN-86` + `BEN-87`)** on `milestone/m6-hardening-launch` in parallel (wire live stream playback redemption + remote SSE throw handling in `keeno-mac`, speculative `< 1s` pre-warmer + rolling LaCie SSD cache, `launchd` KeepAlive plist, public `README.md`, and **Sol 6.2** final security/trap audit) → ready for real household daily-driver user testing with Stremio/TorBox/Letterboxd!
+1. **Live Household User Testing:** Run `./out/keeno-brain serve` + `./out/keeno-mac`, connect real AIOStreams / Torrentio TB / StremThru Torz / TorBox / Letterboxd / TMDb accounts in First-Run Setup (`⌘,`), test 4K HDR playback, `/remote` on iPhone, and Tonight's Pick swipe matching.
+2. **Phase 2 (when ready):** `BEN-88` (AI Film Sommelier `⌘K` + opt-in YouTube module) & `BEN-89` (`keeno-tv` Android TV / Fire TV app sharing `keeno.core` `android-arm64`), plus Safari HEVC fMP4 Watch Here support.
