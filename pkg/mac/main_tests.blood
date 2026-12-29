@@ -109,15 +109,18 @@ test "without controls on screen there are no timers" {
 @target(os: "macos")
 test "pointer and keys bring the controls back, and hidden controls settle" {
     provide { std.sys.Host, keeno.player.Mpv } {
-        let inputs = [
-            ui.Input.Move { x: 600.0, y: 300.0 }, .Down { x: 600.0, y: 300.0 }, .Key { key: .Space },
-            .Key { key: .Char { ch: 'a' } }, .Key { key: .Char { ch: 's' } }, .Key { key: .Left },
+        // A press counts once it ends: until then it may be a hold, which leaves the controls away.
+        let inputs: Vec<Vec<ui.Input>> = [
+            [.Move { x: 600.0, y: 300.0 }], [.Down { x: 600.0, y: 300.0 }, .Up { x: 600.0, y: 300.0 }], [.Key { key: .Space }],
+            [.Key { key: .Char { ch: 'a' } }], [.Key { key: .Char { ch: 's' } }], [.Key { key: .Char { ch: 't' } }], [.Key { key: .Left }],
         ]
         for input in inputs {
             let s = preview_screen(false)
             let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
             let sh = ui.FakeShell {}
-            for each in [ui.Input.Key { key: .F { n: 12 } }, input.clone()] {
+            let all: Vec<ui.Input> = [.Key { key: .F { n: 12 } }]
+            all.append_move(input.clone())
+            for each in all {
                 let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_hidable)
                 w.input_with(mut s, each, draw_hidable, { mut s, move m, move c => s.update(m, mut c); c })
             }
@@ -134,13 +137,13 @@ test "the controls play, seek, and switch audio, subtitles and size" {
         assert s.audio is .NightMode
         s.on(.CycleAudio)
         assert s.audio is .Flat
-        for want in [Option<f64>.Some(1.25), .Some(1.5), .None, .Some(1.0)] {
+        for (on, size) in [(true, 1.25f64), (true, 1.5), (false, 1.5), (true, 1.0)] {
             s.on(.CycleSubtitles)
-            assert s.sub_scale == want
+            assert s.subs_on() == on && s.sub_scale == size
         }
-        s.subtitles = []
+        s.tracks = []
         s.on(.CycleSubtitles)
-        assert s.sub_scale == .Some(1.0)
+        assert s.subs_on() && s.sub_scale == 1.0
         s.on(.Drag { at: 0.25 })
         assert s.position() == 1846.0
         s.on(.DragCancel)
@@ -456,7 +459,7 @@ test "a dossier starts on the best version, and takes another version and sound"
     send(mut s, [.OpenFilm { id: "itmfl" }])
     let d = s.dossier.clone() ?? fail std.NotFound {}
     assert d.film.id == "itmfl" && d.selected == 0 && d.audio is .Flat && d.streams.len() > 2
-    assert d.streams[0].label() == "4K DV · TorBox · Instant"
+    assert d.streams[0].label() == "4K DV · CHI · TorBox · Instant"
     send(mut s, [.PickStream { ix: 2 }, .SetAudio { to: .NightMode }, .PickStream { ix: 99 }])
     let d2 = s.dossier.clone() ?? fail std.NotFound {}
     assert d2.selected == 2 && d2.audio is .NightMode
@@ -860,7 +863,7 @@ test "Setup makes a new household" {
 
 test "every screen draws at every size, with and without anything to show" {
     for (w, h) in [(1280.0f32, 800.0f32), (2560.0, 1440.0), (700.0, 460.0)] {
-        for screen in ["home", "dossier", "channels", "library", "match", "search", "setup"] {
+        for screen in ["home", "dossier", "channels", "library", "match", "search", "setup", "discover", "search-grid"] {
             for bare in [false, true] {
                 let s = sample_screen(screen, "")
                 if bare {
@@ -898,8 +901,8 @@ test "a shelf with nothing on it isn't there" {
 
 test "every screen and choice is a key away" {
     let s = AppState.sample()
-    // 1 to 4, with and without Command.
-    for (key, tab) in [(50u32, Tab.Channels), (51, .Library), (52, .Match), (49, .Home)] { type_into(mut s, [cmd_key(key)]); assert s.tab == tab }
+    // 1 to 5, with Command.
+    for (key, tab) in [(50u32, Tab.Channels), (51, .Library), (52, .Match), (53, .Discover), (49, .Home)] { type_into(mut s, [cmd_key(key)]); assert s.tab == tab }
     for (key, who) in [(49u32, ProfileTab.You), (50, .Partner), (51, .Together)] { type_into(mut s, [char_key(key)]); assert s.profile == who }
     type_into(mut s, [char_key('n')])
     assert s.hero == 1
@@ -1001,7 +1004,9 @@ test "the command line picks a film, a preview, or the app" {
     assert start(["--headless-render", "o.png", "--frames", "3"]) == .Sample { screen: "home", film: "" }
     assert start(["--headless-render", "o.png", "--brain", "http://b:1"]) == .Live { url: .Some("http://b:1") }
     assert start(["--film", "br2049", "--preview-dossier"]) == .Sample { screen: "dossier", film: "br2049" }
-    assert start(["--preview-osd", "--headless-render", "o.png"]) == .Osd { mini: false } && start(["--preview-miniplayer"]) == .Osd { mini: true }
+    assert start(["--preview-osd", "--headless-render", "o.png"]) == .Osd { view: .Bar } && start(["--preview-miniplayer"]) == .Osd { view: .Mini }
+    assert start(["--preview-osd-tracks"]) == .Osd { view: .Tracks } && start(["--preview-hold"]) == .Osd { view: .Hold }
+    assert start(["--preview-discover"]) == .Sample { screen: "discover", film: "" } && start(["--preview-search-grid"]) == .Sample { screen: "search-grid", film: "" }
     for bad in [["--play"].to_vec(), ["--brain", "b:1"], ["--art-dir"]] { assert start(bad) == .Usage }
     assert read_args(["--art-dir", "/art", "--preview-home"]).1 == .Some("/art")
 }

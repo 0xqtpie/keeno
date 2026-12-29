@@ -3,13 +3,13 @@
 namespace keeno.mac
 
 /// A small heading over a block.
-priv fn heading(mut v: ui.View<AppMsg>, key: str, t: Theme, text: str) {
+fn heading(mut v: ui.View<AppMsg>, key: str, t: Theme, text: str) {
     let style = type_in(mut v, t.muted, 10.0, ui.FACE_MONO)
     v.text(key, text, style)
 }
 
 /// The filters and lists in the label column: one row each, a mark beside the chosen one.
-priv fn side_row(mut v: ui.View<AppMsg>, t: Theme, ix: u64, label: str, note: str, face: u8, chosen: bool, move msg: AppMsg) {
+fn side_row(mut v: ui.View<AppMsg>, t: Theme, ix: u64, label: str, note: str, face: u8, chosen: bool, move msg: AppMsg) {
     let w = COLUMN - MARGIN - 24.0
     let pt: f32 = if face == ui.FACE_MONO { 11.0 } else { 14.0 }
     let box = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.surface), pressed_bg: .Some(t.surface) })
@@ -673,6 +673,7 @@ fn draw_search(s: AppState, o: SearchOverlay, t: Theme, mut v: ui.View<AppMsg>) 
     let vp = v.vp()
     let hits = s.hits(o.query)
     let w = std.num.min(vp.w - 2.0 * MARGIN, 760.0)
+    let room = std.num.min(hits_room(vp.h), hits.len())
     let dim = v.style(ui.Style { bg: .Some(t.ground.with_alpha(VEIL)), overlay: true, fade_enter: true, fade_exit: true, group_opacity: true })
     let panel = v.style(ui.Style { bg: .Some(t.ground), border: .Some(t.hairline), border_w: 1.0 })
     let query = v.style(ui.Style { bg: .Some(ui.Color.clear()), border: .Some(ui.Color.clear()), color: .Some(t.ink), caret_ink: .Some(t.accent), font: ui.Font.sized(34.0, ui.FACE_LIGHT), pad: ui.Insets.xy(0.0, 6.0) })
@@ -684,30 +685,56 @@ fn draw_search(s: AppState, o: SearchOverlay, t: Theme, mut v: ui.View<AppMsg>) 
             v.on_key(.Down, ui.Mods {}, .SearchMove { by: 1 })
             v.on_key(.Up, ui.Mods {}, .SearchMove { by: -1 })
             v.on_key(.Enter, ui.Mods {}, .SearchEnter)
+            v.on_key(.Enter, ui.Mods { shift: true }, .SearchExpand)
             rule(mut v, "line", t)
             if hits.is_empty() && !o.searching && !std.text.trim(o.query).is_empty() {
                 v.row("none", ui.Box { h: .Fixed { pt: 60.0 }, align: .Center }) { mut v => line_of(mut v, "text", "Nothing here matches “${o.query}”.", t.muted, 14.0, ui.FACE_REGULAR, w) }
             }
-            // As many as the window has room for, the selected one always among them.
-            let room = std.num.clamp((std.num.max(vp.h - 96.0 - 85.0 - 38.0 - 40.0, 0.0) / HIT_HEIGHT).to_u64(), 2, MAX_FOUND)
             let selected = o.selected % std.num.max(hits.len(), 1)
-            let start = if selected >= room { selected + 1 - room } else { 0 }
-            let end = std.num.min(start + room, hits.len())
-            for i in start..end { hit_row(s, hits[i], i, i == selected, t, w, mut v) }
-            let more = if end < hits.len() { "↓ ${hits.len() - end} MORE" } else { "" }
+            if !hits.is_empty() { hit_list(s, hits, o.scroll, room, selected, t, w, mut v) }
+            let below = ((std.num.max(hits.len() - room, 0).to_f32() * HIT_HEIGHT - o.scroll) / HIT_HEIGHT + 0.5).to_i64()
+            let more = if below > 0 { "↓ $below MORE" } else { "" }
             let news = if o.searching { "Searching catalog…" } else { o.note.clone() }
-            if !more.is_empty() || !news.is_empty() {
+            if !hits.is_empty() || !news.is_empty() {
                 if !hits.is_empty() { rule(mut v, "last", t) }
-                v.row("foot", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-                    line_of(mut v, "news", news, t.muted, 12.0, ui.FACE_REGULAR, w - 130.0)
-                    v.text("more", more, mono_in(mut v, t.muted))
+                v.row("foot", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    line_of(mut v, "news", if news.is_empty() { more.clone() } else { news }, t.muted, if news.is_empty() { 10.5 } else { 12.0 }, if news.is_empty() { ui.FACE_MONO } else { ui.FACE_REGULAR }, w - 260.0)
+                    if !hits.is_empty() { expand_link(mut v, t) }
                 }
             }
         }
     }
 }
 
-priv const HIT_HEIGHT: f32 = 58.0
+const HIT_HEIGHT: f32 = 58.0
+
+/// How many results a window this tall shows at once.
+fn hits_room(window_h: f32) -> u64 { std.num.clamp((std.num.max(window_h - 96.0 - 85.0 - 42.0 - 40.0, 0.0) / HIT_HEIGHT).to_u64(), 2, MAX_FOUND) }
+
+/// The results, `room` of them at a time. `AppState` holds how far they are scrolled, because the
+/// arrow keys have to bring the selected one into view and a `v.scroll` can't be moved from there.
+priv fn hit_list(s: AppState, hits: Vec<Hit>, scroll: f32, room: u64, selected: u64, t: Theme, w: f32, mut v: ui.View<AppMsg>) {
+    let tall = room.to_f32() * HIT_HEIGHT
+    let rows = ui.VList.from(hits.len(), 0, [(HIT_HEIGHT * ui.engine.UNITS_PER_PT).to_i64() for _h in hits], [false for _h in hits], tall, HIT_HEIGHT)
+    let _ = rows.scroll_by(scroll)
+    let at = rows.shown()
+    v.col("results", ui.Box { h: .Fixed { pt: tall } }) { mut v =>
+        v.list("rows", ui.Box { h: .Fixed { pt: tall } }, at) { mut v => for i in at.first..at.end { hit_row(s, hits[i], i, i == selected, t, w, mut v) } }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel), { move e => if e.kind is .Wheel { dy, .. } { ui.Reply.Send(AppMsg.SearchScroll { by: dy }) } else { .Pass } })
+}
+
+/// From a list of a few to a grid of everything.
+priv fn expand_link(mut v: ui.View<AppMsg>, t: Theme) {
+    let box = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.surface), pressed_bg: .Some(t.surface), radius: 2.0 })
+    let text = type_in(mut v, t.accent, 11.0, ui.FACE_MONO)
+    v.row("grid", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 0.0), style: box }) { mut v =>
+        v.on_click(.SearchExpand)
+        v.describe_label("View all in grid")
+        v.text("label", "VIEW ALL IN GRID →", text)
+        v.text("hint", "⇧↩", mono_in(mut v, t.muted))
+    }
+}
 
 priv fn hit_row(s: AppState, hit: Hit, ix: u64, chosen: bool, t: Theme, w: f32, mut v: ui.View<AppMsg>) {
     let row = v.style(ui.Style { bg: .Some(if chosen { t.surface } else { ui.Color.clear() }), hover_bg: .Some(t.surface), pressed_bg: .Some(t.surface) })
@@ -732,9 +759,9 @@ priv fn hit_row(s: AppState, hit: Hit, ix: u64, chosen: bool, t: Theme, w: f32, 
 
 // ---------------------------------------------------------------- Setup
 
-fn setup_field_id(name: str) -> ui.Id { ui.key("app").child("setup").child("form").child(name).child("field") }
+fn setup_field_id(name: str) -> ui.Id { ui.key("app").child("setup").child("form").child("fields").child(name).child("field") }
 
-fn draw_setup(f: SetupState, t: Theme, mut v: ui.View<AppMsg>) {
+fn draw_setup(f: SetupState, people: Vec<Person>, t: Theme, mut v: ui.View<AppMsg>) {
     let vp = v.vp()
     let w = std.num.min(vp.w, 720.0)
     let dim = v.style(ui.Style { bg: .Some(t.ground.with_alpha(VEIL)), overlay: true, fade_enter: true, fade_exit: true, group_opacity: true })
@@ -743,19 +770,24 @@ fn draw_setup(f: SetupState, t: Theme, mut v: ui.View<AppMsg>) {
     let bad = type_in(mut v, t.accent, 13.0, ui.FACE_MEDIUM)
     v.row("setup", ui.Box { h: .Fill, justify: .End, style: dim }) { mut v =>
         layer_keys(mut v)
-        v.col("form", ui.Box { w: .Fixed { pt: w }, h: .Fill, gap: 12.0, pad: ui.Insets { left: MARGIN, top: 26.0, right: MARGIN, bottom: 26.0 }, style: paper }) { mut v =>
+        v.col("form", ui.Box { w: .Fixed { pt: w }, h: .Fill, gap: 12.0, pad: ui.Insets { left: MARGIN, top: 20.0, right: MARGIN, bottom: 22.0 }, style: paper }) { mut v =>
             v.stack("top", ui.Box { h: .Fixed { pt: 92.0 } }) { mut v => monument(mut v, "title", ["Setup"], 0.0, 66.0, 76.0, t.ink) }
-            setup_row(mut v, t, "brain", "KEENO-BRAIN", "Address", f.brain_url, .BrainUrl)
-            rule(mut v, "line-1", t)
-            setup_row(mut v, t, "you", "YOU", "Your name", f.your_name, .YourName)
-            setup_row(mut v, t, "you-lb", "LETTERBOXD", "Your username", f.your_handle, .YourHandle)
-            rule(mut v, "line-2", t)
-            setup_row(mut v, t, "partner", "PARTNER", "Your partner’s name", f.their_name, .TheirName)
-            setup_row(mut v, t, "partner-lb", "LETTERBOXD", "Their username", f.their_handle, .TheirHandle)
-            rule(mut v, "line-3", t)
-            setup_row(mut v, t, "addon", "STREMIO ADDON", "https://…/manifest.json", masked(f.addon.expose()), .Addon)
-            setup_row(mut v, t, "torbox", "TORBOX KEY", "Paste the API key", masked(f.torbox.expose()), .TorBox)
-            setup_row(mut v, t, "folder", "FILMS ON THIS MAC", "/Volumes/…", f.ssd_path, .SsdPath)
+            // A low window scrolls the form, and keeps SAVE in reach.
+            v.scroll("fields", ui.Box { h: .Fill, gap: 9.0 }) { mut v =>
+                setup_row(mut v, t, "brain", "KEENO-BRAIN", "Address", f.brain_url, .BrainUrl)
+                rule(mut v, "line-1", t)
+                setup_row(mut v, t, "you", "YOU", "Your name", f.your_name, .YourName)
+                setup_row(mut v, t, "you-lb", "LETTERBOXD", "Your username", f.your_handle, .YourHandle)
+                rule(mut v, "line-2", t)
+                setup_row(mut v, t, "partner", "PARTNER", "Your partner’s name", f.their_name, .TheirName)
+                setup_row(mut v, t, "partner-lb", "LETTERBOXD", "Their username", f.their_handle, .TheirHandle)
+                rule(mut v, "line-3", t)
+                voice_rows(f, people, t, mut v)
+                rule(mut v, "line-4", t)
+                setup_row(mut v, t, "addon", "STREMIO ADDON", "https://…/manifest.json", masked(f.addon.expose()), .Addon)
+                setup_row(mut v, t, "torbox", "TORBOX KEY", "Paste the API key", masked(f.torbox.expose()), .TorBox)
+                setup_row(mut v, t, "folder", "FILMS ON THIS MAC", "/Volumes/…", f.ssd_path, .SsdPath)
+            }
             v.text_box("note", "The addon and key go to keeno-brain only. This app keeps no copy.", .Fixed { pt: w - 2.0 * MARGIN }, .Hug, body)
             if !f.problem.is_empty() { v.text_box("problem", f.problem, .Fixed { pt: w - 2.0 * MARGIN }, .Hug, bad) }
             v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
@@ -763,6 +795,39 @@ fn draw_setup(f: SetupState, t: Theme, mut v: ui.View<AppMsg>) {
                 command(mut v, t, "close", "", "CLOSE", "ESC", .Quiet, .Back)
             }
         }
+    }
+}
+
+/// The languages of one profile at a time: whose, and a step at a time through what there is.
+priv fn voice_rows(f: SetupState, people: Vec<Person>, t: Theme, mut v: ui.View<AppMsg>) {
+    let voice: Voice = f.voices.get_cloned(f.voice_of.index()) ?? Voice {}
+    v.row("voice", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center }) { mut v =>
+        v.row("label", ui.Box { w: .Fixed { pt: 160.0 } }) { mut v => heading(mut v, "text", t, "LANGUAGES FOR") }
+        v.row("who", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+            for who in [ProfileTab.You, .Partner, .Together] {
+                // The names as they are being typed.
+                let typed = match who { .You => std.text.trim(f.your_name), .Partner => std.text.trim(f.their_name), .Together => "" }
+                let name = if !typed.is_empty() { typed } else if people.get_view(who.index()) is .Some(p) { p.name.clone() } else { "" }
+                chip(mut v, t, "who-${who.index()}", fitted(mut v, name, ui.Font.sized(10.5, ui.FACE_MONO), 120.0), f.voice_of == who, .SetupVoice { of: who })
+            }
+        }
+    }
+    stepper(mut v, t, "audio-language", "AUDIO LANGUAGE", audio_choice_label(voice.audio), .StepAudio { by: -1 }, .StepAudio { by: 1 })
+    stepper(mut v, t, "subtitles", "SUBTITLES", subtitle_choice_label(voice.subs), .StepSubtitles { by: -1 }, .StepSubtitles { by: 1 })
+}
+
+/// A value among a few, in a frame like a field's: a click on it goes on, and the arrows go both ways.
+priv fn stepper(mut v: ui.View<AppMsg>, t: Theme, key: str, label: str, value: str, move back: AppMsg, move on: AppMsg) {
+    let box = v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.hairline), hover_border: .Some(t.muted), pressed_border: .Some(t.accent), border_w: 1.0, radius: 2.0 })
+    v.row(key, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 6.0 }) { mut v =>
+        v.row("label", ui.Box { w: .Fixed { pt: 154.0 } }) { mut v => heading(mut v, "text", t, label) }
+        v.row("value", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: box }) { mut v =>
+            v.on_click(on.clone())
+            v.describe_label("$label: $value")
+            line_of(mut v, "text", value, t.ink, 14.0, ui.FACE_REGULAR, 300.0)
+        }
+        arrow(mut v, t, "back", "chevron.left", "$label, previous", move back)
+        arrow(mut v, t, "on", "chevron.right", "$label, next", move on)
     }
 }
 

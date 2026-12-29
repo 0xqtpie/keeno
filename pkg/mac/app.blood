@@ -13,6 +13,7 @@ const SYNC_POLL_S: i64 = 1
 /// shelf still under 1 MB.
 const MAX_WIDE: u64 = 10
 const MAX_CARDS: u64 = 160
+const MAX_POSTERS: u64 = 120
 
 /// Browsing, and the film on top of it if one plays.
 pub struct App {
@@ -34,10 +35,10 @@ pub fn draw_app(a: App, mut v: ui.View<AppMsg>) {
         v.scope("film", { move msg: Msg => AppMsg.Player { msg } }) { mut v => draw_player(film, mut v) }
         return
     }
-    draw_shell(a.state, true, mut v)
-    // Setup and search take typing, so the film's own keys wait.
-    if a.state.search.is_none() && a.state.setup.is_none() {
-        v.scope("film", { move msg: Msg => AppMsg.Player { msg } }) { mut v => draw_mini_over(film, mut v) }
+    draw_shell(a.state, true, mut v) { mut v =>
+        // Setup and search take typing, so the film's own keys wait.
+        if a.state.search.is_some() || a.state.setup.is_some() { return }
+        v.scope("film", { move msg: Msg => AppMsg.Player { msg } }) { mut v => if film.pip { draw_pip_note(film, mut v) } else { draw_mini_over(film, mut v) } }
     }
 }
 
@@ -107,10 +108,10 @@ pub fn App.shell(a: App, mut sh: ui.app.Shell<ui.app.Main, AppMsg>) {
 // ---------------------------------------------------------------- previews
 
 /// Shows one state of the sample library until the window closes, with pictures from `art_dir`.
-pub fn show_sample(move s: AppState, art_dir: Option<str>) -> u8 needs { ui.WindowHost, keeno.player.Mpv, std.sys.Clock, std.sys.Fs } {
+pub fn show_sample(move s: AppState, film: Option<Screen>, art_dir: Option<str>) -> u8 needs { ui.WindowHost, keeno.player.Mpv, std.sys.Clock, std.sys.Fs } {
     let r = ui.app.Runner.open<ui.app.Main, AppMsg>()
     defer r.close()
-    let a = App { state: move s }
+    let a = App { state: move s, film: film.clone() }
     while r.next(mut a, { a, mut sh => a.shell(mut sh) }, { _id, a, mut v => draw_app(a, mut v) }, { mut a, move m, mut c => a.update(move m, mut c) }) {
         a.state.outbox = []
         let .Some(dir) = art_dir else { continue }
@@ -141,9 +142,9 @@ fn hang(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, AppMsg>, want: ArtWan
 fn AppState.keep_art(mut s: AppState, want: ArtWant, id: Option<ui.ImageId>) -> Vec<ui.ImageId> {
     let art = s.artwork(want.id)
     // One asked for twice, as after a sync, replaces the first, unless the second try found nothing.
-    let old = if want.wide { art.wide } else { art.card }
+    let old = if want.poster { art.poster } else if want.wide { art.wide } else { art.card }
     if id.is_none() && old.is_some() { return [] }
-    if want.wide { art.wide = id; art.asked_wide = true } else { art.card = id; art.asked_card = true }
+    if want.poster { art.poster = id; art.asked_poster = true } else if want.wide { art.wide = id; art.asked_wide = true } else { art.card = id; art.asked_card = true }
     s.art = [e.clone() for e in s.art if e.id != want.id]
     s.art.push(ArtEntry { id: want.id.clone(), art })
     let out = s.shed_art()
@@ -157,6 +158,7 @@ fn AppState.shed_art(mut s: AppState) -> Vec<ui.ImageId> {
     let out: Vec<ui.ImageId> = []
     let wide: u64 = 0
     let cards: u64 = 0
+    let posters: u64 = 0
     let shown = shown_art(s)
     let on_air = if s.film_on_air() is .Some(f) { f.id } else { "" }
     let n = s.art.len()
@@ -171,7 +173,12 @@ fn AppState.shed_art(mut s: AppState) -> Vec<ui.ImageId> {
         if s.art[i].art.card is .Some(id) {
             cards += 1
             let id_here = s.art[i].id.clone()
-            if cards > MAX_CARDS && !shown.any({ w => !w.wide && w.id == id_here }) { out.push(id); s.art[i].art.card = .None; s.art[i].art.asked_card = false }
+            if cards > MAX_CARDS && !shown.any({ w => !w.wide && !w.poster && w.id == id_here }) { out.push(id); s.art[i].art.card = .None; s.art[i].art.asked_card = false }
+        }
+        if s.art[i].art.poster is .Some(id) {
+            posters += 1
+            let id_here = s.art[i].id.clone()
+            if posters > MAX_POSTERS && !shown.any({ w => w.poster && w.id == id_here }) { out.push(id); s.art[i].art.poster = .None; s.art[i].art.asked_poster = false }
         }
     }
     out
@@ -290,6 +297,7 @@ priv fn browse(
         opened = true
         // The window may have moved to another screen.
         a.state.caps = keeno.player.screen_caps()
+        if r.window(ui.app.MAIN) is .Some(w) { a.state.window_h = w.h }
         loop {
             let .Ok(result) = done.try_recv() else { break }
             a.due -= 1
@@ -391,15 +399,25 @@ fn Playable.source(p: Playable) -> str needs { std.sys.Fs } {
     if p.fallback.is_empty() || ((try std.sys.Fs.exists(p.path)).ok() ?? false) { p.path.clone() } else { p.fallback.clone() }
 }
 
+/// The languages for a film, by whoever pressed Play. Nobody's film, such as an address a phone threw,
+/// goes by whose evening it is.
+fn AppState.speech_of(s: AppState, film: Playable) -> Speech {
+    for p in s.people { if !p.id.is_empty() && p.id == film.profile_id { return speech_for(p.audio_pref, p.sub_pref, film.language) } }
+    let p = s.people[s.profile.index()].clone()
+    speech_for(p.audio_pref, p.sub_pref, film.language)
+}
+
 fn App.play(mut a: App, film: Playable) -> () needs { keeno.player.Mpv, std.sys.Clock, std.sys.Fs } {
     a.stop()
-    match try start(film.source()) {
+    let speech = a.state.speech_of(film)
+    match try start(film.source(), .Some(speech.clone())) {
         .Ok((p, fd)) => {
             let s = Screen.new(film.title)
             s.original_title = film.original.clone()
             s.player = .Some(p)
             s.embedded = true
-            s.mini = film.mini
+            s.sub_visible = speech.subs_shown
+            if film.mini { s.toggle_mini() }
             s.resume_at = if film.resume_at < 0.98 { film.resume_at } else { 0.0 }
             // Without its filter the film still plays, and the controls show the sound as it is.
             s.audio = if (try p.set_audio_preset(film.audio)).is_ok() { film.audio } else { .Flat }

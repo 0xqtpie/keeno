@@ -35,25 +35,61 @@ pub fn draw_player(s: Screen, mut v: ui.View<Msg>) {
     let p = Palette.nocturne()
     v.stack("player", ui.Box.fill()) { mut v =>
         for (key, msg) in shortcuts() { v.key(key, ui.Mods {}, msg) }
-        if s.embedded { v.key(.Escape, ui.Mods {}, .Leave) }
+        if s.picker { v.key(.Escape, ui.Mods {}, .TogglePicker) } else if s.embedded { v.key(.Escape, ui.Mods {}, .Leave) }
         if s.mini {
-            draw_canvas(mut v, "NOW PLAYING IN THE MINI-PLAYER", "")
-            draw_mini(s, p, mut v)
+            draw_canvas(mut v, if s.pip { PIP_NOTE } else { "NOW PLAYING IN THE MINI-PLAYER" }, "")
+            if !s.pip { draw_mini(s, p, mut v) }
             return
         }
         if s.still { draw_still(mut v, 96.0, 0.0) }
+        if s.holding_2x { draw_hold(p, mut v) }
         if !s.osd { return }
         let fade = v.style(ui.Style { fade_enter: true, fade_exit: true, group_opacity: true })
         v.col("osd", ui.Box { h: .Fill, justify: .SpaceBetween, style: fade }) { mut v =>
             title_strip(s, p, mut v)
             v.col("bottom", ui.Box { pad: ui.Insets.all(OSD_MARGIN.to_f32()) }) { mut v => control_bar(s, p, mut v) }
         }
+        if s.picker { track_picker(s, p, picker_frame(s, v.vp()), mut v) }
     }
-    // A press counts only while the controls are hidden: otherwise it belongs to one of them.
-    let input = ui.InputMask.of(.Move).with(.Key).with(.Text)
-    let shown = s.osd
-    let leaves = s.embedded
-    v.on_input_masked(if shown { input } else { input.with(.Down) }, { move e => on_film_input(e, shown, leaves) })
+    // One node takes the presses whether the controls are up or not, so that they can come and go
+    // while the picture is held.
+    let input = ui.InputMask.of(.Move).with(.Key).with(.Text).with(.Down).with(.Up).with(.Cancel)
+    let on = FilmInput { shown: s.osd, escapes: s.embedded || s.picker, mini: s.mini, pressed: s.pressed, picker: if s.picker { .Some(picker_frame(s, v.vp())) } else { .None } }
+    v.on_input_masked(input, { move e => on_film_input(e, on) })
+}
+
+const PIP_NOTE: str = "PLAYING IN PIP · P TO RETURN"
+
+/// While the film floats in its own window: its keys, and one quiet line over the browsing screens.
+fn draw_pip_note(s: Screen, mut v: ui.View<Msg>) {
+    let p = Palette.nocturne()
+    let line = v.style(ui.Style { bg: .Some(p.ground.with_alpha(0.92)), hover_bg: .Some(p.hairline), pressed_bg: .Some(p.hairline), border: .Some(p.hairline), border_w: 1.0, radius: 2.0, fade_enter: true })
+    let text = v.style(ui.Style { color: .Some(ui.Color.from_rgb(OSD_MUTED, 1.0)), font: ui.Font.sized(10.5, ui.FACE_MONO) })
+    v.stack("player", ui.Box.fill()) { mut v =>
+        v.key(.Space, ui.Mods {}, .PlayPause)
+        v.key(.Char { ch: 'p' }, ui.Mods {}, .ToggleMini)
+        v.col("place", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 20.0, bottom: 16.0 } }) { mut v =>
+            v.row("note", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0), style: line }) { mut v =>
+                v.on_click(.ToggleMini)
+                v.describe_label("Back to ${s.title}")
+                v.icon_styled("icon", "pip.exit", ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { pt_size: 11.0 }, text)
+                v.text("text", PIP_NOTE, text)
+            }
+        }
+    }
+}
+
+/// `2×` near the top of the picture, for as long as it is held.
+priv fn draw_hold(p: Palette, mut v: ui.View<Msg>) {
+    let pill = v.style(ui.Style { bg: .Some(p.ground.with_alpha(OSD_GROUND_ALPHA)), border: .Some(p.ink.with_alpha(0.22)), border_w: 0.5, corners: .Capsule })
+    let text = v.style(ui.Style { color: .Some(p.ink), font: ui.Font.sized(15.0, ui.FACE_MONO) })
+    v.col("hold", ui.Box { align: .Center, pad: ui.Insets { left: 0.0, top: 72.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("pill", ui.Box { w: .Hug, h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 0.0), style: pill }) { mut v =>
+            v.describe_label("Twice the speed")
+            v.text("text", "2×", text)
+            v.icon_styled("icon", "forward.fill", ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { pt_size: 11.0 }, text)
+        }
+    }
 }
 
 /// The Mini-Player over the browsing screens, which keep the pointer and every other key.
@@ -70,23 +106,60 @@ priv fn shortcuts() -> Vec<(ui.KeyIn, Msg)> {
         (.Space, .PlayPause)
         (.Char { ch: 'a' }, .CycleAudio)
         (.Char { ch: 's' }, .CycleSubtitles)
+        (.Char { ch: 't' }, .TogglePicker)
         (.Char { ch: 'p' }, .ToggleMini)
         (.Left, .Skip { seconds: -10.0 })
         (.Right, .Skip { seconds: 10.0 })
     ]
 }
 
+/// What `on_film_input` goes by.
+@derive(Copy)
+priv struct FilmInput {
+    /// The controls are up.
+    shown: bool
+    /// Esc has something to close.
+    escapes: bool
+    mini: bool
+    pressed: bool
+    /// Where the list of tracks is, if it is open.
+    picker: Option<ui.Rect>
+}
+
+/// Whether a press at `x`, `y` in a view `h` points tall is on the picture, and on none of the controls.
+fn on_stage(x: f32, y: f32, h: f32, shown: bool, picker: Option<ui.Rect>) -> bool {
+    if picker is .Some(r) && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h { return false }
+    !shown || (y >= STRIP_HEIGHT && y < h - (OSD_MARGIN + OSD_HEIGHT).to_f32())
+}
+
 /// Any movement or key shows the controls. `pkg/ui` asks here before its key bindings, so keys with
-/// a meaning of their own must pass.
-priv fn on_film_input(e: ui.InputEvent, shown: bool, leaves: bool) -> ui.Reply<Msg> {
+/// a meaning of their own must pass. A press on the picture is a click or a hold; one on a control is
+/// the control's.
+priv fn on_film_input(e: ui.InputEvent, on: FilmInput) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button, clicks } => {
+            if on.mini || !(button is .Left) || !on_stage(e.x, e.y, e.rect.h, on.shown, on.picker) { return if on.shown { .Pass } else { .Send(Msg.Stir) } }
+            // Beside an open list, a click only closes it.
+            return .Send(if on.picker.is_some() { .TogglePicker } else { Msg.Press { clicks } })
+        }
+        .Up { .. } => return if on.pressed { .Send(Msg.Release) } else { .Take }
+        .Cancel => return .Send(Msg.PressLost)
+        // A hand that holds the picture down is never quite still.
+        .Move => if on.pressed { return .Take }
+        _ => {}
+    }
+    let (shown, leaves) = (on.shown, on.escapes)
     let chord = e.mods.cmd || e.mods.ctrl || e.mods.opt
     let passes = match e.kind {
         .Key { key, .. } => chord || (shown && key is .Tab) || (leaves && key is .Escape) || (!e.mods.shift && shortcuts().any({ s => s.0 == key }))
-        .Text { text } => text == "a" || text == "s" || text == "p"
+        .Text { text } => text == "a" || text == "s" || text == "p" || text == "t"
         _ => false
     }
     if passes { .Pass } else { .Send(Msg.Stir) }
 }
+
+/// The strip along the top, without its line.
+const STRIP_HEIGHT: f32 = 48.0
 
 priv fn title_strip(s: Screen, p: Palette, mut v: ui.View<Msg>) {
     let muted = ui.Color.from_rgb(OSD_MUTED, 1.0)
@@ -98,7 +171,7 @@ priv fn title_strip(s: Screen, p: Palette, mut v: ui.View<Msg>) {
     v.col("top", ui.Box {}) { mut v =>
         // The window's own buttons sit at the left end.
         let pad = ui.Insets { left: 92.0, top: 0.0, right: 24.0, bottom: 0.0 }
-        v.row("strip", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, justify: .SpaceBetween, gap: 24.0, pad, style: strip }) { mut v =>
+        v.row("strip", ui.Box { h: .Fixed { pt: STRIP_HEIGHT }, align: .Center, justify: .SpaceBetween, gap: 24.0, pad, style: strip }) { mut v =>
             v.row("names", ui.Box { w: .Hug, align: .Baseline, gap: 12.0 }) { mut v =>
                 v.text("title", s.title, title)
                 if s.original_title is .Some(name) && name != s.title { v.text("original", name, original) }
@@ -138,12 +211,13 @@ priv fn control_bar(s: Screen, p: Palette, mut v: ui.View<Msg>) {
             control(mut v, p, "play", if paused { "play.fill" } else { "pause.fill" }, if paused { "PLAY" } else { "PAUSE" }, "SPACE", .PlayPause)
             v.row("options", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                 audio_control(s, p, mut v)
-                if s.subtitles.is_empty() {
+                if s.tracks_of(.Subtitle).is_empty() {
                     v.text("no-subs", "NO SUBTITLES", quiet)
                 } else {
-                    let size = if s.sub_scale is .Some(x) { "SUBTITLES ${std.f64.round(x * 100.0).to_i64()}%" } else { "SUBTITLES OFF" }
+                    let size = if s.subs_on() { "SUBTITLES ${std.f64.round(s.sub_scale * 100.0).to_i64()}%" } else { "SUBTITLES OFF" }
                     control(mut v, p, "subs", "captions.bubble", size, "S", .CycleSubtitles)
                 }
+                if !s.tracks.is_empty() { control(mut v, p, "tracks", if s.picker { "chevron.down" } else { "chevron.up" }, "TRACKS", "T", .TogglePicker) }
                 control(mut v, p, "mini", "pip.enter", "MINI-PLAYER", "P", .ToggleMini)
             }
         }
@@ -211,6 +285,91 @@ priv fn audio_control(s: Screen, p: Palette, mut v: ui.View<Msg>) {
     }
 }
 
+priv const PICKER_ROW: f32 = 32.0
+priv const PICKER_HEAD: f32 = 38.0
+
+/// Where the list of tracks opens: above the right end of the control bar, as tall as it needs to be
+/// and the window allows.
+fn picker_frame(s: Screen, vp: ui.Size) -> ui.Rect {
+    let margin = OSD_MARGIN.to_f32()
+    // One more row for no subtitles.
+    let rows = std.num.max(s.tracks_of(.Audio).len(), s.tracks_of(.Subtitle).len() + 1)
+    let floor = vp.h - margin - OSD_HEIGHT.to_f32() - 10.0
+    let h = std.num.min(PICKER_HEAD + rows.to_f32() * PICKER_ROW + 10.0, std.num.max(std.num.min(floor - STRIP_HEIGHT - 16.0, 400.0), 80.0))
+    let w = std.num.min(560.0, vp.w - 2.0 * margin)
+    ui.Rect.new(vp.w - margin - w, floor - h, w, h)
+}
+
+/// The film's audio and subtitle tracks side by side, with those in use marked.
+priv fn track_picker(s: Screen, p: Palette, r: ui.Rect, mut v: ui.View<Msg>) {
+    let sheet = v.style(ui.Style {
+        bg: .Some(p.ground.with_alpha(PICKER_GROUND_ALPHA)), border: .Some(p.ink.with_alpha(0.22)), border_w: 0.5, radius: OSD_RADIUS.to_f32(), squircle: true
+        overlay: s.still, blocks_input: false, frost: if s.still { 1.0 } else { 0.0 }, clip_children: true
+    })
+    let line = v.style(ui.Style { bg: .Some(p.ink.with_alpha(0.16)) })
+    let half = (r.w - 1.0) / 2.0
+    v.col("picker", ui.Box { w: .Fixed { pt: r.x + r.w }, h: .Fixed { pt: r.y + r.h }, pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("sheet", ui.Box.fixed(r.w, r.h).with_style(sheet)) { mut v =>
+            track_list(mut v, p, "audio", "AUDIO", half, r.h) { mut v =>
+                let audio = s.tracks_of(.Audio)
+                for i in 0..audio.len() { track_row(mut v, p, i, track_label(audio[i], i), audio[i].id == s.audio_now(), half, .PickAudio { id: audio[i].id }) }
+            }
+            v.rect("line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line })
+            track_list(mut v, p, "subtitles", "SUBTITLES", half, r.h) { mut v =>
+                track_row(mut v, p, 0, "Off", !s.subs_on(), half, .PickSubtitles { id: 0 })
+                let subs = s.tracks_of(.Subtitle)
+                for i in 0..subs.len() { track_row(mut v, p, i + 1, track_label(subs[i], i), s.subs_on() && subs[i].id == s.sub_now(), half, .PickSubtitles { id: subs[i].id }) }
+            }
+        }
+    }
+}
+
+/// Behind the list of tracks, which has no blur of its own over a film.
+pub const PICKER_GROUND_ALPHA: f32 = 0.9
+
+priv fn track_list(mut v: ui.View<Msg>, p: Palette, key: str, name: str, w: f32, h: f32, rows: |mut ui.View<Msg>| -> ()) {
+    let head = v.style(ui.Style { color: .Some(ui.Color.from_rgb(OSD_MUTED, 1.0)), font: ui.Font.sized(10.0, ui.FACE_MONO) })
+    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Fill }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: PICKER_HEAD }, align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v => v.text("name", name, head) }
+        // A disc can have thirty subtitle tracks.
+        v.scroll("rows", ui.Box { h: .Fixed { pt: h - PICKER_HEAD - 8.0 } }) { mut v => rows(mut v) }
+    }
+}
+
+priv fn track_row(mut v: ui.View<Msg>, p: Palette, ix: u64, label: str, chosen: bool, w: f32, move msg: Msg) {
+    let hot = p.ink.with_alpha(0.12)
+    let row = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(hot), pressed_bg: .Some(p.ink.with_alpha(0.2)) })
+    let bar = v.style(ui.Style { bg: .Some(if chosen { p.ink } else { ui.Color.clear() }) })
+    let font = ui.Font.sized(13.0, if chosen { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+    let text = v.style(ui.Style { color: .Some(if chosen { p.ink } else { ui.Color.from_rgb(OSD_MUTED, 1.0) }), font })
+    let room = w - 46.0
+    let shown = label.clone()
+    while shown != "…" && v.measure_text(shown, font) > room { shown = "${std.text.trim_end(shown[..shown.floor_char_boundary(shown.len() - std.num.min(shown.len(), if shown.ends_with("…") { 4 } else { 1 }))])}…" }
+    v.row_ix(ix, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: PICKER_ROW }, align: .Center, gap: 12.0, pad: ui.Insets.xy(18.0, 0.0), style: row }) { mut v =>
+        v.on_click(move msg)
+        v.describe_radio(chosen)
+        v.describe_label(label)
+        v.rect("bar", ui.Box.fixed(2.0, 14.0).with_style(bar))
+        v.text("label", shown, text)
+    }
+}
+
+/// `English · AAC` or `English · Commentary · AAC`. A track that says nothing goes by its number.
+pub fn track_label(t: keeno.player.Track, ix: u64) -> str {
+    let tag = t.lang.clone() ?? ""
+    let language = language_name(tag) ?? (if tag == "und" { "" } else { std.text.ascii_upper_str(tag) })
+    let title = std.text.trim(t.title.clone() ?? "")
+    // Many files repeat the language as the title.
+    let told = if fold(title) == fold(language) { "" } else { title }
+    let codec = if t.kind is .Subtitle { "" } else { codec_label(t.codec.clone() ?? "") }
+    dotted([if language.is_empty() && told.is_empty() { "Track ${ix + 1}" } else { language }, told, codec])
+}
+
+/// A codec as it is written on a box.
+priv fn codec_label(codec: str) -> str {
+    match codec { "truehd" => "TrueHD", "eac3" => "E-AC3", "opus" => "Opus", "vorbis" => "Vorbis", _ => if codec.starts_with("pcm") { "PCM" } else { std.text.ascii_upper_str(codec) } }
+}
+
 priv fn choice(mut v: ui.View<Msg>, p: Palette, name: str, chosen: bool) {
     let chip = v.style(ui.Style { bg: .Some(if chosen { p.ink } else { ui.Color.clear() }), radius: 3.0 })
     let text = v.style(ui.Style { color: .Some(if chosen { p.ground } else { ui.Color.from_rgb(OSD_MUTED, 1.0) }), font: ui.Font.sized(11.0, ui.FACE_MONO) })
@@ -225,6 +384,8 @@ priv fn draw_mini(s: Screen, p: Palette, mut v: ui.View<Msg>) {
     let gap_right = s.window.w - (f.x + f.w).to_f32()
     let gap_bottom = s.window.h - (f.y + f.h + MINI_CAPTION).to_f32()
     let pad = ui.Insets { left: 0.0, top: 0.0, right: gap_right, bottom: gap_bottom }
+    // Over a browsing screen there is text under the caption.
+    let ground = v.style(ui.Style { bg: .Some(p.ground), radius: 2.0 })
     v.col("mini", ui.Box { h: .Fill, align: .End, justify: .End, pad }) { mut v =>
         let picture = ui.Box.fixed(f.w.to_f32(), f.h.to_f32())
         v.stack("picture", picture) { mut v =>
@@ -232,7 +393,7 @@ priv fn draw_mini(s: Screen, p: Palette, mut v: ui.View<Msg>) {
             v.describe_label("Back to the film")
             if s.still { draw_still(mut v, 28.0, MINI_RADIUS.to_f32()) }
         }
-        v.row("caption", ui.Box { w: .Fixed { pt: f.w.to_f32() }, h: .Fixed { pt: MINI_CAPTION.to_f32() }, align: .End, justify: .SpaceBetween }) { mut v =>
+        v.row("caption", ui.Box { w: .Fixed { pt: f.w.to_f32() }, h: .Fixed { pt: MINI_CAPTION.to_f32() }, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 10.0, top: 0.0, right: 0.0, bottom: 0.0 }, style: ground }) { mut v =>
             v.row("name", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center }) { mut v => v.text("title", s.title, title) }
             v.row("buttons", ui.Box { w: .Hug }) { mut v =>
                 let paused = s.play.paused

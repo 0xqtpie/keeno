@@ -1,0 +1,455 @@
+namespace keeno.mac
+
+// The player on the Mac: gestures on the picture, tracks and languages, and Picture in Picture.
+
+/// The player screen over `p`, with sample tracks to choose from.
+priv fn screen_on(p: keeno.player.Player) -> Screen {
+    let s = preview_screen(false)
+    s.player = .Some(p)
+    s.stirred = false
+    s
+}
+
+/// Presses and lets go within the time of a click.
+priv fn click(mut s: Screen, clicks: u32) -> () needs { keeno.player.Mpv, std.sys.Clock } { s.on(.Press { clicks }); s.on(.Release) }
+
+/// Waits up to 5s for `p` to play at `want` times its speed.
+priv fn runs_at(p: keeno.player.Player, want: f64) -> bool needs { keeno.player.Mpv, std.sys.Clock } fails { keeno.player.Error } {
+    for _i in 0..500 {
+        if p.playback()?.speed == want { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+@target(os: "macos")
+test "a click pauses and plays, and the second of a double click takes the first one back" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let p = keeno.player.Player.headless()?
+        defer p.close()
+        let _ = load(p, tone(60))?
+        assert pauses(p, false)?
+        let s = screen_on(p)
+        click(mut s, 1)
+        assert pauses(p, true)?
+        s.on(.Tick)
+        click(mut s, 1)
+        assert pauses(p, false)?
+        // Full screen is for the window: the film goes on as it was, playing or paused.
+        for was in [false, true] {
+            if was { p.pause()? } else { p.play()? }
+            assert pauses(p, was)?
+            s.on(.Tick)
+            click(mut s, 1)
+            assert pauses(p, !was)?
+            click(mut s, 2)
+            assert pauses(p, was)? && s.problem.is_empty()
+            // A third press in a row is a click of its own.
+            click(mut s, 3)
+            assert pauses(p, !was)?
+        }
+    }
+}
+
+@target(os: "macos")
+test "holding the picture doubles the speed, and letting go neither pauses nor shows the controls" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let p = keeno.player.Player.headless()?
+        defer p.close()
+        let _ = load(p, tone(60))?
+        assert pauses(p, false)?
+        let s = screen_on(p)
+        s.osd = false
+        assert wakes(s) == (false, false)
+        s.on(.Press { clicks: 1 })
+        // The timer is set by the window's next turn, and is the only one.
+        assert s.pressed && !s.osd && wakes(s) == (false, false)
+        s.arming = false
+        assert wakes(s) == (false, true)
+        s.on(.HoldDue)
+        assert s.holding_2x && !s.osd && wakes(s) == (false, false) && runs_at(p, 2.0)?
+        s.on(.Release)
+        assert !s.holding_2x && !s.pressed && !s.osd && runs_at(p, 1.0)? && !p.playback()?.paused
+        // The 2× goes in one more frame, then nothing wakes the app.
+        assert wakes(s) == (false, true)
+        s.on(.Sweep)
+        assert wakes(s) == (false, false)
+
+        // Losing the pointer ends it as well, and before it began it is nothing at all.
+        s.on(.Press { clicks: 1 })
+        s.on(.HoldDue)
+        s.on(.PressLost)
+        assert !s.holding_2x && runs_at(p, 1.0)?
+        s.on(.Sweep)
+        s.on(.Press { clicks: 1 })
+        s.on(.PressLost)
+        s.on(.Release)
+        s.on(.HoldDue)
+        assert !s.holding_2x && !s.osd && wakes(s) == (false, false) && !p.playback()?.paused && p.playback()?.speed == 1.0
+        // A click, then a hold: the film isn't left paused.
+        click(mut s, 1)
+        assert pauses(p, true)?
+        s.on(.Press { clicks: 2 })
+        s.on(.HoldDue)
+        assert pauses(p, false)? && runs_at(p, 2.0)?
+        // Going to the Mini-Player lets go.
+        s.on(.ToggleMini)
+        assert !s.holding_2x && runs_at(p, 1.0)?
+    }
+}
+
+/// A screen and what its view said.
+priv struct Heard { s: Screen, said: Vec<Msg> = [] }
+
+priv fn draw_heard(h: Heard, mut v: ui.View<Msg>) { draw_player(h.s, mut v) }
+
+/// Draws the player and gives it `inputs`, as a window would.
+priv fn point(mut s: Screen, inputs: Vec<ui.Input>) -> () needs { keeno.player.Mpv, std.sys.Clock } {
+    let w = ui.Scene.open<Msg>(512, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    for each in inputs {
+        let h = Heard { s: s.clone() }
+        let _ = w.step_with(h, mut sh, ui.OutlineText {}, draw_heard)
+        w.input_with(mut h, each, draw_heard, { mut h, move m, move c => h.said.push(m); c })
+        for m in h.said { s.on(m) }
+    }
+}
+
+priv fn tap(x: f32, y: f32) -> Vec<ui.Input> { [.Down { x, y }, .Up { x, y }] }
+
+@target(os: "macos")
+test "only the picture takes presses, and the controls keep theirs" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let s = preview_screen(false)
+        point(mut s, [.Down { x: 600.0, y: 300.0 }])
+        assert s.pressed && s.arming && s.clicks == 1
+        // A hand that trembles still holds, and one that wanders onto the controls lets go there.
+        point(mut s, [.Move { x: 602.0, y: 301.0 }])
+        assert s.pressed
+        s = preview_screen(false)
+        point(mut s, [.Down { x: 600.0, y: 300.0 }, .Move { x: 600.0, y: 750.0 }, .Up { x: 600.0, y: 750.0 }])
+        assert !s.pressed && !s.picker && !s.mini && s.was_paused == .Some(false)
+        // The window lost the keyboard.
+        s = preview_screen(false)
+        point(mut s, [.Down { x: 600.0, y: 300.0 }, .Cancel])
+        assert !s.pressed && s.was_paused.is_none()
+        // The title strip and the bar around its controls.
+        for (x, y) in [(600.0f32, 20.0f32), (400.0, 755.0)] {
+            s = preview_screen(false)
+            point(mut s, tap(x, y))
+            assert !s.pressed && s.was_paused.is_none()
+        }
+        // Without controls there, the same places are picture.
+        for (x, y) in [(600.0f32, 20.0f32), (400.0, 755.0)] {
+            s = preview_screen(false)
+            s.osd = false
+            point(mut s, tap(x, y))
+            assert s.was_paused == .Some(false) && s.osd
+        }
+        let list = ui.Rect.new(700.0, 460.0, 560.0, 200.0)
+        assert on_stage(600.0, 500.0, 800.0, true, .Some(list)) && !on_stage(800.0, 500.0, 800.0, true, .Some(list))
+        assert !on_stage(600.0, 47.0, 800.0, true, .None) && on_stage(600.0, 48.0, 800.0, true, .None)
+    }
+}
+
+@target(os: "macos")
+test "the list of tracks opens from the bar, picks, stays up, and closes" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let s = preview_screen(false)
+        point(mut s, tap(1060.0, 749.0))
+        assert s.picker && s.osd
+        // The controls stay while it is open: only the clock runs.
+        s.stirred = false
+        assert wakes(s) == (true, false)
+        // `English · AAC`, then `English · SDH`, then Off.
+        point(mut s, tap(767.0, 548.0))
+        assert s.audio_now() == 2 && s.picker && !s.pressed
+        point(mut s, tap(1030.0, 580.0))
+        assert s.sub_now() == 2 && s.subs_on() && s.picker
+        point(mut s, tap(1017.0, 516.0))
+        assert !s.subs_on() && s.sub_now() == 2
+        // The film's own tracks come back with S, at the usual size.
+        s.on(.CycleSubtitles)
+        assert s.subs_on() && s.sub_now() == 2 && s.sub_scale == 1.0
+        // Beside it a click only closes it, as Esc and T do.
+        point(mut s, tap(300.0, 300.0))
+        assert !s.picker && s.was_paused.is_none()
+        for key in [ui.KeyIn.Escape, .Char { ch: 't' }] {
+            s.picker = true
+            s.embedded = true
+            point(mut s, [.Key { key }])
+            assert !s.picker && !s.left
+        }
+        s.stirred = false
+        assert wakes(s) == (true, true)
+        // A disc with thirty subtitles, a file with none, and any window.
+        let one = s.tracks_of(.Subtitle).get_cloned(0) ?? fail std.NotFound {}
+        for n in [0i64, 30] {
+            s.tracks = [keeno.player.Track { id, ..one.clone() } for id in 0..n]
+            s.picker = true
+            for (w, h) in [(1280.0f32, 800.0f32), (640.0, 360.0), (320.0, 200.0), (2560.0, 1440.0)] {
+                let f = picker_frame(s, ui.Size { w, h })
+                assert f.w > 0.0 && f.h > 0.0 && f.x >= 0.0 && f.x + f.w <= w
+                let scene = ui.Scene.open<Msg>(1024, w, h)
+                let sh = ui.FakeShell {}
+                let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_player)
+                assert scene.a11y_count() > 5
+            }
+        }
+    }
+}
+
+test "tracks go by language, title and codec, and never by nothing" {
+    let track = preview_screen(false).tracks[0].clone()
+    for (kind, lang, name, codec, want) in [
+        (keeno.player.TrackKind.Audio, "eng", "", "aac", "English · AAC"), (.Audio, "ita", "Italian", "ac3", "Italian · AC3")
+        (.Audio, "en-US", "Commentary", "eac3", "English · Commentary · E-AC3"), (.Subtitle, "fre", "Forced", "subrip", "French · Forced")
+        (.Subtitle, "und", "", "ass", "Track 3"), (.Subtitle, "", "", "", "Track 3"), (.Audio, "xyz", "", "pcm_s16le", "XYZ · PCM")
+    ] {
+        let t = keeno.player.Track { kind, lang: if lang.is_empty() { .None } else { .Some(lang.clone()) }, title: if name.is_empty() { .None } else { .Some(name.clone()) }, codec: .Some(codec.clone()), ..track.clone() }
+        assert track_label(t, 2) == want
+    }
+}
+
+@target(os: "macos")
+test "subtitles go off and on without letting go of their track" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let p = keeno.player.Player.headless()?
+        defer p.close()
+        let _ = load(p, tone(60))?
+        assert has_film(p)?
+        let s = screen_on(p)
+        s.on(.PickSubtitles { id: 0 })
+        // Hidden, and still the selected one.
+        assert !s.subs_on() && s.sub_now() == 1 && s.asked_sub.is_none() && s.problem.is_empty()
+        assert draws_subs(p, false)?
+        s.on(.CycleSubtitles)
+        assert s.sub_visible && s.sub_scale == 1.0
+        assert draws_subs(p, true)?
+    }
+    // A film that starts without a subtitle track gets its first.
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let s = preview_screen(false)
+        s.play.sub_track = 0
+        assert !s.subs_on()
+        s.on(.CycleSubtitles)
+        assert s.subs_on() && s.sub_now() == 1
+    }
+}
+
+/// Waits up to 5s for `p` to draw subtitles, or to stop.
+priv fn draws_subs(p: keeno.player.Player, want: bool) -> bool needs { keeno.player.Mpv, std.sys.Clock } fails { keeno.player.Error } {
+    for _i in 0..500 {
+        if p.playback()?.sub_visible == want { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// Waits up to 5s for `p` to have a film.
+priv fn has_film(p: keeno.player.Player) -> bool needs { keeno.player.Mpv, std.sys.Clock } fails { keeno.player.Error } {
+    for _i in 0..500 {
+        if p.playback()?.duration.is_some() { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+test "a profile's languages become the player's" {
+    for (audio, subs, spoken, alang, slang, shown) in [
+        ("original", "auto_en", "en", "eng,en", "eng,en", false), ("original", "auto_en", "ja", "jpn,ja,eng,en", "eng,en", true)
+        ("original", "auto_en", "zh", "zho,chi,zh,yue,eng,en", "eng,en", true), ("original", "auto_en", "ko", "kor,ko,eng,en", "eng,en", true)
+        ("original", "auto_en", "fr", "fre,fra,fr,eng,en", "eng,en", true)
+        // Unknown, or no language at all: English, as far as anybody can tell.
+        ("original", "auto_en", "", "eng,en", "eng,en", false), ("original", "auto_en", "../x", "eng,en", "eng,en", false), ("", "", "ja", "jpn,ja,eng,en", "eng,en", true)
+        // A language of one's own, whatever the film speaks.
+        ("es", "auto_en", "ja", "spa,es,eng,en", "eng,en", true), ("en", "auto_en", "ja", "eng,en", "eng,en", false)
+        ("original", "off", "ja", "jpn,ja,eng,en", "", false), ("original", "en", "en", "eng,en", "eng,en", true), ("de", "pl", "ja", "ger,deu,de,eng,en", "pol,pl", true)
+    ] {
+        assert speech_for(audio, subs, spoken) == Speech { audio: alang.clone(), subs: slang.clone(), subs_shown: shown }
+    }
+    assert language_name("JPN") == .Some("Japanese") && language_name("pt-BR") == .Some("Portuguese") && language_name("yue") == .Some("Cantonese") && language_name("") == .None
+}
+
+test "a film is heard as whoever pressed Play likes it" {
+    let s = at_home([])
+    s.people[0].audio_pref = "es"
+    s.people[0].sub_pref = "off"
+    s.profile = .Together
+    let film = Playable { path: "x", media_id: "m", title: "M", language: "ja", profile_id: "p0" }
+    assert s.speech_of(film) == Speech { audio: "spa,es,eng,en", subs: "", subs_shown: false }
+    // An address a phone threw is nobody's: it goes by whose evening it is.
+    assert s.speech_of(Playable { profile_id: "", ..film }).audio == "jpn,ja,eng,en"
+}
+
+test "Play takes the film's language along, and asks for versions by the profile's" {
+    let s = at_home([FilmCard { language: "ja", ..card("m") }])
+    send(mut s, [.PlayFilm { id: "m" }])
+    assert asked(mut s).any({ a => a is .Streams { profile_id, .. } && profile_id == "p2" })
+    send(mut s, [.Brain { reply: .Streams { media_id: "m", episode_id: .None, streams: [on_disk("m")], quick: true, gen: s.play_gen } }])
+    let .Some(Effect.Play { film }) = s.outbox.get_cloned(0) else { fail std.NotFound {} }
+    assert film.language == "ja" && film.profile_id == "p2"
+    s.outbox = []
+    send(mut s, [.OpenFilm { id: "m" }])
+    send(mut s, [.Brain { reply: .Streams { media_id: "m", episode_id: .None, streams: [on_disk("m")], quick: false, gen: s.dossier_gen } }])
+    s.outbox = []
+    send(mut s, [.PlaySelected])
+    let .Some(Effect.Play { film: picked }) = s.outbox.get_cloned(0) else { fail std.NotFound {} }
+    assert picked.language == "ja"
+}
+
+test "a title is warmed for each profile, and the brain hears for whom" {
+    let s = at_home([card("a")])
+    s.now_sec = 1000
+    let whose: fn(AppState) -> Vec<str> = { s =>
+        let out: Vec<str> = []
+        for e in s.outbox { if e is .Prewarm { want } { out.push("${want.media_id} ${want.profile_id}") } }
+        out
+    }
+    send(mut s, [.OpenFilm { id: "a" }, .Back, .OpenFilm { id: "a" }])
+    assert whose(s) == ["a p2"]
+    // Another profile's languages may lead to another version.
+    s.outbox = []
+    send(mut s, [.Back, .SwitchProfile { to: .You }, .OpenFilm { id: "a" }])
+    assert whose(s).contains("a p0")
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    provide { std.sys.Host, Recorder(log, []) } {
+        prewarm(BRAIN, Prewarm { media_id: "a", series: false, imdb_id: "", profile_id: "p0" })
+        prewarm(BRAIN, Prewarm { media_id: "a", series: false, imdb_id: "" })
+        let _ = ask_brain(BRAIN, .Streams { media_id: "a", episode_id: .None, quick: true, gen: 1, profile_id: "p0" })
+        let sent = wire(log)
+        // An empty id would be refused, so there is none.
+        assert sent[0].contains("\"profile_id\":\"p0\"") && !sent[1].contains("profile_id") && sent[2].contains("\"profile_id\":\"p0\"")
+    }
+}
+
+const POLYGLOTS: str = """
+{"profiles":[
+ {"id":"p2","name":"Couch","kind":"together","letterboxd_handle":null,"avatar_color":"#fff","member_ids":["p0","p1"],"audio_pref":"original","sub_pref":"auto_en"},
+ {"id":"p0","name":"Ada","kind":"solo","letterboxd_handle":"ada","avatar_color":"#fff","member_ids":[],"audio_pref":"es","sub_pref":"off"},
+ {"id":"p1","name":"Bo","kind":"solo","letterboxd_handle":null,"avatar_color":"#fff","member_ids":[],"audio_pref":"klingon","sub_pref":"--sub-file=x"}]}
+"""
+
+/// What Setup sends about people after `msgs`.
+priv fn voice_patches(log: std.sync.Channel<str>, msgs: Vec<AppMsg>) -> Vec<str> needs { keeno.net.HttpsClient, std.sys.Random } fails { std.NotFound } {
+    let s = AppState.sample()
+    s.brain = .Connecting
+    send(mut s, [.Brain { reply: ask_brain(BRAIN, .Profiles) }, .OpenSetup])
+    s.outbox = []
+    send(mut s, msgs)
+    send(mut s, [.SaveSetup])
+    let form = asked(mut s).get_cloned(0) ?? fail std.NotFound {}
+    if !(ask_brain(BRAIN, form) is .SetUp { .. }) { fail std.NotFound {} }
+    [x.clone() for x in wire(log) if x.starts_with("PATCH ")]
+}
+
+test "Setup shows each profile's languages, and saves only those that were changed" {
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let replies = [canned("profiles", 200, POLYGLOTS), canned("sources", 200, "{\"sources\":[]}"), canned("profiles/p0", 200, "{}"), canned("profiles/p1", 200, "{}"), canned("profiles/p2", 200, "{}")].to_vec()
+    provide { std.sys.Host, Recorder(log, replies) } {
+        let s = AppState.sample()
+        s.brain = .Connecting
+        send(mut s, [.Brain { reply: ask_brain(BRAIN, .Profiles) }])
+        // What is no language is what a new profile has, and never reaches the player.
+        assert [p.voice() for p in s.people] == [Voice { audio: "es", subs: "off" }, Voice {}, Voice {}]
+        assert voice_patches(log, [])?.is_empty()
+        assert voice_patches(log, [.SetupVoice { of: .You }, .StepAudio { by: 1 }])? == ["PATCH /api/v1/profiles/p0 {\"audio_pref\":\"fr\"}"]
+        assert voice_patches(log, [.SetupVoice { of: .You }, .StepAudio { by: 1 }, .StepAudio { by: -1 }])?.is_empty()
+        assert voice_patches(log, [.SetupVoice { of: .Partner }, .StepSubtitles { by: 2 }, .SetupVoice { of: .Together }, .StepAudio { by: 1 }, .StepSubtitles { by: 1 }])? == [
+            "PATCH /api/v1/profiles/p1 {\"sub_pref\":\"off\"}", "PATCH /api/v1/profiles/p2 {\"audio_pref\":\"en\",\"sub_pref\":\"en\"}"
+        ]
+    }
+    // Both selectors go round, and every stop has a name.
+    let at = ORIGINAL_AUDIO
+    for i in 0..audio_choices().len() { assert at == audio_choices()[i] && !audio_choice_label(at).is_empty(); at = stepped(audio_choices(), at, 1) }
+    assert at == ORIGINAL_AUDIO && stepped(audio_choices(), at, -1) == "hi" && stepped(audio_choices(), "ta", 1) == ORIGINAL_AUDIO
+    assert [subtitle_choice_label(c) for c in subtitle_choices()][..4].to_vec() == ["Auto (English)", "Always English", "Off", "Always Spanish"]
+}
+
+test "a version says which languages it speaks" {
+    let rest = "\"token\":\"t\",\"source\":\"torbox\",\"title\":\"R\",\"playable\":true,\"instant\":true,\"height\":2160,\"width\":3840,\"bitrate_kbps\":1,\"size_bytes\":1,\"hdr_format\":\"sdr\""
+    for (more, want) in [
+        (",\"summary\":\"4K HDR · ITA · 18 GB\",\"languages\":[\"it\"],\"multi_audio\":false", "4K HDR · ITA · 18 GB")
+        (",\"languages\":[\"it\"],\"multi_audio\":false", "4K · ITA · TorBox · Instant"), (",\"languages\":[],\"multi_audio\":true", "4K · MULTI · TorBox · Instant"), ("", "4K · TorBox · Instant")
+    ] {
+        provide { std.sys.Host, keeno.net.FakeHttps([canned("streams/resolve", 200, "{\"streams\":[{$rest$more}]}")]) } {
+            let .Streams { streams, .. } = ask_brain(BRAIN, .Streams { media_id: "m", episode_id: .None, quick: false, gen: 1 }) else { fail std.NotFound {} }
+            assert streams[0].label() == want
+        }
+    }
+}
+
+@target(os: "macos")
+test "Picture in Picture leaves the window to browsing, and comes back or ends from its own buttons" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        // As after `P` with a window: the film floats, and this window has no box for it.
+        let s = preview_floating()
+        assert wakes(s) == (false, false)
+        assert s.after_pip(.PipReturned) && !s.pip && !s.mini && !s.left
+        s = preview_floating()
+        assert !s.after_pip(.PipClosed) && s.left && !s.pip
+        // `P` ends it, too, and its late echo then changes nothing.
+        s = preview_floating()
+        s.on(.ToggleMini)
+        assert !s.pip && !s.mini && s.osd
+        assert !s.after_pip(.PipClosed) && !s.left && !s.after_pip(.PipReturned)
+
+        // Over Home there is only a line, which leads back.
+        let a = App { state: AppState.sample(), film: .Some(preview_floating()) }
+        let w = ui.Scene.open<AppMsg>(4096, 1280.0, 800.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw_app)
+        for input in tap(1180.0, 770.0) { w.input_with(mut a, input, draw_app, { mut a, move m, move c => a.update(move m, mut c); c }) }
+        let now = a.film.clone() ?? fail std.NotFound {}
+        assert !now.pip && !now.mini && a.state.dossier.is_none()
+        // The Mini-Player in the corner is within reach over Home, too, and Home beside it.
+        let small = preview_floating()
+        small.pip = false
+        let f = small.mini_frame()
+        a.film = .Some(small)
+        w.invalidate()
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw_app)
+        for input in tap((f.x + f.w / 2.0).to_f32(), (f.y + f.h / 2.0).to_f32()) { w.input_with(mut a, input, draw_app, { mut a, move m, move c => a.update(move m, mut c); c }) }
+        assert !(a.film.clone() ?? fail std.NotFound {}).mini && a.state.dossier.is_none()
+        a.film = .Some(preview_floating())
+        w.invalidate()
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw_app)
+        for input in tap(210.0, 562.0) { w.input_with(mut a, input, draw_app, { mut a, move m, move c => a.update(move m, mut c); c }) }
+        assert (a.film.clone() ?? fail std.NotFound {}).pip && a.state.dossier.is_some()
+        // Every browsing key still works beside it.
+        a.film = .Some(preview_floating())
+        w.invalidate()
+        for key in [cmd_key('5'), .Key { key: .Char { ch: 'p' } }] {
+            let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw_app)
+            w.input_with(mut a, key, draw_app, { mut a, move m, move c => a.update(move m, mut c); c })
+        }
+        assert a.state.tab is .Discover && !(a.film.clone() ?? fail std.NotFound {}).mini
+    }
+}
+
+@target(os: "macos")
+test "a closed floating window ends the film, and says how far it got" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let p = keeno.player.Player.headless()?
+        defer p.close()
+        p.pause()?
+        let _ = load(p, tone(60))?
+        assert rests_at(p, 0.0)?
+        p.seek_abs(40.0)?
+        assert rests_at(p, 40.0)?
+        let film = Screen.new("Film m")
+        film.player = .Some(p)
+        // Without a window to float, `P` makes it the Mini-Player in the corner.
+        film.on(.ToggleMini)
+        assert film.mini && !film.pip && film.problem.is_empty()
+        film.pip = true
+        let _ = film.after_pip(.PipClosed)
+        assert film.left
+        let a = App { state: at_home([card("m")]), film: .Some(film), playing: .Some(Playable { path: "x", media_id: "m", title: "Film m", profile_id: "p2" }) }
+        a.stop()
+        let .Some(BrainAsk.Progress { position_sec, .. }) = asked(mut a.state).get_cloned(0) else { fail std.NotFound {} }
+        assert a.film.is_none() && position_sec == 40
+    }
+}
