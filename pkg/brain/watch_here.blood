@@ -1,0 +1,172 @@
+namespace keeno.brain.api
+
+// Watch Here: a film on the phone itself, through `keeno.brain.hls`. A phone never says what to open.
+// It names a file the library knows, or a stream the daemon offered it.
+
+/// Streams remembered at once. The oldest go first.
+priv const MAX_OFFERS: u64 = 2_048
+
+/// How long a stream can be started after it was offered: two hours. Debrid links last longer.
+priv const OFFER_NS: u64 = 7_200_000_000_000
+
+/// A stream some client was offered, by the token it got.
+priv struct Offer { token: str, stream: Offered, since_ns: u64 }
+
+priv enum Offered {
+    /// A file's id, looked up again when it is used: its folder may be switched off by then.
+    LocalFile(str)
+    Address(std.Redacted<str>)
+    /// Only a torrent's hash, which nothing here can open.
+    Nowhere
+}
+
+/// Remembers what the tokens in a reply stand for.
+priv fn remember_offers(config: Config, state: State, streams: Vec<keeno.net.stremio.ResolvedStream>, now_ns: u64) {
+    let fresh: Vec<Offer> = []
+    let tokens: Set<str> = []
+    for s in streams {
+        let token = stream_token(config, s)
+        if !tokens.insert(token.clone()) { continue }
+        let stream = if s.candidate.source_kind == .Local { Offered.LocalFile(s.candidate.id.clone()) }
+            else if keeno.brain.m3u.is_web_address(s.url.expose()) { Offered.Address(s.url.clone()) }
+            else { Offered.Nowhere }
+        fresh.push(Offer { token, stream, since_ns: now_ns })
+    }
+    state.offers.with { mut offers =>
+        offers.retain { o => o.since_ns + OFFER_NS > now_ns && !tokens.contains(o.token) }
+        offers.append_cloned(fresh)
+        if offers.len() > MAX_OFFERS {
+            offers.reverse()
+            offers.truncate(MAX_OFFERS)
+            offers.reverse()
+        }
+    }
+}
+
+/// Exactly one of `media_id`, `local_file_id` and `stream_token`. A path or an address is an unknown
+/// field, and refused.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HlsRequest {
+    /// A film on the host's disks.
+    media_id: Option<str>
+    /// An `id` from a title's `local_files`.
+    local_file_id: Option<str>
+    /// A `token` from `/api/v1/streams/resolve`.
+    stream_token: Option<str>
+    /// `flat`, `dialogue_boost` or `night_mode`.
+    audio_preset: str = "flat"
+    /// Where to begin, in seconds. The session's own clock starts at 0 there.
+    start_sec: i64 = 0
+}
+
+@derive(std.Json)
+priv struct HlsReply {
+    session_id: str
+    /// Answers 503 until the first seconds are ready.
+    playlist: str
+    audio_preset: str
+}
+
+priv fn start_hls(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Refusal, keeno.store.Error } {
+    let body = read_json<HlsRequest>(req)?
+    let preset = checked_preset(body.audio_preset)?
+    if body.start_sec < 0 || body.start_sec > MAX_SECONDS { fail bad("`start_sec` runs from 0 to $MAX_SECONDS") }
+    let input = match (body.media_id, body.local_file_id, body.stream_token) {
+        (.Some(id), .None, .None) => keeno.brain.hls.Input.File(file_of_film(mut store, id)?)
+        (.None, .Some(id), .None) => keeno.brain.hls.Input.File(checked_file(mut store, id)?)
+        (.None, .None, .Some(token)) => offered_input(state, mut store, token)?
+        _ => fail bad("say what to watch with one of `media_id`, `local_file_id` and `stream_token`")
+    }
+    let id = state.hls.start(config.data_dir, config.ffmpeg, input, preset, body.start_sec.to_u64()) catch {
+        keeno.brain.hls.Error.Full => fail Refusal { status: 503, message: "too many screens are watching, stop one first" }
+        keeno.brain.hls.Error.Unavailable => fail Refusal { status: 503, message: "ffmpeg couldn't be started on the host" }
+    }
+    http.Response.json(201, HlsReply { session_id: id, playlist: "/api/v1/hls/$id/index.m3u8", audio_preset: preset_name(preset) })
+}
+
+priv fn offered_input(state: State, mut store: keeno.store.Store, token: str) -> keeno.brain.hls.Input needs { std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let now = std.sys.Clock.now()
+    let stream: Option<Offered> = state.offers.with { offers =>
+        let offer = offers.find({ o => o.token == token && o.since_ns + OFFER_NS > now }) ?? return .None
+        .Some(offer.stream)
+    }
+    let .Some(offered) = stream else { fail Refusal { status: 404, message: "no such stream, look for streams again" } }
+    match offered {
+        .LocalFile(id) => .File(checked_file(mut store, id)?)
+        .Address(address) => .Address(address)
+        .Nowhere => fail Refusal { status: 409, message: "that stream can only be played through TorBox" }
+    }
+}
+
+/// The path of an indexed file, once it is certain that it lies in a folder in use.
+priv fn checked_file(mut store: keeno.store.Store, id: str) -> str needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let file = store.list_matched_files()?.find({ f => f.id == id }) ?? fail missing("file")
+    real_path(keeno.brain.scanner.active_folders(mut store)?, file)?
+}
+
+/// Where `file` really is. A link inside the folder that leads out of it is refused like a file
+/// that is out of it.
+priv fn real_path(folders: Vec<keeno.brain.scanner.MediaFolder>, file: keeno.store.LocalFile) -> str needs { std.sys.Fs } fails { Refusal } {
+    let outside = Refusal { status: 403, message: "that file isn't in a folder Keeno may use" }
+    if !keeno.brain.scanner.is_offered(folders, file) { fail outside }
+    let path = std.sys.Fs.resolve(file.path) catch { _ => fail Refusal { status: 404, message: "that file isn't there now" } }
+    if !folders.any({ f => f.source_id == file.source_id && f.holds(path) }) { fail outside }
+    path
+}
+
+/// A film's file. H.264 comes first, because Safari doesn't play HEVC from the segments Keeno makes.
+priv fn file_of_film(mut store: keeno.store.Store, id: str) -> str needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let media = store.get_media(id)? ?? fail missing("title")
+    if media.kind == .Series { fail bad("for a series, say which file with `local_file_id`") }
+    let folders = keeno.brain.scanner.active_folders(mut store)?
+    let refused: Option<Refusal> = .None
+    let fallback: Option<str> = .None
+    for file in store.list_local_files_for_media(media.id)? {
+        match try real_path(folders, file) {
+            .Err(why) => { if refused is .None { refused = .Some(why) } }
+            .Ok(path) => {
+                if (file.video_codec ?? "") == "h264" { return path }
+                if fallback is .None { fallback = .Some(path) }
+            }
+        }
+    }
+    fallback ?? fail refused ?? Refusal { status: 404, message: "that title isn't on the host's disks" }
+}
+
+/// One file of a session. Needs no database, and a phone asks every few seconds.
+priv fn get_hls_file(state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs } fails { Refusal } {
+    let id = checked_session(req)?
+    let name = path_param(req, 1)?
+    if !keeno.brain.hls.is_file_name(name) { fail bad("a session holds index.m3u8 and seg_00000.ts") }
+    let is_index = name == "index.m3u8"
+    match move state.hls.read(id, name) {
+        .Ready(bytes) => http.Response.bytes(200, if is_index { from_the_start(bytes) } else { move bytes })
+            .with_content_type(if is_index { "application/vnd.apple.mpegurl" } else { "video/mp2t" })
+            .with_header("Cache-Control", if is_index { "no-store" } else { "private, max-age=3600" })
+            .with_header("X-Content-Type-Options", "nosniff")
+        .NotYet => error_reply(503, "the film isn't ready yet").with_header("Retry-After", "1")
+        .Failed => fail Refusal { status: 422, message: "ffmpeg can't repackage that film" }
+        .Missing => fail missing(if is_index { "session" } else { "segment" })
+    }
+}
+
+/// A playlist that is still growing looks live, and players join live streams at the end.
+priv fn from_the_start(playlist: Vec<u8>) -> Vec<u8> {
+    let text = std.bytes.to_str(playlist) ?? return playlist.clone()
+    let rest = text.strip_prefix("#EXTM3U\n") ?? return playlist.clone()
+    std.bytes.of_str("#EXTM3U\n#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n$rest")
+}
+
+priv fn stop_hls(state: State, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process } fails { Refusal } {
+    if !state.hls.stop(checked_session(req)?) { fail missing("session") }
+    http.Response.no_content()
+}
+
+priv fn checked_session(req: http.Request) -> str fails { Refusal } {
+    let id = path_param(req, 0)?
+    if !keeno.brain.hls.is_session_id(id) { fail bad("that is not a session id") }
+    id
+}

@@ -1,0 +1,587 @@
+/// The phone's side of the daemon: playlists, throwing, the app itself, Tonight's Pick over real
+/// sockets, and Watch Here with a real `ffmpeg`. Nothing leaves the machine.
+namespace keeno.brain.api
+
+priv const FFMPEG: str = "/opt/homebrew/bin/ffmpeg"
+
+// ---------------------------------------------------------------- playlists
+
+test "a playlist gives its channels, with what it says about each" {
+    let list = keeno.brain.m3u.parse("""
+        #EXTM3U url-tvg="https://epg.test/guide.xml"
+        #EXTINF:-1 tvg-id="arte" tvg-logo="https://logos.test/arte.png" group-title="Culture, Film",ARTE HD
+        https://live.test/arte/index.m3u8
+
+        #EXTINF:-1,Plain
+        #EXTVLCOPT:http-user-agent=Keeno
+        http://live.test/plain.ts|User-Agent=Kodi
+        #EXTINF:0 tvg-name="From its tag" tvg-logo="file:///etc/passwd",
+        #EXTGRP:News
+        https://live.test/news.m3u8
+        """)?
+    assert !list.truncated && list.channels == [
+        keeno.brain.m3u.Channel { name: "ARTE HD", group: "Culture, Film", logo: .Some("https://logos.test/arte.png"), url: "https://live.test/arte/index.m3u8" }
+        keeno.brain.m3u.Channel { name: "Plain", group: "", logo: .None, url: "http://live.test/plain.ts" }
+        keeno.brain.m3u.Channel { name: "From its tag", group: "News", logo: .None, url: "https://live.test/news.m3u8" }
+    ]
+}
+
+test "a playlist's broken and dangerous entries are left out" {
+    let bad = [
+        "#EXTINF:-1,Local\nfile:///etc/passwd", "#EXTINF:-1,Script\njavascript:alert(1)", "#EXTINF:-1,Relative\nstream.m3u8"
+        "#EXTINF:-1,No host\nhttps://", "#EXTINF:-1,Space\nhttps://a.test/b c", "#EXTINF:-1\nhttps://a.test/nameless", "#EXTINF:-1 tvg-logo=\"open,X\nhttps://a.test/x"
+        "https://a.test/undescribed", "#EXTINF:", "#EXTINF:-1,Last", "#EXTINF:-1,é\n#EXTINF:-1 =\"\"é,\nhttps://a.test/é\u{7f}", "\u{0}\u{1}é"
+    ]
+    for entry in bad { assert keeno.brain.m3u.parse("#EXTM3U\r\n$entry\n")?.channels.is_empty() }
+    for text in ["", "é", "<html>", "#EXTINF:-1,A\nhttps://a.test/a"] { assert (try keeno.brain.m3u.parse(text)) is .Err(_) }
+
+    let long = "\u{feff}#EXTM3U\n"
+    for i in 0..keeno.brain.m3u.MAX_CHANNELS + 5 { long.push("#EXTINF:-1,Channel $i\nhttps://a.test/$i\n") }
+    let list = keeno.brain.m3u.parse(long)?
+    assert list.truncated && list.channels.len() == keeno.brain.m3u.MAX_CHANNELS
+}
+
+test "live channels come from the playlists that are on, and never give away the account behind them" {
+    let playlist = "#EXTM3U\n#EXTINF:-1 tvg-logo=\"https://logos.test/one.png?u=viewer%31\",One\nhttps://tv.test/live/viewer1/hunter2/1.ts\n#EXTINF:-1 group-title=\"Free\",Two\nhttps://open.test/two.m3u8\n"
+    let replies: Vec<keeno.net.Canned> = [
+        keeno.net.Canned { url: "https://tv.test/get.php?username=viewer1&password=hunter2&type=m3u_plus", response: keeno.net.Response { status: 200, body: std.bytes.of_str(playlist) } }
+    ]
+    provide { Bench, keeno.net.FakeHttps(replies), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        {
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            for (id, address, enabled) in [
+                ("tv", "https://tv.test/get.php?username=viewer1&password=hunter2&type=m3u_plus", true)
+                ("down", "https://down.test/s3cret/list.m3u", true), ("off", "https://off.test/s3cret/list.m3u", false)
+            ] {
+                store.upsert_source(keeno.store.Source {
+                    id: id.clone(), kind: .Live, name: id.clone(), config_json: std.Redacted.new("{\"url\":\"$address\"}"), enabled, priority: 0, created_at: 1
+                })?
+            }
+        }
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange, http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let res = server.get("/api/v1/live/channels")
+                assert res.status == 200
+                let text = res.body_text()?
+                for secret in ["viewer", "hunter2", "s3cret", "get.php"] { assert !text.contains(secret) }
+                let live = res.json<LiveChannels>()?
+                assert live.channels.len() == 2 && !live.truncated
+                assert live.channels[0].name == "One" && live.channels[0].url is .None && live.channels[0].logo is .None
+                assert live.channels[1].group == "Free" && live.channels[1].url == Option.Some("https://open.test/two.m3u8")
+                assert live.source_errors.len() == 1 && live.source_errors[0].source_id == "down" && live.source_errors[0].reason == "unreachable"
+
+                // The player gets the whole address, by way of the channel's id.
+                let id = live.channels[0].id.clone()
+                let _ = events()
+                assert post(server, "/api/v1/remote/throw", "{\"channel_id\":\"$id\"}").status == 200
+                assert is_error(post(server, "/api/v1/remote/throw", "{\"channel_id\":\"nope\"}"), 404)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- throw
+
+test "a phone's orders reach whoever listens, and nothing else gets through" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let throw_it = "/api/v1/remote/throw"
+                let good = [
+                    ("{\"url\":\" https://live.test/a.m3u8?k=1 \",\"title\":\"Final\",\"target\":\"mac\"}", "\"command\":\"throw\"", "\"url\":\"https://live.test/a.m3u8?k=1\"")
+                    ("{\"media_id\":\"heat\"}", "\"command\":\"throw\"", "\"title\":\"Heat\"")
+                    ("{\"action\":\"play\",\"media_id\":\"seinfeld\",\"episode_id\":\"sf-2\"}", "\"command\":\"throw\"", "\"episode_id\":\"sf-2\"")
+                    ("{\"action\":\"play\"}", "\"command\":\"play\"", "\"url\":null"), ("{\"action\":\"pause\"}", "\"command\":\"pause\"", "")
+                    ("{\"action\":\"seek\",\"value\":-10}", "\"command\":\"seek\"", "\"seek_by_sec\":-10"), ("{\"action\":\"next\"}", "\"command\":\"next\"", "")
+                    ("{\"action\":\"audio_preset\",\"value\":\"night_mode\"}", "\"command\":\"audio_preset\"", "\"audio_preset\":\"night_mode\"")
+                ]
+                for (body, first, second) in good {
+                    let res = post(server, throw_it, body)
+                    assert res.status == 200 && res.json<ThrowReply>()?.listeners == 1
+                    let heard = events()
+                    assert heard.len() == 1 && heard[0].starts_with("remote_command ") && heard[0].contains(first) && heard[0].contains(second)
+                }
+                let refused = [
+                    "{\"url\":\"file:///etc/passwd\"}", "{\"url\":\"javascript:alert(1)\"}", "{\"url\":\"\"}", "{\"url\":\"https://\"}", "{\"url\":\"ftp://a.test/b\"}"
+                    "{\"url\":\"https://a.test/\\u0000b\"}", "{\"url\":\"https://a.test/\\nb\"}", "{\"url\":\"https://a.test/a\",\"title\":\"a\\nb\"}"
+                    "{\"url\":\"https://a.test/a\",\"media_id\":\"heat\"}", "{\"url\":\"https://a.test/a\",\"action\":\"pause\"}", "{}", "{\"action\":\"reboot\"}"
+                    "{\"action\":\"seek\"}", "{\"action\":\"seek\",\"value\":1e300}", "{\"action\":\"seek\",\"value\":\"10\"}", "{\"action\":\"audio_preset\",\"value\":\"loud\"}"
+                    "{\"media_id\":\"heat\",\"episode_id\":\"sf-1\"}", "{\"action\":\"play\",\"target\":\"../mac\"}", "{\"path\":\"/etc/passwd\"}", "[]"
+                ]
+                for body in refused { assert is_error(post(server, throw_it, body), 400) }
+                assert is_error(post(server, throw_it, "{\"media_id\":\"nothing\"}"), 404)
+                assert events().is_empty()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the app
+
+test "the app and what it needs come from the daemon alone" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let files = [
+                    ("/remote", "text/html; charset=utf-8", "<title>Keeno</title>"), ("/remote/match?room=ABC234", "text/html; charset=utf-8", "view-match")
+                    ("/remote/manifest.webmanifest", "application/manifest+json", "\"theme_color\": \"#0b0a0c\""), ("/remote/sw.js", "text/javascript; charset=utf-8", "caches.open")
+                    ("/remote/app.js", "text/javascript; charset=utf-8", "EventSource"), ("/remote/app.css", "text/css; charset=utf-8", "#c8842a")
+                ]
+                for (path, kind, needle) in files {
+                    let res = server.get(path)
+                    assert res.status == 200 && (res.header("content-type") ?? "") == kind
+                    let text = res.body_text()?
+                    // Nothing from elsewhere: no address of another server anywhere.
+                    assert text.contains(needle) && !text.contains("http://") && !text.contains("https://…") == (path != "/remote" && !path.starts_with("/remote/match"))
+                }
+                assert (server.get("/remote").header("content-security-policy") ?? "").contains("default-src 'none'")
+                assert (server.get("/remote/sw.js").header("service-worker-allowed") ?? "") == "/remote"
+                let icon = server.get("/remote/icon.png")
+                assert icon.status == 200 && icon.body.len() > 1_000 && icon.body[..8].to_vec() == b"\x89PNG\r\n\x1a\n".to_vec()
+                assert server.get("/remote/other").status == 404
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Tonight's Pick
+
+/// Ada and Bob, who are Us together. Both wish for `mood`, and Bob has seen `heat`.
+priv fn seed_couple(dir: str) needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+    seed(dir)?
+    let store = keeno.store.Store.open(keeno.store.db_path(dir))?
+    defer keeno.store.Store.close(move store)
+    store.upsert_media(film("ran", "Ran"))?
+    for (id, kind) in [("ada", keeno.core.models.ProfileKind.Solo), ("bob", keeno.core.models.ProfileKind.Solo), ("us", keeno.core.models.ProfileKind.Together)] {
+        store.upsert_profile(keeno.store.Profile { id: id.clone(), name: id.clone(), kind, letterboxd_handle: .None, avatar_color: "#c8a45c", created_at: 1 })?
+    }
+    for id in ["ada", "bob"] {
+        store.add_together_member("us", id)?
+        store.upsert_letterboxd_entry(keeno.store.LetterboxdEntry {
+            profile_id: id.clone(), media_id: "mood", in_watchlist: true, watched: false, rating_half_stars: .None, lists_json: "[]", synced_at: 1
+        })?
+    }
+    store.upsert_letterboxd_entry(keeno.store.LetterboxdEntry {
+        profile_id: "bob", media_id: "heat", in_watchlist: false, watched: true, rating_half_stars: .None, lists_json: "[]", synced_at: 1
+    })?
+}
+
+test "a room's deck follows its filters, and falls back to films nobody has seen" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_couple(temp.path())?
+        assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let rooms = "/api/v1/match/rooms"
+                let cases = [
+                    ("{\"profile_id\":\"ada\",\"together_overlap\":true}", "watchlist_overlap", "mood")
+                    ("{\"together_overlap\":true,\"genre\":\"crime\",\"max_runtime_min\":120}", "watchlist_overlap", "mood")
+                    // `mood` is too short to be left out by length, so only `max_runtime_min` narrows this.
+                    ("{\"profile_id\":\"us\",\"max_runtime_min\":120}", "catalog", "mood")
+                    ("{}", "catalog", "mood,ran")
+                ]
+                for (body, source, ids) in cases {
+                    let res = post(server, rooms, body)
+                    assert res.status == 201
+                    let made = res.json<RoomMade>()?
+                    assert made.deck_source == source && made.join_path == "/remote/match?room=${made.room_id}"
+                    let dealt = [c.media_id.clone() for c in made.candidates]
+                    dealt.sort_unstable()
+                    assert std.text.join(dealt, ",") == ids
+                    assert post(server, rooms, body).json<RoomMade>()?.candidates.len() == dealt.len()
+                }
+                assert is_error(post(server, rooms, "{\"cached_4k_only\":true}"), 422)
+                assert is_error(post(server, rooms, "{\"max_runtime_min\":0}"), 400)
+                assert is_error(post(server, rooms, "{\"profile_id\":\"nobody\"}"), 404)
+
+                // The same rules hold without a socket.
+                let room = post(server, rooms, "{}").json<RoomMade>()?.room_id
+                let swipe = "/api/v1/match/$room/swipe"
+                assert is_error(post(server, swipe, "{\"participant_id\":\"a\",\"media_id\":\"heat\",\"vote\":\"yes\"}"), 400)
+                assert is_error(post(server, swipe, "{\"participant_id\":\"a\",\"media_id\":\"ran\",\"vote\":\"maybe\"}"), 400)
+                assert is_error(post(server, swipe, "{\"participant_id\":\"a b\",\"media_id\":\"ran\",\"vote\":\"yes\"}"), 400)
+                assert is_error(post(server, "/api/v1/match/NOROOM/swipe", "{\"participant_id\":\"a\",\"media_id\":\"ran\",\"vote\":\"yes\"}"), 404)
+                assert is_error(server.get("/api/v1/match/NOROOM"), 404)
+                for body in ["{\"participant_id\":\"a\",\"media_id\":\"ran\",\"vote\":\"yes\"}", "{\"participant_id\":\"a\",\"media_id\":\"ran\",\"vote\":\"yes\"}", "{\"participant_id\":\"b\",\"media_id\":\"ran\",\"vote\":\"no\"}"] {
+                    assert !post(server, swipe, body).json<SwipeReply>()?.matched
+                }
+                assert server.get("/api/v1/match/$room").json<keeno.brain.matchmaker.RoomView>()?.status == "swiping"
+                assert events().is_empty()
+                assert post(server, swipe, "{\"participant_id\":\"b\",\"media_id\":\"ran\",\"vote\":\"yes\"}").json<SwipeReply>()?.title == Option.Some("Ran")
+                assert events() == ["match_found {\"room_id\":\"$room\",\"media_id\":\"ran\",\"title\":\"Ran\"}"]
+                let view = server.get("/api/v1/match/$room").json<keeno.brain.matchmaker.RoomView>()?
+                assert view.status == "matched" && view.matched_media_id == Option.Some("ran") && view.participants.len() == 2
+            }
+        }
+    }
+}
+
+/// Opens a socket and shakes hands.
+priv fn open_socket(port: u16, room: str, person: str, mut seen: std.bytes.Bytes, origin: str = "http://localhost") -> Option<std.os.Fd> needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let fd = connect(port)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Net.send(fd, "GET /api/v1/match/$room/ws?participant_id=$person HTTP/1.1\r\nHost: localhost\r\nOrigin: $origin\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")?
+    // The key and its answer are the example in RFC 6455.
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    while std.sys.Clock.now() < deadline {
+        // The first frame may arrive with the answer, and frames aren't text.
+        let head = std.text.from_utf8_lossy(seen.view_of()[..head_len(seen)])
+        if !head.is_empty() { if head.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") { return .Some(move fd) } else { break } }
+        let got: u64 = std.sys.Net.recv_upto(fd, mut seen, 4_096) catch {
+            io => if io.kind is .WouldBlock { std.sys.Clock.sleep(std.time.millis(2)); continue } else { fail io }
+        }
+        if got == 0 { break }
+    }
+    std.sys.Net.close_quiet(move fd)
+    .None
+}
+
+priv fn send_text(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(text), .Some([1, 2, 3, 4]))
+    let _ = std.sys.Net.send_from(fd, frame, 0)?
+}
+
+/// Whether any whole text frame after the handshake holds `needle`. Waits up to two seconds.
+priv fn hears(fd: std.os.Fd, mut seen: std.bytes.Bytes, needle: str) -> bool needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    while true {
+        if frames_of(seen).any({ text => text.contains(needle) }) { return true }
+        if std.sys.Clock.now() >= deadline { return false }
+        let got: u64 = std.sys.Net.recv_upto(fd, mut seen, 4_096) catch {
+            io => if io.kind is .WouldBlock { std.sys.Clock.sleep(std.time.millis(2)); continue } else { fail io }
+        }
+        if got == 0 { return false }
+    }
+    false
+}
+
+/// Length of the handshake's answer with the empty line after it, or 0 if it isn't all there.
+priv fn head_len(seen: std.bytes.Bytes) -> u64 {
+    let all = seen.view_of()
+    for at in 4..all.len() + 1 { if all[at - 4..at] == b"\r\n\r\n" { return at } }
+    0
+}
+
+priv fn frames_of(seen: std.bytes.Bytes) -> Vec<str> {
+    let found: Vec<str> = []
+    let all = seen.view_of()
+    let at = head_len(seen)
+    while at < all.len() {
+        let http.WsDecoded.Frame { frame, consumed } = http.ws_decode_frame(all[at..], 65_536) else { break }
+        if frame.opcode == http.WS_OPCODE_TEXT { found.push(std.bytes.to_str(frame.payload) ?? "") }
+        at += consumed
+    }
+    found
+}
+
+/// Two phones and a listener. Returns the first thing that went wrong.
+priv fn play_match(port: u16) -> str needs { std.sys.Clock, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+    let made = ask(port, "POST", "/api/v1/match/rooms", "{\"profile_id\":\"ada\",\"together_overlap\":true}")
+    let room = quoted_after(made, "\"room_id\":\"")
+    if room.is_empty() { return "no room: $made" }
+    if !ask(port, "GET", "/api/v1/match/$room/ws", "").starts_with("HTTP/1.1 426") { return "a plain request got through" }
+
+    let listener = connect(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Net.send(listener, "GET /api/v1/events HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    let heard = std.bytes.Bytes.new()
+    if !wait_for(listener, mut heard, "text/event-stream")? { return "no event stream" }
+
+    let (from_a, from_b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let .Some(a) = open_socket(port, room, "phone-a", mut from_a)? else { return "A can't join" }
+    defer std.sys.Net.close_quiet(move a)
+    if !hears(a, mut from_a, "\"type\":\"welcome\"")? { return "A isn't greeted" }
+    let .Some(b) = open_socket(port, room, "phone-b", mut from_b)? else { return "B can't join" }
+    {
+        defer std.sys.Net.close_quiet(move b)
+        if !hears(a, mut from_a, "\"type\":\"joined\",\"room_id\":\"$room\",\"participant_id\":\"phone-b\"")? { return "A doesn't hear B join" }
+
+        send_text(a, "not json")?
+        if !hears(a, mut from_a, "\"type\":\"error\"")? { return "nonsense goes unanswered" }
+        send_text(a, "{\"type\":\"swipe\",\"media_id\":\"mood\",\"vote\":\"yes\"}")?
+        if !hears(b, mut from_b, "\"type\":\"swipe\",\"room_id\":\"$room\",\"participant_id\":\"phone-a\"")? { return "B doesn't hear A swipe" }
+        if frames_of(from_b).any({ t => t.contains("\"yes\"") || t.contains("\"type\":\"match\"") }) { return "A's vote got out" }
+        if !ask(port, "GET", "/api/v1/match/$room", "").contains("\"status\":\"swiping\"") { return "one vote made a match" }
+
+        send_text(b, "{\"type\":\"swipe\",\"media_id\":\"mood\",\"vote\":\"yes\"}")?
+        let found = "\"type\":\"match\",\"room_id\":\"$room\",\"media_id\":\"mood\",\"title\":\"In the Mood for Love\""
+        if !hears(a, mut from_a, found)? { return "A doesn't hear of the match" }
+        if !hears(b, mut from_b, found)? { return "B doesn't hear of the match" }
+        if !wait_for(listener, mut heard, "event: match_found\ndata: {\"room_id\":\"$room\",\"media_id\":\"mood\"")? { return "no match_found" }
+    }
+    if !hears(a, mut from_a, "\"type\":\"left\",\"room_id\":\"$room\",\"participant_id\":\"phone-b\"")? { return "A doesn't hear B leave" }
+
+    // Another website's page may not join, and neither may anybody in a room that isn't there.
+    let stranger = std.bytes.Bytes.new()
+    if move open_socket(port, room, "phone-c", mut stranger, "https://evil.test")? is .Some(fd) { std.sys.Net.close_quiet(move fd); return "another website's page joined" }
+    stranger.clear()
+    match move open_socket(port, "NOROOM", "phone-c", mut stranger)? {
+        .Some(fd) => { std.sys.Net.close_quiet(move fd); "joined a room that isn't there" }
+        .None => "ok"
+    }
+}
+
+test "two phones swipe over live sockets until both say yes, and everybody hears of it" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_couple(temp.path())?
+        let signals = std.sys.Signals.open([])?
+        defer { signals.close() ?? () }
+        let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
+        let port = bound.port()
+        let outcome: str = scope {
+            let token = std.tasks.scope_token()
+            let client = fork {
+                let result = play_match(port) catch {
+                    std.sys.IoError { kind, .. } => "the connection failed: $kind"
+                    std.Malformed { .. } => "the server sent something other than text"
+                }
+                std.tasks.CancelToken.cancel(token)
+                result
+            }
+            let _ = try (move bound).serve(config_for(temp.path()), signals)
+            match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => "the client task died" }
+        }
+        assert outcome == "ok"
+    }
+}
+
+// ---------------------------------------------------------------- Watch Here
+
+/// Makes an H.264 and AAC film of `seconds` seconds.
+priv fn make_film(path: str, seconds: u64) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(FFMPEG)
+    cmd.args = [
+        "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10:duration=$seconds", "-f", "lavfi", "-i", "sine=frequency=440:duration=$seconds"
+        "-c:v", "libx264", "-preset", "ultrafast", "-g", "10", "-pix_fmt", "yuv420p", "-c:a", "aac", "-y", path.clone()
+    ]
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// A folder `films` that is on, with `clip`, and one that is off, with `hidden`.
+priv fn seed_films(dir: str, seconds: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { keeno.store.Error, std.sys.IoError, std.sys.Nonzero } {
+    seed(dir)?
+    let films = std.path.join(dir, "films")
+    std.sys.Fs.make_dir_all(films)?
+    let clip = std.path.join(films, "it's a clip.mkv")
+    make_film(clip, seconds)?
+    let store = keeno.store.Store.open(keeno.store.db_path(dir))?
+    defer keeno.store.Store.close(move store)
+    for (id, path, enabled) in [("on", films.clone(), true), ("off", "/off", false)] {
+        store.upsert_source(keeno.store.Source {
+            id: id.clone(), kind: .Local, name: id.clone(), config_json: std.Redacted.new("{\"path\":\"$path\"}"), enabled, priority: 0, created_at: 1
+        })?
+    }
+    for (id, source, path) in [("clip", "on", clip.clone()), ("hidden", "off", "/off/film.mkv"), ("stray", "on", "/etc/hosts"), ("gone", "on", std.path.join(films, "gone.mkv"))] {
+        store.upsert_local_file(keeno.store.LocalFile {
+            id: id.clone(), source_id: source.clone(), path: path.clone(), size_bytes: 1, mtime: 1, media_id: .Some(if id == "clip" { "heat" } else { "mood" })
+            episode_id: .None, video_codec: .Some("h264"), hdr_format: .None, audio_codec: .None, width: .Some(160), height: .Some(90)
+        })?
+    }
+}
+
+/// Asks for the playlist until it is there. Gives up after ten seconds.
+priv fn playlist_of(server: http.TestServer, path: str) -> str needs { http.Exchange, std.sys.Clock } fails { std.Malformed } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let res = server.get(path)
+        if res.status == 200 && (res.header("content-type") ?? "") == "application/vnd.apple.mpegurl" { return res.body_text()? }
+        if res.status != 503 { return "status ${res.status}" }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    "too late"
+}
+
+/// Whether a process by that id is there, finished or not.
+priv fn is_there(pid: u32) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/ps")
+    cmd.args = ["-o", "pid=", "-p", "$pid"]
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    ran is .Some(_)
+}
+
+priv fn stream_a_film(dir: str, state: State) needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad, std.sys.IoError } {
+    provide { keeno.brain.server.ApiWorker(config_for(dir), state) } {
+        provide { keeno.brain.server.ApiExchange } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            // A film's file on this host is also offered as a stream, by a token.
+            let token = quoted_after(post(server, "/api/v1/streams/resolve", "{\"media_id\":\"heat\"}").body_text()?, "\"token\":\"")
+            for (what, preset) in [("\"local_file_id\":\"clip\"", "flat"), ("\"media_id\":\"heat\"", "dialogue_boost"), ("\"stream_token\":\"$token\"", "night_mode")] {
+                let made = post(server, "/api/v1/hls/start", "{$what,\"audio_preset\":\"$preset\"}")
+                assert made.status == 201
+                let session = made.json<HlsReply>()?
+                assert session.audio_preset == preset && session.playlist == "/api/v1/hls/${session.session_id}/index.m3u8"
+                let playlist = playlist_of(server, session.playlist)?
+                assert playlist.starts_with("#EXTM3U\n") && playlist.contains("seg_00000.ts")
+                let part = server.get("/api/v1/hls/${session.session_id}/seg_00000.ts")
+                assert part.status == 200 && (part.header("content-type") ?? "") == "video/mp2t"
+                // MPEG-TS comes in packets of 188 bytes that start with 0x47.
+                assert part.body.len() > 0 && part.body.len() % 188 == 0 && part.body[0] == 0x47 && part.body[188] == 0x47
+
+                let pids = state.hls.pids()
+                assert pids.len() == 1
+                let folder = std.path.join(std.path.join(dir, "hls"), session.session_id)
+                assert std.sys.Fs.exists(folder)?
+                assert server.call(http.TestReq.delete("/api/v1/hls/${session.session_id}")).status == 204
+                assert state.hls.count() == 0 && !is_there(pids[0]) && !std.sys.Fs.exists(folder)?
+                assert is_error(server.get(session.playlist), 404)
+                assert is_error(server.call(http.TestReq.delete("/api/v1/hls/${session.session_id}")), 404)
+            }
+        }
+    }
+}
+
+test "a film on disk becomes a stream a phone can play, and nothing of it stays behind" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_films(temp.path(), 2)?
+        let state = State.new()
+        defer State.close(move state)
+        stream_a_film(temp.path(), state)?
+    }
+}
+
+priv fn refuse_strangers(dir: str, state: State) needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let clip = std.path.join(dir, "films/it's a clip.mkv")
+    provide { keeno.brain.server.ApiWorker(config_for(dir), state) } {
+        provide { keeno.brain.server.ApiExchange } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            let start = "/api/v1/hls/start"
+            let cases = [
+                ("{\"local_file_id\":\"nothing\"}", 404u16), ("{\"local_file_id\":\"$clip\"}", 404), ("{\"local_file_id\":\"hidden\"}", 403), ("{\"local_file_id\":\"stray\"}", 403)
+                ("{\"local_file_id\":\"gone\"}", 403), ("{\"media_id\":\"nothing\"}", 404), ("{\"media_id\":\"mood\"}", 403), ("{\"media_id\":\"seinfeld\"}", 400)
+                ("{\"stream_token\":\"https://a.test/film.mkv\"}", 404), ("{\"stream_token\":\"00000000000000000000000000000000\"}", 404)
+                ("{\"path\":\"$clip\"}", 400), ("{\"url\":\"https://a.test/film.mkv\"}", 400), ("{}", 400), ("{\"media_id\":\"heat\",\"local_file_id\":\"clip\"}", 400)
+                ("{\"media_id\":\"heat\",\"audio_preset\":\"loud\"}", 400), ("{\"media_id\":\"heat\",\"start_sec\":-1}", 400)
+            ]
+            for (body, status) in cases { assert is_error(post(server, start, body), status) }
+            assert state.hls.count() == 0 && !std.sys.Fs.exists(std.path.join(dir, "hls"))?
+
+            let id = post(server, start, "{\"media_id\":\"heat\"}").json<HlsReply>()?.session_id
+            let _ = playlist_of(server, "/api/v1/hls/$id/index.m3u8")?
+            for name in ["..%2f..%2fkeeno.db", "../index.m3u8", "../../../etc/passwd", "%2e%2e", "seg_1.ts%00", "seg_.ts", "seg_1.tsx", "seg_a.ts", "index.m3u8.tmp", "SEG_00000.ts", "seg_00000000000000000001.ts"] {
+                let res = server.get("/api/v1/hls/$id/$name")
+                assert res.status == 400
+            }
+            for bad_id in ["..", "abc", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] { assert server.get("/api/v1/hls/$bad_id/index.m3u8").status == 400 }
+            assert is_error(server.get("/api/v1/hls/$id/seg_99999.ts"), 404)
+            assert is_error(server.get("/api/v1/hls/00000000000000000000000000000000/index.m3u8"), 404)
+        }
+    }
+}
+
+test "Watch Here opens only what the library or a search offered" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_films(temp.path(), 1)?
+        // A link inside the folder that leads out of it.
+        std.sys.Fs.symlink("/etc/hosts", std.path.join(std.path.join(temp.path(), "films"), "gone.mkv"))?
+        let state = State.new()
+        defer State.close(move state)
+        refuse_strangers(temp.path(), state)?
+    }
+}
+
+priv fn fill_up(dir: str, state: State) needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad, std.sys.IoError } {
+    provide { keeno.brain.server.ApiWorker(config_for(dir), state) } {
+        provide { keeno.brain.server.ApiExchange } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            let ids: Vec<str> = []
+            for _i in 0..keeno.brain.hls.MAX_SESSIONS { ids.push(post(server, "/api/v1/hls/start", "{\"media_id\":\"heat\"}").json<HlsReply>()?.session_id.clone()) }
+            assert is_error(post(server, "/api/v1/hls/start", "{\"media_id\":\"heat\"}"), 503)
+            assert !playlist_of(server, "/api/v1/hls/${ids[0]}/index.m3u8")?.contains("#EXT-X-ENDLIST")
+            let pids = state.hls.pids()
+            assert pids.len() == 4 && pids.all({ pid => is_there(pid) })
+
+            assert server.call(http.TestReq.delete("/api/v1/hls/${ids[0]}")).status == 204
+            assert !is_there(pids[0]) && is_there(pids[1])
+            assert state.hls.end_idle(std.sys.Clock.now()) == 0
+            assert state.hls.end_idle(std.sys.Clock.now() + keeno.brain.hls.IDLE_NS) == 3
+            assert !pids.any({ pid => is_there(pid) }) && state.hls.count() == 0
+            for id in ids { assert !std.sys.Fs.exists(std.path.join(std.path.join(dir, "hls"), id))? }
+        }
+    }
+}
+
+test "at most four films play at once, and those nobody watches end with their ffmpeg" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        // Long enough that every ffmpeg is still at work when it is ended.
+        seed_films(temp.path(), 600)?
+        let state = State.new()
+        defer State.close(move state)
+        fill_up(temp.path(), state)?
+    }
+}
+
+/// Whether an ffmpeg is reading a film below `dir`.
+priv fn is_playing(dir: str) -> bool needs { std.sys.Process } {
+    let search = std.sys.command("/usr/bin/pgrep")
+    search.args = ["-f", "file:$dir/films"]
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(search)
+    ran is .Some(_)
+}
+
+/// Starts a long film on a phone, and fetches a segment as large as a UHD film's.
+priv fn watch_long(port: u16, dir: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let made = ask(port, "POST", "/api/v1/hls/start", "{\"media_id\":\"heat\"}")
+    let id = quoted_after(made, "\"session_id\":\"")
+    if id.is_empty() { return "no session: $made" }
+    if !ask_until(port, "/api/v1/hls/$id/index.m3u8", "seg_00000.ts", true) { return "no playlist" }
+    let large: Vec<u8> = Vec.filled(20_000_000, 65)
+    let written = try std.sys.Fs.write(std.path.join(dir, "hls/$id/seg_99999.ts"), large)
+    if written is .Err(_) { return "can't write" }
+    let part = ask(port, "GET", "/api/v1/hls/$id/seg_99999.ts", "")
+    if !part.starts_with("HTTP/1.1 200") || part.len() < 20_000_000 { return "the segment is cut: ${part.len()} bytes" }
+    "ok"
+}
+
+test "a daemon that quits takes every ffmpeg and segment with it" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_films(temp.path(), 600)?
+        // What a daemon that crashed left behind.
+        std.sys.Fs.make_dir_all(temp.join("hls/0123")?)?
+        let signals = std.sys.Signals.open([])?
+        defer { signals.close() ?? () }
+        let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
+        let port = bound.port()
+        let dir = temp.path()
+        let (outcome, while_running) = scope {
+            let token = std.tasks.scope_token()
+            let client = fork {
+                let result = watch_long(port, dir)
+                let running = is_playing(dir)
+                std.tasks.CancelToken.cancel(token)
+                (result, running)
+            }
+            let _ = try (move bound).serve(config_for(temp.path()), signals)
+            match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => ("the client task died", false) }
+        }
+        assert outcome == "ok"
+        assert while_running && !is_playing(temp.path())
+        assert std.sys.Fs.list(temp.join("hls")?)?.is_empty()
+    }
+}

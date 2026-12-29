@@ -16,6 +16,8 @@ pub struct Config {
     pub token_key: [u8; 32]
     /// `.None` without a TMDb token: titles then keep what their file names say.
     pub tmdb: Option<keeno.net.tmdb.TmdbConfig>
+    /// The `ffmpeg` that Watch Here runs: a path, or a name to look up in `$PATH`.
+    pub ffmpeg: str
 }
 
 /// What requests running at the same time share. Make one for the whole daemon. Not marked `linear`,
@@ -30,24 +32,39 @@ pub struct State {
     priv races: keeno.net.racer.SharedRaces
     /// Counts edits to the sources, for [[keeno.brain.follower]].
     pub source_changes: std.sync.Atomic<u64>
+    /// Tonight's Pick.
+    pub matches: keeno.brain.matchmaker.MatchHub
+    /// Films being watched on phones.
+    pub hls: keeno.brain.hls.HlsManager
+    /// Streams clients were offered.
+    priv offers: std.sync.Mutex<Vec<Offer>>
+    /// Live channels, as last read.
+    priv playlists: std.sync.Mutex<Vec<Playlist>>
 }
 
 pub fn State.new() -> State {
     State {
         syncing: std.sync.Atomic.new<bool>(false), advancing: std.sync.Mutex.new(())
         races: keeno.net.racer.SharedRaces.new(), source_changes: std.sync.Atomic.new<u64>(0)
+        matches: keeno.brain.matchmaker.MatchHub.new(), hls: keeno.brain.hls.HlsManager.new()
+        offers: std.sync.Mutex.new<Vec<Offer>>([]), playlists: std.sync.Mutex.new<Vec<Playlist>>([])
     }
 }
 
-pub fn State.close(move state: State) {
-    let State { syncing: _, advancing, races, source_changes: _ } = move state
+/// Also ends every film being watched on a phone.
+pub fn State.close(move state: State) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let State { syncing: _, advancing, races, source_changes: _, matches, hls, offers, playlists } = move state
+    hls.close()
+    matches.close()
+    std.sync.Mutex.into_inner(move offers)
+    std.sync.Mutex.into_inner(move playlists)
     std.sync.Mutex.into_inner(move advancing)
     keeno.net.racer.SharedRaces.release(move races)
 }
 
 /// Everything a handler may reach.
 pub bundle Services = {
-    http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks
+    http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks
 }
 
 /// A request Keeno won't carry out. `message` goes to the client.
@@ -74,6 +91,7 @@ priv fn missing(what: str) -> Refusal { Refusal { status: 404, message: "no such
 pub enum Route {
     Health, ListProfiles, CreateProfile, UpdateProfile, AddMember, Home, Media, ResolveStreams, WatchProgress
     ListChannels, CreateChannel, NextEpisode, ListSources, SaveSource, SyncSources, Art, Events
+    ListLiveChannels, Throw, CreateRoom, GetRoom, Swipe, MatchSocket, StartHls, HlsFile, StopHls, Pwa
 }
 
 /// Every route with its method and path. A route's id is its position here.
@@ -96,21 +114,50 @@ pub fn routes() -> Vec<(http.Method, str, Route)> {
         (.Post, "/api/v1/sources/sync", .SyncSources)
         (.Get, "/api/v1/art/{media_id}/{variant}", .Art)
         (.Get, "/api/v1/events", .Events)
+        (.Get, "/api/v1/live/channels", .ListLiveChannels)
+        (.Post, "/api/v1/remote/throw", .Throw)
+        (.Post, "/api/v1/match/rooms", .CreateRoom)
+        (.Get, "/api/v1/match/{room_id}", .GetRoom)
+        (.Post, "/api/v1/match/{room_id}/swipe", .Swipe)
+        (.Get, "/api/v1/match/{room_id}/ws", .MatchSocket)
+        (.Post, "/api/v1/hls/start", .StartHls)
+        (.Get, "/api/v1/hls/{session_id}/{file}", .HlsFile)
+        (.Delete, "/api/v1/hls/{session_id}", .StopHls)
+        (.Get, "/remote", .Pwa)
+        (.Get, "/remote/match", .Pwa)
+        (.Get, "/remote/manifest.webmanifest", .Pwa)
+        (.Get, "/remote/sw.js", .Pwa)
+        (.Get, "/remote/app.js", .Pwa)
+        (.Get, "/remote/app.css", .Pwa)
+        (.Get, "/remote/icon.png", .Pwa)
     ]
 }
 
 /// Answers one request.
 pub fn respond(config: Config, state: State, route: Route, req: http.Request) -> http.Response needs { Services } {
-    // Artwork needs no database, and a page of posters asks for dozens at once.
-    if route == .Art { return answer_art(config, req) }
+    if answer_without_library(config, state, route, req) is .Some(reply) { return move reply }
     match move (try answer(config, state, route, req)) {
         .Ok(reply) => reply
         .Err(error) => store_reply(error)
     }
 }
 
-priv fn answer_art(config: Config, req: http.Request) -> http.Response needs { std.sys.Fs } {
-    try { get_art(config, req)? } catch { Refusal { status, message } => error_reply(status, message) }
+/// Whatever needs no database. A page of posters asks for dozens at once, and a phone that is
+/// watching asks every few seconds.
+priv fn answer_without_library(config: Config, state: State, route: Route, req: http.Request) -> Option<http.Response> needs {
+    http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Process
+} {
+    try {
+        .Some(match route {
+            .Art => get_art(config, req)?
+            .HlsFile => get_hls_file(state, req)?
+            .StopHls => stop_hls(state, req)?
+            .GetRoom => get_room(state, req)?
+            .Swipe => swipe_film(state, req)?
+            .Pwa => keeno.brain.pwa.page(std.bytes.to_str(req.path()) ?? "") ?? error_reply(404, "not found")
+            _ => return .None
+        })
+    } catch { Refusal { status, message } => .Some(error_reply(status, message)) }
 }
 
 priv fn answer(config: Config, state: State, route: Route, req: http.Request) -> http.Response needs { Services } fails { keeno.store.Error } {
@@ -133,7 +180,11 @@ priv fn answer(config: Config, state: State, route: Route, req: http.Request) ->
             .ListSources => list_sources(mut store)?
             .SaveSource => save_source(state, mut store, req)?
             .SyncSources => sync_sources(config, state, mut store, req)?
-            .Art | .Events => error_reply(404, "not found")
+            .ListLiveChannels => list_live_channels(config, state, mut store)?
+            .Throw => throw_to_player(state, mut store, req)?
+            .CreateRoom => create_room(state, mut store, req)?
+            .StartHls => start_hls(config, state, mut store, req)?
+            .Art | .Events | .GetRoom | .Swipe | .MatchSocket | .HlsFile | .StopHls | .Pwa => error_reply(404, "not found")
         }
     } catch {
         Refusal { status, message } => error_reply(status, message)

@@ -1,0 +1,271 @@
+/// `keeno.brain.hls`: "Watch Here". Safari can't open an MKV, so `ffmpeg` repackages one as an HLS
+/// stream while the phone watches. The picture is copied, never re-encoded, and only the sound is
+/// converted.
+///
+/// Each session is one `ffmpeg` and one folder, `{data_dir}/hls/{session_id}`. Both go when the
+/// phone is done, when nobody has asked for a segment in five minutes, and when the daemon stops.
+namespace keeno.brain.hls
+
+/// Films being repackaged at once, so that phones can't swamp the host.
+pub const MAX_SESSIONS: u64 = 4
+
+/// How long a session lasts without a request: five minutes.
+pub const IDLE_NS: u64 = 300_000_000_000
+
+/// How often [[watch]] looks for sessions to end: five seconds.
+priv const SWEEP_NS: u64 = 5_000_000_000
+
+/// Longest file name served: `seg_` and at most ten digits, then `.ts`.
+priv const MAX_FILE_NAME: u64 = 17
+
+/// Largest segment served. Four seconds of a UHD Blu-ray copy are about 60 MB.
+pub const MAX_SEGMENT_BYTES: u64 = 167_772_160
+
+/// What to play. Made only from things the daemon has checked, never from a caller's own words.
+pub enum Input {
+    /// An absolute path.
+    File(str)
+    /// A web address, which may hold a debrid token.
+    Address(std.Redacted<str>)
+}
+
+/// One `ffmpeg` and its folder.
+priv struct Session {
+    priv id: str
+    priv dir: str
+    priv child: std.sys.IoChild
+    /// `std.sys.Clock.now()` at the last request.
+    priv used_ns: u64
+}
+
+priv struct Desk {
+    priv sessions: Vec<Session>
+    /// Sessions about to start, which count towards [[MAX_SESSIONS]].
+    priv starting: u64
+}
+
+/// Every session of the daemon. Has to be closed, which stops them all.
+pub struct HlsManager { priv desk: std.sync.Mutex<Desk> }
+
+pub fn HlsManager.new() -> HlsManager {
+    HlsManager { desk: std.sync.Mutex.new(Desk { sessions: Vec.new_linear<Session>(), starting: 0 }) }
+}
+
+pub fn HlsManager.close(move hls: HlsManager) needs { std.sys.Fs, std.sys.Process } {
+    let HlsManager { desk } = move hls
+    let Desk { sessions, starting: _ } = std.sync.Mutex.into_inner(move desk)
+    end_all(move sessions)
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Error {
+    /// [[MAX_SESSIONS]] are running.
+    Full
+    /// The folder couldn't be made or `ffmpeg` couldn't be started.
+    Unavailable
+}
+
+/// `ffmpeg` with everything but its input, which `argv` of the running process must not reveal.
+priv fn arguments(input: Input, preset: keeno.core.models.AudioPreset, from_sec: u64) -> Vec<str> {
+    let args: Vec<str> = ["-hide_banner", "-loglevel", "error"]
+    // Ten times as fast as it plays: a phone that wanders off leaves minutes on the disk, not a film.
+    args.append_cloned(["-readrate", "10", "-readrate_initial_burst", "60"])
+    match input {
+        // Files may open only files, and streams only the web: neither can pull in the other.
+        .File(path) => args.append_cloned(["-nostdin", "-ss", "$from_sec", "-protocol_whitelist", "file", "-i", "file:$path"])
+        .Address(_) => args.append_cloned(["-f", "concat", "-safe", "0", "-protocol_whitelist", "pipe,fd,http,https,tcp,tls,crypto", "-i", "pipe:0"])
+    }
+    // `V` leaves out cover art, which also counts as video.
+    args.append_cloned(["-map", "0:V:0", "-map", "0:a:0?", "-sn", "-dn", "-c:v", "copy", "-c:a", "aac", "-ac", "2", "-b:a", "192k"])
+    let filter = audio_filter(preset)
+    if !filter.is_empty() { args.append_cloned(["-af", filter]) }
+    // An `event` playlist only ever grows, so a phone can seek back to any segment.
+    args.append_cloned(["-f", "hls", "-hls_time", "4", "-hls_list_size", "0", "-hls_playlist_type", "event"])
+    args.append_cloned(["-hls_flags", "independent_segments+temp_file", "-hls_segment_filename", "seg_%05d.ts", "index.m3u8"])
+    args
+}
+
+/// The graphs `keeno.player` uses, without mpv's `lavfi=[..]`.
+pub fn audio_filter(preset: keeno.core.models.AudioPreset) -> str {
+    match preset {
+        .Flat => ""
+        .DialogueBoost => "highpass=f=80,equalizer=f=2500:t=q:w=1.2:g=4,acompressor=threshold=-20dB:ratio=2.5:attack=15:release=150"
+        .NightMode => "highpass=f=60,dynaudnorm=f=150:g=15:p=0.9:m=10:s=12"
+    }
+}
+
+/// What `ffmpeg` reads from its standard input to open a stream. Unlike an argument, nobody can see
+/// it with `ps`. Without `tls_verify`, `ffmpeg` would accept any certificate.
+priv fn address_script(address: str, from_sec: u64) -> str {
+    let quoted = std.text.replace(address, "'", "%27")
+    // A list can't be searched with `-ss`, only its entries.
+    "ffconcat version 1.0\nfile '$quoted'\ninpoint $from_sec\noption reconnect 1\noption reconnect_streamed 1\noption tls_verify 1\noption ca_file /etc/ssl/cert.pem\n"
+}
+
+/// Where a session keeps its files.
+priv fn root_of(data_dir: str) -> str { std.path.join(data_dir, "hls") }
+
+/// Starts repackaging `input` with `program`, `from_sec` seconds into it, and returns the session's id. The playlist appears
+/// once the first segment is ready.
+pub fn HlsManager.start(hls: HlsManager, data_dir: str, program: str, input: Input, preset: keeno.core.models.AudioPreset, from_sec: u64 = 0) -> str needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error } {
+    let has_room = hls.desk.with { mut d =>
+        let fits = d.sessions.len_linear() + d.starting < MAX_SESSIONS
+        if fits { d.starting += 1 }
+        fits
+    }
+    if !has_room { fail .Full }
+    match move (try launch(data_dir, program, input, preset, from_sec)) {
+        .Ok(session) => {
+            let id = session.id.clone()
+            hls.desk.with { mut d => d.starting -= 1; d.sessions.push_linear(move session) }
+            id
+        }
+        .Err(_) => {
+            hls.desk.with { mut d => d.starting -= 1 }
+            fail .Unavailable
+        }
+    }
+}
+
+priv fn launch(data_dir: str, program: str, input: Input, preset: keeno.core.models.AudioPreset, from_sec: u64) -> Session needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { std.sys.IoError } {
+    let random = std.sys.Random.bytes(16) catch { _ => fail std.sys.IoError { path: "", kind: .Denied } }
+    let id = std.text.to_hex(random)
+    let dir = std.path.join(root_of(data_dir), id)
+    std.sys.Fs.make_dir_all(dir)?
+    errdefer remove_quietly(dir)
+    let command = std.sys.command(program)
+    command.args = arguments(input, preset, from_sec)
+    command.cwd = dir.clone()
+    // The daemon's own environment holds the TMDb token.
+    command.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    // Its complaints quote addresses, so nothing keeps them.
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: if input is .Address(_) { .Pipe } else { .Null }, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+    if input is .Address(address) {
+        let sent = try child.write_all(std.bytes.of_str(address_script(address.expose(), from_sec)))
+        if sent is .Err(_) { child.abort(); fail std.sys.IoError { path: "", kind: .BrokenPipe } }
+        child.close_stdin()
+    }
+    Session { id, dir, child, used_ns: std.sys.Clock.now() }
+}
+
+/// What a phone gets when it asks for a file.
+pub enum Served {
+    Ready(Vec<u8>)
+    /// `ffmpeg` hasn't written it yet.
+    NotYet
+    /// `ffmpeg` gave up without a first segment.
+    Failed
+    Missing
+}
+
+/// Whether `id` could name a session: 32 hexadecimal digits.
+pub fn is_session_id(id: str) -> bool { id.len() == 32 && std.bytes.of_str(id).all({ b => std.text.is_ascii_hexdigit(b) }) }
+
+/// Whether `name` is `index.m3u8` or `seg_` and digits and `.ts`. Nothing else is ever opened, so no
+/// name can lead out of the folder.
+pub fn is_file_name(name: str) -> bool {
+    if name == "index.m3u8" { return true }
+    if name.len() > MAX_FILE_NAME { return false }
+    let digits = (name.strip_prefix("seg_") ?? return false).strip_suffix(".ts") ?? return false
+    !digits.is_empty() && std.bytes.of_str(digits).all({ b => b >= '0' && b <= '9' })
+}
+
+/// Reads one of a session's files and keeps the session going.
+pub fn HlsManager.read(hls: HlsManager, id: str, name: str) -> Served needs { std.sys.Clock, std.sys.Fs } {
+    if !is_session_id(id) || !is_file_name(name) { return .Missing }
+    let now = std.sys.Clock.now()
+    let found: Option<(str, bool)> = hls.desk.with { mut d =>
+        let at = position(d.sessions, id) ?? return .None
+        d.sessions[at].used_ns = now
+        let ended = (try d.sessions[at].child.try_wait()) is .Ok(.Some(_))
+        .Some((d.sessions[at].dir.clone(), ended))
+    }
+    let .Some((dir, ended)) = found else { return .Missing }
+    let path = std.path.join(dir, name)
+    let size = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return if name != "index.m3u8" { .Missing } else if ended { .Failed } else { .NotYet } }
+    if size.len > MAX_SEGMENT_BYTES { return .Failed }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .Missing }
+    .Ready(bytes)
+}
+
+priv fn position(sessions: Vec<Session>, id: str) -> Option<u64> {
+    for i in 0..sessions.len_linear() { if sessions[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Ends one session. False if there is none by that id.
+pub fn HlsManager.stop(hls: HlsManager, id: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let taken: Option<Session> = hls.desk.with { mut d =>
+        let at = position(d.sessions, id) ?? return .None
+        d.sessions.try_remove(at)
+    }
+    // Ended outside the lock, since a drive that hangs can hold up `ffmpeg`'s end.
+    match move taken {
+        .Some(session) => { end(move session); true }
+        .None => false
+    }
+}
+
+/// Ends the sessions nobody has used since [[IDLE_NS]] before `now_ns`. Returns how many.
+pub fn HlsManager.end_idle(hls: HlsManager, now_ns: u64) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    let idle = hls.desk.with { mut d =>
+        let taken = Vec.new_linear<Session>()
+        let i: u64 = 0
+        while i < d.sessions.len_linear() {
+            // Collects an `ffmpeg` that has finished, which would otherwise linger as a zombie.
+            d.sessions[i].child.try_wait() catch { std.sys.IoError { .. } => .None }
+            let used = d.sessions[i].used_ns
+            if now_ns > used && now_ns - used >= IDLE_NS {
+                let .Some(session) = d.sessions.try_remove(i) else { break }
+                taken.push_linear(move session)
+            } else { i += 1 }
+        }
+        move taken
+    }
+    let count = idle.len_linear()
+    end_all(move idle)
+    count
+}
+
+/// How many sessions there are.
+pub fn HlsManager.count(hls: HlsManager) -> u64 { hls.desk.with { d => d.sessions.len_linear() } }
+
+/// The process ids of the running `ffmpeg`s.
+pub fn HlsManager.pids(hls: HlsManager) -> Vec<u32> {
+    hls.desk.with { d =>
+        let pids: Vec<u32> = []
+        for i in 0..d.sessions.len_linear() { pids.push(d.sessions[i].child.pid()) }
+        pids
+    }
+}
+
+priv fn end_all(move sessions: Vec<Session>) needs { std.sys.Fs, std.sys.Process } {
+    sessions.drain_with { move session => end(move session) }
+}
+
+/// Kills `ffmpeg`, waits until it is gone, and removes its folder.
+priv fn end(move session: Session) needs { std.sys.Fs, std.sys.Process } {
+    let Session { id: _, dir, child, used_ns: _ } = move session
+    child.abort()
+    remove_quietly(dir)
+}
+
+priv fn remove_quietly(dir: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(dir) ?? () }
+
+/// Removes what a daemon that crashed left behind. An `ffmpeg` that outlived it can't write its next
+/// segment then, and ends too.
+pub fn clear_leftovers(data_dir: str) needs { std.sys.Fs } { remove_quietly(root_of(data_dir)) }
+
+/// Ends idle sessions until `stop` is set.
+pub fn watch(hls: HlsManager, stop: std.sync.WaitFlag) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    while !stop.is_set() {
+        let _ = hls.end_idle(std.sys.Clock.now())
+        let _ = stop.wait_timeout(SWEEP_NS)
+    }
+}
