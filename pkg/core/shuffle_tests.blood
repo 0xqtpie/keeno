@@ -1,0 +1,300 @@
+namespace keeno.core.shuffle
+
+const DAY: i64 = 86_400
+const NOW: i64 = 1_800_000_000
+
+priv fn show_of(id: str, weight: u32) -> ShowWeight {
+    ShowWeight { series_id: id.clone(), weight, allowed_seasons: [], blocked_seasons: [] }
+}
+
+/// `count` episodes of one season, with ids such as `office-s2e1`.
+priv fn season_of(series: str, season: u32, count: u32) -> Vec<EpisodeEntry> {
+    let out: Vec<EpisodeEntry> = []
+    for n in 1..=count {
+        out.push(EpisodeEntry { episode_id: "$series-s${season}e$n", series_id: series.clone(), season, episode: n })
+    }
+    out
+}
+
+priv fn played(entry: EpisodeEntry, at: i64) -> PlayRecord {
+    PlayRecord { episode_id: entry.episode_id.clone(), series_id: entry.series_id.clone(), played_at_sec: at }
+}
+
+priv fn both(a: Vec<EpisodeEntry>, b: Vec<EpisodeEntry>) -> Vec<EpisodeEntry> {
+    let out = a.clone()
+    out.append_cloned(b)
+    out
+}
+
+/// A drawn channel: up to 4 shows, 14 episodes, and 20 unordered plays, some of them for
+/// episodes or shows the channel does not have, and some dated after `NOW`.
+priv struct Channel {
+    shows: Vec<ShowWeight>
+    episodes: Vec<EpisodeEntry>
+    history: Vec<PlayRecord>
+    config: ShuffleConfig
+    seed: u64
+}
+
+priv fn draw_channel(mut t: std.Tape) -> Channel {
+    let shows: Vec<ShowWeight> = []
+    for i in 0..t.pick(5) {
+        shows.push(ShowWeight {
+            series_id: "show$i"
+            weight: t.pick(4).to_u32()
+            allowed_seasons: t.vec<u32>(2) { mut t => t.pick(4).to_u32() }
+            blocked_seasons: t.vec<u32>(1) { mut t => t.pick(4).to_u32() }
+        })
+    }
+    let episodes: Vec<EpisodeEntry> = []
+    for i in 0..t.pick(15) {
+        episodes.push(EpisodeEntry {
+            episode_id: "ep$i"
+            series_id: "show${t.pick(5)}"
+            season: t.pick(4).to_u32()
+            episode: i.to_u32()
+        })
+    }
+    let history: Vec<PlayRecord> = []
+    for _ in 0..t.pick(21) {
+        let at = NOW - t.int_span(-2, 60) * DAY
+        let k = t.pick(16)
+        if episodes.get_view(k) is .Some(entry) {
+            history.push(played(entry, at))
+        } else {
+            history.push(PlayRecord { episode_id: "gone$k", series_id: "show${t.pick(6)}", played_at_sec: at })
+        }
+    }
+    let config = ShuffleConfig {
+        repeat_window_pct: t.pick(121).to_u8()
+        repeat_window_days: t.pick(45).to_u32()
+        avoid_back_to_back_show: t.bool()
+    }
+    Channel { shows, episodes, history, config, seed: t.pick_any() }
+}
+
+priv fn pick_from(c: Channel) -> Option<ShufflePick> {
+    pick_next(c.shows, c.episodes, c.history, c.config, NOW, c.seed)
+}
+
+// The oracle below restates the rules directly from the history, without the engine's ranking.
+
+priv fn oracle_eligible(c: Channel, entry: EpisodeEntry) -> bool {
+    for s in c.shows {
+        if s.series_id == entry.series_id {
+            if s.weight == 0 || s.blocked_seasons.contains(entry.season) { return false }
+            return s.allowed_seasons.is_empty() || s.allowed_seasons.contains(entry.season)
+        }
+    }
+    false
+}
+
+/// When an episode last played, with the record's index to break ties.
+priv fn oracle_last(c: Channel, episode_id: str) -> Option<(i64, u64)> {
+    let best: Option<(i64, u64)> = .None
+    for i in 0..c.history.len() {
+        let play = c.history[i]
+        if play.episode_id != episode_id { continue }
+        let later = match best { .Some(b) => play.played_at_sec >= b.0, .None => true }
+        if later { best = .Some((play.played_at_sec, i)) }
+    }
+    best
+}
+
+priv fn is_after(a: (i64, u64), b: (i64, u64)) -> bool { a.0 > b.0 || (a.0 == b.0 && a.1 > b.1) }
+
+priv fn oracle_held_back(c: Channel, entry: EpisodeEntry) -> bool {
+    let .Some(mine) = oracle_last(c, entry.episode_id) else { return false }
+    let days = c.config.repeat_window_days.to_i64()
+    if days > 0 && NOW - mine.0 <= days * DAY { return true }
+    let eligible: u64 = 0
+    let newer: u64 = 0
+    for other in c.episodes {
+        if !oracle_eligible(c, other) { continue }
+        eligible += 1
+        if oracle_last(c, other.episode_id) is .Some(at) && is_after(at, mine) { newer += 1 }
+    }
+    let pct = std.num.min(c.config.repeat_window_pct.to_u64(), 100)
+    newer < eligible * pct / 100
+}
+
+/// Every episode the rules offer: outside the window, or all eligible ones when none is.
+priv fn oracle_offered(c: Channel) -> Vec<EpisodeEntry> {
+    let eligible = [e.clone() for e in c.episodes if oracle_eligible(c, e)]
+    let fresh = [e.clone() for e in eligible if !oracle_held_back(c, e)]
+    if fresh.is_empty() { eligible } else { fresh }
+}
+
+priv fn oracle_last_show(c: Channel) -> Option<str> {
+    let best: Option<(i64, u64)> = .None
+    for i in 0..c.history.len() {
+        let key = (c.history[i].played_at_sec, i)
+        let later = match best { .Some(b) => is_after(key, b), .None => true }
+        if later { best = .Some(key) }
+    }
+    match best { .Some(b) => .Some(c.history[b.1].series_id.clone()), .None => .None }
+}
+
+test "season allowlists and blocklists are never violated, and only an empty pool answers None" {
+    verify.property(name: "season_filters", seed: 681, trials: 400) { mut t =>
+        let c = draw_channel(mut t)
+        match pick_from(c) {
+            .Some(pick) => oracle_eligible(c, pick.episode)
+            .None => !c.episodes.any({ e => oracle_eligible(c, e) })
+        }
+    }
+}
+
+test "nothing repeats inside the window while a fresh episode exists" {
+    verify.property(name: "anti_repeat", seed: 682, trials: 400) { mut t =>
+        let c = draw_channel(mut t)
+        let has_fresh = c.episodes.any({ e => oracle_eligible(c, e) && !oracle_held_back(c, e) })
+        match pick_from(c) {
+            .Some(pick) => pick.fallback_used != has_fresh && oracle_held_back(c, pick.episode) != has_fresh
+            .None => !has_fresh
+        }
+    }
+}
+
+test "a show never plays twice in a row while another show has an episode to offer" {
+    verify.property(name: "back_to_back", seed: 683, trials: 400) { mut t =>
+        let drawn = draw_channel(mut t)
+        let c = Channel { config: ShuffleConfig { avoid_back_to_back_show: true, ..drawn.config }, ..drawn }
+        let .Some(pick) = pick_from(c) else { return true }
+        let .Some(last) = oracle_last_show(c) else { return true }
+        pick.episode.series_id != last || !oracle_offered(c).any({ e => e.series_id != last })
+    }
+}
+
+test "the fallback is the least recently played episode the back-to-back rule allows" {
+    verify.property(name: "fallback", seed: 684, trials: 400) { mut t =>
+        let drawn = draw_channel(mut t)
+        // A window longer than any drawn play makes the fallback common.
+        let c = Channel { config: ShuffleConfig { repeat_window_days: 90, ..drawn.config }, ..drawn }
+        let .Some(pick) = pick_from(c) else { return true }
+        if !pick.fallback_used { return true }
+        let offered = oracle_offered(c)
+        let last = oracle_last_show(c) ?? ""
+        let others = [e.clone() for e in offered if e.series_id != last]
+        if c.config.avoid_back_to_back_show && !others.is_empty() { offered = move others }
+        let .Some(mine) = oracle_last(c, pick.episode.episode_id) else { return false }
+        offered.all({ e =>
+            match oracle_last(c, e.episode_id) { .Some(at) => !is_after(mine, at), .None => false }
+        })
+    }
+}
+
+test "a sequence is the same picks made one at a time" {
+    verify.property(name: "sequence", seed: 685, trials: 150) { mut t =>
+        let c = draw_channel(mut t)
+        let queue = pick_sequence(c.shows, c.episodes, c.history, c.config, NOW, c.seed, 6)
+        let plays = c.history.clone()
+        let seed = c.seed
+        for pick in queue {
+            let .Some(single) = pick_next(c.shows, c.episodes, plays, c.config, NOW, seed) else { return false }
+            if single.episode.episode_id != pick.episode.episode_id { return false }
+            if single.fallback_used != pick.fallback_used || single.next_seed != pick.next_seed { return false }
+            plays.push(played(pick.episode, NOW + 2 * DAY))
+            seed = pick.next_seed
+        }
+        let has_eligible = c.episodes.any({ e => oracle_eligible(c, e) })
+        queue.len() == (if has_eligible { 6 } else { 0 })
+    }
+}
+
+test "the defaults are 60 percent, 30 days, and no back-to-back show" {
+    assert ShuffleConfig {} == ShuffleConfig {
+        repeat_window_pct: 60
+        repeat_window_days: 30
+        avoid_back_to_back_show: true
+    }
+}
+
+test "empty and switched-off channels answer None" {
+    let episodes = season_of("office", 1, 3)
+    assert pick_next([], [], [], ShuffleConfig {}, NOW, 1).is_none()
+    assert pick_next([show_of("office", 1)], [], [], ShuffleConfig {}, NOW, 1).is_none()
+    assert pick_next([], episodes, [], ShuffleConfig {}, NOW, 1).is_none()
+    assert pick_next([show_of("office", 0)], episodes, [], ShuffleConfig {}, NOW, 1).is_none()
+    assert pick_sequence([show_of("office", 0)], episodes, [], ShuffleConfig {}, NOW, 1, 5).is_empty()
+}
+
+test "extreme clocks, windows, and weights do not trap" {
+    let shows: Vec<ShowWeight> = [show_of("office", std.u32.MAX), show_of("trek", std.u32.MAX)]
+    let episodes = both(season_of("office", 1, 2), season_of("trek", 1, 2))
+    let config = ShuffleConfig { repeat_window_pct: 255, repeat_window_days: std.u32.MAX }
+    let history: Vec<PlayRecord> = [played(episodes[0], std.i64.MIN), played(episodes[2], std.i64.MAX)]
+    for now in [std.i64.MIN, 0, std.i64.MAX] {
+        assert pick_next(shows, episodes, history, config, now, std.u64.MAX).is_some()
+        assert pick_sequence(shows, episodes, history, config, now, std.u64.MAX, 9).len() == 9
+    }
+}
+
+test "a blocked season wins over an allowed one" {
+    let show = ShowWeight { series_id: "office", weight: 1, allowed_seasons: [2, 3], blocked_seasons: [3] }
+    let episodes = both(both(season_of("office", 1, 3), season_of("office", 2, 3)), season_of("office", 3, 3))
+    for pick in pick_sequence([show], episodes, [], ShuffleConfig {}, NOW, 9, 20) {
+        assert pick.episode.season == 2
+    }
+}
+
+test "the day window ends just after its last second" {
+    let shows: Vec<ShowWeight> = [show_of("office", 1)]
+    let episodes = season_of("office", 1, 1)
+    let config = ShuffleConfig { repeat_window_pct: 0 }
+    let edge = pick_next(shows, episodes, [played(episodes[0], NOW - 30 * DAY)], config, NOW, 1)
+    let past = pick_next(shows, episodes, [played(episodes[0], NOW - 30 * DAY - 1)], config, NOW, 1)
+    let .Some(inside) = edge else { assert false; return }
+    let .Some(outside) = past else { assert false; return }
+    assert inside.fallback_used
+    assert !outside.fallback_used
+}
+
+test "a long run repeats nothing within 60 percent of the series" {
+    let shows: Vec<ShowWeight> = [show_of("office", 1)]
+    let episodes = season_of("office", 1, 20)
+    let config = ShuffleConfig { repeat_window_days: 0 }
+    let queue = pick_sequence(shows, episodes, [], config, NOW, 42, 120)
+    assert queue.len() == 120
+    for i in 0..queue.len() {
+        assert !queue[i].fallback_used
+        for back in 1..=12 {
+            if back <= i { assert queue[i].episode.episode_id != queue[i - back].episode.episode_id }
+        }
+    }
+}
+
+test "a two-show channel alternates" {
+    let shows: Vec<ShowWeight> = [show_of("tng", 9), show_of("ds9", 1)]
+    let episodes = both(season_of("tng", 1, 10), season_of("ds9", 1, 10))
+    let queue = pick_sequence(shows, episodes, [], ShuffleConfig {}, NOW, 7, 12)
+    assert queue.len() == 12
+    for i in 1..queue.len() {
+        assert queue[i].episode.series_id != queue[i - 1].episode.series_id
+    }
+}
+
+test "show weights set the odds whatever the episode counts" {
+    // TNG 60, DS9 40, and DS9 has ten times the episodes.
+    let shows: Vec<ShowWeight> = [show_of("tng", 60), show_of("ds9", 40)]
+    let episodes = both(season_of("tng", 1, 4), season_of("ds9", 1, 40))
+    let tng: u64 = 0
+    let seed: u64 = 11
+    for _ in 0..2_000 {
+        let .Some(pick) = pick_next(shows, episodes, [], ShuffleConfig {}, NOW, seed) else { assert false; return }
+        if pick.episode.series_id == "tng" { tng += 1 }
+        seed = pick.next_seed
+    }
+    assert tng > 1_100 && tng < 1_300
+}
+
+test "history from outside the channel does not use up the window" {
+    let shows: Vec<ShowWeight> = [show_of("office", 1)]
+    let episodes = season_of("office", 1, 5)
+    let config = ShuffleConfig { repeat_window_days: 0 }
+    let history: Vec<PlayRecord> = [played(e, NOW - 100) for e in episodes[0..3]]
+    history.append_cloned([played(e, NOW - 50) for e in season_of("seinfeld", 1, 9)])
+    let .Some(pick) = pick_next(shows, episodes, history, config, NOW, 3) else { assert false; return }
+    assert !pick.fallback_used
+    assert pick.episode.episode >= 4
+}

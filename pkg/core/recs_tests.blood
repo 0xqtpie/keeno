@@ -1,0 +1,302 @@
+namespace keeno.core.recs
+
+/// A film with nothing known but its id; tests fill in what they need.
+priv fn film(id: str) -> CatalogTitle {
+    CatalogTitle {
+        media_id: id.clone()
+        title: "Film $id"
+        kind: .Movie
+        year: 0
+        runtime_min: 0
+        genres: []
+        directors: []
+        keywords: []
+        similar_ids: []
+        vote_avg_x10: 0
+        cached_4k: false
+    }
+}
+
+/// Finished once, unrated.
+priv fn seen(id: str) -> WatchSignal {
+    WatchSignal {
+        media_id: id.clone()
+        completed: true
+        play_count: 1
+        rating_half_stars: 0
+        in_watchlist: false
+        last_watched_sec: 0
+    }
+}
+
+priv fn wanted(id: str) -> WatchSignal {
+    WatchSignal { completed: false, play_count: 0, in_watchlist: true, ..seen(id) }
+}
+
+priv fn ids(items: Vec<ScoredTitle>) -> Vec<str> { [i.media_id.clone() for i in items] }
+
+priv fn shelf_of(shelves: Vec<RecShelf>, kind: ShelfKind) -> Vec<str> {
+    for s in shelves { if s.kind == kind { return ids(s.items) } }
+    []
+}
+
+priv fn same_items(a: Vec<ScoredTitle>, b: Vec<ScoredTitle>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].media_id != b[i].media_id || a[i].score != b[i].score { return false }
+        if a[i].primary_reason != b[i].primary_reason { return false }
+    }
+    true
+}
+
+priv fn has_repeats(items: Vec<str>) -> bool {
+    let seen: Set<str> = []
+    for i in items { if !seen.insert(i.clone()) { return true } }
+    false
+}
+
+priv fn draw_ids(mut t: std.Tape, max: u64) -> Vec<str> {
+    t.vec<str>(max) { mut t => "m${t.pick(12)}" }
+}
+
+priv fn draw_names(mut t: std.Tape, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for _ in 0..t.pick(4) { out.push("$prefix${t.pick(4)}") }
+    out
+}
+
+/// A drawn profile. Ids come from a small range, so catalogs and signals hold repeats, signals
+/// name titles the catalog lacks, and ratings run past the 10 half-stars callers promise.
+priv struct Profile {
+    catalog: Vec<CatalogTitle>
+    signals: Vec<WatchSignal>
+    partner: Vec<str>
+    limit: u64
+}
+
+priv fn draw_profile(mut t: std.Tape) -> Profile {
+    let catalog: Vec<CatalogTitle> = []
+    for _ in 0..t.pick(14) {
+        let id = "m${t.pick(12)}"
+        catalog.push(CatalogTitle {
+            media_id: id.clone()
+            title: "Film $id"
+            kind: if t.pick(4) == 0 { .Series } else { .Movie }
+            year: if t.bool() { 0 } else { (1960 + t.pick(66)).to_u32() }
+            runtime_min: t.pick(200).to_u32()
+            genres: draw_names(mut t, "genre")
+            directors: draw_names(mut t, "director")
+            keywords: draw_names(mut t, "keyword")
+            similar_ids: draw_ids(mut t, 3)
+            vote_avg_x10: t.pick(120).to_u32()
+            cached_4k: t.bool()
+        })
+    }
+    let signals: Vec<WatchSignal> = []
+    for _ in 0..t.pick(12) {
+        signals.push(WatchSignal {
+            media_id: "m${t.pick(14)}"
+            completed: t.bool()
+            play_count: t.pick(6).to_u32()
+            rating_half_stars: t.pick(14).to_u8()
+            in_watchlist: t.bool()
+            last_watched_sec: t.int_span(-5, 1_000)
+        })
+    }
+    Profile { catalog, signals, partner: draw_ids(mut t, 8), limit: t.pick(6) }
+}
+
+priv fn is_completed(p: Profile, id: str) -> bool {
+    p.signals.any({ s => s.media_id == id && s.completed })
+}
+
+/// Completed at least twice in one signal, which is what makes a comfort title.
+priv fn is_rewatched(p: Profile, id: str) -> bool {
+    p.signals.any({ s => s.media_id == id && s.completed && s.play_count >= 2 })
+}
+
+test "watchlist overlap is deduplicated and the same set both ways" {
+    verify.property(name: "overlap", seed: 686, trials: 300) { mut t =>
+        let a = draw_ids(mut t, 12)
+        let b = draw_ids(mut t, 12)
+        let ab = watchlist_overlap(a, b)
+        let ba = watchlist_overlap(b, a)
+        if has_repeats(ab) || has_repeats(ba) || ab.len() != ba.len() { return false }
+        if !ab.all({ id => ba.contains(id) && a.contains(id) && b.contains(id) }) { return false }
+        a.all({ id => !b.contains(id) || ab.contains(id) })
+    }
+}
+
+test "scores are ordered, unique, repeatable, and leave out completed titles that are not rewatches" {
+    verify.property(name: "score_catalog", seed: 687, trials: 300) { mut t =>
+        let p = draw_profile(mut t)
+        let scored = score_catalog(p.catalog, p.signals)
+        if !same_items(scored, score_catalog(p.catalog, p.signals)) || has_repeats(ids(scored)) { return false }
+        for i in 1..scored.len() {
+            if rank(scored[i - 1], scored[i]) != .Less { return false }
+        }
+        scored.all({ s => !is_completed(p, s.media_id) || is_rewatched(p, s.media_id) })
+    }
+}
+
+test "catalog order never changes the scores" {
+    verify.property(name: "catalog_order", seed: 688, trials: 200) { mut t =>
+        let p = draw_profile(mut t)
+        let distinct: Vec<CatalogTitle> = []
+        for i in distinct_titles(p.catalog) { distinct.push(p.catalog[i].clone()) }
+        let flipped = distinct.clone()
+        flipped.reverse()
+        same_items(score_catalog(distinct, p.signals), score_catalog(flipped, p.signals))
+    }
+}
+
+test "shelves are repeatable, within the limit, never empty, and discoveries are never completed" {
+    verify.property(name: "build_shelves", seed: 689, trials: 300) { mut t =>
+        let p = draw_profile(mut t)
+        let shelves = build_shelves(p.catalog, p.signals, p.partner, p.limit)
+        let again = build_shelves(p.catalog, p.signals, p.partner, p.limit)
+        if shelves.len() != again.len() { return false }
+        for i in 0..shelves.len() {
+            let s = shelves[i]
+            if s.kind != again[i].kind || s.title != again[i].title { return false }
+            if !same_items(s.items, again[i].items) { return false }
+            if s.items.is_empty() || s.items.len() > p.limit || has_repeats(ids(s.items)) { return false }
+            if s.seed_media_id.is_some() != (s.kind == .BecauseYouWatched) { return false }
+            let comfort = s.kind == .LateNightComfort
+            if !s.items.all({ x => is_completed(p, x.media_id) == comfort }) { return false }
+        }
+        true
+    }
+}
+
+test "empty inputs give empty results" {
+    assert watchlist_overlap([], []).is_empty()
+    assert watchlist_overlap(["a"], []).is_empty()
+    assert score_catalog([], []).is_empty()
+    assert score_catalog([], [seen("a")]).is_empty()
+    assert build_shelves([], [], [], 10).is_empty()
+    assert build_shelves([], [seen("a")], ["a"], 10).is_empty()
+    assert build_shelves([CatalogTitle { cached_4k: true, ..film("a") }], [], [], 0).is_empty()
+}
+
+test "overlap keeps the first list's order" {
+    assert watchlist_overlap(["c", "a", "c", "b"], ["b", "c", "d"]) == ["c", "b"]
+}
+
+test "a loved director outranks a better-reviewed stranger, and says why" {
+    let catalog: Vec<CatalogTitle> = [
+        CatalogTitle { directors: ["Michael Mann"], ..film("heat") }
+        CatalogTitle { directors: ["Michael Mann"], vote_avg_x10: 60, ..film("thief") }
+        CatalogTitle { vote_avg_x10: 90, ..film("other") }
+    ]
+    let scored = score_catalog(catalog, [WatchSignal { rating_half_stars: 10, ..seen("heat") }])
+    assert ids(scored) == ["thief", "other"]
+    assert scored[0].primary_reason == "Directed by Michael Mann"
+    assert scored[1].primary_reason == "Rated 9.0"
+}
+
+test "genre, keyword, decade, and similar titles each raise a score" {
+    let watched = CatalogTitle {
+        year: 1994
+        genres: ["Crime"]
+        keywords: ["heist"]
+        similar_ids: ["by-similar"]
+        ..film("watched")
+    }
+    let catalog: Vec<CatalogTitle> = [
+        watched
+        CatalogTitle { genres: ["Crime"], ..film("by-genre") }
+        CatalogTitle { keywords: ["heist"], ..film("by-keyword") }
+        CatalogTitle { year: 1999, ..film("by-decade") }
+        film("by-similar")
+        CatalogTitle { similar_ids: ["watched"], ..film("by-back-link") }
+        film("plain")
+    ]
+    let scored = score_catalog(catalog, [WatchSignal { rating_half_stars: 10, ..seen("watched") }])
+    assert scored.len() == 6
+    for s in scored {
+        if s.media_id == "plain" { assert s.score == 0 } else { assert s.score > 0 }
+    }
+    assert scored[5].media_id == "plain"
+    assert scored[5].primary_reason == "New to you"
+}
+
+test "a poor rating pushes similar titles down" {
+    let catalog: Vec<CatalogTitle> = [
+        CatalogTitle { genres: ["Horror"], ..film("bad") }
+        CatalogTitle { genres: ["Horror"], ..film("more-horror") }
+        film("plain")
+    ]
+    let scored = score_catalog(catalog, [WatchSignal { rating_half_stars: 1, ..seen("bad") }])
+    assert ids(scored) == ["plain", "more-horror"]
+}
+
+test "a title rated poorly but never finished is not offered again" {
+    let quit = WatchSignal { completed: false, rating_half_stars: 3, ..seen("quit") }
+    assert ids(score_catalog([film("quit"), film("new")], [quit])) == ["new"]
+}
+
+test "equal scores order by media id" {
+    assert ids(score_catalog([film("c"), film("a"), film("b")], [])) == ["a", "b", "c"]
+}
+
+test "only a rewatched title someone likes comes back, on the comfort shelf" {
+    let signals: Vec<WatchSignal> = [
+        WatchSignal { play_count: 4, ..seen("cozy") }
+        seen("once")
+        WatchSignal { play_count: 2, rating_half_stars: 2, ..seen("regret") }
+    ]
+    let catalog: Vec<CatalogTitle> = [film("cozy"), film("once"), film("regret"), film("new")]
+    assert ids(score_catalog(catalog, signals)) == ["cozy", "new"]
+    let ready = [CatalogTitle { cached_4k: true, ..t.clone() } for t in catalog]
+    let shelves = build_shelves(ready, signals, [], 10)
+    assert shelf_of(shelves, .LateNightComfort) == ["cozy"]
+    assert shelf_of(shelves, .NowIn4K) == ["new"]
+}
+
+test "the shelves come out in order with the right titles" {
+    let catalog: Vec<CatalogTitle> = [
+        CatalogTitle { title: "Rome", kind: .Series, genres: ["Drama", "History"], ..film("rome") }
+        CatalogTitle { genres: ["Drama", "History"], vote_avg_x10: 80, ..film("epic") }
+        CatalogTitle { cached_4k: true, ..film("remux") }
+        CatalogTitle { runtime_min: 99, ..film("short") }
+        CatalogTitle { runtime_min: 100, ..film("long") }
+        CatalogTitle { kind: .Series, runtime_min: 25, ..film("sitcom") }
+        film("date-night")
+    ]
+    let signals: Vec<WatchSignal> = [seen("rome"), wanted("date-night"), wanted("remux")]
+    let shelves = build_shelves(catalog, signals, ["date-night", "rome"], 10)
+    assert [s.title.clone() for s in shelves] == [
+        "Because You Watched Rome"
+        "Watchlist Overlap"
+        "Now in 4K"
+        "Under 100 Minutes"
+        "Acclaimed by Your Taste"
+    ]
+    assert shelves[0].seed_media_id == .Some("rome")
+    assert shelves[0].items[0].primary_reason == "In the spirit of Rome"
+    assert shelf_of(shelves, .BecauseYouWatched) == ["epic"]
+    assert shelf_of(shelves, .WatchlistOverlap) == ["date-night"]
+    assert shelf_of(shelves, .NowIn4K) == ["remux"]
+    assert shelf_of(shelves, .Under100Minutes) == ["short"]
+    assert shelf_of(shelves, .AcclaimedByTaste) == ["epic"]
+}
+
+test "because-you-watched rows follow the latest watches, stop at three, and share no titles" {
+    let catalog: Vec<CatalogTitle> = []
+    let signals: Vec<WatchSignal> = []
+    for i in 0..5 {
+        catalog.push(CatalogTitle { similar_ids: ["next$i", "everywhere"], ..film("seed$i") })
+        catalog.push(film("next$i"))
+        signals.push(WatchSignal { last_watched_sec: i.to_i64(), ..seen("seed$i") })
+    }
+    catalog.push(film("everywhere"))
+    let rows = [s.clone() for s in build_shelves(catalog, signals, [], 10) if s.kind == .BecauseYouWatched]
+    assert rows.len() == 3
+    assert rows[0].title == "Because You Watched Film seed4"
+    assert rows[1].seed_media_id == .Some("seed3")
+    assert rows[2].seed_media_id == .Some("seed2")
+    assert ids(rows[0].items).contains("everywhere")
+    assert ids(rows[1].items) == ["next3"]
+    assert ids(rows[2].items) == ["next2"]
+}
