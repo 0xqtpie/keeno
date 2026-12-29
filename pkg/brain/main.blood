@@ -1,31 +1,124 @@
-/// `keeno-brain`: the daemon that will resolve sources and serve every Keeno client.
+/// `keeno-brain`: the daemon that resolves sources and serves every Keeno client.
 namespace keeno.brain
 
-@derive(Copy, std.Eq, std.Show)
-pub enum Command { Start, Version, Unknown }
+/// The home cinema's brain: library, sources, streams and live events over HTTP.
+@derive(cli.Command, std.Eq, std.Show)
+@cli.Command(name: "keeno-brain")
+pub struct ServeOptions {
+    /// IPv4 address to listen on. There is no sign-in, so anyone who can reach it is in charge.
+    pub host: str = "127.0.0.1"
+    /// Port to listen on.
+    pub port: u16 = 7878
+    /// Folder for the library and artwork. Defaults to $KEENO_DATA_DIR, then to Keeno in Application Support.
+    pub data_dir: Option<str>
+}
 
-/// Reads the command line, without the program name.
+@derive(std.Eq, std.Show)
+pub enum Command {
+    Serve(ServeOptions)
+    Version
+    Help(str)
+    /// What to print about a command line that makes no sense.
+    Invalid(str)
+}
+
+/// Reads the command line, without the program name. `serve` is optional.
 pub fn parse_args(args: Vec<str>) -> Command {
-    match args.get_view(0) {
-        .None => .Start
-        .Some(arg) => if arg == "--version" && args.len() == 1 { .Version } else { .Unknown }
+    if args.len() == 1 && (args.get_view(0) ?? "") == "--version" { return .Version }
+    let flags = args.clone()
+    if (flags.get_view(0) ?? "") == "serve" { let _ = flags.try_remove(0) }
+    let options = cli.parse<ServeOptions>(flags) catch {
+        cli.Usage { message, kind: .Help, .. } => return .Help(message)
+        cli.Usage { message, .. } => return .Invalid(message)
     }
+    if listen_address(options.host) is .None {
+        return .Invalid("keeno-brain: --host should be an IPv4 address such as 127.0.0.1")
+    }
+    .Serve(options)
+}
+
+priv fn listen_address(host: str) -> Option<u32> {
+    if host == "localhost" { return .Some(http.LOOPBACK) }
+    match http.parse_ip(host) {
+        .Some(.V4 { addr }) => .Some(addr)
+        _ => .None
+    }
+}
+
+/// `--data-dir`, else `$KEENO_DATA_DIR`, else the usual place for a Mac app's data.
+priv fn data_dir(options: ServeOptions) -> Option<str> needs { std.sys.Env } {
+    if options.data_dir is .Some(dir) && !dir.is_empty() { return .Some(dir.clone()) }
+    if std.sys.Env.var_non_empty("KEENO_DATA_DIR") is .Some(dir) { return .Some(dir) }
+    let home = std.sys.Env.var_non_empty("HOME") ?? return .None
+    .Some(std.path.join(home, "Library/Application Support/Keeno"))
+}
+
+/// The machine, as far as serving uses it.
+pub bundle Machine = {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio
 }
 
 /// Runs one command and returns the process exit status.
-pub fn run(cmd: Command) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+pub fn run(cmd: Command) -> u8 needs { Machine, keeno.net.HttpsClient, std.tasks.Tasks } fails { std.sys.IoError } {
     match cmd {
         .Version => { std.sys.Stdio.write_out("${keeno.core.banner()}\n")?; 0 }
-        .Start => {
-            std.sys.Stdio.write_out("${keeno.core.banner()} brain: scaffold ready, nothing to serve yet\n")?
-            0
+        .Help(text) => { std.sys.Stdio.write_out("$text\n")?; 0 }
+        .Invalid(text) => { std.sys.Stdio.eprintln(text); 2 }
+        .Serve(options) => {
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer { signals.close() ?? () }
+            match move (try serve(options, signals)) {
+                .Ok(_) => 0
+                .Err(StartError { message }) => { std.sys.Stdio.eprintln("keeno-brain: $message"); 1 }
+            }
         }
-        .Unknown => { std.sys.Stdio.eprintln("usage: keeno-brain [--version]"); 2 }
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    try { run(parse_args(std.os.args()))? } catch {
-        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("keeno-brain: can't write to standard output"); 1 }
+/// Why the daemon couldn't start or had to stop.
+priv struct StartError { message: str }
+
+/// Serves until one of `signals` arrives.
+priv fn serve(options: ServeOptions, signals: std.sys.SignalWatcher) needs { Machine, keeno.net.HttpsClient, std.tasks.Tasks } fails { StartError } {
+    let .Some(dir) = data_dir(options) else { fail StartError { message: "say where to keep data with --data-dir" } }
+    let .Some(addr) = listen_address(options.host) else { fail StartError { message: "--host is not an IPv4 address" } }
+    std.sys.Fs.make_dir_all(std.path.join(dir, "art")) catch { e => fail StartError { message: "can't create $dir: $e" } }
+    // Kept open while serving: closing the last connection would fold the write-ahead log into the
+    // database after every request.
+    let store = keeno.store.Store.open(keeno.store.db_path(dir)) catch { e => fail StartError { message: "can't open the library in $dir: $e" } }
+    defer keeno.store.Store.close(move store)
+
+    let token_key: [u8; 32] = [0; 32]
+    let random = std.sys.Random.bytes(32) catch { e => fail StartError { message: "the system gave no random bytes: $e" } }
+    for i in 0..32u64 { token_key[i] = random.get_cloned(i) ?? 0 }
+    let config = keeno.brain.api.Config { data_dir: dir, started_ns: std.sys.Clock.now(), token_key }
+
+    try {
+        provide { http.SseHub.Memory(http.SseHubConfig {}) } { listen(options, addr, config, signals)? }
+    } catch {
+        std.sys.IoError { .. } => fail StartError { message: "the system gave no random bytes" }
+        StartError { message } => fail StartError { message }
+    }
+}
+
+priv fn listen(options: ServeOptions, addr: u32, config: keeno.brain.api.Config, signals: std.sys.SignalWatcher) needs {
+    http.SseHub, Machine, keeno.net.HttpsClient, std.tasks.Tasks
+} fails { StartError } {
+    let bound = keeno.brain.server.bind(addr, options.port) catch {
+        e => fail StartError { message: "can't listen on ${options.host}:${options.port}: $e" }
+    }
+    std.sys.Stdio.write_out("keeno-brain listening on http://${options.host}:${bound.port()}\n") catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("keeno-brain: can't write to standard output, serving anyway")
+    }
+    (move bound).serve(config, signals) catch {
+        keeno.brain.server.Stopped { why } => fail StartError { message: "the server stopped: $why" }
+    }
+}
+
+pub fn main() -> u8 needs { Machine } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, keeno.net.Live } {
+        try { run(parse_args(std.os.args()))? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("keeno-brain: can't write to standard output or watch for signals"); 1 }
+        }
     }
 }

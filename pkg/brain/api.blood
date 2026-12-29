@@ -1,0 +1,425 @@
+/// `keeno.brain.api`: what each `/api/v1` route does.
+///
+/// Handlers run on worker threads and each request opens its own store. A trap would end the whole
+/// daemon, so handlers treat every id, number and byte from a client as hostile: anything wrong with
+/// a request is a [[Refusal]], and [[respond]] turns that into `{"error": ".."}`. No reply or error
+/// repeats a source's configuration, which holds addon URLs and API keys.
+namespace keeno.brain.api
+
+/// What handlers need to know about the running daemon.
+pub struct Config {
+    /// Holds the database and the `art` folder.
+    pub data_dir: str
+    /// `std.sys.Clock.now()` at startup.
+    pub started_ns: u64
+    /// Random for each run. Turns stream addresses into tokens that reveal nothing.
+    pub token_key: [u8; 32]
+}
+
+/// Everything a handler may reach.
+pub bundle Services = {
+    http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks
+}
+
+/// A request Keeno won't carry out. `message` goes to the client.
+pub struct Refusal {
+    pub status: u16
+    pub message: str
+}
+
+@derive(std.Json)
+priv struct ErrorBody { error: str }
+
+/// `{"error": message}`.
+pub fn error_reply(status: u16, message: str) -> http.Response {
+    http.Response.json(status, ErrorBody { error: message.clone() })
+}
+
+priv fn bad(message: str) -> Refusal { Refusal { status: 400, message: message.clone() } }
+
+priv fn missing(what: str) -> Refusal { Refusal { status: 404, message: "no such $what" } }
+
+// ---------------------------------------------------------------- routes
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Route {
+    Health, ListProfiles, CreateProfile, UpdateProfile, AddMember, Home, Media, ResolveStreams, WatchProgress
+    ListChannels, CreateChannel, NextEpisode, ListSources, SaveSource, SyncSources, Art, Events
+}
+
+/// Every route with its method and path. A route's id is its position here.
+pub fn routes() -> Vec<(http.Method, str, Route)> {
+    [
+        (.Get, "/api/v1/health", .Health)
+        (.Get, "/api/v1/profiles", .ListProfiles)
+        (.Post, "/api/v1/profiles", .CreateProfile)
+        (.Patch, "/api/v1/profiles/{id}", .UpdateProfile)
+        (.Post, "/api/v1/profiles/{id}/members", .AddMember)
+        (.Get, "/api/v1/home", .Home)
+        (.Get, "/api/v1/media/{id}", .Media)
+        (.Post, "/api/v1/streams/resolve", .ResolveStreams)
+        (.Post, "/api/v1/watch/progress", .WatchProgress)
+        (.Get, "/api/v1/channels", .ListChannels)
+        (.Post, "/api/v1/channels", .CreateChannel)
+        (.Post, "/api/v1/channels/{id}/next", .NextEpisode)
+        (.Get, "/api/v1/sources", .ListSources)
+        (.Post, "/api/v1/sources", .SaveSource)
+        (.Post, "/api/v1/sources/sync", .SyncSources)
+        (.Get, "/api/v1/art/{media_id}/{variant}", .Art)
+        (.Get, "/api/v1/events", .Events)
+    ]
+}
+
+/// Answers one request. `syncing` is true while a sync runs anywhere in the daemon.
+pub fn respond(config: Config, syncing: std.sync.Atomic<bool>, route: Route, req: http.Request) -> http.Response needs { Services } {
+    // Artwork needs no database, and a page of posters asks for dozens at once.
+    if route == .Art { return answer_art(config, req) }
+    match move (try answer(config, syncing, route, req)) {
+        .Ok(reply) => reply
+        .Err(error) => store_reply(error)
+    }
+}
+
+priv fn answer_art(config: Config, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    try { get_art(config, req)? } catch { Refusal { status, message } => error_reply(status, message) }
+}
+
+priv fn answer(config: Config, syncing: std.sync.Atomic<bool>, route: Route, req: http.Request) -> http.Response needs { Services } fails { keeno.store.Error } {
+    let store = keeno.store.Store.open(keeno.store.db_path(config.data_dir))?
+    defer keeno.store.Store.close(move store)
+    try {
+        match route {
+            .Health => get_health(config, mut store)?
+            .ListProfiles => list_profiles(mut store)?
+            .CreateProfile => create_profile(mut store, req)?
+            .UpdateProfile => update_profile(mut store, req)?
+            .AddMember => add_member(mut store, req)?
+            .Home => get_home(mut store, req)?
+            .Media => get_media(mut store, req)?
+            .ResolveStreams => resolve_streams(config, mut store, req)?
+            .WatchProgress => save_progress(mut store, req)?
+            .ListChannels => list_channels(mut store, req)?
+            .CreateChannel => save_channel(mut store, req)?
+            .NextEpisode => next_episode(mut store, req)?
+            .ListSources => list_sources(mut store)?
+            .SaveSource => save_source(mut store, req)?
+            .SyncSources => sync_sources(mut store, syncing, req)?
+            .Art | .Events => error_reply(404, "not found")
+        }
+    } catch {
+        Refusal { status, message } => error_reply(status, message)
+        _ => ?
+    }
+}
+
+/// Store errors hold no stored values, so the log line is safe.
+priv fn store_reply(error: keeno.store.Error) -> http.Response needs { std.sys.Stdio } {
+    match error {
+        .Busy => error_reply(503, "the library is busy, try again")
+        .UnknownEpisode => error_reply(400, "that episode doesn't belong to that series")
+        .InvalidMember => error_reply(400, "only a solo profile can join a Together profile")
+        .Constraint { .. } => error_reply(400, "the request refers to something that doesn't exist")
+        _ => {
+            std.sys.Stdio.eprintln("keeno-brain: the library failed: $error")
+            error_reply(500, "the library could not be read or written")
+        }
+    }
+}
+
+// ---------------------------------------------------------------- reading requests
+
+/// The JSON body. Asking for its content type keeps other websites out: a browser won't send
+/// `application/json` across origins without a preflight, which Keeno never grants.
+priv fn read_json<T: std.Json>(req: http.Request) -> T fails { Refusal } {
+    let given = req.header("content-type") ?? ""
+    let media_type = given[..given.find(";") ?? given.len()].trim()
+    if !std.text.eq_ignore_ascii_case(media_type, "application/json") {
+        fail Refusal { status: 415, message: "send the body as application/json" }
+    }
+    std.json.decode_bytes<T>(req.body_bytes()) catch {
+        std.json.Bad { field, expected, .. } => fail bad(match field {
+            .Some(name) => "the body is not valid: `$name` should be $expected"
+            .None => "the body is not valid: expected $expected"
+        })
+    }
+}
+
+/// A `{name}` from the path, decoded. The router has already refused encoded slashes.
+priv fn path_param(req: http.Request, index: u64) -> str fails { Refusal } {
+    let raw = req.param(index) ?? ""
+    let text = ""
+    std.enc.push_percent_decode(mut text, raw) catch { std.Malformed { .. } => fail bad("the address is not valid") }
+    text
+}
+
+/// The first query parameter called `name`, unless it is empty.
+priv fn query_param(req: http.Request, name: str) -> Option<str> {
+    let query = http.query_text(req.rx.view_of(), req.head)
+    let value = http.Form.get_cloned(http.Form.parse(query), name) ?? return .None
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+/// A name people read: one line, 1 to 100 bytes after trimming.
+priv fn checked_name(name: str) -> str fails { Refusal } {
+    let trimmed = name.trim()
+    if trimmed.is_empty() || trimmed.len() > 100 { fail bad("a name needs 1 to 100 characters") }
+    if has_control(trimmed) { fail bad("a name can't contain control characters") }
+    trimmed
+}
+
+priv fn has_control(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b < 32 || b == 127 { return true } }
+    false
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// `profile-3f9c..`: unique, and safe in a URL.
+priv fn new_id(prefix: str) -> str needs { std.sys.Random } fails { Refusal } {
+    let bytes = std.sys.Random.bytes(8) catch { _ => fail Refusal { status: 500, message: "the system gave no random bytes" } }
+    "$prefix-${std.text.to_hex(bytes)}"
+}
+
+/// The profile named by `?profile_id=`.
+priv fn query_profile(mut store: keeno.store.Store, req: http.Request) -> keeno.store.Profile needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let .Some(id) = query_param(req, "profile_id") else { fail bad("say whose with ?profile_id=") }
+    find_profile(mut store, id)?
+}
+
+priv fn find_profile(mut store: keeno.store.Store, id: str) -> keeno.store.Profile needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    store.get_profile(id)? ?? fail missing("profile")
+}
+
+// ---------------------------------------------------------------- health
+
+@derive(std.Json)
+priv struct Health { status: str, version: str, uptime_sec: u64, ssd_cache_bytes: i64 }
+
+priv fn get_health(config: Config, mut store: keeno.store.Store) -> http.Response needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+    let now = std.sys.Clock.now()
+    let up_ns = if now > config.started_ns { now - config.started_ns } else { 0 }
+    http.Response.json(200, Health {
+        status: "ok"
+        version: keeno.core.version()
+        uptime_sec: up_ns / 1_000_000_000
+        ssd_cache_bytes: store.total_cache_bytes()?
+    })
+}
+
+// ---------------------------------------------------------------- profiles
+
+@derive(std.Json)
+priv struct ProfileView {
+    id: str
+    name: str
+    /// `solo` or `together`.
+    kind: str
+    letterboxd_handle: Option<str>
+    avatar_color: str
+    created_at: i64
+    /// Ids of the solo profiles behind a Together profile.
+    member_ids: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ProfileList { profiles: Vec<ProfileView> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct NewProfile { name: str, kind: str = "solo", letterboxd_handle: Option<str>, avatar_color: Option<str> }
+
+/// Fields left out stay as they are. An empty `letterboxd_handle` disconnects the account.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ProfileChanges { name: Option<str>, letterboxd_handle: Option<str>, avatar_color: Option<str> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct NewMember { member_id: str }
+
+priv const DEFAULT_AVATAR: str = "#c8a45c"
+
+priv fn profile_view(mut store: keeno.store.Store, p: keeno.store.Profile) -> ProfileView needs { std.sys.Fs } fails { keeno.store.Error } {
+    ProfileView {
+        id: p.id.clone()
+        name: p.name.clone()
+        kind: match p.kind { .Solo => "solo", .Together => "together" }
+        letterboxd_handle: p.letterboxd_handle.clone()
+        avatar_color: p.avatar_color.clone()
+        created_at: p.created_at
+        member_ids: if p.kind == .Together { [m.id.clone() for m in store.list_together_members(p.id)?] } else { [] }
+    }
+}
+
+priv fn list_profiles(mut store: keeno.store.Store) -> http.Response needs { std.sys.Fs } fails { keeno.store.Error } {
+    let profiles = [profile_view(mut store, p)? for p in store.list_profiles()?]
+    http.Response.json(200, ProfileList { profiles })
+}
+
+priv fn create_profile(mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Refusal, keeno.store.Error } {
+    let body = read_json<NewProfile>(req)?
+    let kind = match body.kind {
+        "solo" => keeno.core.models.ProfileKind.Solo
+        "together" => keeno.core.models.ProfileKind.Together
+        _ => fail bad("`kind` should be `solo` or `together`")
+    }
+    let profile = keeno.store.Profile {
+        id: new_id("profile")?
+        name: checked_name(body.name)?
+        kind
+        letterboxd_handle: checked_handle(kind, body.letterboxd_handle)?
+        avatar_color: checked_color(body.avatar_color ?? DEFAULT_AVATAR)?
+        created_at: now_ms()
+    }
+    store.upsert_profile(profile)?
+    http.Response.json(201, profile_view(mut store, profile)?)
+}
+
+priv fn update_profile(mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let profile = find_profile(mut store, path_param(req, 0)?)?
+    let changes = read_json<ProfileChanges>(req)?
+    if changes.name is .Some(name) { profile.name = checked_name(name)? }
+    if changes.letterboxd_handle is .Some(_) {
+        profile.letterboxd_handle = checked_handle(profile.kind, changes.letterboxd_handle)?
+    }
+    if changes.avatar_color is .Some(color) { profile.avatar_color = checked_color(color)? }
+    store.upsert_profile(profile)?
+    http.Response.json(200, profile_view(mut store, profile)?)
+}
+
+priv fn add_member(mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let together = find_profile(mut store, path_param(req, 0)?)?
+    store.add_together_member(together.id, read_json<NewMember>(req)?.member_id)?
+    http.Response.json(200, profile_view(mut store, together)?)
+}
+
+/// `.None` for a handle that is missing or empty.
+priv fn checked_handle(kind: keeno.core.models.ProfileKind, handle: Option<str>) -> Option<str> fails { Refusal } {
+    let trimmed = (handle ?? "").trim()
+    if trimmed.is_empty() { return .None }
+    if kind == .Together { fail bad("a Together profile uses its members' Letterboxd accounts") }
+    if !keeno.net.letterboxd.is_valid_handle(trimmed) { fail bad("that is not a Letterboxd username") }
+    .Some(trimmed)
+}
+
+priv fn checked_color(color: str) -> str fails { Refusal } {
+    let digits = color.strip_prefix("#") ?? ""
+    if digits.len() != 6 || !std.bytes.of_str(digits).all({ b => std.text.is_ascii_hexdigit(b) }) {
+        fail bad("a color looks like #c8a45c")
+    }
+    std.text.ascii_lower_str(color)
+}
+
+// ---------------------------------------------------------------- watch progress
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ProgressReport {
+    profile_id: str
+    media_id: str
+    /// Required for a series, refused for a film.
+    episode_id: Option<str>
+    position_sec: i64
+    duration_sec: i64
+    /// Left out, it follows from the position.
+    completed: Option<bool>
+    /// When it happened, in Unix milliseconds. Left out, now.
+    watched_at: Option<i64>
+}
+
+@derive(std.Json)
+priv struct ProgressReply {
+    /// False when a newer report had already been stored.
+    applied: bool
+    progress: ProgressView
+}
+
+@derive(std.Json)
+priv struct ProgressView {
+    episode_id: Option<str>
+    position_sec: i64
+    duration_sec: i64
+    completed: bool
+    play_count: i64
+    last_watched_at: i64
+}
+
+priv fn progress_view(w: keeno.store.WatchState) -> ProgressView {
+    ProgressView {
+        episode_id: w.episode_id.clone(), position_sec: w.position_sec, duration_sec: w.duration_sec
+        completed: w.completed, play_count: w.play_count, last_watched_at: w.last_watched_at
+    }
+}
+
+/// Longest title accepted, about eleven days. Keeps the arithmetic below far from overflow.
+priv const MAX_SECONDS: i64 = 1_000_000
+
+/// Past this share of the running time only the credits are left.
+priv const COMPLETED_PCT: i64 = 90
+
+priv fn save_progress(mut store: keeno.store.Store, req: http.Request) -> http.Response needs { http.SseHub, std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let report = read_json<ProgressReport>(req)?
+    if report.position_sec < 0 || report.duration_sec < 0 || report.position_sec > MAX_SECONDS || report.duration_sec > MAX_SECONDS {
+        fail bad("a position and duration run from 0 to $MAX_SECONDS seconds")
+    }
+    let now = now_ms()
+    let at = report.watched_at ?? now
+    if at < 0 { fail bad("`watched_at` is in Unix milliseconds") }
+    // A clock that runs ahead would otherwise lock every other device out of this title.
+    at = std.num.min(at, now)
+
+    if store.get_profile(report.profile_id)? is .None { fail bad("no such profile") }
+    let media = store.get_media(report.media_id)? ?? fail bad("no such title")
+    if media.kind == .Series && report.episode_id is .None { fail bad("say which episode with `episode_id`") }
+    if media.kind == .Movie && report.episode_id is .Some(_) { fail bad("a film has no episodes") }
+    // The store keeps "" for "no episode", so it must not arrive as an episode's id.
+    if report.episode_id is .Some(id) && id.is_empty() { fail bad("`episode_id` is empty") }
+
+    let before = store.get_watch_state(report.profile_id, report.media_id, report.episode_id)?
+    let (was_completed, plays) = match before {
+        .Some(w) => (w.completed, w.play_count)
+        .None => (false, 0i64)
+    }
+    let reached_end = report.duration_sec > 0 && report.position_sec * 100 >= report.duration_sec * COMPLETED_PCT
+    let completed = report.completed ?? reached_end
+    if completed && !was_completed && plays < std.i64.MAX { plays += 1 }
+    let state = keeno.store.WatchState {
+        profile_id: report.profile_id.clone()
+        media_id: report.media_id.clone()
+        episode_id: report.episode_id.clone()
+        position_sec: report.position_sec
+        duration_sec: report.duration_sec
+        completed
+        play_count: plays
+        last_watched_at: at
+    }
+    store.upsert_watch_state(state)?
+    // The store ignores a late report, so what it holds now is the truth.
+    let stored = store.get_watch_state(report.profile_id, report.media_id, report.episode_id)? ?? state.clone()
+    let applied = stored == state
+    if applied {
+        keeno.brain.sse.publish(.WatchProgress(keeno.brain.sse.WatchProgress {
+            profile_id: state.profile_id.clone(), media_id: state.media_id.clone(), episode_id: state.episode_id.clone()
+            position_sec: state.position_sec, duration_sec: state.duration_sec, completed, watched_at: at
+        }))
+    }
+    http.Response.json(200, ProgressReply { applied, progress: progress_view(stored) })
+}
+
+// ---------------------------------------------------------------- artwork
+
+/// Artwork changes only when a better scan replaces it, so clients may keep it for a day.
+priv const ART_CACHE: str = "public, max-age=86400"
+
+/// Serves one cached JPEG. The id and variant are checked before they become a path.
+priv fn get_art(config: Config, req: http.Request) -> http.Response needs { std.sys.Fs } fails { Refusal } {
+    let variant = keeno.brain.artwork.ArtVariant.from_name(path_param(req, 1)?) ?? fail bad("no such artwork size")
+    let path = keeno.brain.artwork.art_path(config.data_dir, path_param(req, 0)?, variant) catch {
+        _ => fail bad("that is not a media id")
+    }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail missing("artwork") }
+    http.Response.bytes(200, move bytes)
+        .with_content_type("image/jpeg")
+        .with_header("Cache-Control", ART_CACHE)
+        .with_header("X-Content-Type-Options", "nosniff")
+}

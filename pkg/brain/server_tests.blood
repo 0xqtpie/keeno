@@ -1,0 +1,476 @@
+/// The API end to end: requests go through `pkg/http`'s real parser and router to a real database.
+/// Nothing leaves the machine.
+namespace keeno.brain.api
+
+priv const ADDON_URL: str = "https://addon.test/s3cret-config/manifest.json"
+priv const TORBOX_KEY: str = "hunter2-fake-key"
+priv const HASH: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+/// A fake listener, which receives what every connected client would.
+priv const LISTENER: http.ConnId = http.ConnId { slot: 1, gen: 1 }
+
+priv fn config_for(dir: str) -> Config needs { std.sys.Clock } {
+    Config { data_dir: dir.clone(), started_ns: std.sys.Clock.now(), token_key: [7; 32] }
+}
+
+priv fn hub_key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([9; 16]) }
+
+priv fn film(id: str, title: str) -> keeno.store.MediaItem {
+    keeno.store.MediaItem {
+        id: id.clone(), kind: .Movie, tmdb_id: .None, imdb_id: .None, title: title.clone(), original_title: .None
+        year: .Some(1995), runtime_min: .Some(170), aspect_ratio: .Some(2.39), director: .Some("Michael Mann")
+        cinematographer: .None, overview: .None, genres_json: "[\"Crime\"]", poster_path: .None, backdrop_path: .None
+        palette_json: .None, updated_at: 1
+    }
+}
+
+priv fn episode(id: str, number: i64) -> keeno.store.Episode {
+    keeno.store.Episode {
+        id: id.clone(), series_id: "seinfeld", season: 4, episode: number, title: "Episode $number", overview: .None
+        runtime_min: .Some(22), still_path: .None, air_date: .None
+    }
+}
+
+/// Two films and a series of three episodes.
+priv fn seed(dir: str) needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+    let store = keeno.store.Store.open(keeno.store.db_path(dir))?
+    defer keeno.store.Store.close(move store)
+    store.upsert_media(keeno.store.MediaItem { imdb_id: .Some("tt0113277"), ..film("heat", "Heat") })?
+    store.upsert_media(keeno.store.MediaItem {
+        original_title: .Some("Fa yeung nin wah"), runtime_min: .Some(98), aspect_ratio: .Some(1.66)
+        ..film("mood", "In the Mood for Love")
+    })?
+    store.upsert_media(keeno.store.MediaItem { kind: .Series, ..film("seinfeld", "Seinfeld") })?
+    for n in 1i64..=3 { store.upsert_episode(episode("sf-$n", n))? }
+}
+
+priv fn post(server: http.TestServer, target: str, body: str) -> http.TestRes needs { http.Exchange } {
+    server.call(http.TestReq.post(target).body_json(body))
+}
+
+/// Creates a profile and returns its id.
+priv fn new_profile(server: http.TestServer, body: str) -> str needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    post(server, "/api/v1/profiles", body).json<ProfileView>()?.id
+}
+
+/// Whether `res` is `{"error": ".."}` with `status`.
+priv fn is_error(res: http.TestRes, status: u16) -> bool {
+    let body: Option<ErrorBody> = try { res.json<ErrorBody>()? }
+    res.status == status && body is .Some(ErrorBody { error }) && !error.is_empty()
+}
+
+/// The events sent since the last call, as `name data`.
+priv fn events() -> Vec<str> needs { http.SseHub } {
+    [ "${d.frame.event} ${d.frame.data}" for d in http.SseHub.drain_pending()]
+}
+
+/// The machine, without a network.
+priv bundle Bench = { std.sys.Host, std.tasks.PoolTasks }
+
+test "health reports the version and how long the daemon has run" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-api")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { keeno.brain.server.ApiWorker(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let res = server.get("/api/v1/health")
+                assert res.status == 200
+                let health = res.json<Health>()?
+                assert health.status == "ok" && health.version == "0.1.0" && health.uptime_sec < 60 && health.ssd_cache_bytes == 0
+            }
+        }
+    }
+}
+
+test "profiles are made, changed and joined, and Home shows what a couple agrees on" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-api")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        provide { keeno.brain.server.ApiWorker(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let ada = new_profile(server, "{\"name\":\" Ada \",\"letterboxd_handle\":\"ada_l\"}")?
+                let bob = new_profile(server, "{\"name\":\"Bob\"}")?
+                let us = new_profile(server, "{\"name\":\"Us\",\"kind\":\"together\"}")?
+
+                let changed = server.call(http.TestReq.patch("/api/v1/profiles/$ada").body_json("{\"letterboxd_handle\":\"\",\"avatar_color\":\"#AABBCC\"}"))
+                assert changed.status == 200
+                let view = changed.json<ProfileView>()?
+                assert view.name == "Ada" && view.letterboxd_handle is .None && view.avatar_color == "#aabbcc"
+
+                let members = "/api/v1/profiles/$us/members"
+                assert post(server, members, "{\"member_id\":\"$ada\"}").status == 200
+                assert post(server, members, "{\"member_id\":\"$bob\"}").json<ProfileView>()?.member_ids.len() == 2
+                assert is_error(post(server, members, "{\"member_id\":\"$us\"}"), 400)
+                assert is_error(post(server, members, "{\"member_id\":\"nobody\"}"), 400)
+                assert server.get("/api/v1/profiles").json<ProfileList>()?.profiles.len() == 3
+
+                // Both want one film, and only Ada wants the other.
+                {
+                    let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+                    defer keeno.store.Store.close(move store)
+                    for (who, what) in [(ada.clone(), "mood"), (bob.clone(), "mood"), (ada.clone(), "heat")] {
+                        store.upsert_letterboxd_entry(keeno.store.LetterboxdEntry {
+                            profile_id: who.clone(), media_id: what.clone(), in_watchlist: true, watched: false
+                            rating_half_stars: .None, lists_json: "[]", synced_at: 1
+                        })?
+                    }
+                    store.upsert_source(keeno.store.Source {
+                        id: "disk", kind: .Local, name: "Films", config_json: std.Redacted.new("{}"), enabled: true, priority: 0, created_at: 1
+                    })?
+                    store.upsert_local_file(keeno.store.LocalFile {
+                        id: "file", source_id: "disk", path: "/films/heat.mkv", size_bytes: 1, mtime: 1, media_id: .Some("heat")
+                        episode_id: .None, video_codec: .Some("hevc"), hdr_format: .None, audio_codec: .None, width: .Some(3840), height: .Some(1600)
+                    })?
+                }
+                let res = server.get("/api/v1/home?profile_id=$us")
+                assert res.status == 200
+                let home = res.json<HomeView>()?
+                let first = home.hero.get_cloned(0) ?? fail std.NotFound {}
+                assert first.id == "mood" && first.original_title == .Some("Fa yeung nin wah") && first.aspect_ratio == .Some(1.66)
+                assert first.palette == keeno.core.color_world.default_world()
+                let kinds = [s.kind.clone() for s in home.shelves]
+                assert kinds == ["watchlist_overlap", "now_in_4k", "under_100_minutes", "recently_added"]
+                for s in home.shelves { if s.kind == "watchlist_overlap" { assert [c.id.clone() for c in s.items] == ["mood"] } }
+
+                let dossier = server.get("/api/v1/media/seinfeld").json<Dossier>()?
+                assert dossier.episodes.len() == 3 && dossier.letterboxd.is_empty()
+                assert server.get("/api/v1/media/mood").json<Dossier>()?.letterboxd.len() == 2
+
+                assert is_error(server.get("/api/v1/home"), 400)
+                assert is_error(server.get("/api/v1/home?profile_id=nobody"), 404)
+                assert is_error(server.get("/api/v1/media/nothing"), 404)
+            }
+        }
+    }
+}
+
+test "progress reaches Continue Watching and other clients, and late or impossible reports don't" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-api")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        provide { keeno.brain.server.ApiWorker(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let ada = new_profile(server, "{\"name\":\"Ada\"}")?
+                assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+                let path = "/api/v1/watch/progress"
+
+                let saved = post(server, path, "{\"profile_id\":\"$ada\",\"media_id\":\"heat\",\"position_sec\":600,\"duration_sec\":10200,\"watched_at\":5000}")
+                assert saved.status == 200 && saved.json<ProgressReply>()?.applied
+                let sent = events()
+                assert sent.len() == 1
+                assert sent[0].starts_with("watch_progress {") && sent[0].contains("\"position_sec\":600")
+
+                // An older report changes nothing and nobody hears about it.
+                let late = post(server, path, "{\"profile_id\":\"$ada\",\"media_id\":\"heat\",\"position_sec\":5,\"duration_sec\":10200,\"watched_at\":4000}")
+                assert late.status == 200
+                let kept = late.json<ProgressReply>()?
+                assert !kept.applied && kept.progress.position_sec == 600
+                assert events().is_empty()
+
+                let episode_report = "{\"profile_id\":\"$ada\",\"media_id\":\"seinfeld\",\"episode_id\":\"sf-2\",\"position_sec\":60,\"duration_sec\":1320,\"watched_at\":6000}"
+                assert post(server, path, episode_report).status == 200
+                assert is_error(post(server, path, std.text.replace(episode_report, "sf-2", "sf-99")), 400)
+                assert is_error(post(server, path, "{\"profile_id\":\"$ada\",\"media_id\":\"seinfeld\",\"position_sec\":1,\"duration_sec\":2}"), 400)
+                assert is_error(post(server, path, "{\"profile_id\":\"$ada\",\"media_id\":\"heat\",\"position_sec\":-1,\"duration_sec\":2}"), 400)
+                assert is_error(post(server, path, "{\"profile_id\":\"nobody\",\"media_id\":\"heat\",\"position_sec\":1,\"duration_sec\":2}"), 400)
+
+                let home = server.get("/api/v1/home?profile_id=$ada").json<HomeView>()?
+                let shelf = home.shelves.get_cloned(0) ?? fail std.NotFound {}
+                assert shelf.kind == "continue_watching" && [c.id.clone() for c in shelf.items] == ["seinfeld", "heat"]
+
+                // The credits count as the end, once.
+                for at in [7000i64, 8000] {
+                    let done = post(server, path, "{\"profile_id\":\"$ada\",\"media_id\":\"heat\",\"position_sec\":10000,\"duration_sec\":10200,\"watched_at\":$at}")
+                    let progress = done.json<ProgressReply>()?.progress
+                    assert progress.completed && progress.play_count == 1
+                }
+            }
+        }
+    }
+}
+
+test "a channel plays every episode once before any repeats, and its lookahead keeps its word" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-api")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        provide { keeno.brain.server.ApiWorker(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let ada = new_profile(server, "{\"name\":\"Ada\"}")?
+                let made = post(server, "/api/v1/channels", "{\"profile_id\":\"$ada\",\"name\":\"Diner\",\"shows\":[{\"series_id\":\"seinfeld\"}],\"audio_preset\":\"night_mode\"}")
+                assert made.status == 201
+                let id = made.json<ChannelView>()?.id
+                assert server.get("/api/v1/channels?profile_id=$ada").json<ChannelList>()?.channels.len() == 1
+
+                assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+                let first = post(server, "/api/v1/channels/$id/next", "{\"count\":3}").json<NextReply>()?
+                assert first.upcoming.len() == 2 && first.audio_preset == "night_mode"
+                let sent = events()
+                assert sent.len() == 1 && sent[0].starts_with("now_playing {") && sent[0].contains(first.next.episode.id)
+
+                // No body at all asks for one episode.
+                let second = server.call(http.TestReq.post("/api/v1/channels/$id/next")).json<NextReply>()?
+                let third = post(server, "/api/v1/channels/$id/next", "{}").json<NextReply>()?
+                assert second.next.episode.id == first.upcoming[0].episode.id
+                assert third.next.episode.id == first.upcoming[1].episode.id
+                let played: Set<str> = []
+                for pick in [first.next, second.next, third.next] { assert played.insert(pick.episode.id.clone()) && !pick.repeated }
+
+                assert is_error(post(server, "/api/v1/channels/$id/next", "{\"count\":21}"), 400)
+                assert is_error(post(server, "/api/v1/channels/nothing/next", "{}"), 404)
+                assert is_error(post(server, "/api/v1/channels", "{\"profile_id\":\"$ada\",\"name\":\"Films\",\"shows\":[{\"series_id\":\"heat\"}]}"), 400)
+            }
+        }
+    }
+}
+
+test "sources and streams never reveal an addon's address or a key" {
+    let replies: Vec<keeno.net.Canned> = [
+        keeno.net.Canned {
+            url: "https://addon.test/s3cret-config/stream/movie/tt0113277.json"
+            response: keeno.net.Response { status: 200, body: std.bytes.of_str(
+                "{\"streams\":[{\"name\":\"[TB+] 1080p WEB-DL x264\",\"url\":\"https://cdn.test/s3cret-config/heat\"},{\"name\":\"2160p REMUX x265\",\"infoHash\":\"$HASH\"}]}"
+            ) }
+        },
+        keeno.net.Canned {
+            url: "https://api.torbox.app/v1/api/torrents/checkcached?hash=$HASH&format=list"
+            response: keeno.net.Response { status: 200, body: std.bytes.of_str("{\"success\":true,\"data\":[{\"hash\":\"$HASH\"}]}") }
+        },
+    ]
+    provide { Bench, keeno.net.FakeHttps(replies), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-api")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        provide { keeno.brain.server.ApiWorker(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let films = temp.join("films")?
+                std.sys.Fs.make_dir_all(films)?
+                std.sys.Fs.write(std.path.join(films, "Heat.1995.720p.x264.mp4"), b"film")?
+                let bodies = [
+                    "{\"kind\":\"stremio_addon\",\"name\":\"Addon\",\"config\":{\"manifest_url\":\"$ADDON_URL\"}}",
+                    "{\"kind\":\"torbox\",\"name\":\"TorBox\",\"config\":{\"api_key\":\"$TORBOX_KEY\"}}",
+                    "{\"kind\":\"local_dir\",\"name\":\"Films\",\"config\":{\"path\":\"$films\"}}",
+                    "{\"kind\":\"stremio_addon\",\"name\":\"Broken\",\"config\":{\"manifest_url\":\"https://down.test/s3cret-config/manifest.json\"}}",
+                ]
+                let said = ""
+                for body in bodies {
+                    let made = post(server, "/api/v1/sources", body)
+                    assert made.status == 201 && made.json<SourceView>()?.configured
+                    said.push(made.body_text()?)
+                }
+                let listed = server.get("/api/v1/sources")
+                assert listed.json<SourceList>()?.sources.len() == 4
+                said.push(listed.body_text()?)
+
+                // The scan finds the file under its own id, so it is a title of its own here.
+                assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+                let synced = server.call(http.TestReq.post("/api/v1/sources/sync"))
+                assert synced.status == 200
+                assert [(s.status.clone(), s.added) for s in synced.json<SyncReply>()?.sources] == [("ok", 1u64)]
+                assert events()[0].starts_with("sync_complete {")
+                let local_id = keeno.brain.scanner.media_id(.Movie, "Heat", .Some(1995))
+                said.push(synced.body_text()?)
+
+                let res = post(server, "/api/v1/streams/resolve", "{\"media_id\":\"$local_id\",\"imdb_id\":\"tt0113277\",\"kind\":\"movie\",\"client_caps\":{\"max_width\":3840}}")
+                assert res.status == 200
+                let found = res.json<ResolveReply>()?
+                assert found.streams.len() == 3
+                // The 4K torrent is instant because TorBox has it. The file on disk is only 720p.
+                assert found.streams[0].width == 3840 && found.streams[0].instant && found.streams[0].playable
+                let on_disk = [s.local_path.clone() for s in found.streams if s.source == "local"]
+                assert on_disk.len() == 1 && on_disk[0] is .Some(_)
+                assert [p.reason.clone() for p in found.source_errors] == ["unreachable"]
+                let tokens: Set<str> = []
+                for s in found.streams { assert s.token.len() == 32 && tokens.insert(s.token.clone()) }
+                said.push(res.body_text()?)
+
+                // Refusals don't quote what was sent either.
+                let refused = post(server, "/api/v1/sources", "{\"kind\":\"stremio_addon\",\"name\":\"X\",\"config\":{\"manifest_url\":\"ftp://s3cret-config\"}}")
+                assert is_error(refused, 400)
+                said.push(refused.body_text()?)
+                let mistyped = post(server, "/api/v1/sources", "{\"kind\":\"torbox\",\"name\":\"X\",\"config\":{\"key\":\"$TORBOX_KEY\"}}")
+                assert is_error(mistyped, 400)
+                said.push(mistyped.body_text()?)
+
+                assert !said.contains("s3cret-config") && !said.contains(TORBOX_KEY) && !said.contains("config_json")
+            }
+        }
+    }
+}
+
+test "a Letterboxd sync drops films only when it has read the whole watchlist" {
+    let site = "https://letterboxd.com"
+    let empty_feed = "<rss><channel></channel></rss>"
+    let one_film = "<div class=\"react-component\" data-item-name=\"Heat (1995)\" data-item-slug=\"heat-1995\"></div>"
+    let replies: Vec<keeno.net.Canned> = [page("$site/ada/rss/", empty_feed), page("$site/ada/watchlist/page/1/", one_film), page("$site/ada/watchlist/page/2/", "<html></html>"), page("$site/bob/rss/", empty_feed), page("$site/bob/watchlist/page/1/", "<html>A new design</html>")]
+    provide { Bench, keeno.net.FakeHttps(replies), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-api")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        provide { keeno.brain.server.ApiWorker(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let ada = new_profile(server, "{\"name\":\"Ada\",\"letterboxd_handle\":\"ada\"}")?
+                let bob = new_profile(server, "{\"name\":\"Bob\",\"letterboxd_handle\":\"bob\"}")?
+                let cy = new_profile(server, "{\"name\":\"Cy\",\"letterboxd_handle\":\"cy\"}")?
+                {
+                    let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+                    defer keeno.store.Store.close(move store)
+                    for who in [ada, bob, cy] {
+                        store.upsert_letterboxd_entry(keeno.store.LetterboxdEntry {
+                            profile_id: who.clone(), media_id: "mood", in_watchlist: true, watched: false
+                            rating_half_stars: .None, lists_json: "[]", synced_at: 1
+                        })?
+                    }
+                }
+                let accounts = post(server, "/api/v1/sources/sync", "{}").json<SyncReply>()?.letterboxd
+                assert [(a.status.clone(), a.stored, a.dropped) for a in accounts] == [("ok", 1u64, 1u64), ("ok", 0, 0), ("unreachable", 0, 0)]
+            }
+        }
+    }
+}
+
+priv fn page(url: str, body: str) -> keeno.net.Canned {
+    keeno.net.Canned { url: url.clone(), response: keeno.net.Response { status: 200, body: std.bytes.of_str(body) } }
+}
+
+test "artwork is served from its folder and nowhere else" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-api")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.make_dir_all(temp.join("art/heat")?)?
+        std.sys.Fs.write(temp.join("art/heat/poster_sm.jpg")?, b"jpeg")?
+        provide { keeno.brain.server.ApiWorker(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let art = server.get("/api/v1/art/heat/poster_sm")
+                assert art.status == 200 && art.body_text()? == "jpeg"
+                assert art.header("Content-Type") == .Some("image/jpeg")
+                assert art.header("Cache-Control") == .Some("public, max-age=86400")
+                assert is_error(server.get("/api/v1/art/heat/backdrop_hd"), 404)
+                let let_through: Vec<str> = []
+                for bad_path in ["../etc/passwd/poster_sm", "../poster_sm", "%2e%2e/poster_sm", "..%2fetc/poster_sm", "heat/passwd", "heat/poster_sm.jpg", "a%00b/poster_sm"] {
+                    let res = server.get("/api/v1/art/$bad_path")
+                    if res.status != 400 { let_through.push("$bad_path: ${res.status}") }
+                }
+                assert let_through.is_empty()
+            }
+        }
+    }
+}
+
+test "malformed requests get an answer in JSON" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-api")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { keeno.brain.server.ApiWorker(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let posts = ["/api/v1/profiles", "/api/v1/streams/resolve", "/api/v1/watch/progress", "/api/v1/channels", "/api/v1/sources", "/api/v1/sources/sync"]
+                let let_through: Vec<str> = []
+                for path in posts {
+                    for body in ["{", "[]", "null", "\"\\ud800\"", "{\"name\":1}", "{\"unknown\":true}"] {
+                        let res = post(server, path, body)
+                        if !is_error(res, 400) { let_through.push("$path $body: ${res.status}") }
+                    }
+                }
+                assert let_through == []
+                assert is_error(server.call(http.TestReq.post("/api/v1/profiles").body_bytes([0xff, 0xfe]).header("Content-Type", "application/json")), 400)
+                // What a page on another site can send without asking first.
+                assert is_error(server.call(http.TestReq.post("/api/v1/profiles").body_text("{\"name\":\"Eve\"}")), 415)
+                assert is_error(server.get("/api/v1/nothing"), 404)
+                let wrong = server.call(http.TestReq.delete("/api/v1/profiles"))
+                assert is_error(wrong, 405) && wrong.header("Allow") is .Some(_)
+                assert post(server, "/api/v1/profiles", "{\"name\":\"${"x".repeat(70_000)}\"}").status == 413
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- over real sockets
+
+/// Reads until `needle` has arrived. False when it doesn't within five seconds.
+priv fn wait_for(fd: std.os.Fd, mut seen: std.bytes.Bytes, needle: str) -> bool needs { std.sys.Clock, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < deadline {
+        if std.bytes.to_str(seen.view_of())?.contains(needle) { return true }
+        let got: u64 = std.sys.Net.recv_upto(fd, mut seen, 4_096) catch {
+            io => if io.kind is .WouldBlock { std.sys.Clock.sleep(std.time.millis(2)); continue } else { fail io }
+        }
+        if got == 0 { return false }
+    }
+    false
+}
+
+priv fn connect(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+}
+
+/// One client listens while another reports progress. Returns the first thing that went wrong.
+priv fn drive(port: u16) -> str needs { http.SseHub, std.sys.Clock, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+    let listener = connect(port)?
+    let heard = std.bytes.Bytes.new()
+    {
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        std.sys.Net.send(listener, "GET /api/v1/events HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+        if !wait_for(listener, mut heard, "text/event-stream")? { return "no stream" }
+        if http.SseHub.subscriber_count(keeno.brain.sse.TOPIC) != 1 { return "not subscribed" }
+
+        let reporter = connect(port)?
+        defer std.sys.Net.close_quiet(move reporter)
+        std.sys.Net.set_nonblocking(reporter, true)?
+        let body = "{\"profile_id\":\"ada\",\"media_id\":\"heat\",\"position_sec\":42,\"duration_sec\":10200}"
+        std.sys.Net.send(reporter, "POST /api/v1/watch/progress HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+        let answer = std.bytes.Bytes.new()
+        if !wait_for(reporter, mut answer, "\"applied\":true")? { return "progress refused" }
+        if !wait_for(listener, mut heard, "event: watch_progress\n")? { return "no event" }
+        if !wait_for(listener, mut heard, "\"position_sec\":42")? { return "no data" }
+    }
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while http.SseHub.subscriber_count(keeno.brain.sse.TOPIC) != 0 {
+        if std.sys.Clock.now() >= deadline { return "still subscribed after hanging up" }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    "ok"
+}
+
+test "a live client hears progress from another, and is forgotten when it hangs up" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-api")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        {
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            store.upsert_profile(keeno.store.Profile {
+                id: "ada", name: "Ada", kind: .Solo, letterboxd_handle: .None, avatar_color: "#c8a45c", created_at: 1
+            })?
+        }
+        let signals = std.sys.Signals.open([])?
+        defer { signals.close() ?? () }
+        let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
+        let port = bound.port()
+        let outcome: str = scope {
+            let token = std.tasks.scope_token()
+            let client = fork {
+                let result = drive(port) catch {
+                    std.sys.IoError { kind, .. } => "the connection failed: $kind"
+                    std.Malformed { .. } => "the server sent something other than text"
+                }
+                std.tasks.CancelToken.cancel(token)
+                result
+            }
+            let _ = try (move bound).serve(config_for(temp.path()), signals)
+            match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => "the client task died" }
+        }
+        assert outcome == "ok"
+    }
+}

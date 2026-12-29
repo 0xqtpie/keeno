@@ -1,0 +1,123 @@
+namespace keeno.brain.scanner
+
+// Live FSEvents tests. They need `ffi: Ffi {}` in this package's manifest, because reading events
+// takes `std.os.Libc`. The fixtures they use are in `scanner_tests.blood`.
+
+/// Poll until `count` events have arrived, for at most ten seconds.
+priv fn wait_for(mut watcher: DirectoryWatcher, count: u64) -> Vec<WatchEvent> needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let events: Vec<WatchEvent> = []
+    for _ in 0..200 {
+        events.append_cloned(watcher.poll()?)
+        if events.len() >= count { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    events
+}
+
+/// Poll until a folder needs scanning, for at most ten seconds.
+priv fn wait_for_unscanned(mut watcher: DirectoryWatcher) -> Vec<str> needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Error } {
+    for _ in 0..200 {
+        let _ = watcher.poll()?
+        let dirs = watcher.take_unscanned()
+        if !dirs.is_empty() { return dirs }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    []
+}
+
+/// Poll until the first folder is no longer watched, for at most ten seconds. Losing a drive must
+/// not report its files as removed.
+priv fn wait_for_loss(mut watcher: DirectoryWatcher) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Error } {
+    for _ in 0..200 {
+        if !watcher.poll()?.is_empty() { return false }
+        if watcher.folders[0].live is .None { return true }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+test "adding, renaming and removing a file reaches the store without a rescan" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-watch")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        put(root, "Films/keep.txt", "")?
+        let store = a_store()?
+        defer keeno.store.Store.close(move store)
+        let watcher = DirectoryWatcher.open([root.clone()])?
+        defer DirectoryWatcher.close(move watcher)
+        assert watcher.take_unscanned() == [root.clone()]
+        assert watcher.take_unscanned().is_empty()
+
+        // Only the film may come through.
+        put(root, "Films/._Heat.1995.mkv", "fork")?
+        put(root, "Films/notes.txt", "notes")?
+        put(root, ".Trashes/Old.1990.mkv", "old")?
+        put(root, "Films/Heat.1995.mkv", "heat")?
+        let heat = std.path.join(root, "Films/Heat.1995.mkv")
+        let added = wait_for(mut watcher, 1)?
+        assert added == [WatchEvent.Added { path: heat.clone() }]
+        assert apply_watch_event(mut store, "ssd", root, added[0], 1)?
+        assert files_of(mut store, "film:heat:1995")?.map({ f => f.path.clone() }) == [heat.clone()]
+        // The event and a scan agree on what the file is.
+        assert scan_directory(mut store, "ssd", root, 2)? == ScanSummary { skipped: 1 }
+
+        let renamed = std.path.join(root, "Films/Ronin.1998.mkv")
+        std.sys.Fs.rename(heat, renamed)?
+        let moved = wait_for(mut watcher, 2)?
+        assert moved.len() == 2
+        assert moved.contains(WatchEvent.Removed { path: heat.clone() }) && moved.contains(WatchEvent.Added { path: renamed.clone() })
+        for event in moved { assert apply_watch_event(mut store, "ssd", root, event, 3)? }
+        assert files_of(mut store, "film:heat:1995")?.is_empty()
+        assert files_of(mut store, "film:ronin:1998")?.len() == 1
+
+        std.sys.Fs.remove(renamed)?
+        let removed = wait_for(mut watcher, 1)?
+        assert removed == [WatchEvent.Removed { path: renamed.clone() }]
+        assert apply_watch_event(mut store, "ssd", root, removed[0], 4)?
+        assert !apply_watch_event(mut store, "ssd", root, removed[0], 4)?
+        assert files_of(mut store, "film:ronin:1998")?.is_empty()
+
+        // Put back, it is offered again.
+        put(root, "Films/Ronin.1998.mkv", "ronin")?
+        assert scan_directory(mut store, "ssd", root, 5)? == ScanSummary { added: 1 }
+        assert files_of(mut store, "film:ronin:1998")?.len() == 1
+    }
+}
+
+test "a folder moved into place asks for a scan" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-folder")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        a_library(temp.join("staging")?)?
+        std.sys.Fs.make_dir_all(temp.join("media")?)?
+        let watcher = DirectoryWatcher.open([temp.join("media")?])?
+        defer DirectoryWatcher.close(move watcher)
+        let _ = watcher.take_unscanned()
+        std.sys.Fs.rename(temp.join("staging/Films")?, temp.join("media/Films")?)?
+        assert wait_for_unscanned(mut watcher)? == [temp.join("media")?]
+    }
+}
+
+test "a drive that comes and goes is picked up again" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-remount")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let drive = temp.join("LaCie")?
+        let watcher = DirectoryWatcher.open([drive.clone()])?
+        defer DirectoryWatcher.close(move watcher)
+        assert watcher.poll()?.is_empty()
+        assert watcher.take_unscanned().is_empty()
+
+        std.sys.Fs.make_dir_all(drive)?
+        assert wait_for_unscanned(mut watcher)? == [drive.clone()]
+
+        std.sys.Fs.rename(drive, temp.join("away")?)?
+        assert wait_for_loss(mut watcher)?
+        put(temp.join("away")?, "Heat.1995.mkv", "heat")?
+        std.sys.Fs.rename(temp.join("away")?, drive)?
+        assert wait_for_unscanned(mut watcher)? == [drive.clone()]
+        put(drive, "Ronin.1998.mkv", "ronin")?
+        assert wait_for(mut watcher, 1)?.contains(WatchEvent.Added { path: std.path.join(drive, "Ronin.1998.mkv") })
+    }
+}

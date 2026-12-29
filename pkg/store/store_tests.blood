@@ -705,3 +705,56 @@ test "a held write lock stops a migration once, not once per retry" {
         assert number(mut s, "PRAGMA busy_timeout")? == BUSY_TIMEOUT_MS
     }
 }
+
+test "whole-library and per-profile listings" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        assert s.list_media()?.map({ m => m.id.clone() }) == ["heat", "rome", "tng"]
+        assert s.get_episode("tng-1-2")?.map({ move e => e.series_id.clone() }) == .Some("tng")
+        assert s.get_episode("tng-9-9")? is .None
+
+        s.upsert_source(Source {
+            id: "ssd", kind: .Local, name: "SSD", config_json: std.Redacted.new("{}"),
+            enabled: true, priority: 1, created_at: 1,
+        })?
+        // The newest row is the oldest file, and 3840 wide is 4K at any height.
+        for (id, media, width, mtime) in [("a", "rome", 1920i64, 9i64), ("b", "heat", 3840, 5), ("c", "heat", 1280, 4)] {
+            s.upsert_local_file(LocalFile {
+                id: id.clone(), source_id: "ssd", path: "/$id.mkv", size_bytes: 1, mtime, media_id: .Some(media.clone()),
+                episode_id: .None, video_codec: .None, hdr_format: .None, audio_codec: .None, width: .Some(width), height: .Some(800),
+            })?
+        }
+        assert s.list_local_4k_media_ids()? == ["heat"]
+        assert s.list_recently_added_media_ids(10)? == ["heat", "rome"]
+        assert s.list_recently_added_media_ids(1)? == ["heat"]
+
+        s.upsert_watch_state(WatchState { episode_id: .Some("tng-1-1"), ..a_watch("tng", 60, false, 1) })?
+        s.upsert_watch_state(a_watch("heat", 60, false, 1))?
+        assert s.list_watch_states_for_media("you", "tng")?.map({ w => w.episode_id.clone() }) == [.Some("tng-1-1")]
+        assert s.list_watch_states_for_media("partner", "tng")?.is_empty()
+
+        s.upsert_letterboxd_entry(a_wish("you", "rome"))?
+        s.upsert_letterboxd_entry(a_wish("partner", "heat"))?
+        assert s.list_letterboxd_entries("you")? == [a_wish("you", "rome")]
+    }
+}
+
+test "a channel can be looked up and its plays counted" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        assert s.get_channel("trek")? is .None
+        let trek = Channel {
+            id: "trek", profile_id: "you", name: "Trek", shows_json: "[]", season_filters_json: "[]",
+            audio_preset: .Flat, sleep_min: .None, created_at: 1,
+        }
+        s.upsert_channel(trek)?
+        assert s.get_channel("trek")? == .Some(trek.clone())
+        assert s.count_channel_plays("trek")? == 0
+        for at in 1..=3i64 { s.record_channel_play(ChannelPlay { channel_id: "trek", episode_id: "tng-1-1", played_at: at })? }
+        assert s.count_channel_plays("trek")? == 3
+    }
+}

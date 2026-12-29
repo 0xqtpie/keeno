@@ -1,0 +1,238 @@
+namespace keeno.brain.api
+
+// Comfort Channels: saved mixes of shows that always have a next episode.
+
+/// The most episodes one request may look ahead, the one to play included.
+priv const MAX_LOOKAHEAD: u64 = 20
+
+/// Plays the shuffle looks back on, enough to cover the longest-running shows.
+priv const PLAYS_REMEMBERED: u64 = 5_000
+
+priv const MAX_SHOWS: u64 = 50
+priv const MAX_SEASONS: u64 = 100
+priv const MAX_WEIGHT: u32 = 1_000
+
+/// `shows_json` in the store.
+@derive(std.Json)
+priv struct StoredShow { series_id: str, weight: u32 }
+
+/// `season_filters_json` in the store.
+@derive(std.Json)
+priv struct StoredFilter { series_id: str, allowed: Vec<u32> = [], blocked: Vec<u32> = [] }
+
+/// One show of a channel, in requests and replies.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ShowView {
+    series_id: str
+    /// Its share of the channel, relative to the others.
+    weight: u32 = 1
+    /// Empty allows every season.
+    allowed_seasons: Vec<u32> = []
+    blocked_seasons: Vec<u32> = []
+}
+
+@derive(std.Json)
+priv struct ChannelView {
+    id: str
+    profile_id: str
+    name: str
+    shows: Vec<ShowView>
+    /// `flat`, `dialogue_boost` or `night_mode`.
+    audio_preset: str
+    sleep_min: Option<i64>
+    created_at: i64
+}
+
+@derive(std.Json)
+priv struct ChannelList { channels: Vec<ChannelView> }
+
+/// With the `id` of a channel this replaces it, and without one it makes a new channel.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ChannelDraft {
+    id: Option<str>
+    profile_id: str
+    name: str
+    shows: Vec<ShowView>
+    audio_preset: str = "flat"
+    sleep_min: Option<i64>
+}
+
+priv fn channel_view(c: keeno.store.Channel) -> ChannelView {
+    ChannelView {
+        id: c.id.clone()
+        profile_id: c.profile_id.clone()
+        name: c.name.clone()
+        shows: stored_shows(c)
+        audio_preset: match c.audio_preset { .Flat => "flat", .DialogueBoost => "dialogue_boost", .NightMode => "night_mode" }
+        sleep_min: c.sleep_min
+        created_at: c.created_at
+    }
+}
+
+/// The channel's shows with their season lists. Damaged JSON reads as no shows.
+priv fn stored_shows(c: keeno.store.Channel) -> Vec<ShowView> {
+    let filters = std.json.decode<Vec<StoredFilter>>(c.season_filters_json) ?? []
+    let shows: Vec<ShowView> = []
+    for show in std.json.decode<Vec<StoredShow>>(c.shows_json) ?? [] {
+        let view = ShowView { series_id: show.series_id.clone(), weight: show.weight }
+        for f in filters {
+            if f.series_id == show.series_id {
+                view.allowed_seasons = f.allowed.clone()
+                view.blocked_seasons = f.blocked.clone()
+            }
+        }
+        shows.push(view)
+    }
+    shows
+}
+
+priv fn list_channels(mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let profile = query_profile(mut store, req)?
+    http.Response.json(200, ChannelList { channels: [channel_view(c) for c in store.list_channels(profile.id)?] })
+}
+
+priv fn save_channel(mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Refusal, keeno.store.Error } {
+    let draft = read_json<ChannelDraft>(req)?
+    let audio_preset = match draft.audio_preset {
+        "flat" => keeno.core.models.AudioPreset.Flat
+        "dialogue_boost" => keeno.core.models.AudioPreset.DialogueBoost
+        "night_mode" => keeno.core.models.AudioPreset.NightMode
+        _ => fail bad("`audio_preset` should be `flat`, `dialogue_boost` or `night_mode`")
+    }
+    if draft.sleep_min is .Some(minutes) && (minutes < 1 || minutes > 1_440) { fail bad("a sleep timer runs 1 to 1440 minutes") }
+    if store.get_profile(draft.profile_id)? is .None { fail bad("no such profile") }
+    check_shows(mut store, draft.shows)?
+
+    let existing: Option<keeno.store.Channel> = .None
+    if draft.id is .Some(id) { existing = .Some(store.get_channel(id)? ?? fail missing("channel")) }
+    let (id, created_at) = match existing {
+        .Some(c) => (c.id.clone(), c.created_at)
+        .None => (new_id("channel")?, now_ms())
+    }
+    let channel = keeno.store.Channel {
+        id
+        profile_id: draft.profile_id.clone()
+        name: checked_name(draft.name)?
+        shows_json: std.json.encode([StoredShow { series_id: s.series_id.clone(), weight: s.weight } for s in draft.shows])
+        season_filters_json: std.json.encode([StoredFilter {
+            series_id: s.series_id.clone(), allowed: s.allowed_seasons.clone(), blocked: s.blocked_seasons.clone()
+        } for s in draft.shows])
+        audio_preset
+        sleep_min: draft.sleep_min
+        created_at
+    }
+    store.upsert_channel(channel)?
+    http.Response.json(if existing is .Some(_) { 200 } else { 201 }, channel_view(channel))
+}
+
+priv fn check_shows(mut store: keeno.store.Store, shows: Vec<ShowView>) needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    if shows.is_empty() || shows.len() > MAX_SHOWS { fail bad("a channel needs 1 to $MAX_SHOWS shows") }
+    let seen: Vec<str> = []
+    for show in shows {
+        if show.weight < 1 || show.weight > MAX_WEIGHT { fail bad("a show's weight runs from 1 to $MAX_WEIGHT") }
+        if show.allowed_seasons.len() > MAX_SEASONS || show.blocked_seasons.len() > MAX_SEASONS { fail bad("too many seasons") }
+        if seen.contains(show.series_id) { fail bad("a show can be in a channel only once") }
+        seen.push(show.series_id.clone())
+        let series = store.get_media(show.series_id)? ?? fail bad("no such series")
+        if series.kind != .Series { fail bad("a channel can hold only series") }
+    }
+}
+
+// ---------------------------------------------------------------- the next episode
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct NextRequest {
+    /// Episodes to return, the one to play first.
+    count: u64 = 1
+}
+
+@derive(std.Json)
+priv struct PickView {
+    media_id: str
+    series_title: str
+    episode: EpisodeView
+    /// Every episode had played recently, so this one repeats early.
+    repeated: bool
+}
+
+@derive(std.Json)
+priv struct NextReply {
+    channel_id: str
+    next: PickView
+    /// What later calls will pick, so that clients can prepare it. Not logged as played.
+    upcoming: Vec<PickView>
+    audio_preset: str
+    sleep_min: Option<i64>
+}
+
+/// Picks the channel's next episode, logs it as played and tells every client.
+priv fn next_episode(mut store: keeno.store.Store, req: http.Request) -> http.Response needs { http.SseHub, std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let channel = store.get_channel(path_param(req, 0)?)? ?? fail missing("channel")
+    let count = if req.body_bytes().is_empty() { 1 } else { read_json<NextRequest>(req)?.count }
+    if count < 1 || count > MAX_LOOKAHEAD { fail bad("`count` runs from 1 to $MAX_LOOKAHEAD") }
+
+    let view = channel_view(channel)
+    let weights = [keeno.core.shuffle.ShowWeight {
+        series_id: s.series_id.clone(), weight: s.weight
+        allowed_seasons: s.allowed_seasons.clone(), blocked_seasons: s.blocked_seasons.clone()
+    } for s in view.shows]
+    let episodes: Vec<keeno.store.Episode> = []
+    for show in view.shows { episodes.append_cloned(store.list_episodes(show.series_id)?) }
+    let at: Map<str, u64> = []
+    for i in 0..episodes.len() { if episodes.get_view(i) is .Some(e) { at.insert(e.id.clone(), i) } }
+    let entries = [keeno.core.shuffle.EpisodeEntry {
+        episode_id: e.id.clone(), series_id: e.series_id.clone(), season: small(e.season), episode: small(e.episode)
+    } for e in episodes]
+
+    let now = now_ms()
+    let history = play_records(store.list_channel_history(channel.id, PLAYS_REMEMBERED)?, episodes, at)
+    let played = store.count_channel_plays(channel.id)?
+    let picks: Vec<PickView> = []
+    for i in 0..count {
+        // Seeding by the number of plays makes the lookahead agree with the calls that follow it.
+        let seed = pick_seed(channel.id, played, i)
+        let .Some(pick) = keeno.core.shuffle.pick_next(weights, entries, history, keeno.core.shuffle.Config {}, now / 1_000, seed) else { break }
+        history.push(keeno.core.shuffle.PlayRecord {
+            episode_id: pick.episode.episode_id.clone(), series_id: pick.episode.series_id.clone(), played_at_sec: now / 1_000
+        })
+        let .Some(episode) = episodes.get_cloned(at.get_cloned(pick.episode.episode_id) ?? std.u64.MAX) else { break }
+        let title = if store.get_media(episode.series_id)? is .Some(series) { series.title.clone() } else { "" }
+        picks.push(PickView {
+            media_id: episode.series_id.clone(), series_title: title, episode: episode_view(episode, .None), repeated: pick.fallback_used
+        })
+    }
+    let next = picks.try_remove(0) ?? fail Refusal { status: 409, message: "the channel has no episodes to play" }
+    store.record_channel_play(keeno.store.ChannelPlay { channel_id: channel.id.clone(), episode_id: next.episode.id.clone(), played_at: now })?
+    keeno.brain.sse.publish(.NowPlaying(keeno.brain.sse.NowPlaying {
+        profile_id: channel.profile_id.clone(), media_id: next.media_id.clone()
+        episode_id: .Some(next.episode.id.clone()), channel_id: .Some(channel.id.clone())
+    }))
+    http.Response.json(200, NextReply {
+        channel_id: channel.id.clone(), next, upcoming: picks, audio_preset: view.audio_preset.clone(), sleep_min: view.sleep_min
+    })
+}
+
+/// The play log, oldest first: the shuffle takes the later of two plays in one second to be the
+/// more recent.
+priv fn play_records(plays: Vec<keeno.store.ChannelPlay>, episodes: Vec<keeno.store.Episode>, at: Map<str, u64>) -> Vec<keeno.core.shuffle.PlayRecord> {
+    let records: Vec<keeno.core.shuffle.PlayRecord> = []
+    for play in plays {
+        let series_id = match episodes.get_view(at.get_cloned(play.episode_id) ?? std.u64.MAX) {
+            .Some(e) => e.series_id.clone()
+            .None => ""
+        }
+        records.push(keeno.core.shuffle.PlayRecord { episode_id: play.episode_id.clone(), series_id, played_at_sec: play.played_at / 1_000 })
+    }
+    records.reverse()
+    records
+}
+
+priv fn pick_seed(channel_id: str, played: i64, ahead: u64) -> u64 {
+    let digest = std.hash.blake3(std.bytes.of_str("$channel_id ${std.num.max(played, 0).to_u64() + ahead}"))
+    let seed: u64 = 0
+    for i in 0..8u64 { seed = (seed << 8) | digest[i].to_u64() }
+    seed
+}
