@@ -3,7 +3,7 @@
 > Living handoff ledger. Update at the close of each milestone so any fresh thread starts at 100% velocity.
 
 ## Current State
-- **Phase:** Starting **M0 · Workspace & Deps** (`milestone/m0-workspace`, `BEN-64`–`BEN-66`)
+- **Phase:** **M0 Complete** (PR #1 merged) → Starting **M1 · Core Domain & Store** (`milestone/m1-core-store`, `BEN-67`–`BEN-70`)
 - **Repository:** `https://github.com/0xqtpie/keeno` (private during development)
 - **Linear Board:** [Keeno (`P-BEN-9`)](https://linear.app/benbenben/project/keeno-2c9ef4952f36) — Team `BENBENBEN` (`BEN`), label `personal`, 26 cards (`BEN-64`–`BEN-89`)
 - **Workspace Root:** `/Volumes/SharedStorage/Files/keeno`
@@ -11,7 +11,7 @@
 - **Linear MCP:** Configured for `keeno` project (`https://mcp.linear.app/mcp`)
 
 ## Milestones
-- [ ] **M0 · Workspace & Deps** (`BEN-64`–`BEN-66`) — `workspace.blood` (`0.0.26`), 6 `pkg/*` crates, `scripts/gate.sh`, Homebrew `mpv` (`libmpv`)
+- [x] **M0 · Workspace & Deps** (`BEN-64`–`BEN-66`, [PR #1](https://github.com/0xqtpie/keeno/pull/1)) — `workspace.blood` (`0.0.26`), 6 `pkg/*` crates, `scripts/gate.sh` (75/75 self-tests), Homebrew `mpv 0.42.0` (`libmpv` API `2.6`), headless Retina Metal PNG verified
 - [ ] **M1 · Core Domain & Store** (`BEN-67`–`BEN-70`) — `keeno.core` (`caps: []` + `pkg/verify` tests) + `keeno.store` (`bsqlite` WAL)
 - [ ] **M2 · Brain & Sources** (`BEN-71`–`BEN-75`) — `keeno.net` (`NSURLSession`), Stremio addons, TorBox, TMDb, Letterboxd, SSD scanner, HTTP/SSE server
 - [ ] **M3 · Native Player Spike** (`BEN-76`–`BEN-78`) — `keeno.player` (`libmpv` `vo=gpu-next` + `keeno_mpv_layer.m` `CAMetalLayer` sublayer, XDR EDR, DSP)
@@ -35,5 +35,4 @@
 - `design/` contains early HTML visual explorations (`visual-directions.html`, `visual-directions-v2.html`) and local poster assets; do not ship copyrighted film posters in public release builds.
 
 ## Next Step
-1. Complete **M0** (`BEN-64`, `BEN-65`, `BEN-66`) on branch `milestone/m0-workspace`, open PR with gate output & headless Metal PNG, run Astra 6.3 review loop, merge to `main`.
-2. Immediately fan out **M1** (`BEN-67`, `BEN-68`, `BEN-69`, `BEN-70`) in parallel worktrees once M0 merges.
+1. Fan out **M1 · Core Domain & Store** (`BEN-67`, `BEN-68`, `BEN-69`, `BEN-70`) on branch `milestone/m1-core-store` — maximize parallelism across `keeno.core` (`caps: []`) and `keeno.store` (`bsqlite` WAL).
