@@ -3,7 +3,7 @@
 > Living handoff ledger. Update at the close of each milestone so any fresh thread starts at 100% velocity.
 
 ## Current State
-- **Phase:** **M0 Complete** (PR #1 merged) → Starting **M1 · Core Domain & Store** (`milestone/m1-core-store`, `BEN-67`–`BEN-70`)
+- **Phase:** **M1 Complete** (PR #2 merged, `111/111` tests green) → Parallel **M2 · Brain & Sources** (`milestone/m2-brain-sources`, `BEN-71`–`BEN-75`) + **M3 · Native Player Spike** (`milestone/m3-player-spike`, `BEN-76`–`BEN-78`)
 - **Repository:** `https://github.com/0xqtpie/keeno` (private during development)
 - **Linear Board:** [Keeno (`P-BEN-9`)](https://linear.app/benbenben/project/keeno-2c9ef4952f36) — Team `BENBENBEN` (`BEN`), label `personal`, 26 cards (`BEN-64`–`BEN-89`)
 - **Workspace Root:** `/Volumes/SharedStorage/Files/keeno`
@@ -12,7 +12,7 @@
 
 ## Milestones
 - [x] **M0 · Workspace & Deps** (`BEN-64`–`BEN-66`, [PR #1](https://github.com/0xqtpie/keeno/pull/1)) — `workspace.blood` (`0.0.26`), 6 `pkg/*` crates, `scripts/gate.sh` (75/75 self-tests), Homebrew `mpv 0.42.0` (`libmpv` API `2.6`), headless Retina Metal PNG verified
-- [ ] **M1 · Core Domain & Store** (`BEN-67`–`BEN-70`) — `keeno.core` (`caps: []` + `pkg/verify` tests) + `keeno.store` (`bsqlite` WAL)
+- [x] **M1 · Core Domain & Store** (`BEN-67`–`BEN-70`, [PR #2](https://github.com/0xqtpie/keeno/pull/2)) — `keeno.core` (`caps: []`, models/ranker/shuffle/recs/OKLCH color worlds + `verify` property tests) + `keeno.store` (11 `bsqlite` WAL tables, `0600` perms, monotonic open timeout, multi-threaded concurrency tests; `111/111` tests green)
 - [ ] **M2 · Brain & Sources** (`BEN-71`–`BEN-75`) — `keeno.net` (`NSURLSession`), Stremio addons, TorBox, TMDb, Letterboxd, SSD scanner, HTTP/SSE server
 - [ ] **M3 · Native Player Spike** (`BEN-76`–`BEN-78`) — `keeno.player` (`libmpv` `vo=gpu-next` + `keeno_mpv_layer.m` `CAMetalLayer` sublayer, XDR EDR, DSP)
 - [ ] **M4 · Native Mac Cinema UI** (`BEN-79`–`BEN-82`) — `keeno.mac` Editorial Nocturne Metal app + headless PNG visual gate
@@ -37,4 +37,5 @@
 - `design/` contains early HTML visual explorations (`visual-directions.html`, `visual-directions-v2.html`) and local poster assets; do not ship copyrighted film posters in public release builds.
 
 ## Next Step
-1. Fan out **M1 · Core Domain & Store** (`BEN-67`, `BEN-68`, `BEN-69`, `BEN-70`) on branch `milestone/m1-core-store` — maximize parallelism across `keeno.core` (`caps: []`) and `keeno.store` (`bsqlite` WAL).
+1. Fan out **M2 (`BEN-71`–`BEN-74`)** on `milestone/m2-brain-sources` AND **M3 (`BEN-76`–`BEN-77`)** on `milestone/m3-player-spike` simultaneously across disjoint lanes (`pkg/net` + `pkg/brain` vs `pkg/player`).
+2. Wire `BEN-75` (`keeno-brain` HTTP/SSE server) and `BEN-78` (frosted OSD + Mini-Player + 0-idle-wakeup proof), open PR #3 & PR #4, and run Astra 6.3 review loops.
