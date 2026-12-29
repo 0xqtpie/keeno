@@ -9,11 +9,13 @@ priv struct SessionRequest { priv raw: u64 }
 
 /// `c/keeno_https.h`.
 pub shareable extern service UrlSession {
-    fn start(method: i32, url: [u8], headers: [u8], body: [u8], timeout_ms: u32, max_bytes: u64) -> SessionRequest = "keeno_https_start"
+    fn start(method: i32, url: [u8], headers: [u8], body: [u8], timeout_ms: u32, max_bytes: u64, follow_redirects: i32) -> SessionRequest = "keeno_https_start"
     fn wait(request: SessionRequest, slice_ms: u32) -> i32 = "keeno_https_wait"
     fn status(request: SessionRequest) -> u16 = "keeno_https_response_status"
     fn body_len(request: SessionRequest) -> u64 = "keeno_https_response_body_len"
     fn copy_body(request: SessionRequest, mut out: [u8]) -> u64 = "keeno_https_response_copy_body"
+    fn location_len(request: SessionRequest) -> u64 = "keeno_https_response_location_len"
+    fn copy_location(request: SessionRequest, mut out: [u8]) -> u64 = "keeno_https_response_copy_location"
     fn free(request: SessionRequest) = "keeno_https_response_free"
 }
 
@@ -24,7 +26,7 @@ priv const CANCEL_CHECK_MS: u32 = 50
 /// cache or credentials. macOS checks certificates.
 ///
 /// Redirects are followed, except from `https` to `http` or to another origin with a body; those
-/// come back as their 3xx response. Only harmless headers follow a redirect to another origin.
+/// come back as their 3xx response, as every one does without `Request.follow_redirects`. Only harmless headers follow a redirect to another origin.
 pub layer LiveHttps: HttpsClient needs { UrlSession } {
     fn send(req: Request) -> Response fails { HttpsError } { send_live(req)? }
 }
@@ -35,12 +37,15 @@ pub bundle Live = { UrlSession, LiveHttps }
 priv fn send_live(req: Request) -> Response needs { UrlSession } fails { HttpsError } {
     let method: i32 = match req.method { .Get => 0, .Post => 1, .Patch => 2 }
     let url = std.bytes.of_str(std.Redacted.expose(req.url))
-    let request = UrlSession.start(method, url, encode_headers(req.headers), req.body, req.timeout_ms, req.max_bytes)
+    let request = UrlSession.start(method, url, encode_headers(req.headers), req.body, req.timeout_ms, req.max_bytes, if req.follow_redirects { 1 } else { 0 })
     defer UrlSession.free(request)
     settle(request)?
     let body: Vec<u8> = Vec.filled(UrlSession.body_len(request), 0)
     let _ = UrlSession.copy_body(request, mut body)
-    Response { status: UrlSession.status(request), body }
+    let address: Vec<u8> = Vec.filled(UrlSession.location_len(request), 0)
+    let _ = UrlSession.copy_location(request, mut address)
+    let location: Option<str> = if address.is_empty() { .None } else { .Some(std.text.from_utf8_lossy(address)) }
+    Response { status: UrlSession.status(request), body, location }
 }
 
 /// Waits until `request` has a response to read.

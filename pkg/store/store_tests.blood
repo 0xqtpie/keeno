@@ -105,7 +105,7 @@ test "a fresh open creates every table, and opening again keeps the data" {
             let s = Store.open(path)?
             defer Store.close(move s)
             assert s.schema_version()? == SCHEMA_VERSION
-            assert number(mut s, "SELECT count(*) FROM sqlite_schema WHERE type = 'table'")? == 14
+            assert number(mut s, "SELECT count(*) FROM sqlite_schema WHERE type = 'table'")? == 16
             s.upsert_profile(a_profile("you", .Solo, 1))?
             applied_at = number(mut s, "SELECT max(applied_at) FROM schema_migrations")?
             assert applied_at > 1_700_000_000_000
@@ -364,6 +364,113 @@ test "media round-trips, and TMDb ids are looked up per kind" {
         assert s.get_media_by_tmdb(.Movie, 843)? == .Some(mood.clone())
         assert s.get_media_by_tmdb(.Series, 843)? == .Some(a_series("other", "Same number", 843))
         assert s.get_media_by_tmdb(.Movie, 1)? == .None
+    }
+}
+
+test "a title is added with its episodes at once, and changes nothing that is there" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let rome = MediaItem { imdb_id: .Some("tt0384766"), ..a_series("rome", "Rome", 1891) }
+        let pilot = Episode { id: "rome:s1e1", series_id: "rome", season: 1, episode: 1, title: "The Stolen Eagle", overview: .None, runtime_min: .Some(52), still_path: .None, air_date: .Some("2005-08-28") }
+        s.add_title(rome, [pilot.clone()])?
+        assert s.get_media_by_imdb("tt0384766")? == .Some(rome.clone())
+        assert s.get_media_by_imdb("tt1")? == .None
+
+        let second = Episode { id: "rome:s1e2", episode: 2, title: "Titus Pullo", ..pilot.clone() }
+        s.add_title(MediaItem { title: "Roma", ..rome.clone() }, [Episode { id: "another", title: "Changed", ..pilot.clone() }, second.clone()])?
+        assert s.get_media("rome")? == .Some(rome.clone())
+        assert s.list_episodes("rome")? == [pilot.clone(), second.clone()]
+
+        // An episode of nothing undoes the whole.
+        let stray = Episode { id: "stray", series_id: "nowhere", ..pilot.clone() }
+        assert (try s.add_title(a_film("lost", "Lost", 5), [stray])) is .Err(_)
+        assert s.get_media("lost")? == .None
+    }
+}
+
+test "adding episodes again fills in what is missing and keeps their ids" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        s.upsert_media(a_series("rome", "Rome", 1891))?
+        // One found on disk without a title, one with, and one announced without a name.
+        s.upsert_episode(Episode { title: "Episode 1", ..an_episode("file-1", "rome", 1, 1) })?
+        s.upsert_episode(Episode { title: "From the file", overview: .Some("Mine."), ..an_episode("file-2", "rome", 1, 2) })?
+        s.upsert_episode(Episode { title: "TBA", ..an_episode("file-3", "rome", 1, 3) })?
+        let online = [Episode { title: "Online $n", overview: .Some("About $n."), air_date: .Some("2005-08-2$n"), ..an_episode("rome:s1e$n", "rome", 1, n) } for n in 1i64..5]
+        for _ in 0..2 {
+            s.add_title(a_series("rome", "Rome", 1891), online)?
+            let now = s.list_episodes("rome")?
+            assert [e.id.clone() for e in now] == ["file-1", "file-2", "file-3", "rome:s1e4"]
+            assert [e.title.clone() for e in now] == ["Online 1", "From the file", "Online 3", "Online 4"]
+            assert now[0].overview == .Some("About 1.") && now[1].overview == .Some("Mine.") && now[1].air_date == .Some("2005-08-22")
+        }
+    }
+}
+
+test "two rows of one series become one, with everything that hung on either" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        s.upsert_profile(a_profile("you", .Solo, 1))?
+        s.upsert_source(Source { id: "ssd", kind: .Local, name: "LaCie", config_json: std.Redacted.new("{}"), enabled: true, priority: 0, created_at: 1 })?
+        // From the catalog, opened and watched. From disk, with details from TMDb.
+        s.upsert_media(MediaItem { tmdb_id: .None, imdb_id: .Some("tt0384766"), overview: .Some("Legions."), ..a_series("imdb:tt0384766", "Rome", 0) })?
+        s.upsert_media(MediaItem { imdb_id: .Some("tt0384766"), overview: .Some("Other."), director: .Some("Michael Apted"), poster_path: .Some("/art/old.jpg"), ..a_series("series:rome", "Rome", 1891) })?
+        for n in 1i64..3 { s.upsert_episode(an_episode("imdb:tt0384766:s1e$n", "imdb:tt0384766", 1, n))? }
+        for n in 2i64..4 { s.upsert_episode(an_episode("series:rome:s1e$n", "series:rome", 1, n))? }
+        let file = LocalFile { id: "f", source_id: "ssd", path: "/r2.mkv", size_bytes: 1, mtime: 1, media_id: .Some("series:rome"), episode_id: .Some("series:rome:s1e2"), video_codec: .None, hdr_format: .None, audio_codec: .None, width: .None, height: .None }
+        s.upsert_local_file(file)?
+        for (media, episode, at) in [("imdb:tt0384766", "imdb:tt0384766:s1e2", 5i64), ("series:rome", "series:rome:s1e2", 9), ("series:rome", "series:rome:s1e3", 7)] {
+            s.upsert_watch_state(WatchState { profile_id: "you", media_id: media.clone(), episode_id: .Some(episode.clone()), position_sec: at * 10, duration_sec: 3000, completed: false, play_count: 1, last_watched_at: at })?
+        }
+        s.upsert_letterboxd_entry(LetterboxdEntry { profile_id: "you", media_id: "series:rome", in_watchlist: true, watched: false, rating_half_stars: .Some(9), lists_json: "[]", synced_at: 3 })?
+        s.upsert_channel(Channel { id: "c", profile_id: "you", name: "Forum", shows_json: "[{\"series_id\":\"series:rome\",\"weight\":2}]", season_filters_json: "[{\"series_id\":\"series:rome\"},{\"series_id\":\"series:rome-2\"}]", audio_preset: .Flat, sleep_min: .None, created_at: 1 })?
+        s.record_channel_play(ChannelPlay { channel_id: "c", episode_id: "series:rome:s1e2", played_at: 4 })?
+        s.upsert_cache_entry(CacheEntry { id: "k", stream_key: "k", media_id: .Some("series:rome"), episode_id: .Some("series:rome:s1e2"), file_path: "/k", size_bytes: 1, pinned: false, last_accessed_at: 1 })?
+        s.record_enrichment("series:rome", true, 1)?
+        s.add_media_alias("series:roma", "series:rome")?
+
+        assert s.unite_split_titles()? == 1 && s.unite_split_titles()? == 0
+        assert s.list_media()?.len() == 1
+        for id in ["imdb:tt0384766", "series:rome", "series:roma"] {
+            let m = s.get_media(id)? ?? fail Error.File
+            assert m.id == "imdb:tt0384766" && m.tmdb_id == .Some(1891) && m.overview == .Some("Legions.") && m.director == .Some("Michael Apted")
+            // The picture is filed under the id that is gone.
+            assert m.poster_path is .None
+        }
+        assert [e.id.clone() for e in s.list_episodes("imdb:tt0384766")?] == ["imdb:tt0384766:s1e1", "imdb:tt0384766:s1e2", "series:rome:s1e3"]
+        assert (s.get_episode("series:rome:s1e2")? ?? fail Error.File).id == "imdb:tt0384766:s1e2"
+        assert s.list_local_files_for_media("imdb:tt0384766")? == [LocalFile { media_id: .Some("imdb:tt0384766"), episode_id: .Some("imdb:tt0384766:s1e2"), ..file.clone() }]
+        // The later of two positions counts, and so do both plays.
+        let seen = s.get_watch_state("you", "imdb:tt0384766", .Some("imdb:tt0384766:s1e2"))? ?? fail Error.File
+        assert seen.position_sec == 90 && seen.play_count == 2 && s.list_watch_history("you", 10)?.len() == 2
+        assert (s.get_letterboxd_entry("you", "imdb:tt0384766")? ?? fail Error.File).rating_half_stars == .Some(9)
+        let channel = s.get_channel("c")? ?? fail Error.File
+        assert channel.shows_json == "[{\"series_id\":\"imdb:tt0384766\",\"weight\":2}]"
+        assert channel.season_filters_json == "[{\"series_id\":\"imdb:tt0384766\"},{\"series_id\":\"series:rome-2\"}]"
+        assert s.list_channel_history("c", 5)?[0].episode_id == "imdb:tt0384766:s1e2"
+        let copy = s.get_cache_entry("k")? ?? fail Error.File
+        assert copy.media_id == .Some("imdb:tt0384766") && copy.episode_id == .Some("imdb:tt0384766:s1e2")
+    }
+}
+
+test "titles that aren't the same are never merged" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        s.upsert_media(MediaItem { imdb_id: .Some("tt1"), ..a_film("a", "Heat", 1) })?
+        s.upsert_media(MediaItem { imdb_id: .Some("tt2"), ..a_film("b", "Heat", 2) })?
+        s.upsert_media(MediaItem { imdb_id: .Some("tt1"), ..a_series("c", "Heat", 1) })?
+        for (from, into) in [("a", "b"), ("a", "c"), ("a", "a"), ("a", "none"), ("none", "a")] { assert !s.merge_media(from, into)? }
+        assert s.unite_split_titles()? == 0 && s.unite_media(.Movie, "")? is .None && s.unite_media(.Movie, "tt9")? is .None
+        assert s.unite_media(.Movie, "tt1")? == .Some("a") && s.list_media()?.len() == 3
+        // A title's own id comes before what another was called.
+        s.add_media_alias("a", "b")?
+        assert (s.get_media("a")? ?? fail Error.File).id == "a"
+        s.upsert_media(MediaItem { imdb_id: .Some("tt5"), ..a_film("imdb:tt5", "Ran", 5) })?
+        assert [m.id.clone() for m in s.list_catalog_titles(.Movie)?] == ["imdb:tt5"] && s.list_catalog_titles(.Series)?.is_empty()
     }
 }
 

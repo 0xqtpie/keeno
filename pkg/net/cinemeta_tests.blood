@@ -1,0 +1,167 @@
+namespace keeno.net.cinemeta
+
+priv const API: str = "https://v3-cinemeta.strem.io"
+
+priv fn reply(path: str, status: u16, body: str) -> keeno.net.Canned {
+    keeno.net.Canned { url: "$API$path", response: keeno.net.Response { status, body: std.bytes.of_str(body) } }
+}
+
+/// What a lookup fails with, for comparing.
+priv fn failure<T>(result: Result<T, Error>) -> Option<Error> { match result { .Ok(_) => .None, .Err(e) => .Some(e) } }
+
+priv const DUNE: str = """
+{"meta": {
+  "id": "tt15239678", "imdb_id": "tt15239678", "type": "movie", "name": "Dune: Part Two",
+  "releaseInfo": "2024", "year": "2024", "runtime": "167 min", "moviedb_id": 693134,
+  "director": ["Denis Villeneuve"], "cast": ["Zendaya"], "genres": ["Action", "Adventure"], "genre": ["Drama"],
+  "description": "Paul Atreides unites\\nwith the Fremen.",
+  "poster": "https://images.metahub.space/poster/small/tt15239678/img",
+  "background": "https://images.metahub.space/background/medium/tt15239678/img",
+  "videos": [{"season": 1, "episode": 1, "name": "Not for a film"}], "behaviorHints": {"defaultVideoId": "tt15239678"}
+}}
+"""
+
+test "a film has everything a dossier shows, and no episodes" {
+    provide { keeno.net.FakeHttps([reply("/meta/movie/tt15239678.json", 200, DUNE)]) } {
+        assert fetch_meta(CinemetaConfig {}, .Movie, "tt15239678")? == CinemetaMeta {
+            imdb_id: "tt15239678", kind: .Movie, title: "Dune: Part Two", year: .Some(2024), runtime_min: .Some(167)
+            director: .Some("Denis Villeneuve"), overview: "Paul Atreides unites with the Fremen.", genres: ["Action", "Adventure"]
+            poster_url: .Some("https://images.metahub.space/poster/small/tt15239678/img")
+            backdrop_url: .Some("https://images.metahub.space/background/medium/tt15239678/img")
+            episodes: []
+        }
+    }
+}
+
+priv const OFFICE: str = """
+{"meta": {
+  "id": "tt0386676", "type": "series", "name": "The Office", "releaseInfo": "2005–2013", "runtime": "22 min", "director": null, "description": null,
+  "videos": [
+    {"id": "tt0386676:2:1", "season": 2, "episode": 1, "number": 1, "name": "The Dundies", "firstAired": "2005-09-20T04:00:00.000Z", "overview": "Awards night."},
+    {"season": 1, "number": 2, "title": "Diversity Day", "released": "2005-03-29T05:00:00.000Z", "description": "A seminar."},
+    {"season": 1, "episode": 1, "name": "Pilot", "firstAired": "soon", "released": null},
+    {"season": 1, "episode": 1, "name": "Pilot, again"},
+    {"season": 0, "episode": 1, "name": null},
+    {"season": -1, "episode": 1, "name": "Negative"}, {"season": 1.5, "episode": 1}, {"season": 1, "episode": 99999999999}, {"name": "Trailer"}, "x", null
+  ]
+}}
+"""
+
+test "a series has its episodes in order, each once, without the unusable ones" {
+    provide { keeno.net.FakeHttps([reply("/meta/series/tt0386676.json", 200, OFFICE)]) } {
+        let office = fetch_meta(CinemetaConfig {}, .Series, "tt0386676")?
+        assert office.year == .Some(2005) && office.runtime_min == .Some(22) && office.director == .None && office.overview == ""
+        assert office.episodes == [
+            CinemetaEpisode { season: 0, episode: 1, title: "Episode 1", overview: "", air_date: .None }
+            CinemetaEpisode { season: 1, episode: 1, title: "Pilot", overview: "", air_date: .None }
+            CinemetaEpisode { season: 1, episode: 2, title: "Diversity Day", overview: "A seminar.", air_date: .Some("2005-03-29") }
+            CinemetaEpisode { season: 2, episode: 1, title: "The Dundies", overview: "Awards night.", air_date: .Some("2005-09-20") }
+        ]
+    }
+}
+
+test "a search is percent-encoded, trimmed and capped" {
+    let many = std.text.join(["{\"id\":\"tt${1000 + i}\",\"type\":\"movie\",\"name\":\"Film $i\"}" for i in 0..60], ",")
+    let replies: Vec<keeno.net.Canned> = [
+        reply("/catalog/movie/top/search=Am%C3%A9lie%20%26%20co%2F%3F.json", 200, "{\"metas\":[{\"id\":\"tt0211915\",\"imdb_id\":\"tt0211915\",\"type\":\"movie\",\"name\":\"Amélie\",\"releaseInfo\":\"2001\"}]}")
+        reply("/catalog/series/top/search=nothing.json", 200, "{\"metas\":[]}")
+        reply("/catalog/movie/top/search=many.json", 200, "{\"metas\":[$many]}")
+        reply("/catalog/movie/top.json", 200, "{\"metas\":[$many]}")
+        reply("/catalog/movie/top/search=${"a".repeat(MAX_QUERY)}.json", 200, "{\"metas\":[]}")
+    ]
+    provide { keeno.net.FakeHttps(replies) } {
+        let found = search(CinemetaConfig {}, .Movie, "  Amélie & co/? ")?
+        assert found.len() == 1 && found[0].title == "Amélie" && found[0].year == .Some(2001) && found[0].episodes.is_empty()
+        assert search(CinemetaConfig {}, .Series, "nothing")?.is_empty()
+        assert search(CinemetaConfig {}, .Movie, " \n ")?.is_empty()
+        assert search(CinemetaConfig {}, .Movie, "many")?.len() == MAX_FOUND
+        assert search(CinemetaConfig {}, .Movie, "a".repeat(400))?.is_empty()
+        assert fetch_catalog(CinemetaConfig {}, .Movie, "top")?.len() == MAX_CATALOG
+    }
+}
+
+test "a catalog skips entries that aren't titles and repeats, whatever type its fields have" {
+    let metas = """
+    {"metas": [
+      null, 7, "tt1", [], {}, {"id": "tt123"}, {"name": "No id"}, {"id": "../../etc", "name": "Path"}, {"id": "tt12x", "name": "Letters"},
+      {"id": "tt123456789012345678901", "name": "Long"}, {"id": "tt5", "name": "A series", "type": "series"},
+      {"id": "tt1", "name": 5}, {"id": "tt2", "name": "  "},
+      {"id": "tt3", "name": "Kept", "type": "movie", "releaseInfo": 1995, "year": "1994", "runtime": {}, "genres": "Drama", "director": [null, "", "Ann", "Ann", 3, "Bo"], "poster": 1, "description": ["x"]},
+      {"id": "tt3", "name": "Repeat"}, {"id": "kitsu:9", "imdb_id": "tt4", "name": "By IMDb id", "releaseInfo": "20", "runtime": "1h 47min"}
+    ]}
+    """
+    provide { keeno.net.FakeHttps([reply("/catalog/movie/top.json", 200, metas)]) } {
+        let films = fetch_catalog(CinemetaConfig {}, .Movie, "top")?
+        assert [f.imdb_id.clone() for f in films] == ["tt3", "tt4"]
+        assert films[0].title == "Kept" && films[0].year == .Some(1994) && films[0].runtime_min == .None && films[0].genres == ["Drama"]
+        assert films[0].director == .Some("Ann, Bo") && films[0].poster_url == .None && films[0].overview == ""
+        assert films[1].year == .None && films[1].runtime_min == .Some(107)
+    }
+}
+
+test "pictures come from known public hosts and nowhere else" {
+    let hosts = [
+        "127.0.0.1", "192.168.0.1", "10.0.0.1", "169.254.169.254", "[::1]", "0x7f000001", "2130706433", "localhost", "nas.local", "evil.example"
+        "images.metahub.space:8443", "images.metahub.space:443", "user@images.metahub.space", "images.metahub.space@127.0.0.1", "images.metahub.space:x@127.0.0.1"
+        "images.metahub.space.evil.example", "evil-images.metahub.space", "images.metahub.space.", "images.metahub.space?", "images.metahub.space#", "images.metahub.space\\@127.0.0.1"
+    ]
+    for host in hosts { assert !is_image_url("https://$host/x.jpg") }
+    assert !is_image_url("https://images.metahub.space")
+}
+
+test "only safe https addresses count as pictures" {
+    for url in ["https://images.metahub.space/poster/small/tt1/img", "https://live.metahub.space/poster/medium/tt1/img", "https://image.tmdb.org/t/p/w780/a.jpg", "https://m.media-amazon.com/images/M/a@._V1_.jpg"] {
+        assert is_image_url(url)
+    }
+    let long = "https://images.metahub.space/${"x".repeat(600)}"
+    for url in ["", "https://", "https:///x", "http://images.metahub.space/x", "file:///etc/passwd", "https://images.metahub.space/a b", "https://images.metahub.space/\n", "https://images.metahub.space/é", "javascript:1", long] {
+        assert !is_image_url(url)
+        let body = "{\"meta\":{\"id\":\"tt1\",\"name\":\"A\",\"poster\":${std.json.encode(url)},\"background\":${std.json.encode(url)}}}"
+        provide { keeno.net.FakeHttps([reply("/meta/movie/tt1.json", 200, body)]) } {
+            let film = fetch_meta(CinemetaConfig {}, .Movie, "tt1")?
+            assert film.poster_url == .None && film.backdrop_url == .None
+        }
+    }
+}
+
+test "an id or a catalog name that could change the address is refused before anything is sent" {
+    provide { keeno.net.FakeHttps([]) } {
+        for id in ["", "tt", "tt12a", "nm0000199", "tt1/../../x", "tt1.json?", "tt1234567890123456789", " tt1"] {
+            assert !is_imdb_id(id)
+            assert failure(try fetch_meta(CinemetaConfig {}, .Movie, id)) == .Some(.InvalidRequest)
+        }
+        for name in ["", "top/../x", "a b", "top?x"] { assert failure(try fetch_catalog(CinemetaConfig {}, .Movie, name)) == .Some(.InvalidRequest) }
+        assert is_imdb_id("tt123456789012345678")
+    }
+}
+
+test "every broken answer is an error and never a trap" {
+    let bodies: Vec<(str, Error)> = [
+        ("", .BadResponse), ("<html>", .BadResponse), ("{\"meta\":{\"id\":\"tt1\",\"na", .BadResponse), ("[]", .NotFound), ("{}", .NotFound), ("{\"meta\":null}", .NotFound)
+        ("{\"meta\":[]}", .BadResponse), ("{\"meta\":{}}", .BadResponse), ("{\"meta\":{\"id\":\"tt1\"}}", .BadResponse), ("{\"meta\":{\"id\":\"tt2\",\"name\":\"Another\"}}", .NotFound)
+    ]
+    for (body, wanted) in bodies {
+        provide { keeno.net.FakeHttps([reply("/meta/series/tt1.json", 200, body), reply("/catalog/series/top.json", 200, body)]) } {
+            assert failure(try fetch_meta(CinemetaConfig {}, .Series, "tt1")) == .Some(wanted)
+            assert failure(try fetch_catalog(CinemetaConfig {}, .Series, "top")) == .Some(.BadResponse)
+        }
+    }
+    provide { keeno.net.FakeHttps([reply("/meta/movie/tt1.json", 404, "no"), reply("/meta/movie/tt2.json", 500, "no"), reply("/catalog/movie/top.json", 200, "{\"metas\":{}}")]) } {
+        assert failure(try fetch_meta(CinemetaConfig {}, .Movie, "tt1")) == .Some(.NotFound)
+        assert failure(try fetch_meta(CinemetaConfig {}, .Movie, "tt2")) == .Some(.Status { status: 500 })
+        assert failure(try fetch_meta(CinemetaConfig {}, .Movie, "tt3")) == .Some(.Network { error: .Unreachable })
+        assert failure(try fetch_catalog(CinemetaConfig {}, .Movie, "top")) == .Some(.BadResponse)
+    }
+    provide { keeno.net.FakeHttpsError(.TimedOut) } {
+        assert failure(try search(CinemetaConfig { base_url: "https://mirror.test" }, .Movie, "x")) == .Some(.Network { error: .TimedOut })
+    }
+}
+
+test "long texts are cut between characters" {
+    let body = "{\"meta\":{\"id\":\"tt1\",\"name\":\"${"é".repeat(400)}\",\"description\":\"${"漢".repeat(5_000)}\"}}"
+    provide { keeno.net.FakeHttps([reply("/meta/movie/tt1.json", 200, body)]) } {
+        let film = fetch_meta(CinemetaConfig {}, .Movie, "tt1")?
+        assert film.title == "é".repeat(MAX_TITLE / 2)
+        assert film.overview.len() <= MAX_OVERVIEW && film.overview.len() > MAX_OVERVIEW - 4
+    }
+}

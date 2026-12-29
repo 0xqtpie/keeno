@@ -1,0 +1,101 @@
+namespace keeno.brain.api
+
+// Search-Anything: the library and Cinemeta's whole catalog in one list.
+
+/// Most titles from the library in one answer.
+priv const MAX_LOCAL: u64 = 20
+
+@derive(std.Json)
+priv struct SearchReply {
+    /// What was looked for, after trimming.
+    query: str
+    /// Titles of the library first.
+    results: Vec<Card>
+    /// Why something may be missing, ready to show.
+    note: Option<str>
+}
+
+/// Answers `GET /api/v1/search?q=heat&kind=all`. `kind` may also be `movie` or `series`.
+priv fn get_search(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
+    keeno.net.HttpsClient, std.sys.Fs, std.tasks.Tasks
+} fails { Refusal, keeno.store.Error } {
+    let only: Option<keeno.core.MediaKind> = match query_param(req, "kind") ?? "all" {
+        "all" => .None
+        "movie" => .Some(.Movie)
+        "series" => .Some(.Series)
+        _ => fail bad("`kind` should be `all`, `movie` or `series`")
+    }
+    let given = (query_param(req, "q") ?? "").trim()
+    let query = given[..std.text.floor_char_boundary(given, std.num.min(given.len(), keeno.net.cinemeta.MAX_QUERY))].trim()
+    if query.is_empty() { return http.Response.json(200, SearchReply { query, results: [], note: .None }) }
+
+    let library = store.list_media()?
+    let results = [card(m, .None, .None) for m in local_matches(library, query, only)]
+    let shown: Set<str> = []
+    for c in results { let _ = shown.insert(c.id.clone()) }
+    let found = ask_catalog(config, state, query, only)
+    for c in catalog_cards(best_first(query, found.films, found.series), library) { if shown.insert(c.id.clone()) { results.push(c.clone()) } }
+    http.Response.json(200, SearchReply {
+        query, results, note: if found.failed { .Some("The online catalog didn't answer. More titles may exist.") } else { .None }
+    })
+}
+
+/// The library's titles with every word of `query` in their title, original title, director or year.
+/// The same title comes first, then titles that start with the query, then those that hold it.
+priv fn local_matches(library: Vec<keeno.store.MediaItem>, query: str, only: Option<keeno.core.MediaKind>) -> Vec<keeno.store.MediaItem> {
+    let wanted = keeno.brain.enrich.plain(query)
+    let words = [w.clone() for w in wanted.split(" ") if !w.is_empty()]
+    let ranked: Vec<(u64, u64)> = []
+    for i in 0..library.len() {
+        let .Some(m) = library.get_view(i) else { continue }
+        if only is .Some(kind) && kind != m.kind { continue }
+        let title = keeno.brain.enrich.plain(m.title)
+        let original = keeno.brain.enrich.plain(m.original_title ?? "")
+        let text = "$title $original ${keeno.brain.enrich.plain(m.director ?? "")} ${m.year ?? 0}"
+        if !words.all({ w => text.contains(w) }) { continue }
+        let rank: u64 = if title == wanted || original == wanted { 0 } else if title.starts_with(wanted) { 1 } else if title.contains(wanted) || original.contains(wanted) { 2 } else { 3 }
+        ranked.push((rank, i))
+    }
+    ranked.sort_by { a, b => a.cmp(b) }
+    ranked.truncate(MAX_LOCAL)
+    [m for (_, i) in ranked if library.get_cloned(i) is .Some(m)]
+}
+
+/// `failed` if any list is missing.
+priv struct CatalogHits { films: Vec<keeno.net.cinemeta.CinemetaMeta>, series: Vec<keeno.net.cinemeta.CinemetaMeta>, failed: bool }
+
+/// Asks Cinemeta for films and series at the same time.
+priv fn ask_catalog(config: Config, state: State, query: str, only: Option<keeno.core.MediaKind>) -> CatalogHits needs { keeno.net.HttpsClient, std.tasks.Tasks } {
+    if !config.enable_cinemeta { return CatalogHits { films: [], series: [], failed: false } }
+    let (films, series) = scope {
+        let asked = fork { ask_for(config, .Movie, query, only) }
+        let series = ask_for(config, .Series, query, only)
+        ((move asked).join_ok(), series)
+    }
+    let failed = films is .None || series is .None
+    let hits = CatalogHits { films: films.clone() ?? [], series: series.clone() ?? [], failed }
+    state.catalog.remember(hits.films)
+    state.catalog.remember(hits.series)
+    hits
+}
+
+/// `.None` if Cinemeta didn't answer. A kind that isn't wanted has no titles.
+priv fn ask_for(config: Config, kind: keeno.core.MediaKind, query: str, only: Option<keeno.core.MediaKind>) -> Option<Vec<keeno.net.cinemeta.CinemetaMeta>> needs { keeno.net.HttpsClient } {
+    if only is .Some(wanted) && wanted != kind { return .Some([]) }
+    match try keeno.net.cinemeta.search(config.cinemeta, kind, query) { .Ok(titles) => .Some(titles), .Err(_) => .None }
+}
+
+/// Films and series in turn, each in Cinemeta's order, after the titles that are exactly the query.
+priv fn best_first(query: str, films: Vec<keeno.net.cinemeta.CinemetaMeta>, series: Vec<keeno.net.cinemeta.CinemetaMeta>) -> Vec<keeno.net.cinemeta.CinemetaMeta> {
+    let wanted = keeno.brain.enrich.plain(query)
+    let exact: Vec<keeno.net.cinemeta.CinemetaMeta> = []
+    let others: Vec<keeno.net.cinemeta.CinemetaMeta> = []
+    for i in 0..std.num.max(films.len(), series.len()) {
+        for found in [films.get_cloned(i), series.get_cloned(i)] {
+            let .Some(t) = found else { continue }
+            if keeno.brain.enrich.plain(t.title) == wanted { exact.push(t.clone()) } else { others.push(t.clone()) }
+        }
+    }
+    exact.append_cloned(others)
+    exact
+}

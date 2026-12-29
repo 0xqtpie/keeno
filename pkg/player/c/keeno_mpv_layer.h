@@ -95,4 +95,13 @@ int32_t keeno_mpv_set_frame(keeno_mpv_t id, double x, double y, double w, double
 // keeps its distance to the left, right and bottom edges.
 int32_t keeno_mpv_set_frost(keeno_mpv_t id, double x, double y, double w, double h, double corner_radius, uint32_t shown);
 
+// The screen that the app's window is on, or else the main one.
+typedef struct {
+    double headroom; // how much brighter than SDR white it can get: 1 on an SDR screen
+    uint32_t width, height; // in pixels
+} keeno_mpv_screen_t;
+
+// 1 = wrote one, 0 = there is no screen. Main thread only.
+int32_t keeno_mpv_screen(keeno_mpv_screen_t *out);
+
 #endif

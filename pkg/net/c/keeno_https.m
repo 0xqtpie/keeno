@@ -25,12 +25,14 @@
     // Set before the task starts.
     dispatch_semaphore_t _settled;
     uint64_t _max_bytes;
+    BOOL _follow_redirects;
     NSDictionary<NSString *, NSString *> *_headers;
 
     // Delegate queue until `_settled`, then the owning thread.
     keeno_https_outcome _result;
     uint16_t _status;
     NSMutableData *_body;
+    NSData *_location;
     BOOL _left_origin;
 }
 
@@ -73,7 +75,8 @@ static BOOL is_public_header(NSString *name) {
     BOOL has_body = ![request.HTTPMethod isEqualToString:@"GET"];
     BOOL downgrade = is_https(from) && !is_https(request.URL);
     _left_origin = _left_origin || !same_origin(from, request.URL);
-    if (!is_http(request.URL) || downgrade || (_left_origin && has_body)) {
+    if (!_follow_redirects || !is_http(request.URL) || downgrade || (_left_origin && has_body)) {
+        _location = [request.URL.absoluteString dataUsingEncoding:NSUTF8StringEncoding];
         completionHandler(nil);
         return;
     }
@@ -234,7 +237,7 @@ static KeenoHttpsRequest *borrow(const keeno_https_request *request) {
 keeno_https_request *keeno_https_start(int32_t method, const uint8_t *url, size_t url_len,
                                        const uint8_t *headers, size_t headers_len,
                                        const uint8_t *body, size_t body_len, uint32_t timeout_ms,
-                                       uint64_t max_bytes) {
+                                       uint64_t max_bytes, int32_t follow_redirects) {
     @autoreleasepool {
         KeenoHttpsRequest *request = [KeenoHttpsRequest new];
         NSURL *target = parse_url(url, url_len);
@@ -256,6 +259,7 @@ keeno_https_request *keeno_https_start(int32_t method, const uint8_t *url, size_
 
             request->_headers = fields;
             request->_max_bytes = max_bytes;
+            request->_follow_redirects = follow_redirects != 0;
             request->_body = [NSMutableData data];
             request->_settled = dispatch_semaphore_create(0);
             request->_deadline_ns = now_ns() + (uint64_t)timeout_ms * NSEC_PER_MSEC;
@@ -300,6 +304,19 @@ uint64_t keeno_https_response_copy_body(const keeno_https_request *handle, uint8
     @autoreleasepool {
         size_t len = MIN(out_len, (size_t)keeno_https_response_body_len(handle));
         if (len > 0) memcpy(out, borrow(handle)->_body.bytes, len);
+        return len;
+    }
+}
+
+uint64_t keeno_https_response_location_len(const keeno_https_request *handle) {
+    KeenoHttpsRequest *request = borrow(handle);
+    return request->_outcome == KEENO_HTTPS_OK ? request->_location.length : 0;
+}
+
+uint64_t keeno_https_response_copy_location(const keeno_https_request *handle, uint8_t *out, size_t out_len) {
+    @autoreleasepool {
+        size_t len = MIN(out_len, (size_t)keeno_https_response_location_len(handle));
+        if (len > 0) memcpy(out, borrow(handle)->_location.bytes, len);
         return len;
     }
 }

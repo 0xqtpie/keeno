@@ -1,13 +1,15 @@
 /// Ranks streams for one client by what its hardware can play and how soon playback starts.
 ///
 /// The score is a sum of weights sized so that each rule outweighs all later ones together:
-/// playable, then not a cam, then instant start. Within those, fitting the client's bandwidth
-/// comes before resolution, resolution before being on disk, and on disk before finer quality.
+/// playable, then not a cam, then instant start, then not a foreign dub. Within those, fitting the
+/// client's bandwidth comes before resolution, resolution before being on disk, and on disk before
+/// finer quality. Streams still equal after that go by their size.
 namespace keeno.core.ranker
 
 const UNPLAYABLE_PENALTY: i64 = 10_000_000
 const CAM_PENALTY: i64 = 1_000_000
-const INSTANT_BONUS: i64 = 200_000
+const INSTANT_BONUS: i64 = 400_000
+const FOREIGN_DUB_PENALTY: i64 = 200_000
 const OVER_BANDWIDTH_PENALTY: i64 = 70_000
 const RESOLUTION_STEP: i64 = 10_000
 const ON_DISK_BONUS: i64 = 5_000
@@ -42,9 +44,17 @@ priv fn compare(
         .then(b.score.cmp(a.score))
         .then(b.candidate.cached.cmp(a.candidate.cached))
         .then(b.candidate.height.cmp(a.candidate.height))
+        .then(heft(b.candidate).cmp(heft(a.candidate)))
         .then(b.candidate.bitrate_kbps.cmp(a.candidate.bitrate_kbps))
         .then(b.candidate.seeders.cmp(a.candidate.seeders))
         .then(a.candidate.id.cmp(b.candidate.id))
+}
+
+/// How much data the picture is made of, in bytes. Versions of one title all run about as long, so
+/// their sizes compare as their bitrates would, and unlike those, sources nearly always state them.
+/// Without a size, it is what the bitrate comes to over two hours.
+priv fn heft(candidate: keeno.core.models.StreamCandidate) -> u64 {
+    if candidate.size_bytes > 0 { candidate.size_bytes } else { candidate.bitrate_kbps.to_u64() * 900_000 }
 }
 
 priv fn rank(
@@ -92,6 +102,7 @@ priv fn playable_score(
     let score = resolution_score(candidate, caps) + detail_score(candidate, caps)
     if candidate.quality_tag == .Cam { score -= CAM_PENALTY }
     if candidate.is_instant() { score += INSTANT_BONUS }
+    if candidate.is_foreign_dub { score -= FOREIGN_DUB_PENALTY }
     if candidate.bitrate_kbps > caps.max_bitrate_kbps { score -= OVER_BANDWIDTH_PENALTY }
     if candidate.source_kind is .Local | .CachedLocal { score += ON_DISK_BONUS }
     score
@@ -129,7 +140,7 @@ priv fn resolution_tier(width: u32, height: u32) -> i64 {
     }
 }
 
-/// Everything finer than resolution. Spans -500 to 3_870, which stays under `ON_DISK_BONUS`.
+/// Everything finer than resolution. Spans -500 to 4_170, which stays under `ON_DISK_BONUS`.
 priv fn detail_score(
     candidate: keeno.core.models.StreamCandidate,
     caps: keeno.core.models.ClientCaps,
@@ -153,7 +164,7 @@ priv fn hdr_score(
 ) -> i64 {
     if !caps.supports_hdr10 && !caps.supports_dv {
         return match format {
-            .Sdr => 1_000
+            .Sdr => 1_500
             .Hdr10 | .Hdr10Plus | .Hlg | .DvProfile7 | .DvProfile8 => 500
             .DvProfile5 => 0
         }
@@ -168,10 +179,11 @@ priv fn hdr_score(
     }
 }
 
-/// 0 to 800. `Cam` is handled by `CAM_PENALTY`.
+/// 0 to 1_100. `Cam` is handled by `CAM_PENALTY`. A remux is the disc itself, so no HDR format or
+/// channel count makes a smaller encode better.
 priv fn quality_score(tag: keeno.core.models.QualityTag) -> i64 {
     match tag {
-        .Remux => 800
+        .Remux => 1_100
         .Bluray => 600
         .WebDl => 500
         .WebRip => 250

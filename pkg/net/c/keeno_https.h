@@ -32,11 +32,12 @@ typedef enum {
 //
 // `headers` is a run of fields, name then value for each header; a field is its length as a
 // little-endian u32, then its bytes. `timeout_ms` bounds the whole exchange, redirects and body
-// included. `max_bytes` bounds the body after decompression.
+// included. `max_bytes` bounds the body after decompression. With `follow_redirects` 0, a redirect is
+// never followed: it is the response, and its target can be read as the location.
 keeno_https_request *keeno_https_start(int32_t method, const uint8_t *url, size_t url_len,
                                        const uint8_t *headers, size_t headers_len,
                                        const uint8_t *body, size_t body_len, uint32_t timeout_ms,
-                                       uint64_t max_bytes);
+                                       uint64_t max_bytes, int32_t follow_redirects);
 
 // Waits up to `slice_ms` and returns a `keeno_https_outcome`. Once it isn't PENDING it is final.
 int32_t keeno_https_wait(keeno_https_request *request, uint32_t slice_ms);
@@ -48,6 +49,12 @@ uint64_t keeno_https_response_body_len(const keeno_https_request *request);
 // Copies up to `out_len` body bytes into `out` and returns how many.
 uint64_t keeno_https_response_copy_body(const keeno_https_request *request, uint8_t *out,
                                         size_t out_len);
+
+// Where a redirect that wasn't followed leads, as an absolute URL in UTF-8: its length in bytes, 0
+// for any other response, and up to `out_len` bytes of it.
+uint64_t keeno_https_response_location_len(const keeno_https_request *request);
+uint64_t keeno_https_response_copy_location(const keeno_https_request *request, uint8_t *out,
+                                            size_t out_len);
 
 // Cancels the request if it is still running, and releases it with its response.
 void keeno_https_response_free(keeno_https_request *request);

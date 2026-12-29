@@ -103,9 +103,15 @@ pub fn Store.upsert_media(mut s: Store, m: MediaItem) needs { std.sys.Fs } fails
     ])?
 }
 
+/// The title `id`, also by an id it had before it was merged with another. The row says which id counts.
 pub fn Store.get_media(mut s: Store, id: str) -> Option<MediaItem> needs { std.sys.Fs } fails { Error } {
-    let found = fetch(mut s.db, "SELECT ${MEDIA_COLUMNS} FROM media_items WHERE id = ?1", [text(id)])?
-    if found.get(0) is .Some(row) { .Some(media_from(row)?) } else { .None }
+    let sql = "SELECT ${MEDIA_COLUMNS} FROM media_items WHERE id = ?1"
+    let found = fetch(mut s.db, sql, [text(id)])?
+    if found.get(0) is .Some(row) { return .Some(media_from(row)?) }
+    let renamed = fetch(mut s.db, "SELECT media_id FROM media_aliases WHERE alias = ?1", [text(id)])?
+    let .Some(to) = renamed.get(0) else { return .None }
+    let other = fetch(mut s.db, sql, [text(text_at(to, 0)?)])?
+    if other.get(0) is .Some(row) { .Some(media_from(row)?) } else { .None }
 }
 
 /// The whole library, by title.
@@ -118,6 +124,41 @@ pub fn Store.list_media(mut s: Store) -> Vec<MediaItem> needs { std.sys.Fs } fai
 pub fn Store.get_media_by_tmdb(mut s: Store, kind: keeno.core.MediaKind, tmdb_id: i64) -> Option<MediaItem> needs { std.sys.Fs } fails { Error } {
     let found = fetch(mut s.db, "SELECT ${MEDIA_COLUMNS} FROM media_items WHERE kind = ?1 AND tmdb_id = ?2", [text(media_kind_text(kind)), .Int(tmdb_id)])?
     if found.get(0) is .Some(row) { .Some(media_from(row)?) } else { .None }
+}
+
+/// Look up by IMDb id, which films and series share. Of two rows with the same one, the first stored
+/// counts.
+pub fn Store.get_media_by_imdb(mut s: Store, imdb_id: str) -> Option<MediaItem> needs { std.sys.Fs } fails { Error } {
+    let found = fetch(mut s.db, "SELECT ${MEDIA_COLUMNS} FROM media_items WHERE imdb_id = ?1 ORDER BY rowid LIMIT 1", [text(imdb_id)])?
+    if found.get(0) is .Some(row) { .Some(media_from(row)?) } else { .None }
+}
+
+/// Stores a title and its episodes, all or nothing. A title that is there stays as it is. So does an
+/// episode, if its series has one of the same season and number: it keeps its id, and only gets what it
+/// lacks, such as a proper title.
+pub fn Store.add_title(mut s: Store, m: MediaItem, episodes: Vec<Episode>) needs { std.sys.Fs } fails { Error } {
+    run_script(mut s.db, "BEGIN IMMEDIATE")?
+    errdefer roll_back(mut s.db)
+    let series_id = m.id.clone()
+    if s.get_media(m.id)? is .Some(row) { series_id = row.id } else { s.upsert_media(m)? }
+    let there: Map<str, Episode> = []
+    for e in s.list_episodes(series_id)? { there.insert("${e.season} ${e.episode}", e.clone()) }
+    for e in episodes {
+        let home = if e.series_id == m.id { series_id.clone() } else { e.series_id.clone() }
+        if home == series_id && there.get_view("${e.season} ${e.episode}") is .Some(known) {
+            fill_episode(mut s, known.id, e)?
+            continue
+        }
+        let _ = run(mut s.db, """
+            INSERT INTO episodes (id, series_id, season, episode, title, overview, runtime_min, still_path, air_date)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT DO NOTHING
+        """, [
+            text(e.id), text(home), .Int(e.season), .Int(e.episode), text(e.title),
+            maybe_text(e.overview), maybe_int(e.runtime_min), maybe_text(e.still_path), maybe_text(e.air_date),
+        ])?
+    }
+    run_script(mut s.db, "COMMIT")?
 }
 
 pub fn Store.upsert_episode(mut s: Store, e: Episode) needs { std.sys.Fs } fails { Error } {
@@ -134,9 +175,15 @@ pub fn Store.upsert_episode(mut s: Store, e: Episode) needs { std.sys.Fs } fails
     ])?
 }
 
+/// The episode `id`, also by an id it had before its series was merged with another.
 pub fn Store.get_episode(mut s: Store, id: str) -> Option<Episode> needs { std.sys.Fs } fails { Error } {
-    let found = fetch(mut s.db, "SELECT ${EPISODE_COLUMNS} FROM episodes WHERE id = ?1", [text(id)])?
-    if found.get(0) is .Some(row) { .Some(episode_from(row)?) } else { .None }
+    let sql = "SELECT ${EPISODE_COLUMNS} FROM episodes WHERE id = ?1"
+    let found = fetch(mut s.db, sql, [text(id)])?
+    if found.get(0) is .Some(row) { return .Some(episode_from(row)?) }
+    let renamed = fetch(mut s.db, "SELECT episode_id FROM episode_aliases WHERE alias = ?1", [text(id)])?
+    let .Some(to) = renamed.get(0) else { return .None }
+    let other = fetch(mut s.db, sql, [text(text_at(to, 0)?)])?
+    if other.get(0) is .Some(row) { .Some(episode_from(row)?) } else { .None }
 }
 
 /// Every episode of a series in broadcast order, specials (season 0) first.

@@ -76,6 +76,8 @@ priv fn stored_shows(c: keeno.store.Channel) -> Vec<ShowView> {
     let filters = std.json.decode<Vec<StoredFilter>>(c.season_filters_json) ?? []
     let shows: Vec<ShowView> = []
     for show in std.json.decode<Vec<StoredShow>>(c.shows_json) ?? [] {
+        // Two shows that turned out to be the same are one now.
+        if shows.any({ s => s.series_id == show.series_id }) { continue }
         let view = ShowView { series_id: show.series_id.clone(), weight: show.weight }
         for f in filters {
             if f.series_id == show.series_id {
@@ -103,7 +105,7 @@ priv fn save_channel(mut store: keeno.store.Store, req: http.Request) -> http.Re
     }
     if draft.sleep_min is .Some(minutes) && (minutes < 1 || minutes > 1_440) { fail bad("a sleep timer runs 1 to 1440 minutes") }
     if store.get_profile(draft.profile_id)? is .None { fail bad("no such profile") }
-    check_shows(mut store, draft.shows)?
+    let shows = check_shows(mut store, draft.shows)?
 
     let existing: Option<keeno.store.Channel> = .None
     if draft.id is .Some(id) { existing = .Some(store.get_channel(id)? ?? fail missing("channel")) }
@@ -115,10 +117,10 @@ priv fn save_channel(mut store: keeno.store.Store, req: http.Request) -> http.Re
         id
         profile_id: draft.profile_id.clone()
         name: checked_name(draft.name)?
-        shows_json: std.json.encode([StoredShow { series_id: s.series_id.clone(), weight: s.weight } for s in draft.shows])
+        shows_json: std.json.encode([StoredShow { series_id: s.series_id.clone(), weight: s.weight } for s in shows])
         season_filters_json: std.json.encode([StoredFilter {
             series_id: s.series_id.clone(), allowed: s.allowed_seasons.clone(), blocked: s.blocked_seasons.clone()
-        } for s in draft.shows])
+        } for s in shows])
         audio_preset
         sleep_min: draft.sleep_min
         created_at
@@ -127,17 +129,25 @@ priv fn save_channel(mut store: keeno.store.Store, req: http.Request) -> http.Re
     http.Response.json(if existing is .Some(_) { 200 } else { 201 }, channel_view(channel))
 }
 
-priv fn check_shows(mut store: keeno.store.Store, shows: Vec<ShowView>) needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+priv fn check_shows(mut store: keeno.store.Store, shows: Vec<ShowView>) -> Vec<ShowView> needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
     if shows.is_empty() || shows.len() > MAX_SHOWS { fail bad("a channel needs 1 to $MAX_SHOWS shows") }
     let seen: Vec<str> = []
+    let canonical: Vec<ShowView> = []
     for show in shows {
         if show.weight < 1 || show.weight > MAX_WEIGHT { fail bad("a show's weight runs from 1 to $MAX_WEIGHT") }
         if show.allowed_seasons.len() > MAX_SEASONS || show.blocked_seasons.len() > MAX_SEASONS { fail bad("too many seasons") }
-        if seen.contains(show.series_id) { fail bad("a show can be in a channel only once") }
-        seen.push(show.series_id.clone())
         let series = store.get_media(show.series_id)? ?? fail bad("no such series")
         if series.kind != .Series { fail bad("a channel can hold only series") }
+        if seen.contains(series.id) { fail bad("a show can be in a channel only once") }
+        seen.push(series.id.clone())
+        canonical.push(ShowView {
+            series_id: series.id.clone()
+            weight: show.weight
+            allowed_seasons: show.allowed_seasons.clone()
+            blocked_seasons: show.blocked_seasons.clone()
+        })
     }
+    canonical
 }
 
 priv fn delete_channel(mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {

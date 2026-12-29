@@ -28,6 +28,10 @@ priv struct Card {
     /// Why the title is here, ready to show.
     reason: Option<str>
     progress: Option<ProgressView>
+    imdb_id: Option<str>
+    overview: Option<str>
+    /// False for a title that only Cinemeta has so far. Opening it adds it.
+    in_library: bool = true
 }
 
 /// A row of titles, or of channels on the Comfort Channels shelf.
@@ -67,12 +71,15 @@ priv fn card(m: keeno.store.MediaItem, reason: Option<str>, progress: Option<Pro
         palette: palette_of(m)
         reason: reason.clone()
         progress: progress.clone()
+        imdb_id: m.imdb_id.clone()
+        overview: m.overview.clone()
     }
 }
 
 // ---------------------------------------------------------------- home
 
-priv fn get_home(mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+/// Never waits for the internet: what isn't known yet is left out, and `sync_complete` says when it is.
+priv fn get_home(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
     let profile = query_profile(mut store, req)?
     let library = store.list_media()?
     let at: Map<str, u64> = []
@@ -96,10 +103,10 @@ priv fn get_home(mut store: keeno.store.Store, req: http.Request) -> http.Respon
     let watching: Vec<Card> = []
     let shown: Set<str> = []
     // Several unfinished episodes of one series make one card, for the latest.
-    for state in store.list_continue_watching(profile.id, SHELF_LEN * 10)? {
+    for seen in store.list_continue_watching(profile.id, SHELF_LEN * 10)? {
         if watching.len() >= SHELF_LEN { break }
-        if !shown.insert(state.media_id.clone()) { continue }
-        if find_title(library, at, state.media_id) is .Some(m) { watching.push(card(m, .None, .Some(progress_view(state)))) }
+        if !shown.insert(seen.media_id.clone()) { continue }
+        if find_title(library, at, seen.media_id) is .Some(m) { watching.push(card(m, .None, .Some(progress_view(seen)))) }
     }
     push_shelf(mut shelves, "continue_watching", "Continue Watching", watching)
 
@@ -135,12 +142,20 @@ priv fn get_home(mut store: keeno.store.Store, req: http.Request) -> http.Respon
     }
     push_shelf(mut shelves, "recently_added", "Recently Added", added)
 
+    let popular = popular_titles(config, state)
+    let films = catalog_cards(popular.films, library)
+    push_shelf(mut shelves, "popular_movies", "Popular Movies", films.slice(0, std.num.min(films.len(), SHELF_LEN)))
+    let series = catalog_cards(popular.series, library)
+    push_shelf(mut shelves, "popular_series", "Popular Series", series.slice(0, std.num.min(series.len(), SHELF_LEN)))
+
     let best = keeno.core.recs.score_catalog(catalog, signals)
     best.truncate(HERO_LEN * 2)
     let hero: Vec<Card> = []
     let chosen: Set<str> = []
     for c in agreed { if hero.len() < HERO_LEN && chosen.insert(c.id.clone()) { hero.push(c.clone()) } }
     for c in scored_cards(library, at, best) { if hero.len() < HERO_LEN && chosen.insert(c.id.clone()) { hero.push(c.clone()) } }
+    // A small library has little to feature, and one title looked up shouldn't take over Home.
+    for c in films { if hero.len() < HERO_LEN && chosen.insert(c.id.clone()) { hero.push(c.clone()) } }
     http.Response.json(200, HomeView { profile_id: profile.id.clone(), hero, shelves })
 }
 
@@ -302,18 +317,25 @@ priv struct Dossier {
 }
 
 /// Progress is included only for `?profile_id=`, so nobody else's viewing spoils anything.
-priv fn get_media(mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
-    let media = store.get_media(path_param(req, 0)?)? ?? fail missing("title")
+///
+/// `imdb:tt0113277` names a title by its IMDb id, best with `?kind=movie` or `series`. One that isn't
+/// in the library is added from Cinemeta first. The answer holds the id the library knows it by.
+priv fn get_media(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
+    keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+} fails { Refusal, keeno.store.Error } {
+    let kind: Option<keeno.core.MediaKind> = if query_param(req, "kind") is .Some(name) { .Some(checked_media_kind(name)?) } else { .None }
+    let media = find_or_add_title(config, state, mut store, path_param(req, 0)?, kind)? ?? fail missing("title")
+    media = complete_title(config, state, mut store, move media)?
     let states: Vec<keeno.store.WatchState> = []
     if query_param(req, "profile_id") is .Some(id) {
         states = store.list_watch_states_for_media(find_profile(mut store, id)?.id, media.id)?
     }
     let film_progress: Option<ProgressView> = .None
     let by_episode: Map<str, ProgressView> = []
-    for state in states {
-        match state.episode_id {
-            .Some(id) => by_episode.insert(id.clone(), progress_view(state))
-            .None => { film_progress = .Some(progress_view(state)) }
+    for seen in states {
+        match seen.episode_id {
+            .Some(id) => by_episode.insert(id.clone(), progress_view(seen))
+            .None => { film_progress = .Some(progress_view(seen)) }
         }
     }
     let folders = keeno.brain.scanner.active_folders(mut store)?
