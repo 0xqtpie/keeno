@@ -1,0 +1,198 @@
+/// Ranks streams for one client by what its hardware can play and how soon playback starts.
+///
+/// The score is a sum of weights sized so that each rule outweighs all later ones together:
+/// playable, then not a cam, then instant start. Within those, fitting the client's bandwidth
+/// comes before resolution, resolution before being on disk, and on disk before finer quality.
+namespace keeno.core.ranker
+
+const UNPLAYABLE_PENALTY: i64 = 10_000_000
+const CAM_PENALTY: i64 = 1_000_000
+const INSTANT_BONUS: i64 = 200_000
+const OVER_BANDWIDTH_PENALTY: i64 = 70_000
+const RESOLUTION_STEP: i64 = 10_000
+const ON_DISK_BONUS: i64 = 5_000
+
+/// Every candidate, best first. Streams the client can't play come last, with the reason.
+/// The order does not depend on the input order as long as ids are unique.
+pub fn rank_streams(
+    candidates: Vec<keeno.core.models.StreamCandidate>,
+    caps: keeno.core.models.ClientCaps,
+) -> Vec<keeno.core.models.RankedStream> {
+    let ranked = [rank(candidate, caps) for candidate in candidates]
+    ranked.sort_by { a, b => compare(a, b) }
+    ranked
+}
+
+/// The best stream the client can play, or `.None` if it can't play any.
+pub fn pick_best(
+    candidates: Vec<keeno.core.models.StreamCandidate>,
+    caps: keeno.core.models.ClientCaps,
+) -> Option<keeno.core.models.RankedStream> {
+    let ranked = rank_streams(candidates, caps)
+    let .Some(best) = ranked.get_cloned(0) else { return .None }
+    if best.playable { .Some(best) } else { .None }
+}
+
+/// Best first. Ties on score fall through to the raw facts, then to the id.
+priv fn compare(
+    a: keeno.core.models.RankedStream,
+    b: keeno.core.models.RankedStream,
+) -> Ordering {
+    b.playable.cmp(a.playable)
+        .then(b.score.cmp(a.score))
+        .then(b.candidate.cached.cmp(a.candidate.cached))
+        .then(b.candidate.height.cmp(a.candidate.height))
+        .then(b.candidate.bitrate_kbps.cmp(a.candidate.bitrate_kbps))
+        .then(b.candidate.seeders.cmp(a.candidate.seeders))
+        .then(a.candidate.id.cmp(b.candidate.id))
+}
+
+priv fn rank(
+    candidate: keeno.core.models.StreamCandidate,
+    caps: keeno.core.models.ClientCaps,
+) -> keeno.core.models.RankedStream {
+    let score = playable_score(candidate, caps)
+    match blocker(candidate, caps) {
+        .Some(reason) => keeno.core.models.RankedStream {
+            candidate: candidate.clone()
+            score: score - UNPLAYABLE_PENALTY
+            playable: false
+            reason
+        }
+        .None => keeno.core.models.RankedStream {
+            candidate: candidate.clone()
+            score
+            playable: true
+            reason: describe(candidate)
+        }
+    }
+}
+
+/// Why the client can't play the stream, if it can't.
+priv fn blocker(
+    candidate: keeno.core.models.StreamCandidate,
+    caps: keeno.core.models.ClientCaps,
+) -> Option<str> {
+    if candidate.video_codec == .Av1 && !caps.supports_av1 {
+        return .Some("AV1 is not supported on this device")
+    }
+    if candidate.video_codec == .Hevc && !caps.supports_hevc {
+        return .Some("HEVC is not supported on this device")
+    }
+    if candidate.hdr_format == .DvProfile5 && !caps.supports_dv && !caps.can_tonemap_dv_p5 {
+        return .Some("Dolby Vision Profile 5 is not supported on this device")
+    }
+    .None
+}
+
+priv fn playable_score(
+    candidate: keeno.core.models.StreamCandidate,
+    caps: keeno.core.models.ClientCaps,
+) -> i64 {
+    let score = resolution_score(candidate, caps) + detail_score(candidate, caps)
+    if candidate.quality_tag == .Cam { score -= CAM_PENALTY }
+    if candidate.is_instant() { score += INSTANT_BONUS }
+    if candidate.bitrate_kbps > caps.max_bitrate_kbps { score -= OVER_BANDWIDTH_PENALTY }
+    if candidate.source_kind is .Local | .CachedLocal { score += ON_DISK_BONUS }
+    score
+}
+
+/// More is better up to the client's own resolution. Past it, a stream only costs bandwidth, so
+/// it ranks below every one that fits.
+priv fn resolution_score(
+    candidate: keeno.core.models.StreamCandidate,
+    caps: keeno.core.models.ClientCaps,
+) -> i64 {
+    let tier = resolution_tier(candidate.width, candidate.height)
+    let limit = resolution_tier(caps.max_width, caps.max_height)
+    let steps = if tier <= limit { tier } else { limit - tier }
+    steps * RESOLUTION_STEP
+}
+
+/// 0 for unknown, 1 for SD, up to 6 for 8K. Either dimension can qualify, because widescreen
+/// films lose height (3840x1600 is 4K) and 4:3 ones lose width (1440x1080 is 1080p).
+priv fn resolution_tier(width: u32, height: u32) -> i64 {
+    if width >= 7000 || height >= 4000 {
+        6
+    } else if width >= 3500 || height >= 2000 {
+        5
+    } else if width >= 2400 || height >= 1400 {
+        4
+    } else if width >= 1800 || height >= 1000 {
+        3
+    } else if width >= 1200 || height >= 700 {
+        2
+    } else if width > 0 || height > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Everything finer than resolution. Spans -500 to 3_870, which stays under `ON_DISK_BONUS`.
+priv fn detail_score(
+    candidate: keeno.core.models.StreamCandidate,
+    caps: keeno.core.models.ClientCaps,
+) -> i64 {
+    let channels = std.num.min(std.num.min(candidate.audio_channels, caps.max_audio_channels), 8)
+    let score = hdr_score(candidate.hdr_format, caps) + quality_score(candidate.quality_tag)
+    score += channels.to_i64() * 40
+    if candidate.video_codec == .Unknown { score -= 500 }
+    if candidate.is_direct_play { score += 200 }
+    if candidate.has_embedded_subs { score += 50 }
+    // Peers only matter while the file still has to be fetched from them.
+    if !candidate.is_instant() { score += std.num.min(candidate.seeders, 100).to_i64() * 10 }
+    score
+}
+
+/// 0 to 1_500. An HDR screen wants the richest format it shows natively; an SDR screen wants a
+/// real SDR grade before a tone-mapped one.
+priv fn hdr_score(
+    format: keeno.core.models.HdrFormat,
+    caps: keeno.core.models.ClientCaps,
+) -> i64 {
+    if !caps.supports_hdr10 && !caps.supports_dv {
+        return match format {
+            .Sdr => 1_000
+            .Hdr10 | .Hdr10Plus | .Hlg | .DvProfile7 | .DvProfile8 => 500
+            .DvProfile5 => 0
+        }
+    }
+    match format {
+        .DvProfile8 => if caps.supports_dv { 1_500 } else { 1_200 }
+        .Hdr10Plus => 1_300
+        .Hdr10 | .DvProfile7 => 1_200
+        .DvProfile5 => if caps.supports_dv { 1_100 } else { 600 }
+        .Hlg => 1_000
+        .Sdr => 0
+    }
+}
+
+/// 0 to 800. `Cam` is handled by `CAM_PENALTY`.
+priv fn quality_score(tag: keeno.core.models.QualityTag) -> i64 {
+    match tag {
+        .Remux => 800
+        .Bluray => 600
+        .WebDl => 500
+        .WebRip => 250
+        .Hdtv => 100
+        .Cam | .Unknown => 0
+    }
+}
+
+/// `4K HDR10 · TorBox · Instant`.
+priv fn describe(candidate: keeno.core.models.StreamCandidate) -> str {
+    let picture = match resolution_tier(candidate.width, candidate.height) {
+        6 => "8K "
+        5 => "4K "
+        4 => "1440p "
+        3 => "1080p "
+        2 => "720p "
+        1 => "SD "
+        _ => ""
+    }
+    let speed = if candidate.is_instant() { "Instant" } else { "Not cached" }
+    let line = "$picture${candidate.hdr_format.label()} · ${candidate.source_kind.label()} · $speed"
+    if candidate.quality_tag == .Cam { line.push(" · Cam") }
+    line
+}
