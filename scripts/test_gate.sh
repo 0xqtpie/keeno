@@ -163,7 +163,7 @@ fi
 EOF
 cat >"$tmp/app" <<'EOF'
 #!/usr/bin/env bash
-[ "$1" = --headless-render ] || exit 9
+[ "$1" = --headless-render ] && [ "$3" = --frames ] && [ "${4:-0}" -ge 1 ] || exit 9
 printf "${STUB_PNG-\211PNG\r\n\032\npixels}" >"$2"
 EOF
 chmod +x "$tmp/bin/blood" "$tmp/app"

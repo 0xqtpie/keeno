@@ -21,13 +21,17 @@
 - [ ] **Phase 2 · TV & Sommelier** (`BEN-88`–`BEN-89`) — AI Film Sommelier, optional YouTube module, `keeno-tv` Android TV / Fire TV
 
 ## Host Environment Notes (Mac mini Apple Silicon)
-- Installed: `blood 0.0.26`, `ffmpeg`, `yt-dlp`, `sqlite`, `gh` (`0xqtpie`, SSH).
-- Pending install (M0): `brew install mpv` (for `libmpv` headers & dylib in `/opt/homebrew/{include,lib}`).
+- Installed: `blood 0.0.26`, `mpv 0.42.0_1` (`libmpv` API `2.6`, `libplacebo 7.387.0`, `molten-vk 1.4.2`, `libass`), `ffmpeg`, `yt-dlp`, `sqlite`, `gh` (`0xqtpie`, SSH).
 - Blood local docs for agents: `~/.blood/default/share/skill/SKILL.md` and `blood guide <topic>`.
 
 ## Known Quirks & Decisions
 - `pkg/tls` / `pkg/http.tls` in Blood `0.0.26` are unaudited pre-alpha → all outbound authenticated HTTPS goes through `keeno.net.HttpsClient` (`NSURLSession` via `pkg/objc`).
 - Runtime traps in Blood exit `101` → enforce `fails { ... }`, `.get_view`/`.get_cloned`, `std.SecureMap`, and `launchd` `KeepAlive`.
+- `keeno-mac --headless-render <png>` requires `--frames 3` (without `--frames`, `pkg/ui` polls indefinitely and writes no PNG).
+- `ui.FACE_TABULAR_MONO` renders as sans in Blood `0.0.26` on macOS — use `ui.FACE_MONO` for monospaced telemetry; `border_w` is in points (`0.5` = 1 physical Retina pixel).
+- `ui.app` requires `ui` as a direct dependency first (adding `ui.app` alone is refused); empty workspace members fail workspace-wide `check`/`test`/`map`.
+- Blood `0.0.26` syntax notes: `@derive(std.Clone)` is rejected (cloning is automatic); layer slice params use `x: [T]` (not `view x: ...`); `[str]` has no `.get_view` (use `Vec<str>`); `ui.app.run` `on` callback takes `mut cmds` with no return value (follow `blood guide ui`, not `pkg/ui` README).
+- Harmless `ld` warning when linking Homebrew `libmpv` (built for macOS 26.0 while Blood targets 15.0).
 - `design/` contains early HTML visual explorations (`visual-directions.html`, `visual-directions-v2.html`) and local poster assets; do not ship copyrighted film posters in public release builds.
 
 ## Next Step

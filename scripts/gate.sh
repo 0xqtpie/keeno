@@ -300,7 +300,7 @@ run_step() {
 render_headless() {
   local png="$work/render.png"
   blood build keeno.mac.main -o "$work/keeno-mac" || return
-  "$work/keeno-mac" --headless-render "$png" || return
+  "$work/keeno-mac" --headless-render "$png" --frames 3 || return
   if [ ! -s "$png" ]; then
     echo "keeno-mac exited 0 but wrote no PNG" >&2
     return 1
