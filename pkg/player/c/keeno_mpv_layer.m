@@ -1,0 +1,979 @@
+// libmpv for Blood: one mpv core per player, an event thread that caches its state, and, for
+// attached players, mpv's own Metal view placed behind the app's UI.
+//
+// How video gets behind the UI. mpv 0.42 ignores `wid` on macOS: vo=gpu-next always opens its own
+// NSWindow, whose content holds a view backed by the CAMetalLayer that libplacebo draws into. So we
+// let it, then move that view into `KeenoVideoView`, a clipped container below pkg/ui's transparent
+// Metal view. mpv sizes its swapchain and picks its display from its window, so the emptied window
+// stays alive: invisible, click-through, a child of the app's window, and exactly as big as the
+// container. The window comes from mpv's documented `window-id` property.
+//
+// Threads. mpv's video thread runs blocks on the main thread and waits for them while the core waits
+// for it. The main thread must therefore never wait for an attached core: there, requests are
+// asynchronous and state is read from the cache that the event thread fills.
+#import "keeno_mpv_layer.h"
+
+#import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
+#include <dlfcn.h>
+#include <math.h>
+#include <client.h> // libmpv
+#include <objc/runtime.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <unistd.h>
+
+#define MAX_PLAYERS 8
+#define MAX_EVENTS 64
+static const NSSize kMinMpvWindow = {160, 90}; // mpv ignores smaller frames
+static const double kTeardownWaitS = 2.0;
+
+// ------------------------------------------------------------------ video view
+
+@interface KeenoVideoView : NSView
+@property(nonatomic, copy) void (^onResize)(void);
+@end
+
+@implementation KeenoVideoView
+- (NSView *)hitTest:(NSPoint)point { return nil; } // clicks belong to the UI above
+- (void)setFrameSize:(NSSize)size {
+    [super setFrameSize:size];
+    if (self.onResize) self.onResize();
+}
+@end
+
+static bool is_mpv_window(NSWindow *window) {
+    static const char *mpv_image;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Dl_info info;
+        if (dladdr((const void *)mpv_create, &info)) mpv_image = info.dli_fname;
+    });
+    for (Class c = object_getClass(window); mpv_image && c && c != NSWindow.class; c = class_getSuperclass(c)) {
+        const char *image = class_getImageName(c);
+        if (image && strcmp(image, mpv_image) == 0) return true;
+    }
+    return false;
+}
+
+static NSView *metal_subview(NSView *root) {
+    for (NSView *v in root.subviews)
+        if ([v.layer isKindOfClass:CAMetalLayer.class]) return v;
+    return nil;
+}
+
+// The app window to play in: the first one whose content is drawn by a Metal view, as pkg/ui's is.
+static NSWindow *find_host_window(void) {
+    for (NSWindow *w in NSApp.windows)
+        if (!is_mpv_window(w) && ![w isKindOfClass:NSPanel.class] && metal_subview(w.contentView)) return w;
+    return nil;
+}
+
+// Main thread only.
+@interface KeenoStage : NSObject
+@property(nonatomic, readonly) BOOL onScreen;
+@end
+
+@implementation KeenoStage {
+    __weak NSWindow *_host;
+    __weak NSWindow *_previousKey;
+    KeenoVideoView *_container;
+    NSVisualEffectView *_frost; // behind the app's controls, over the video
+    NSWindow *_mpvWindow;
+    __weak NSWindow *_stray; // hidden, and not adopted yet
+    NSView *_video; // mpv's view, backed by its Metal layer
+    NSImage *_appIcon;
+    NSMutableArray *_observers;
+    NSUInteger _animation; // of the newest move still running, else 0
+    NSUInteger _moves;
+    NSUInteger _frostChanges;
+    NSSize _moveSize;
+    CGFloat _aspect;
+    BOOL _closed;
+}
+
+- (instancetype)initWithHost:(NSWindow *)host {
+    if (!(self = [super init])) return nil;
+    _host = host;
+    _appIcon = NSApp.applicationIconImage;
+    NSView *root = host.contentView;
+    _container = [[KeenoVideoView alloc] initWithFrame:root.bounds];
+    _container.wantsLayer = YES;
+    _container.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
+    _container.layer.backgroundColor = NSColor.blackColor.CGColor;
+    _container.layer.cornerCurve = kCACornerCurveContinuous;
+    _container.layer.masksToBounds = YES;
+    _container.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    _container.hidden = YES; // until a file plays
+    __weak KeenoStage *weak = self;
+    _container.onResize = ^{ [weak layoutVideo]; };
+    [root addSubview:_container positioned:NSWindowBelow relativeTo:metal_subview(root)];
+
+    // mpv resizes and updates its window before ordering it in, so it is never seen.
+    _observers = [NSMutableArray array];
+    for (NSNotificationName name in @[ NSWindowDidResizeNotification, NSWindowDidUpdateNotification ]) {
+        [_observers addObject:[NSNotificationCenter.defaultCenter
+                                  addObserverForName:name object:nil queue:nil
+                                          usingBlock:^(NSNotification *n) { [weak hideStray:n.object]; }]];
+    }
+    return self;
+}
+
+- (BOOL)onScreen { return _mpvWindow != nil; }
+
+- (void)hideStray:(NSWindow *)window {
+    if (window == _host || window == _mpvWindow || window.alphaValue == 0.0 || !is_mpv_window(window)) return;
+    _stray = window;
+    _previousKey = NSApp.keyWindow;
+    window.alphaValue = 0.0;
+    window.ignoresMouseEvents = YES;
+    window.hasShadow = NO;
+    window.excludedFromWindowsMenu = YES;
+    window.collectionBehavior |= NSWindowCollectionBehaviorIgnoresCycle | NSWindowCollectionBehaviorTransient;
+}
+
+// `wid` is only compared: mpv may already have closed that window.
+- (void)adoptWindowId:(int64_t)wid {
+    NSWindow *host = _host;
+    if (_closed || !host) return;
+    if ((int64_t)(__bridge void *)_mpvWindow != wid) {
+        NSWindow *found = nil;
+        for (NSWindow *w in NSApp.windows)
+            if ((int64_t)(__bridge void *)w == wid) found = w;
+        NSView *video = found ? metal_subview(found.contentView) : nil;
+        if (!video) return;
+        [self hideStray:found];
+        [self releaseMpvWindow];
+        _mpvWindow = found;
+        _video = video;
+        ((CAMetalLayer *)video.layer).wantsExtendedDynamicRangeContent = YES;
+        video.autoresizingMask = NSViewNotSizable; // -layoutVideo places it
+        [_container addSubview:video];
+        [host addChildWindow:found ordered:NSWindowAbove];
+        if (found.isKeyWindow) [(_previousKey ?: host) makeKeyWindow];
+    }
+    // mpv puts its own icon in the Dock each time it configures video.
+    if (NSApp.applicationIconImage != _appIcon) NSApp.applicationIconImage = _appIcon;
+    [self layoutVideo];
+}
+
+- (void)setPlaying:(BOOL)playing { _container.hidden = !playing; }
+
+- (NSRect)fromTopLeft:(NSRect)r {
+    NSView *root = _host.contentView;
+    if (!root.isFlipped) r.origin.y = root.bounds.size.height - r.origin.y - r.size.height;
+    return r;
+}
+
+// Keeps a view's distance to the window edges it is nearest to.
+- (NSAutoresizingMaskOptions)holdNearestCorner:(NSRect)frame {
+    NSRect all = _host.contentView.bounds;
+    return (NSMidX(frame) > NSMidX(all) ? NSViewMinXMargin : NSViewMaxXMargin) |
+           (NSMidY(frame) > NSMidY(all) ? NSViewMinYMargin : NSViewMaxYMargin);
+}
+
+// pkg/ui can only blur what it drew itself, so AppKit blurs the video for it.
+- (void)frost:(NSRect)topLeft radius:(CGFloat)radius shown:(BOOL)shown {
+    NSView *root = _host.contentView;
+    if (!root || _closed || (!shown && !_frost)) return;
+    if (!_frost) {
+        _frost = [[NSVisualEffectView alloc] initWithFrame:NSZeroRect];
+        _frost.material = NSVisualEffectMaterialHUDWindow;
+        _frost.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+        _frost.state = NSVisualEffectStateActive;
+        _frost.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+        _frost.autoresizingMask = NSViewWidthSizable | (root.isFlipped ? NSViewMinYMargin : NSViewMaxYMargin);
+        _frost.wantsLayer = YES;
+        _frost.layer.cornerCurve = kCACornerCurveContinuous;
+        _frost.layer.masksToBounds = YES;
+        _frost.alphaValue = 0;
+        [root addSubview:_frost positioned:NSWindowAbove relativeTo:_container];
+    }
+    if (shown) {
+        _frost.frame = [self fromTopLeft:topLeft];
+        _frost.layer.cornerRadius = radius;
+        _frost.hidden = NO;
+    }
+    NSUInteger change = ++_frostChanges;
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = shown ? 0.12 : 0.2;
+        self->_frost.animator.alphaValue = shown ? 1 : 0;
+    } completionHandler:^{
+        // A hidden view costs the window server nothing; a transparent one still blurs.
+        if (!shown && self->_frostChanges == change) self->_frost.hidden = YES;
+    }];
+}
+
+// At rest, video and swapchain are exactly the container's size. While the container moves they stay
+// at `_moveSize` and are scaled instead: changing the layer's size under a running swapchain shows
+// cropped frames. Scaling follows the picture inside the black bars, so neither end jumps.
+- (void)layoutVideo {
+    NSSize box = _container.bounds.size;
+    CATransform3D scale = CATransform3DIdentity;
+    if (!_animation) {
+        [self fitMpvWindowTo:_container.frame];
+        _video.frame = _container.bounds;
+    } else {
+        NSSize full = _moveSize;
+        _video.frame = NSMakeRect(0, 0, full.width, full.height);
+        CGFloat aspect = _aspect > 0 ? _aspect : full.width / full.height;
+        CGFloat pw = MIN(full.width, full.height * aspect), ph = pw / aspect;
+        CGFloat k = MIN(box.width / pw, box.height / ph);
+        scale = CATransform3DMakeAffineTransform(
+            CGAffineTransformMake(k, 0, 0, k, (box.width - k * full.width) / 2, (box.height - k * full.height) / 2));
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _container.layer.sublayerTransform = scale;
+    [CATransaction commit];
+}
+
+- (void)fitMpvWindowTo:(NSRect)frame {
+    NSWindow *host = _host;
+    if (!host || !_mpvWindow || _closed) return;
+    NSRect r = [host convertRectToScreen:[host.contentView convertRect:frame toView:nil]];
+    r.size.width = MAX(r.size.width, kMinMpvWindow.width);
+    r.size.height = MAX(r.size.height, kMinMpvWindow.height);
+    if (!NSEqualRects(r, _mpvWindow.frame)) [_mpvWindow setFrame:r display:NO];
+}
+
+// `aspect` is the film's width over height, or 0.
+- (void)moveTo:(NSRect)topLeft radius:(CGFloat)radius aspect:(CGFloat)aspect animated:(BOOL)animated {
+    NSView *root = _host.contentView;
+    if (!root || _closed) return;
+    BOOL fills = topLeft.size.width <= 0 || topLeft.size.height <= 0;
+    NSRect to = root.bounds;
+    if (!fills) to = [self fromTopLeft:topLeft];
+    _container.autoresizingMask = fills ? NSViewWidthSizable | NSViewHeightSizable : [self holdNearestCorner:to];
+    CALayer *layer = _container.layer;
+    layer.zPosition = fills ? 0 : 1; // a Mini-Player floats over the UI, which still gets its clicks
+    NSUInteger move = ++_moves;
+    if (!animated || _container.hidden) {
+        _animation = 0;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _container.frame = to;
+        layer.cornerRadius = radius;
+        [CATransaction commit];
+        [self layoutVideo];
+        return;
+    }
+    // Resize the swapchain once, at whichever end is larger, so video is only ever scaled down.
+    NSSize now = _animation ? _moveSize : _container.frame.size;
+    _animation = move;
+    _aspect = aspect;
+    _moveSize = now;
+    if (to.size.width * to.size.height > now.width * now.height) {
+        _moveSize = to.size;
+        [self fitMpvWindowTo:to];
+    }
+    [self layoutVideo];
+    CAMediaTimingFunction *ease = [CAMediaTimingFunction functionWithControlPoints:0.2:0.8:0.2:1.0];
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.32;
+        ctx.timingFunction = ease;
+        self->_container.animator.frame = to;
+        CABasicAnimation *round = [CABasicAnimation animationWithKeyPath:@"cornerRadius"];
+        round.fromValue = @(layer.presentationLayer ? layer.presentationLayer.cornerRadius : layer.cornerRadius);
+        round.duration = ctx.duration;
+        round.timingFunction = ease;
+        layer.cornerRadius = radius;
+        [layer addAnimation:round forKey:@"cornerRadius"];
+    } completionHandler:^{
+        if (self->_animation != move) return; // a newer move took over
+        self->_animation = 0;
+        [self layoutVideo];
+    }];
+}
+
+// First half of closing: the app's window is clean at once, while mpv still owns its view.
+- (void)detach {
+    _closed = YES;
+    [_container removeFromSuperview];
+    [_frost removeFromSuperview];
+    _frost = nil;
+    if (_mpvWindow) [_host removeChildWindow:_mpvWindow];
+}
+
+// Second half, once mpv has closed its window. Leaves nothing that must be freed on the main thread.
+- (void)finish {
+    for (id o in _observers) [NSNotificationCenter.defaultCenter removeObserver:o];
+    _observers = nil;
+    if (!_mpvWindow && (_mpvWindow = _stray)) _video = metal_subview(_mpvWindow.contentView);
+    [self releaseMpvWindow];
+    _container = nil;
+}
+
+// mpv 0.42 never frees its Window, View or Metal layer:
+// they and the object that owns them retain each other. Taking the layer off frees its frame buffers
+// (about 200 MB at 4K HDR); what stays behind is under 2 KB.
+- (void)releaseMpvWindow {
+    NSWindow *window = _mpvWindow;
+    NSView *video = _video;
+    _mpvWindow = nil;
+    _video = nil;
+    if (!window) return;
+    Ivar ivar = class_getInstanceVariable(object_getClass(window), "common");
+    id owner = ivar ? object_getIvar(window, ivar) : nil;
+    [video removeFromSuperview];
+    video.layer = nil;
+    video.wantsLayer = NO;
+    for (NSString *setter in @[ @"setLayer:", @"setWindow:" ]) {
+        SEL clear = NSSelectorFromString(setter);
+        if ([owner respondsToSelector:clear]) ((void (*)(id, SEL, id))[owner methodForSelector:clear])(owner, clear, nil);
+    }
+}
+@end
+
+// --------------------------------------------------------------------- players
+
+@interface KeenoPlayer : NSObject {
+  @public
+    mpv_handle *mpv;
+    KeenoStage *stage; // nil when headless
+    pthread_t event_thread;
+
+    pthread_mutex_t mu; // guards everything below
+    pthread_cond_t idle;
+    unsigned calls; // API calls using `mpv` right now
+    bool closing;
+    keeno_mpv_snapshot_t state;
+    char *text[KEENO_MPV_TEXT_COUNT];
+    keeno_mpv_event_t events[MAX_EVENTS];
+    unsigned event_head, event_n;
+    int wake[2]; // a pipe that holds one byte while events are unread
+    double sub_scale;
+    bool ass_override;
+    char *audio;      // the filter graph asked for, NULL when none
+    char *look_ahead; // the switchable look-ahead graph still in mpv's chain, or NULL
+    bool look_ahead_on;
+    char *chain; // the `af` value last sent, NULL when none
+}
+@end
+
+@implementation KeenoPlayer
+- (instancetype)init {
+    if (!(self = [super init])) return nil;
+    pthread_mutex_init(&mu, NULL);
+    pthread_cond_init(&idle, NULL);
+    if (pipe(wake) != 0) return nil;
+    for (int i = 0; i < 2; i++) {
+        fcntl(wake[i], F_SETFD, FD_CLOEXEC);
+        fcntl(wake[i], F_SETFL, O_NONBLOCK);
+    }
+    sub_scale = 1.0;
+    state = (keeno_mpv_snapshot_t){.time_pos = NAN, .duration = NAN, .fps = NAN, .volume = NAN,
+                                   .sub_delay = 0, .sub_scale = 1, .cache_percent = 100, .flags = KEENO_MPV_IDLE};
+    return self;
+}
+- (void)dealloc {
+    for (int i = 0; i < KEENO_MPV_TEXT_COUNT; i++) free(text[i]);
+    free(audio);
+    free(look_ahead);
+    free(chain);
+    for (int i = 0; i < 2; i++) if (wake[i] > 0) close(wake[i]);
+    pthread_cond_destroy(&idle);
+    pthread_mutex_destroy(&mu);
+}
+@end
+
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static KeenoPlayer *g_players[MAX_PLAYERS];
+static uint32_t g_generation[MAX_PLAYERS];
+
+static KeenoPlayer *lookup(keeno_mpv_t id, bool take) {
+    uint64_t slot = (id & 0xff) - 1;
+    if (slot >= MAX_PLAYERS) return nil;
+    pthread_mutex_lock(&g_mu);
+    KeenoPlayer *p = g_generation[slot] == (uint32_t)(id >> 8) ? g_players[slot] : nil;
+    if (p && take) g_players[slot] = nil;
+    pthread_mutex_unlock(&g_mu);
+    return p;
+}
+
+static keeno_mpv_t enroll(KeenoPlayer *p) {
+    keeno_mpv_t id = 0;
+    pthread_mutex_lock(&g_mu);
+    for (uint64_t i = 0; i < MAX_PLAYERS && !id; i++) {
+        if (g_players[i]) continue;
+        g_players[i] = p;
+        id = (uint64_t)++g_generation[i] << 8 | (i + 1);
+    }
+    pthread_mutex_unlock(&g_mu);
+    return id;
+}
+
+// Keeps `mpv` alive between begin_call and end_call.
+static KeenoPlayer *begin_call(keeno_mpv_t id) {
+    KeenoPlayer *p = lookup(id, false);
+    if (!p) return nil;
+    pthread_mutex_lock(&p->mu);
+    bool ok = !p->closing;
+    if (ok) p->calls++;
+    pthread_mutex_unlock(&p->mu);
+    return ok ? p : nil;
+}
+
+static int32_t end_call(KeenoPlayer *p, int32_t result) {
+    pthread_mutex_lock(&p->mu);
+    if (--p->calls == 0) pthread_cond_broadcast(&p->idle);
+    pthread_mutex_unlock(&p->mu);
+    return result;
+}
+
+// Failures of these requests are expected and not reported.
+#define QUIET_REQUEST 1
+
+// Routes a look-ahead graph's output from its filters or from its untouched input. Fails harmlessly
+// while no audio plays; mpv reports MPV_EVENT_AUDIO_RECONFIG once it does, and we ask again.
+static void route_look_ahead(KeenoPlayer *p) {
+    pthread_mutex_lock(&p->mu);
+    bool held = p->look_ahead != NULL, on = p->look_ahead_on;
+    pthread_mutex_unlock(&p->mu);
+    const char *args[] = {"af-command", "keeno", "map", on ? "1" : "0", "astreamselect", NULL};
+    if (held) (void)mpv_command_async(p->mpv, QUIET_REQUEST, args);
+}
+
+static bool must_not_wait(KeenoPlayer *p) { return p->stage && pthread_main_np(); }
+
+static void on_main(dispatch_block_t block) {
+    if (pthread_main_np()) block();
+    else dispatch_async(dispatch_get_main_queue(), block);
+}
+
+// ---------------------------------------------------------------- event thread
+
+enum { AS_DOUBLE, AS_INT, AS_FLAG, AS_TRACK, AS_TEXT };
+
+static const struct {
+    const char *name;
+    int kind;
+    size_t at; // offset in the snapshot, flag bit, or text index
+    double missing;
+} kWatched[] = {
+#define FIELD(f) offsetof(keeno_mpv_snapshot_t, f)
+    {"time-pos", AS_DOUBLE, FIELD(time_pos), NAN},
+    {"duration", AS_DOUBLE, FIELD(duration), NAN},
+    {"container-fps", AS_DOUBLE, FIELD(fps), NAN},
+    {"volume", AS_DOUBLE, FIELD(volume), NAN},
+    {"sub-delay", AS_DOUBLE, FIELD(sub_delay), 0},
+    {"sub-scale", AS_DOUBLE, FIELD(sub_scale), 1},
+    {"video-params/dw", AS_INT, FIELD(width), 0},
+    {"video-params/dh", AS_INT, FIELD(height), 0},
+    {"cache-buffering-state", AS_INT, FIELD(cache_percent), 100},
+    {"current-tracks/audio/id", AS_INT, FIELD(audio_track), 0},
+    {"current-tracks/sub/id", AS_INT, FIELD(sub_track), 0},
+    {"pause", AS_FLAG, KEENO_MPV_PAUSED, 0},
+    {"eof-reached", AS_FLAG, KEENO_MPV_EOF, 0},
+    {"seeking", AS_FLAG, KEENO_MPV_SEEKING, 0},
+    {"paused-for-cache", AS_FLAG, KEENO_MPV_BUFFERING, 0},
+    {"idle-active", AS_FLAG, KEENO_MPV_IDLE, 0},
+    {"mute", AS_FLAG, KEENO_MPV_MUTED, 0},
+    {"track-list", AS_TEXT, KEENO_MPV_TEXT_TRACKS, 0},
+    {"hwdec-current", AS_TEXT, KEENO_MPV_TEXT_HWDEC, 0},
+    {"current-vo", AS_TEXT, KEENO_MPV_TEXT_VO, 0},
+    {"af", AS_TEXT, KEENO_MPV_TEXT_AF, 0},
+    {"sub-ass-override", AS_TEXT, KEENO_MPV_TEXT_SUB_ASS, 0},
+#undef FIELD
+};
+#define WATCHED_N (sizeof kWatched / sizeof *kWatched)
+
+static mpv_format watch_format(int kind) {
+    return kind == AS_DOUBLE ? MPV_FORMAT_DOUBLE : kind == AS_INT ? MPV_FORMAT_INT64
+         : kind == AS_FLAG   ? MPV_FORMAT_FLAG   : MPV_FORMAT_STRING;
+}
+
+static void push_event_locked(KeenoPlayer *p, uint32_t kind, int32_t detail, int32_t error) {
+    if (kind == KEENO_MPV_EV_PROPERTY_CHANGED) {
+        for (unsigned i = 0; i < p->event_n; i++)
+            if (p->events[(p->event_head + i) % MAX_EVENTS].kind == kind) return;
+    }
+    if (p->event_n == MAX_EVENTS) {
+        p->event_head = (p->event_head + 1) % MAX_EVENTS;
+        p->event_n--;
+        p->state.events_dropped++;
+    }
+    if (p->event_n == 0) (void)write(p->wake[1], "", 1);
+    p->events[(p->event_head + p->event_n++) % MAX_EVENTS] = (keeno_mpv_event_t){kind, detail, error};
+}
+
+static void push_event(KeenoPlayer *p, uint32_t kind, int32_t detail, int32_t error) {
+    pthread_mutex_lock(&p->mu);
+    push_event_locked(p, kind, detail, error);
+    pthread_mutex_unlock(&p->mu);
+}
+
+static void property_changed(KeenoPlayer *p, uint64_t index, const mpv_event_property *prop) {
+    if (index >= WATCHED_N) return;
+    const size_t at = kWatched[index].at;
+    const int kind = kWatched[index].kind;
+    const void *data = prop->format == watch_format(kind) ? prop->data : NULL;
+    char *field = (char *)&p->state + at;
+    pthread_mutex_lock(&p->mu);
+    if (kind == AS_DOUBLE) {
+        *(double *)field = data ? *(const double *)data : kWatched[index].missing;
+    } else if (kind == AS_INT) {
+        *(int64_t *)field = data ? *(const int64_t *)data : (int64_t)kWatched[index].missing;
+    } else if (kind == AS_FLAG) {
+        bool on = data && *(const int *)data;
+        p->state.flags = on ? p->state.flags | (uint32_t)at : p->state.flags & ~(uint32_t)at;
+    } else {
+        free(p->text[at]);
+        p->text[at] = data ? strdup(*(char *const *)data) : NULL;
+        if (at == KEENO_MPV_TEXT_TRACKS) p->state.tracks_rev++;
+    }
+    if (field != (char *)&p->state.time_pos || kind != AS_DOUBLE) push_event_locked(p, KEENO_MPV_EV_PROPERTY_CHANGED, 0, 0);
+    bool idle = p->state.flags & KEENO_MPV_IDLE;
+    pthread_mutex_unlock(&p->mu);
+    if (p->stage && kind == AS_FLAG && at == KEENO_MPV_IDLE) {
+        KeenoStage *stage = p->stage;
+        dispatch_async(dispatch_get_main_queue(), ^{ [stage setPlaying:!idle]; });
+    }
+}
+
+static void video_reconfigured(KeenoPlayer *p) {
+    int64_t wid = 0;
+    if (!p->stage || mpv_get_property(p->mpv, "window-id", MPV_FORMAT_INT64, &wid) < 0 || !wid) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [p->stage adoptWindowId:wid];
+        pthread_mutex_lock(&p->mu);
+        if (p->stage.onScreen) p->state.flags |= KEENO_MPV_ON_SCREEN;
+        pthread_mutex_unlock(&p->mu);
+    });
+}
+
+static void *event_loop(void *arg) {
+    KeenoPlayer *p = (__bridge_transfer KeenoPlayer *)arg;
+    pthread_setname_np("keeno.mpv.events");
+    for (;;) {
+        @autoreleasepool {
+            mpv_event *e = mpv_wait_event(p->mpv, -1);
+            pthread_mutex_lock(&p->mu);
+            bool closing = p->closing;
+            pthread_mutex_unlock(&p->mu);
+            if (closing) return NULL;
+            switch (e->event_id) {
+            case MPV_EVENT_PROPERTY_CHANGE: property_changed(p, e->reply_userdata, e->data); break;
+            case MPV_EVENT_VIDEO_RECONFIG: video_reconfigured(p); break;
+            case MPV_EVENT_AUDIO_RECONFIG: route_look_ahead(p); break;
+            case MPV_EVENT_FILE_LOADED:
+                push_event(p, KEENO_MPV_EV_FILE_LOADED, 0, 0);
+                video_reconfigured(p);
+                break;
+            case MPV_EVENT_END_FILE: {
+                const mpv_event_end_file *end = e->data;
+                push_event(p, KEENO_MPV_EV_END_FILE, end->reason, end->error);
+                break;
+            }
+            case MPV_EVENT_PLAYBACK_RESTART: push_event(p, KEENO_MPV_EV_PLAYBACK_RESTART, 0, 0); break;
+            case MPV_EVENT_SET_PROPERTY_REPLY:
+            case MPV_EVENT_COMMAND_REPLY:
+                if (e->error < 0 && e->reply_userdata != QUIET_REQUEST) push_event(p, KEENO_MPV_EV_REQUEST_FAILED, 0, e->error);
+                break;
+            case MPV_EVENT_SHUTDOWN:
+                push_event(p, KEENO_MPV_EV_SHUTDOWN, 0, 0);
+                return NULL;
+            default: break;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------- create and destroy
+
+typedef struct {
+    const char *name, *value;
+    bool required;
+} Option;
+
+static const Option kCommon[] = {
+    {"config", "no", true}, {"terminal", "no", true}, {"idle", "yes", true}, {"keep-open", "yes", true},
+    {"osc", "no", false}, {"osd-level", "0", true}, {"load-scripts", "no", true}, {"ytdl", "no", false},
+    {"input-default-bindings", "no", true}, {"input-vo-keyboard", "no", true}, {"input-cursor", "no", false},
+    {"input-media-keys", "no", false}, {"audio-display", "no", false}, {"audio-client-name", "Keeno", false},
+    {"volume-max", "100", false},
+    // Stream URLs carry account tokens, so mpv must check certificates.
+    {"tls-verify", "yes", true},
+    // Subtitles render exactly as their script says until the viewer resizes them.
+    {"sub-ass-override", "no", true},
+};
+static const Option kHeadless[] = {{"vo", "null", true}, {"hwdec", "no", true}};
+static const Option kAttached[] = {
+    {"vo", "gpu-next", true}, {"gpu-api", "vulkan", true}, {"hwdec", "videotoolbox", true},
+    {"target-colorspace-hint", "yes", true},
+    // Keeps one window, Metal layer and Vulkan device for the player's whole life, so the next film
+    // starts on a warm GPU and nothing is rebuilt between files.
+    {"force-window", "yes", true},
+    // The window is ours to size; its title must not show a stream URL.
+    {"title", "Keeno", true}, {"border", "no", true}, {"focus-on", "never", true}, {"auto-window-resize", "no", true},
+    {"keepaspect-window", "no", true}, {"window-dragging", "no", false},
+};
+
+static int set_options(mpv_handle *mpv, const Option *options, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        int r = mpv_set_option_string(mpv, options[i].name, options[i].value);
+        if (r < 0 && options[i].required) return r;
+    }
+    return 0;
+}
+#define SET_OPTIONS(mpv, table) set_options(mpv, table, sizeof(table) / sizeof *(table))
+
+static int configure(KeenoPlayer *p, uint32_t mode) {
+    int r = SET_OPTIONS(p->mpv, kCommon);
+    if (r < 0) return r;
+    if ((mode & KEENO_MPV_SILENT) && (r = mpv_set_option_string(p->mpv, "ao", "null")) < 0) return r;
+    if (!p->stage) {
+        if ((r = SET_OPTIONS(p->mpv, kHeadless)) < 0) return r;
+    } else {
+        if ((r = SET_OPTIONS(p->mpv, kAttached)) < 0) return r;
+        NSApplicationActivationPolicy policy = NSApp.activationPolicy; // mpv would force `regular`
+        (void)mpv_set_option_string(p->mpv, "macos-app-activation-policy",
+                                    policy == NSApplicationActivationPolicyAccessory    ? "accessory"
+                                    : policy == NSApplicationActivationPolicyProhibited ? "prohibited" : "regular");
+    }
+    if ((r = mpv_initialize(p->mpv)) < 0) return r;
+    for (size_t i = 0; i < WATCHED_N; i++)
+        if ((r = mpv_observe_property(p->mpv, i, kWatched[i].name, watch_format(kWatched[i].kind))) < 0) return r;
+    return 0;
+}
+
+int32_t keeno_mpv_create(uint32_t mode, uint64_t *id) {
+    if (!id) return KEENO_MPV_E_ARGUMENT;
+    *id = 0;
+    @autoreleasepool {
+        KeenoPlayer *p = [KeenoPlayer new];
+        if (!p) return KEENO_MPV_E_CREATE;
+        if (mode & KEENO_MPV_ATTACHED) {
+            if (!pthread_main_np()) return KEENO_MPV_E_MAIN_THREAD;
+            NSWindow *host = NSApp ? find_host_window() : nil;
+            if (!host) return KEENO_MPV_E_NO_WINDOW;
+            p->stage = [[KeenoStage alloc] initWithHost:host];
+        }
+        int32_t r = KEENO_MPV_E_CREATE;
+        p->mpv = mpv_create();
+        if (p->mpv && (r = configure(p, mode)) >= 0) {
+            r = KEENO_MPV_E_TOO_MANY;
+            if ((*id = enroll(p))) {
+                void *arg = (__bridge_retained void *)p;
+                if (pthread_create(&p->event_thread, NULL, event_loop, arg) == 0) return 0;
+                CFRelease(arg);
+                (void)lookup(*id, true);
+                *id = 0;
+                r = KEENO_MPV_E_CREATE;
+            }
+        }
+        // No video output exists yet, so this cannot wait for the main thread.
+        [p->stage detach];
+        if (p->mpv) mpv_terminate_destroy(p->mpv);
+        [p->stage finish];
+        return r;
+    }
+}
+
+static void shut_down(KeenoPlayer *p) {
+    mpv_wakeup(p->mpv);
+    pthread_join(p->event_thread, NULL);
+    pthread_mutex_lock(&p->mu);
+    while (p->calls) pthread_cond_wait(&p->idle, &p->mu);
+    pthread_mutex_unlock(&p->mu);
+    mpv_terminate_destroy(p->mpv);
+    p->mpv = NULL;
+}
+
+void keeno_mpv_destroy(keeno_mpv_t id) {
+    @autoreleasepool {
+        KeenoPlayer *p = lookup(id, true);
+        if (!p) return;
+        pthread_mutex_lock(&p->mu);
+        p->closing = true;
+        pthread_mutex_unlock(&p->mu);
+        KeenoStage *stage = p->stage;
+        if (!stage) {
+            shut_down(p);
+            return;
+        }
+        on_main(^{ [stage detach]; });
+        if (!pthread_main_np()) {
+            shut_down(p);
+            dispatch_async(dispatch_get_main_queue(), ^{ [stage finish]; });
+            return;
+        }
+        // mpv closes its window on the main thread, so keep that running while another one waits.
+        // Inside a main-queue block it cannot run; then shutdown finishes after we return.
+        __block bool done = false;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            shut_down(p);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [stage finish];
+                done = true;
+            });
+        });
+        NSDate *give_up = [NSDate dateWithTimeIntervalSinceNow:kTeardownWaitS];
+        while (!done && give_up.timeIntervalSinceNow > 0)
+            [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+}
+
+// -------------------------------------------------------------------- requests
+
+static char *copy_arg(const uint8_t *s, size_t n) {
+    if (n && (!s || memchr(s, 0, n))) return NULL;
+    char *out = malloc(n + 1);
+    if (!out) return NULL;
+    if (n) memcpy(out, s, n);
+    out[n] = 0;
+    return out;
+}
+
+static int32_t set_property(KeenoPlayer *p, const char *name, mpv_format format, void *data) {
+    return must_not_wait(p) ? mpv_set_property_async(p->mpv, 0, name, format, data) : mpv_set_property(p->mpv, name, format, data);
+}
+
+static int32_t run_command(KeenoPlayer *p, const char **args) {
+    return must_not_wait(p) ? mpv_command_async(p->mpv, 0, args) : mpv_command(p->mpv, args);
+}
+
+// Removing a filter that looks ahead (Night Mode's dynaudnorm holds over a second of audio) makes mpv
+// throw that audio away and seek back for it, which freezes a 4K film for up to a second. So such a
+// graph is wrapped with its own untouched input and a switch between them. Turning it off flips the
+// switch, which leaves the audio bit for bit as decoded; the graph itself goes at the next seek, stop
+// or load, where dropping buffered audio costs nothing. Both paths are cut into equal frames, because
+// the switch flips between whole frames and would otherwise skip up to 150 ms.
+static char *with_bypass(const char *graph) {
+    static const char open[] = "lavfi=[";
+    size_t n = strlen(graph), skip = sizeof open - 1;
+    char *out = NULL;
+    if (n <= skip || strncmp(graph, open, skip) != 0 || graph[n - 1] != ']') return NULL;
+    if (asprintf(&out, "@keeno:lavfi=[asplit=2[a][b];[a]asetnsamples=n=1024:p=0[dry];[b]%.*s,asetnsamples=n=1024:p=0[wet];"
+                 "[dry][wet]astreamselect=inputs=2:map=1]",
+                 (int)(n - skip - 1), graph + skip) < 0) return NULL;
+    return out;
+}
+
+static int32_t apply_audio(KeenoPlayer *p) {
+    char *chain = NULL;
+    pthread_mutex_lock(&p->mu);
+    const char *held = p->look_ahead, *extra = p->look_ahead_on ? NULL : p->audio;
+    int n = asprintf(&chain, "%s%s%s", held ? held : "", held && extra ? "," : "", extra ? extra : "");
+    // Setting even an unchanged chain makes mpv rebuild it, which drops audio.
+    bool same = n >= 0 && strcmp(chain, p->chain ? p->chain : "") == 0;
+    if (n >= 0 && !same) {
+        free(p->chain);
+        p->chain = strdup(chain);
+    }
+    pthread_mutex_unlock(&p->mu);
+    if (n < 0) return KEENO_MPV_E_CREATE;
+    route_look_ahead(p);
+    if (same) {
+        free(chain);
+        return 0;
+    }
+    int32_t r = set_property(p, "af", MPV_FORMAT_STRING, &chain);
+    free(chain);
+    return r;
+}
+
+static void drop_idle_look_ahead(KeenoPlayer *p) {
+    pthread_mutex_lock(&p->mu);
+    bool drop = p->look_ahead && !p->look_ahead_on;
+    if (drop) {
+        free(p->look_ahead);
+        p->look_ahead = NULL;
+    }
+    pthread_mutex_unlock(&p->mu);
+    if (drop) (void)apply_audio(p);
+}
+
+int32_t keeno_mpv_set_audio(keeno_mpv_t id, const uint8_t *graph, size_t graph_n, uint32_t looks_ahead) {
+    KeenoPlayer *p = begin_call(id);
+    if (!p) return KEENO_MPV_E_HANDLE;
+    char *audio = copy_arg(graph, graph_n);
+    char *wrapped = audio && looks_ahead ? with_bypass(audio) : NULL;
+    if (!audio || (looks_ahead && !wrapped)) {
+        free(audio);
+        return end_call(p, KEENO_MPV_E_ARGUMENT);
+    }
+    pthread_mutex_lock(&p->mu);
+    free(p->audio);
+    p->audio = graph_n ? audio : NULL;
+    if (!graph_n) free(audio);
+    p->look_ahead_on = looks_ahead != 0;
+    if (wrapped) {
+        free(p->look_ahead);
+        p->look_ahead = wrapped;
+    }
+    pthread_mutex_unlock(&p->mu);
+    return end_call(p, apply_audio(p));
+}
+
+int32_t keeno_mpv_command(keeno_mpv_t id, const uint8_t *a, size_t an, const uint8_t *b, size_t bn, const uint8_t *c, size_t cn) {
+    KeenoPlayer *p = begin_call(id);
+    if (!p) return KEENO_MPV_E_HANDLE;
+    char *args[4] = {copy_arg(a, an), copy_arg(b, bn), copy_arg(c, cn), NULL};
+    int32_t r = KEENO_MPV_E_ARGUMENT;
+    if (args[0] && args[1] && args[2] && an) {
+        if (!strcmp(args[0], "loadfile") || !strcmp(args[0], "stop")) drop_idle_look_ahead(p);
+        const char *argv[4] = {args[0], bn ? args[1] : NULL, bn && cn ? args[2] : NULL, NULL};
+        r = run_command(p, argv);
+    }
+    for (int i = 0; i < 3; i++) free(args[i]);
+    return end_call(p, r);
+}
+
+static int32_t set_named(keeno_mpv_t id, const uint8_t *name, size_t name_n, mpv_format format, void *data) {
+    KeenoPlayer *p = begin_call(id);
+    if (!p) return KEENO_MPV_E_HANDLE;
+    char *key = copy_arg(name, name_n);
+    int32_t r = key ? set_property(p, key, format, data) : KEENO_MPV_E_ARGUMENT;
+    free(key);
+    return end_call(p, r);
+}
+
+int32_t keeno_mpv_set_text(keeno_mpv_t id, const uint8_t *name, size_t name_n, const uint8_t *value, size_t value_n) {
+    char *text = copy_arg(value, value_n);
+    if (!text) return KEENO_MPV_E_ARGUMENT;
+    int32_t r = set_named(id, name, name_n, MPV_FORMAT_STRING, &text);
+    free(text);
+    return r;
+}
+
+int32_t keeno_mpv_set_number(keeno_mpv_t id, const uint8_t *name, size_t name_n, double value) {
+    if (!isfinite(value)) return KEENO_MPV_E_ARGUMENT;
+    return set_named(id, name, name_n, MPV_FORMAT_DOUBLE, &value);
+}
+
+int32_t keeno_mpv_set_flag(keeno_mpv_t id, const uint8_t *name, size_t name_n, uint32_t on) {
+    int flag = on != 0;
+    return set_named(id, name, name_n, MPV_FORMAT_FLAG, &flag);
+}
+
+int32_t keeno_mpv_toggle_pause(keeno_mpv_t id) {
+    KeenoPlayer *p = begin_call(id);
+    if (!p) return KEENO_MPV_E_HANDLE;
+    return end_call(p, run_command(p, (const char *[]){"cycle", "pause", NULL}));
+}
+
+int32_t keeno_mpv_seek(keeno_mpv_t id, double seconds, uint32_t absolute) {
+    if (!isfinite(seconds)) return KEENO_MPV_E_ARGUMENT;
+    KeenoPlayer *p = begin_call(id);
+    if (!p) return KEENO_MPV_E_HANDLE;
+    char *at = NULL;
+    // mpv reads a negative absolute time as "from the end".
+    if (asprintf(&at, "%.3f", absolute && seconds < 0 ? 0.0 : seconds) < 0) return end_call(p, KEENO_MPV_E_CREATE);
+    drop_idle_look_ahead(p);
+    // By default a relative seek goes on to the next keyframe, often seconds too far.
+    int32_t r = run_command(p, (const char *[]){"seek", at, absolute ? "absolute" : "relative+exact", NULL});
+    free(at);
+    return end_call(p, r);
+}
+
+// mpv applies sub-scale to ASS subtitles only in the `scale` and `force` modes. `scale` keeps the
+// script's own styling; `force` replaces it.
+static int32_t set_sub_style(keeno_mpv_t id, const double *scale, const bool *override) {
+    KeenoPlayer *p = begin_call(id);
+    if (!p) return KEENO_MPV_E_HANDLE;
+    pthread_mutex_lock(&p->mu);
+    if (scale) p->sub_scale = *scale;
+    if (override) p->ass_override = *override;
+    double value = p->sub_scale;
+    char *mode = p->ass_override ? "force" : value == 1.0 ? "no" : "scale";
+    pthread_mutex_unlock(&p->mu);
+    int32_t r = set_property(p, "sub-scale", MPV_FORMAT_DOUBLE, &value);
+    if (r >= 0) r = set_property(p, "sub-ass-override", MPV_FORMAT_STRING, &mode);
+    return end_call(p, r);
+}
+
+int32_t keeno_mpv_set_sub_scale(keeno_mpv_t id, double scale) {
+    return isfinite(scale) && scale > 0 ? set_sub_style(id, &scale, NULL) : KEENO_MPV_E_ARGUMENT;
+}
+
+int32_t keeno_mpv_set_ass_override(keeno_mpv_t id, uint32_t on) {
+    bool override = on != 0;
+    return set_sub_style(id, NULL, &override);
+}
+
+// ---------------------------------------------------------------- cached state
+
+int32_t keeno_mpv_snapshot(keeno_mpv_t id, keeno_mpv_snapshot_t *out) {
+    KeenoPlayer *p = lookup(id, false);
+    if (!p) return KEENO_MPV_E_HANDLE;
+    if (!out) return KEENO_MPV_E_ARGUMENT;
+    pthread_mutex_lock(&p->mu);
+    *out = p->state;
+    pthread_mutex_unlock(&p->mu);
+    return 0;
+}
+
+int32_t keeno_mpv_next_event(keeno_mpv_t id, keeno_mpv_event_t *out) {
+    KeenoPlayer *p = lookup(id, false);
+    if (!p) return KEENO_MPV_E_HANDLE;
+    if (!out) return KEENO_MPV_E_ARGUMENT;
+    pthread_mutex_lock(&p->mu);
+    int32_t some = p->event_n > 0;
+    if (some) {
+        *out = p->events[p->event_head];
+        p->event_head = (p->event_head + 1) % MAX_EVENTS;
+        char byte;
+        if (--p->event_n == 0) (void)read(p->wake[0], &byte, 1);
+    }
+    pthread_mutex_unlock(&p->mu);
+    return some;
+}
+
+int32_t keeno_mpv_event_fd(keeno_mpv_t id) {
+    KeenoPlayer *p = lookup(id, false);
+    return p ? p->wake[0] : KEENO_MPV_E_HANDLE;
+}
+
+static int64_t copy_text(const char *s, uint8_t *buf, size_t cap) {
+    size_t n = s ? strlen(s) : 0;
+    if (buf && n) memcpy(buf, s, n < cap ? n : cap);
+    return (int64_t)n;
+}
+
+int64_t keeno_mpv_text(keeno_mpv_t id, uint32_t which, uint8_t *buf, size_t cap) {
+    if (which >= KEENO_MPV_TEXT_COUNT) return KEENO_MPV_E_ARGUMENT;
+    KeenoPlayer *p = lookup(id, false);
+    if (!p) return KEENO_MPV_E_HANDLE;
+    pthread_mutex_lock(&p->mu);
+    int64_t n = copy_text(p->text[which], buf, cap);
+    pthread_mutex_unlock(&p->mu);
+    return n;
+}
+
+int64_t keeno_mpv_error_text(int32_t code, uint8_t *buf, size_t cap) {
+    const char *s;
+    switch (code) {
+    case KEENO_MPV_E_HANDLE: s = "player is closed"; break;
+    case KEENO_MPV_E_ARGUMENT: s = "invalid argument"; break;
+    case KEENO_MPV_E_NO_WINDOW: s = "no app window to play in"; break;
+    case KEENO_MPV_E_MAIN_THREAD: s = "must run on the main thread"; break;
+    case KEENO_MPV_E_TOO_MANY: s = "too many players"; break;
+    case KEENO_MPV_E_CREATE: s = "could not start mpv"; break;
+    default: s = mpv_error_string(code); break;
+    }
+    return copy_text(s, buf, cap);
+}
+
+int32_t keeno_mpv_set_frame(keeno_mpv_t id, double x, double y, double w, double h, double corner_radius, uint32_t animated) {
+    if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || !isfinite(corner_radius)) return KEENO_MPV_E_ARGUMENT;
+    KeenoPlayer *p = lookup(id, false);
+    if (!p) return KEENO_MPV_E_HANDLE;
+    KeenoStage *stage = p->stage;
+    if (!stage) return KEENO_MPV_E_NO_WINDOW;
+    pthread_mutex_lock(&p->mu);
+    double aspect = p->state.height > 0 ? (double)p->state.width / (double)p->state.height : 0;
+    pthread_mutex_unlock(&p->mu);
+    on_main(^{ [stage moveTo:NSMakeRect(x, y, w, h) radius:MAX(corner_radius, 0) aspect:aspect animated:animated != 0]; });
+    return 0;
+}
+
+int32_t keeno_mpv_set_frost(keeno_mpv_t id, double x, double y, double w, double h, double corner_radius, uint32_t shown) {
+    if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || !isfinite(corner_radius)) return KEENO_MPV_E_ARGUMENT;
+    KeenoPlayer *p = lookup(id, false);
+    if (!p) return KEENO_MPV_E_HANDLE;
+    KeenoStage *stage = p->stage;
+    if (!stage) return KEENO_MPV_E_NO_WINDOW;
+    on_main(^{ [stage frost:NSMakeRect(x, y, MAX(w, 0), MAX(h, 0)) radius:MAX(corner_radius, 0) shown:shown != 0]; });
+    return 0;
+}

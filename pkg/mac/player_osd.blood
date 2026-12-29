@@ -1,0 +1,257 @@
+/// Draws the player: controls over the film, or the Mini-Player over the browsing canvas.
+namespace keeno.mac
+
+/// Behind the controls. Dark enough that they stay readable over a white frame, blurred or not.
+pub const OSD_GROUND_ALPHA: f32 = 0.74
+
+/// Secondary text on the controls. `Palette.muted` is too dim over a bright film.
+pub const OSD_MUTED: u32 = 0xc9c5cb
+
+/// `1:02:07`, or `02:07` under an hour.
+pub fn clock_text(seconds: f64) -> str {
+    let total = std.num.clamp(if std.f64.is_finite(seconds) { seconds } else { 0.0 }, 0.0, 359_999.0).to_u64()
+    let out = ""
+    if total >= 3600 { out = "${total / 3600}:" }
+    std.text.push_u64_pad_start(mut out, total / 60 % 60, 2, std.text.Char(48))
+    out.push(":")
+    std.text.push_u64_pad_start(mut out, total % 60, 2, std.text.Char(48))
+    out
+}
+
+/// `3840×2160 · HEVC · 23.976 FPS · VIDEOTOOLBOX`, leaving out what is unknown.
+pub fn telemetry(s: Screen) -> str {
+    let parts: Vec<str> = []
+    if s.play.video_w > 0 { parts.push("${s.play.video_w}×${s.play.video_h}") }
+    if !s.codec.is_empty() { parts.push(std.text.upper(s.codec)) }
+    if s.play.fps is .Some(fps) && fps > 0.0 {
+        let whole = std.f64.round(fps)
+        parts.push("${std.text.fmt_f64_fixed(fps, if fps - whole < 0.001 && whole - fps < 0.001 { 0 } else { 3 })} FPS")
+    }
+    if !s.hwdec.is_empty() { parts.push(if s.hwdec == "no" { "SOFTWARE" } else { std.text.upper(s.hwdec) }) }
+    std.text.join(parts, " · ")
+}
+
+pub fn draw_player(s: Screen, mut v: ui.View<Msg>) {
+    let p = Palette.nocturne()
+    v.stack("player", ui.Box.fill()) { mut v =>
+        for (key, msg) in shortcuts() { v.key(key, ui.Mods {}, msg) }
+        if s.mini {
+            draw_canvas(mut v, "NOW PLAYING IN THE MINI-PLAYER", "")
+            draw_mini(s, p, mut v)
+            return
+        }
+        if s.still { draw_still(mut v, 96.0, 0.0) }
+        if !s.osd { return }
+        let fade = v.style(ui.Style { fade_enter: true, fade_exit: true, group_opacity: true })
+        v.col("osd", ui.Box { h: .Fill, justify: .SpaceBetween, style: fade }) { mut v =>
+            title_strip(s, p, mut v)
+            v.col("bottom", ui.Box { pad: ui.Insets.all(OSD_MARGIN.to_f32()) }) { mut v => control_bar(s, p, mut v) }
+        }
+    }
+    // A press counts only while the controls are hidden: otherwise it belongs to one of them.
+    let input = ui.InputMask.of(.Move).with(.Key).with(.Text)
+    let shown = s.osd
+    v.on_input_masked(if shown { input } else { input.with(.Down) }, { move e => on_film_input(e, shown) })
+}
+
+priv fn shortcuts() -> Vec<(ui.KeyIn, Msg)> {
+    [
+        (.Space, .PlayPause)
+        (.Char { ch: 'a' }, .CycleAudio)
+        (.Char { ch: 's' }, .CycleSubtitles)
+        (.Char { ch: 'p' }, .ToggleMini)
+        (.Left, .Skip { seconds: -10.0 })
+        (.Right, .Skip { seconds: 10.0 })
+    ]
+}
+
+/// Any movement or key shows the controls. `pkg/ui` asks here before its key bindings, so keys with
+/// a meaning of their own must pass.
+priv fn on_film_input(e: ui.InputEvent, shown: bool) -> ui.Reply<Msg> {
+    let chord = e.mods.cmd || e.mods.ctrl || e.mods.opt
+    let passes = match e.kind {
+        .Key { key, .. } => chord || (shown && key is .Tab) || (!e.mods.shift && shortcuts().any({ s => s.0 == key }))
+        .Text { text } => text == "a" || text == "s" || text == "p"
+        _ => false
+    }
+    if passes { .Pass } else { .Send(Msg.Stir) }
+}
+
+priv fn title_strip(s: Screen, p: Palette, mut v: ui.View<Msg>) {
+    let muted = ui.Color.from_rgb(OSD_MUTED, 1.0)
+    let strip = v.style(ui.Style { bg: .Some(p.ground.with_alpha(OSD_GROUND_ALPHA)) })
+    let title = v.style(ui.Style { color: .Some(p.ink), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+    let original = v.style(ui.Style { color: .Some(muted), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let meta = v.style(ui.Style { color: .Some(muted), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+    let line = v.style(ui.Style { bg: .Some(p.ink.with_alpha(0.22)) })
+    v.col("top", ui.Box {}) { mut v =>
+        // The window's own buttons sit at the left end.
+        let pad = ui.Insets { left: 92.0, top: 0.0, right: 24.0, bottom: 0.0 }
+        v.row("strip", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, justify: .SpaceBetween, gap: 24.0, pad, style: strip }) { mut v =>
+            v.row("names", ui.Box { w: .Hug, align: .Baseline, gap: 12.0 }) { mut v =>
+                v.text("title", s.title, title)
+                if s.original_title is .Some(name) && name != s.title { v.text("original", name, original) }
+            }
+            v.text("meta", if s.problem.is_empty() { telemetry(s) } else { s.problem }, meta)
+        }
+        v.rect("line", ui.Box { h: .Fixed { pt: 0.5 }, style: line })
+    }
+}
+
+priv fn control_bar(s: Screen, p: Palette, mut v: ui.View<Msg>) {
+    let muted = ui.Color.from_rgb(OSD_MUTED, 1.0)
+    let bar = v.style(ui.Style {
+        bg: .Some(p.ground.with_alpha(OSD_GROUND_ALPHA))
+        border: .Some(p.ink.with_alpha(0.22))
+        border_w: 0.5
+        radius: OSD_RADIUS.to_f32()
+        squircle: true
+        // Over a real film the blur comes from `Player.set_frost`; over the still, from pkg/ui.
+        overlay: s.still
+        blocks_input: false
+        frost: if s.still { 1.0 } else { 0.0 }
+    })
+    let time = v.style(ui.Style { color: .Some(p.ink), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let quiet = v.style(ui.Style { color: .Some(muted), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let length = s.play.duration ?? 0.0
+    let at = s.position()
+    v.col("bar", ui.Box { h: .Fixed { pt: OSD_HEIGHT.to_f32() }, justify: .SpaceBetween, pad: ui.Insets.xy(10.0, 12.0), style: bar }) { mut v =>
+        v.row("time", ui.Box { align: .Center, gap: 16.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.text("elapsed", clock_text(at), time)
+            scrubber(s, p, mut v)
+            v.text("left", "−${clock_text(length - at)}", quiet)
+            if !s.ends.is_empty() { v.text("ends", "ENDS ${s.ends}", quiet) }
+        }
+        v.row("actions", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+            let paused = s.play.paused
+            control(mut v, p, "play", if paused { "play.fill" } else { "pause.fill" }, if paused { "PLAY" } else { "PAUSE" }, "SPACE", .PlayPause)
+            v.row("options", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                audio_control(s, p, mut v)
+                if s.subtitles.is_empty() {
+                    v.text("no-subs", "NO SUBTITLES", quiet)
+                } else {
+                    let size = if s.sub_scale is .Some(x) { "SUBTITLES ${std.f64.round(x * 100.0).to_i64()}%" } else { "SUBTITLES OFF" }
+                    control(mut v, p, "subs", "captions.bubble", size, "S", .CycleSubtitles)
+                }
+                control(mut v, p, "mini", "pip.enter", "MINI-PLAYER", "P", .ToggleMini)
+            }
+        }
+    }
+}
+
+priv fn scrubber(s: Screen, p: Palette, mut v: ui.View<Msg>) {
+    let length = s.play.duration ?? 0.0
+    let ratio = if length > 0.0 { ui.clamp01((s.position() / length).to_f32()) } else { 0.0 }
+    let track = v.style(ui.Style { bg: .Some(p.ink.with_alpha(0.28)), radius: 1.5 })
+    let fill = v.style(ui.Style { bg: .Some(p.ink), radius: 1.5 })
+    v.grid("scrub", ui.Box { h: .Fixed { pt: 24.0 } }, [ui.GridTrack.Fr { n: ratio }, .Fixed { pt: 3.0 }, .Fr { n: 1.0 - ratio }]) { mut v =>
+        v.describe_label("Position")
+        v.describe_range(s.position().to_f32(), 0.0, length.to_f32(), true, true)
+        v.on_drag { e =>
+            let at = if e.rect.w > 0.0 { ui.clamp01((e.x - e.rect.x) / e.rect.w) } else { 0.0 }
+            match e.kind {
+                .Start => .Some(Msg.Drag { at })
+                .Move => .Some(Msg.Drag { at })
+                .End => .Some(Msg.Drop { at })
+                .Cancel => .Some(Msg.DragCancel)
+            }
+        }
+        bead(mut v, "done", 3.0, fill)
+        bead(mut v, "knob", 14.0, fill)
+        bead(mut v, "rest", 3.0, track)
+    }
+}
+
+/// One cell of the scrub bar, centred on its line.
+priv fn bead(mut v: ui.View<Msg>, key: str, height: f32, style: ui.StyleId) {
+    v.row(key, ui.Box { h: .Fixed { pt: 24.0 }, align: .Center }) { mut v => v.rect("fill", ui.Box { h: .Fixed { pt: height }, style }) }
+}
+
+/// The hover and press look every control shares.
+priv fn control_box(mut v: ui.View<Msg>, p: Palette) -> ui.Box {
+    let hot = p.ink.with_alpha(0.12)
+    let style = v.style(ui.Style { hover_bg: .Some(hot), pressed_bg: .Some(p.ink.with_alpha(0.2)), bg: .Some(ui.Color.clear()), radius: 4.0 })
+    ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0), style }
+}
+
+priv fn control(mut v: ui.View<Msg>, p: Palette, key: str, symbol: str, label: str, shortcut: str, msg: Msg) {
+    let text = v.style(ui.Style { color: .Some(p.ink), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+    let hint = v.style(ui.Style { color: .Some(ui.Color.from_rgb(OSD_MUTED, 1.0)), font: ui.Font.sized(10.0, ui.FACE_MONO) })
+    v.row(key, control_box(mut v, p)) { mut v =>
+        v.on_click(msg)
+        v.describe_label(label)
+        v.icon_styled("icon", symbol, ui.Size { w: 15.0, h: 15.0 }, ui.IconSpec { pt_size: 12.0 }, text)
+        v.text("label", label, text)
+        v.text("hint", shortcut, hint)
+    }
+}
+
+priv fn audio_control(s: Screen, p: Palette, mut v: ui.View<Msg>) {
+    let hint = v.style(ui.Style { color: .Some(ui.Color.from_rgb(OSD_MUTED, 1.0)), font: ui.Font.sized(10.0, ui.FACE_MONO) })
+    let ink = v.style(ui.Style { color: .Some(p.ink) })
+    v.row("audio", control_box(mut v, p).with_gap(2.0)) { mut v =>
+        v.on_click(.CycleAudio)
+        v.describe_label(match s.audio { .Flat => "Audio: flat", .DialogueBoost => "Audio: dialogue boost", .NightMode => "Audio: night mode" })
+        v.icon_styled("icon", "waveform", ui.Size { w: 15.0, h: 15.0 }, ui.IconSpec { pt_size: 12.0 }, ink)
+        choice(mut v, p, "FLAT", s.audio is .Flat)
+        choice(mut v, p, "DIALOGUE", s.audio is .DialogueBoost)
+        choice(mut v, p, "NIGHT", s.audio is .NightMode)
+        v.text("hint", "A", hint)
+    }
+}
+
+priv fn choice(mut v: ui.View<Msg>, p: Palette, name: str, chosen: bool) {
+    let chip = v.style(ui.Style { bg: .Some(if chosen { p.ink } else { ui.Color.clear() }), radius: 3.0 })
+    let text = v.style(ui.Style { color: .Some(if chosen { p.ground } else { ui.Color.from_rgb(OSD_MUTED, 1.0) }), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+    v.row(name, ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: chip }) { mut v => v.text("name", name, text) }
+}
+
+/// The caption under the Mini-Player. The film floats above this view, so its own box only takes
+/// clicks, and shows the still in previews.
+priv fn draw_mini(s: Screen, p: Palette, mut v: ui.View<Msg>) {
+    let f = s.mini_frame()
+    let title = v.style(ui.Style { color: .Some(p.ink), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+    let gap_right = s.window.w - (f.x + f.w).to_f32()
+    let gap_bottom = s.window.h - (f.y + f.h + MINI_CAPTION).to_f32()
+    let pad = ui.Insets { left: 0.0, top: 0.0, right: gap_right, bottom: gap_bottom }
+    v.col("mini", ui.Box { h: .Fill, align: .End, justify: .End, pad }) { mut v =>
+        let picture = ui.Box.fixed(f.w.to_f32(), f.h.to_f32())
+        v.stack("picture", picture) { mut v =>
+            v.on_click(.ToggleMini)
+            v.describe_label("Back to the film")
+            if s.still { draw_still(mut v, 28.0, MINI_RADIUS.to_f32()) }
+        }
+        v.row("caption", ui.Box { w: .Fixed { pt: f.w.to_f32() }, h: .Fixed { pt: MINI_CAPTION.to_f32() }, align: .End, justify: .SpaceBetween }) { mut v =>
+            v.row("name", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center }) { mut v => v.text("title", s.title, title) }
+            v.row("buttons", ui.Box { w: .Hug }) { mut v =>
+                let paused = s.play.paused
+                mini_button(mut v, p, "play", if paused { "play.fill" } else { "pause.fill" }, if paused { "Play" } else { "Pause" }, .PlayPause)
+                mini_button(mut v, p, "restore", "pip.exit", "Back to the film", .ToggleMini)
+            }
+        }
+    }
+}
+
+priv fn mini_button(mut v: ui.View<Msg>, p: Palette, key: str, symbol: str, label: str, msg: Msg) {
+    let ink = v.style(ui.Style { color: .Some(p.ink) })
+    v.row(key, control_box(mut v, p)) { mut v =>
+        v.on_click(msg)
+        v.describe_label(label)
+        v.icon_styled("icon", symbol, ui.Size { w: 15.0, h: 15.0 }, ui.IconSpec { pt_size: 12.0 }, ink)
+    }
+}
+
+/// A night sky, a moon and a sea, standing in for a film in previews.
+priv fn draw_still(mut v: ui.View<Msg>, moon_size: f32, radius: f32) {
+    let night = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { r#from: ui.Color.from_rgb(0x14233f, 1.0), to: ui.Color.from_rgb(0xe08a4f, 1.0), vertical: true, rim_alpha: 0.0 })
+        radius
+        clip_children: true
+    })
+    let moon = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xfff3d6, 1.0)), corners: .Circle })
+    let sea = v.style(ui.Style { gradient: .Some(ui.Gradient { r#from: ui.Color.from_rgb(0xf6c98f, 1.0), to: ui.Color.from_rgb(0x10202e, 1.0), vertical: true, rim_alpha: 0.0 }) })
+    v.col("still", ui.Box.fill().with_style(night)) { mut v =>
+        v.col("sky", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.rect("moon", ui.Box.fixed(moon_size, moon_size).with_style(moon)) }
+        v.rect("sea", ui.Box { h: .Fill, style: sea })
+    }
+}
