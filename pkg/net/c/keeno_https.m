@@ -245,7 +245,9 @@ keeno_https_request *keeno_https_start(int32_t method, const uint8_t *url, size_
             request->_outcome = KEENO_HTTPS_INVALID_HEADER;
         } else {
             NSMutableURLRequest *message = [NSMutableURLRequest requestWithURL:target];
-            message.HTTPMethod = method == KEENO_HTTPS_POST ? @"POST" : @"GET";
+            message.HTTPMethod = method == KEENO_HTTPS_POST    ? @"POST"
+                                 : method == KEENO_HTTPS_PATCH ? @"PATCH"
+                                                               : @"GET";
             message.timeoutInterval = timeout_ms / 1000.0;
             if (body_len > 0) message.HTTPBody = [NSData dataWithBytes:body length:body_len];
             [fields enumerateKeysAndObjectsUsingBlock:^(NSString *name, NSString *value, BOOL *stop) {

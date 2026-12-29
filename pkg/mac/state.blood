@@ -1,0 +1,1135 @@
+/// What the browsing screens know, and what each input does to it. `update` is pure: work for the
+/// network or the player goes to `outbox`, which the running app empties.
+namespace keeno.mac
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Tab { Home, Channels, Library, Match }
+
+pub fn Tab.label(t: Tab) -> str {
+    match t { .Home => "HOME", .Channels => "CHANNELS", .Library => "LIBRARY", .Match => "MATCH" }
+}
+
+/// Whose evening it is.
+@derive(Copy, std.Eq, std.Show)
+pub enum ProfileTab { You, Partner, Together }
+
+pub fn ProfileTab.index(p: ProfileTab) -> u64 { match p { .You => 0, .Partner => 1, .Together => 2 } }
+
+/// The household member, or the couple, behind a `ProfileTab`.
+@derive(std.Eq, std.Show)
+pub struct Person {
+    /// The brain's id for this profile, empty until it is known.
+    pub id: str = ""
+    pub name: str
+    /// Letterboxd handle.
+    pub handle: str = ""
+}
+
+/// Where a title would play from.
+@derive(Copy, std.Eq, std.Show)
+pub enum Place { Unknown, Ssd, TorBox, Live }
+
+/// A film or series as it appears anywhere on screen.
+@derive(std.Eq, std.Show)
+pub struct FilmCard {
+    pub id: str
+    pub title: str
+    pub original_title: Option<str> = .None
+    pub series: bool = false
+    /// 0 when unknown, as is `runtime_min`.
+    pub year: u32 = 0
+    pub runtime_min: u32 = 0
+    /// Width over height; 0 when unknown.
+    pub aspect: f64 = 0.0
+    pub director: str = ""
+    pub cinematographer: str = ""
+    pub world: keeno.core.color_world.ColorWorld
+    /// Name of its files in `--art-dir`.
+    pub art_key: str = ""
+    /// Why it is here, ready to show.
+    pub reason: str = ""
+    /// `S02E12 The Injury`, for a series under way.
+    pub episode: str = ""
+    /// The part already seen, 0 to 1. 0 when not started.
+    pub progress: f32 = 0.0
+    pub left_min: u32 = 0
+    pub quality: str = ""
+    pub place: Place = .Unknown
+    pub on_yours: bool = false
+    pub on_theirs: bool = false
+    /// Letterboxd ratings in half stars, 0 when not rated.
+    pub your_stars: u8 = 0
+    pub their_stars: u8 = 0
+    pub overview: str = ""
+}
+
+/// The original title when it says something `title` does not.
+pub fn FilmCard.pairing(f: FilmCard) -> Option<str> {
+    let .Some(name) = f.original_title.clone() else { return .None }
+    if name.is_empty() || fold(name) == fold(f.title) { .None } else { .Some(name) }
+}
+
+/// Minutes until the credits: what is left of a title under way, or all of it.
+pub fn FilmCard.remaining(f: FilmCard) -> u32 { if f.progress > 0.0 && f.left_min > 0 { f.left_min } else { f.runtime_min } }
+
+pub fn Place.label(p: Place) -> str {
+    match p { .Unknown => "", .Ssd => "LOCAL SSD", .TorBox => "TORBOX CACHED", .Live => "LIVE" }
+}
+
+/// `1.66:1 · 2000 · 98 MIN · ENDS 23:18 · 4K HDR · TORBOX CACHED`, leaving out what is unknown.
+pub fn FilmCard.telemetry(f: FilmCard, now_min: u32) -> str {
+    let left = f.remaining()
+    dotted([
+        if f.aspect > 0.0 { aspect_label(f.aspect) } else { "" }
+        if f.year > 0 { "${f.year}" } else { "" }
+        if f.progress > 0.0 && f.left_min > 0 { "${left} MIN LEFT" } else if left > 0 { "${left} MIN" } else { "" }
+        if left > 0 { ends_at_label(now_min, left) } else { "" }
+        f.quality.clone()
+        f.place.label()
+    ])
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ShelfKind { ContinueWatching, WatchlistOverlap, Comfort, BecauseYouWatched, Other }
+
+@derive(std.Eq, std.Show)
+pub struct Shelf {
+    pub kind: ShelfKind
+    pub title: str
+    pub items: Vec<FilmCard> = []
+    /// The page in view, for a shelf wider than the window.
+    pub page: u64 = 0
+}
+
+/// One profile's Home and Library.
+@derive(std.Eq, std.Show)
+pub struct HomeData {
+    pub heroes: Vec<FilmCard> = []
+    pub shelves: Vec<Shelf> = []
+    pub library: Vec<FilmCard> = []
+    pub loaded: bool = false
+}
+
+/// A show in a channel's mix.
+@derive(std.Eq, std.Show)
+pub struct ShowMix {
+    pub series_id: str
+    pub title: str
+    pub weight: u32 = 1
+    /// Seasons to draw from. Empty means all.
+    pub allowed: Vec<u32> = []
+    /// Seasons never to draw from, whatever `allowed` says.
+    pub blocked: Vec<u32> = []
+    /// Seasons that exist, once known.
+    pub seasons: Vec<u32> = []
+}
+
+/// Whether the shuffle may pick from `season`.
+pub fn ShowMix.draws_from(m: ShowMix, season: u32) -> bool {
+    !m.blocked.contains(season) && (m.allowed.is_empty() || m.allowed.contains(season))
+}
+
+/// An episode on a channel.
+@derive(std.Eq, std.Show)
+pub struct Airing {
+    pub episode_id: str
+    pub series_id: str
+    pub series: str
+    /// `S05E25`
+    pub code: str
+    pub title: str
+    pub runtime_min: u32 = 0
+    /// Its first minutes are already here, so it starts at once.
+    pub buffered: bool = false
+}
+
+pub struct ChannelItem {
+    pub id: str
+    pub name: str
+    pub shows: Vec<ShowMix> = []
+    pub audio: keeno.core.models.AudioPreset = .Flat
+    pub sleep_min: u32 = 0
+    pub on_air: Option<Airing> = .None
+    pub up_next: Vec<Airing> = []
+    /// Plays so far, for the shuffle that runs here while there is no brain.
+    pub history: Vec<keeno.core.shuffle.PlayRecord> = []
+    pub seed: u64 = 1
+    /// The request for its next episode that is under way, 0 for none. Answers to older ones are late.
+    pub tuning: u64 = 0
+    /// For a channel the brain hasn't stored yet: the `Playable.gen` that waits for it, 0 for none.
+    pub play_once_stored: u64 = 0
+}
+
+/// The part of `show` in the channel's mix, in percent.
+pub fn ChannelItem.share(c: ChannelItem, show: u64) -> u32 {
+    let total: u64 = 0
+    for s in c.shows { total += s.weight.to_u64() }
+    let .Some(s) = c.shows.get_view(show) else { return 0 }
+    if total == 0 { 0 } else { ((s.weight.to_u64() * 100 + total / 2) / total).to_u32() }
+}
+
+/// One version of a title that could be played.
+@derive(std.Eq, std.Show)
+pub struct StreamOption {
+    pub token: str
+    /// `4K`, `1080P`
+    pub resolution: str = ""
+    pub hdr: str = ""
+    pub source: str
+    pub instant: bool = false
+    pub playable: bool = true
+    /// The file name or release name.
+    pub release: str = ""
+    pub size_bytes: u64 = 0
+    pub bitrate_kbps: u32 = 0
+    /// The file on this Mac, for a stream that is one.
+    pub path: Option<str> = .None
+}
+
+/// `4K DV · TorBox · Instant`
+pub fn StreamOption.label(o: StreamOption) -> str {
+    let picture = if o.hdr.is_empty() { o.resolution.clone() } else if o.resolution.is_empty() { o.hdr.clone() } else { "${o.resolution} ${o.hdr}" }
+    dotted([picture, o.source.clone(), if o.instant { "Instant" } else { "Must download" }])
+}
+
+/// `61.2 GB · 78 Mb/s`
+pub fn StreamOption.size_label(o: StreamOption) -> str {
+    dotted([
+        if o.size_bytes > 0 { "${std.text.fmt_f64_fixed(o.size_bytes.to_f64() / 1e9, 1)} GB" } else { "" }
+        if o.bitrate_kbps > 0 { "${(o.bitrate_kbps + 500) / 1000} Mb/s" } else { "" }
+    ])
+}
+
+/// The film sheet over the dimmed Home.
+@derive(std.Eq, std.Show)
+pub struct DossierState {
+    pub film: FilmCard
+    /// Best first.
+    pub streams: Vec<StreamOption> = []
+    pub selected: u64 = 0
+    pub audio: keeno.core.models.AudioPreset = .Flat
+    pub seeking_streams: bool = false
+    pub problem: str = ""
+}
+
+@derive(std.Eq, std.Show)
+pub enum Hit { Film { film: FilmCard }, Channel { ix: u64, name: str }, Screen { tab: Tab } }
+
+@derive(std.Eq, std.Show)
+pub struct SearchOverlay { pub query: str = "", pub selected: u64 = 0 }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SetupField { BrainUrl, YourName, YourHandle, TheirName, TheirHandle, Addon, TorBox, SsdPath }
+
+/// The First-Run Setup form. The two credentials never print, and show as dots.
+pub struct SetupState {
+    pub brain_url: str = ""
+    pub your_name: str = ""
+    pub your_handle: str = ""
+    pub their_name: str = ""
+    pub their_handle: str = ""
+    /// A Stremio addon address, whose path usually carries an account token.
+    pub addon: std.Redacted<str>
+    pub torbox: std.Redacted<str>
+    pub ssd_path: str = ""
+    /// What was typed into. A name nobody touched may be a stand-in, and must not reach the brain
+    /// as somebody's new name.
+    pub touched: Vec<SetupField> = []
+    pub problem: str = ""
+    pub saving: bool = false
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LibraryFilter { All, Watchlist, Overlap, LocalSsd, TorBox, Live }
+
+pub fn LibraryFilter.label(f: LibraryFilter) -> str {
+    match f {
+        .All => "ALL", .Watchlist => "WATCHLIST", .Overlap => "OVERLAP"
+        .LocalSsd => "LOCAL SSD", .TorBox => "TORBOX", .Live => "LIVE/M3U"
+    }
+}
+
+fn library_filters() -> [LibraryFilter; 6] { [.All, .Watchlist, .Overlap, .LocalSsd, .TorBox, .Live] }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MatchRule { Overlap, UnderTwoHours, Cached4k }
+
+/// Match Night: which titles go into the deck, and the room phones join.
+@derive(std.Eq, std.Show)
+pub struct MatchState {
+    pub overlap: bool = true
+    pub under_two_hours: bool = false
+    pub cached_4k: bool = false
+    /// The room's code, once the session is open.
+    pub room: str = ""
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BrainLink {
+    /// Rendering samples; nothing is asked.
+    Sample
+    Connecting
+    Online
+    /// No brain answered. The sample library is shown.
+    Offline
+}
+
+/// Uploaded pictures of one title.
+@derive(Copy)
+pub struct Artwork {
+    pub wide: Option<ui.ImageId> = .None
+    pub card: Option<ui.ImageId> = .None
+    /// Asked for already, so that a title without a picture isn't asked for again and again.
+    pub asked_wide: bool = false
+    pub asked_card: bool = false
+}
+
+pub struct ArtEntry { pub id: str, pub art: Artwork }
+
+/// Work for the running app.
+pub enum Effect {
+    Ask { ask: BrainAsk }
+    /// Plays a file on this Mac.
+    Play { film: Playable }
+}
+
+/// A file to play, and what the app has to remember about it.
+@derive(std.Eq, std.Show)
+pub struct Playable {
+    pub path: str
+    pub media_id: str
+    pub episode_id: Option<str> = .None
+    pub title: str
+    pub original: Option<str> = .None
+    pub audio: keeno.core.models.AudioPreset = .Flat
+    pub mini: bool = false
+    /// Where to start, 0 to 1.
+    pub resume_at: f64 = 0.0
+    /// The channel it came from, which goes on when it ends. Empty for a film.
+    pub channel: str = ""
+    /// Whose evening it was when Play was pressed. Progress goes to them, whoever is chosen later.
+    pub profile_id: str = ""
+    /// Which press of Play this is, by `AppState.play_gen`.
+    pub gen: u64 = 0
+}
+
+/// Whether this waits for its channel to pick an episode.
+fn Playable.awaits_channel(p: Playable) -> bool { p.path.is_empty() && p.media_id.is_empty() }
+
+pub struct UnsavedChannel { pub profile_id: str, pub channel: ChannelItem }
+
+pub struct AppState {
+    pub tab: Tab = .Home
+    pub profile: ProfileTab = .You
+    pub people: Vec<Person>
+    /// By `ProfileTab.index`.
+    pub homes: Vec<HomeData>
+    pub hero: u64 = 0
+    pub channels: Vec<ChannelItem> = []
+    pub channel: u64 = 0
+    pub filter: LibraryFilter = .All
+    pub match_night: MatchState = MatchState {}
+    pub dossier: Option<DossierState> = .None
+    pub search: Option<SearchOverlay> = .None
+    pub setup: Option<SetupState> = .None
+    pub notice: str = ""
+    pub notice_seq: u64 = 0
+    /// Minutes since local midnight.
+    pub now_min: u32 = 0
+    pub now_sec: i64 = 0
+    pub brain: BrainLink = .Sample
+    pub brain_url: str = DEFAULT_BRAIN
+    /// What Play is waiting for. Without a path, for a version to play; without a `media_id` either,
+    /// for its channel to pick an episode.
+    pub pending_play: Option<Playable> = .None
+    /// Counts presses of Play. Only the answer to the latest one may start or stop anything.
+    pub play_gen: u64 = 0
+    /// Counts opened dossiers, so that an answer for an earlier one is told from the current one's.
+    pub dossier_gen: u64 = 0
+    /// Counts requests for a channel's next episode.
+    pub tune_gen: u64 = 0
+    /// Titles whose dossier listed files on this Mac. Home only knows the newest of them.
+    pub on_disk: Vec<str> = []
+    /// A channel is on its way to the brain. Edits made meanwhile wait in `unsaved`: requests that
+    /// overtook each other would leave an older version stored.
+    pub saving: bool = false
+    pub unsaved: Vec<UnsavedChannel> = []
+    pub art: Vec<ArtEntry> = []
+    pub outbox: Vec<Effect> = []
+}
+
+pub enum AppMsg {
+    Go { tab: Tab }
+    SwitchProfile { to: ProfileTab }
+    NextHero
+    PageShelf { shelf: u64, page: u64 }
+    OpenFilm { id: str }
+    /// Closes whatever is on top.
+    Back
+    PlayFilm { id: str }
+    /// Opens the featured film's dossier.
+    OpenHero
+    PlayHero
+    PlaySelected
+    PickStream { ix: u64 }
+    SetAudio { to: keeno.core.models.AudioPreset }
+    CacheToSsd
+    ShuffleSeries { id: str }
+
+    /// One tap: opens the channel and plays it.
+    TuneIn { ix: u64 }
+    PickChannel { ix: u64 }
+    ShuffleNext
+    PlayOnAir { mini: bool }
+    /// An episode ended: the channel goes on.
+    ChannelGoesOn { id: str, mini: bool }
+    ToggleSeason { show: u64, season: u32 }
+    Reweigh { show: u64, by: i32 }
+    AddShow { id: str }
+    RemoveShow { show: u64 }
+    NewChannel
+    RenameChannel { name: str }
+    DeleteChannel
+
+    Filter { to: LibraryFilter }
+    ToggleMatch { rule: MatchRule }
+    StartMatch
+
+    OpenSearch
+    SearchType { text: str }
+    SearchMove { by: i32 }
+    SearchGo { ix: u64 }
+    SearchEnter
+
+    OpenSetup
+    SetupType { field: SetupField, text: str }
+    SaveSetup
+
+    Minute { now_min: u32, now_sec: i64 }
+    ClearNotice { seq: u64 }
+    /// Answers may have arrived.
+    Poll
+    /// The minute on the clock changed.
+    Clock
+    Brain { reply: BrainReply }
+    Player { msg: Msg }
+}
+
+/// The sample household, before a brain answers or in its place.
+pub fn AppState.sample() -> AppState {
+    AppState {
+        people: [Person { name: "You" }, Person { name: "Partner" }, Person { name: "Together" }]
+        homes: [sample_home(.You), sample_home(.Partner), sample_home(.Together)]
+        channels: sample_channels()
+        profile: .Together
+        now_min: 1300
+        now_sec: 1_767_000_000
+    }
+}
+
+/// Before a brain has answered: nothing on screen that could pass for the household's own.
+pub fn AppState.opening(brain_url: str) -> AppState {
+    let s = AppState.sample()
+    s.homes = [HomeData {}, HomeData {}, HomeData {}]
+    s.channels = []
+    s.brain = .Connecting
+    s.brain_url = clean_base(brain_url)
+    s.outbox = [Effect.Ask { ask: .Profiles }]
+    s
+}
+
+pub fn AppState.home(s: AppState) -> view HomeData { s.homes[s.profile.index()] }
+
+pub fn AppState.featured(s: AppState) -> Option<FilmCard> {
+    let n = s.homes[s.profile.index()].heroes.len()
+    if n == 0 { .None } else { s.homes[s.profile.index()].heroes.get_cloned(s.hero % n) }
+}
+
+/// The film whose colors the room wears.
+pub fn AppState.world(s: AppState) -> keeno.core.color_world.ColorWorld {
+    if s.dossier is .Some(d) { return d.film.world }
+    if s.tab is .Channels {
+        if s.channels.get_view(s.channel) is .Some(c) && c.on_air is .Some(a) && s.find(a.series_id) is .Some(f) { return f.world }
+    }
+    if s.featured() is .Some(f) { f.world } else { keeno.core.color_world.default_world() }
+}
+
+/// Notes on every card of a title whether it has files on this Mac.
+fn HomeData.mark_local(mut h: HomeData, id: str, local: bool) {
+    let place: fn(Place, bool) -> Place = { was, here => if here { .Ssd } else if was is .Ssd { .Unknown } else { was } }
+    for i in 0..h.library.len() { if h.library[i].id == id { h.library[i].place = place(h.library[i].place, local) } }
+    for i in 0..h.heroes.len() { if h.heroes[i].id == id { h.heroes[i].place = place(h.heroes[i].place, local) } }
+    for i in 0..h.shelves.len() {
+        for j in 0..h.shelves[i].items.len() { if h.shelves[i].items[j].id == id { h.shelves[i].items[j].place = place(h.shelves[i].items[j].place, local) } }
+    }
+}
+
+/// Looks a title up in everything the current profile has on screen.
+pub fn AppState.find(s: AppState, id: str) -> Option<FilmCard> {
+    let who = s.profile.index()
+    for f in s.homes[who].library { if f.id == id { return .Some(f.clone()) } }
+    for f in s.homes[who].heroes { if f.id == id { return .Some(f.clone()) } }
+    for shelf in s.homes[who].shelves { for f in shelf.items { if f.id == id { return .Some(f.clone()) } } }
+    .None
+}
+
+pub fn AppState.artwork(s: AppState, id: str) -> Artwork {
+    for e in s.art { if e.id == id { return e.art } }
+    Artwork {}
+}
+
+/// The Library under the chosen filter.
+pub fn AppState.filtered(s: AppState, filter: LibraryFilter) -> Vec<FilmCard> {
+    [f.clone() for f in s.homes[s.profile.index()].library if admits(filter, f, s.profile)]
+}
+
+fn admits(filter: LibraryFilter, f: FilmCard, who: ProfileTab) -> bool {
+    match filter {
+        .All => true
+        .Watchlist => match who { .You => f.on_yours, .Partner => f.on_theirs, .Together => f.on_yours || f.on_theirs }
+        .Overlap => f.on_yours && f.on_theirs
+        .LocalSsd => f.place is .Ssd
+        .TorBox => f.place is .TorBox
+        .Live => f.place is .Live
+    }
+}
+
+/// The titles Match Night would deal: films only, because a series has no evening's length.
+pub fn AppState.deck(s: AppState) -> Vec<FilmCard> {
+    let rules = s.match_night
+    let deck: Vec<FilmCard> = []
+    for f in s.homes[s.profile.index()].library {
+        if f.series || f.place is .Live { continue }
+        if rules.overlap && !(f.on_yours && f.on_theirs) { continue }
+        if rules.under_two_hours && (f.runtime_min == 0 || f.runtime_min >= 120) { continue }
+        if rules.cached_4k && !(f.quality.starts_with("4K") && !(f.place is .Unknown)) { continue }
+        deck.push(f.clone())
+    }
+    deck
+}
+
+/// The letters of `s` for comparing: lower case, without the accents of Western European names.
+pub fn fold(s: str) -> str {
+    let out = std.text.lower(s)
+    for (from, to) in [
+        ("à", "a"), ("á", "a"), ("â", "a"), ("ã", "a"), ("ä", "a"), ("å", "a"), ("ç", "c"), ("è", "e"), ("é", "e"),
+        ("ê", "e"), ("ë", "e"), ("ì", "i"), ("í", "i"), ("î", "i"), ("ï", "i"), ("ñ", "n"), ("ò", "o"), ("ó", "o"),
+        ("ô", "o"), ("õ", "o"), ("ö", "o"), ("ø", "o"), ("ù", "u"), ("ú", "u"), ("û", "u"), ("ü", "u"), ("’", "'"),
+    ] {
+        if out.contains(from) { out = std.text.replace(out, from, to) }
+    }
+    out
+}
+
+/// The most results a search shows.
+const MAX_HITS: u64 = 8
+
+/// What the search overlay lists for `query`: titles whose names start with it first, then other
+/// matches in names, people and years, then channels and screens. Every word must match.
+pub fn AppState.hits(s: AppState, query: str) -> Vec<Hit> {
+    let words = [w.clone() for w in std.text.replace(fold(query), " ", "\n").split("\n") if !w.is_empty()]
+    if words.is_empty() { return [] }
+    let whole = std.text.join(words, " ")
+    let first: Vec<Hit> = []
+    let rest: Vec<Hit> = []
+    for f in s.homes[s.profile.index()].library {
+        let names = fold("${f.title} ${f.original_title ?? ""}")
+        let all = "$names ${fold(f.director)} ${fold(f.cinematographer)} ${f.year}"
+        if !words.all({ w => all.contains(w) }) { continue }
+        let hit = Hit.Film { film: f.clone() }
+        if names.starts_with(whole) || names.contains(" $whole") { first.push(move hit) } else { rest.push(move hit) }
+    }
+    first.append_move(move rest)
+    for i in 0..s.channels.len() {
+        let name = s.channels[i].name.clone()
+        let folded = fold(name)
+        if words.all({ w => folded.contains(w) }) { first.push(.Channel { ix: i, name }) }
+    }
+    for tab in [Tab.Home, .Channels, .Library, .Match] {
+        if words.all({ w => fold(tab.label()).contains(w) }) { first.push(.Screen { tab }) }
+    }
+    first.truncate(MAX_HITS)
+    first
+}
+
+// ---------------------------------------------------------------- update
+
+/// Applies one input.
+pub fn update(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
+    match move msg {
+        .Go { tab } => { s.tab = tab; s.dossier = .None; s.search = .None }
+        .SwitchProfile { to } => {
+            if s.profile != to {
+                s.profile = to
+                s.hero = 0
+                s.dossier = .None
+                s.refresh_profile()
+            }
+        }
+        .NextHero => s.next_hero()
+        .PageShelf { shelf, page } => {
+            let who = s.profile.index()
+            if shelf < s.homes[who].shelves.len() { s.homes[who].shelves[shelf].page = page }
+        }
+        .OpenFilm { id } => s.open_dossier(id)
+        .OpenHero => { if s.featured() is .Some(f) { s.open_dossier(f.id) } }
+        .Back => s.back()
+        .PlayHero => { if s.featured() is .Some(f) { s.play_title(f, .Flat, mut c) } }
+        .PlayFilm { id } => { if s.find(id) is .Some(f) { s.play_title(f, .Flat, mut c) } }
+        .PlaySelected => s.play_selected(mut c)
+        .PickStream { ix } => {
+            if s.dossier is .Some(d) && ix < d.streams.len() { let next = d.clone(); next.selected = ix; s.dossier = .Some(next) }
+        }
+        .SetAudio { to } => { if s.dossier is .Some(d) { let next = d.clone(); next.audio = to; s.dossier = .Some(next) } }
+        .CacheToSsd => s.cache_to_ssd(mut c)
+        .ShuffleSeries { id } => s.shuffle_series(id, mut c)
+
+        .TuneIn { ix } => {
+            if ix >= s.channels.len() { return }
+            s.tab = .Channels
+            s.channel = ix
+            s.search = .None
+            // The brain is asked for an episode by `play_on_air`, once.
+            if s.channels[ix].on_air.is_none() && !(s.brain is .Online) { s.advance(ix) }
+            s.play_on_air(false, mut c)
+        }
+        .PickChannel { ix } => { if ix < s.channels.len() { s.channel = ix; s.know_shows() } }
+        .ShuffleNext => { if s.channel < s.channels.len() { s.advance(s.channel) } }
+        .PlayOnAir { mini } => s.play_on_air(mini, mut c)
+        .ChannelGoesOn { id, mini } => {
+            // Something else was chosen while the credits ran.
+            if s.pending_play.is_some() { return }
+            for i in 0..s.channels.len() { if s.channels[i].id == id { s.play_next(i, mini); return } }
+        }
+        .ToggleSeason { show, season } => {
+            s.edit_mix { ch =>
+                if show >= ch.shows.len() { return }
+                let m = ch.shows[show].clone()
+                // The first tap narrows "all seasons" to one; clearing the last one means all again.
+                if m.blocked.contains(season) {
+                    m.blocked = [x for x in m.blocked if x != season]
+                    if !m.allowed.is_empty() && !m.allowed.contains(season) { m.allowed.push(season) }
+                } else if m.allowed.contains(season) { m.allowed = [x for x in m.allowed if x != season] } else { m.allowed.push(season) }
+                if m.allowed.len() == m.seasons.len() { m.allowed = [] }
+                ch.shows[show] = m
+            }
+        }
+        .Reweigh { show, by } => {
+            s.edit_mix { ch =>
+                if show < ch.shows.len() {
+                    ch.shows[show].weight = std.num.clamp(ch.shows[show].weight.to_i64() + by.to_i64(), 1, 9).to_u32()
+                }
+            }
+        }
+        .AddShow { id } => {
+            let .Some(f) = s.find(id) else { return }
+            let seasons = s.seasons_of(id)
+            s.edit_mix { ch =>
+                if f.series && !ch.shows.any({ m => m.series_id == f.id }) {
+                    ch.shows.push(ShowMix { series_id: f.id.clone(), title: f.title.clone(), seasons: seasons.clone() })
+                }
+            }
+            s.know_shows()
+        }
+        .RemoveShow { show } => {
+            s.edit_mix { ch => if show < ch.shows.len() && ch.shows.len() > 1 { let _ = ch.shows.try_remove(show) } }
+        }
+        .NewChannel => s.new_channel()
+        .RenameChannel { name } => {
+            if s.channel < s.channels.len() {
+                s.channels[s.channel].name = name
+                s.save_channel(s.channel)
+            }
+        }
+        .DeleteChannel => s.delete_channel(mut c)
+
+        .Filter { to } => s.filter = to
+        .ToggleMatch { rule } => match rule {
+            .Overlap => s.match_night.overlap = !s.match_night.overlap
+            .UnderTwoHours => s.match_night.under_two_hours = !s.match_night.under_two_hours
+            .Cached4k => s.match_night.cached_4k = !s.match_night.cached_4k
+        }
+        .StartMatch => {
+            if s.deck().is_empty() { s.tell("No film passes all of these filters. Turn one off.", mut c); return }
+            s.match_night.room = room_code(std.num.max(s.now_sec, 0).to_u64())
+        }
+
+        .OpenSearch => {
+            s.setup = .None
+            s.search = .Some(SearchOverlay {})
+            c.focus(search_field_id())
+        }
+        .SearchType { text } => { if s.search.is_some() { s.search = .Some(SearchOverlay { query: text }) } }
+        .SearchMove { by } => {
+            let .Some(o) = s.search.clone() else { return }
+            let n = s.hits(o.query).len()
+            if n > 0 { s.search = .Some(SearchOverlay { query: o.query.clone(), selected: wrapped(o.selected, by, n) }) }
+        }
+        .SearchEnter => { if s.search is .Some(o) { s.go_to_hit(o.selected, mut c) } }
+        .SearchGo { ix } => s.go_to_hit(ix, mut c)
+
+        .OpenSetup => {
+            s.search = .None
+            s.setup = .Some(SetupState {
+                brain_url: s.brain_url.clone()
+                your_name: s.people[0].name.clone(), your_handle: s.people[0].handle.clone()
+                their_name: s.people[1].name.clone(), their_handle: s.people[1].handle.clone()
+                addon: std.Redacted.new(""), torbox: std.Redacted.new("")
+            })
+            c.focus(setup_field_id("brain"))
+        }
+        .SetupType { field, text } => {
+            let .Some(f) = s.setup.clone() else { return }
+            let next = f.clone()
+            let old_addon = std.Redacted.into_inner(f.addon.clone())
+            let old_torbox = std.Redacted.into_inner(f.torbox.clone())
+            next.problem = ""
+            if !next.touched.contains(field) { next.touched.push(field) }
+            match field {
+                .BrainUrl => next.brain_url = text
+                .YourName => next.your_name = text
+                .YourHandle => next.your_handle = text
+                .TheirName => next.their_name = text
+                .TheirHandle => next.their_handle = text
+                .Addon => { let typed = typed_secret(old_addon, text); next.addon = std.Redacted.new(move typed) }
+                .TorBox => { let typed = typed_secret(old_torbox, text); next.torbox = std.Redacted.new(move typed) }
+                .SsdPath => next.ssd_path = text
+            }
+            s.setup = .Some(next)
+        }
+        .SaveSetup => s.save_setup()
+
+        .Minute { now_min, now_sec } => {
+            s.now_min = now_min
+            s.now_sec = now_sec
+            // A brain that starts later is found within a minute.
+            if s.brain is .Offline && s.setup.is_none() { s.outbox.push(.Ask { ask: .Profiles }) }
+        }
+        .ClearNotice { seq } => { if seq == s.notice_seq { s.notice = "" } }
+        .Brain { reply } => s.heard(move reply, mut c)
+        // The running app handles these.
+        .Poll | .Clock | .Player { .. } => {}
+    }
+}
+
+/// `at` moved by `by` around a list of `n`.
+fn wrapped(at: u64, by: i32, n: u64) -> u64 {
+    let size = n.to_i64()
+    ((at.to_i64() + by.to_i64()) % size + size).to_u64() % n
+}
+
+/// Says `text` along the bottom of the window for a few seconds.
+fn AppState.tell(mut s: AppState, text: str, mut c: ui.Cmds<AppMsg>) {
+    s.notice = text.clone()
+    s.notice_seq += 1
+    c.after(std.time.seconds(7), .ClearNotice { seq: s.notice_seq })
+}
+
+fn AppState.ask(mut s: AppState, move ask: BrainAsk) {
+    if s.brain is .Online || s.brain is .Connecting { s.outbox.push(.Ask { ask: move ask }) }
+}
+
+fn AppState.next_hero(mut s: AppState) {
+    let n = s.homes[s.profile.index()].heroes.len()
+    if n > 0 { s.hero = (s.hero + 1) % n }
+}
+
+/// Esc: closes the topmost layer, and otherwise returns Home.
+fn AppState.back(mut s: AppState) {
+    if s.search.is_some() { s.search = .None }
+    else if s.setup is .Some(f) { if !f.saving { s.setup = .None } }
+    else if s.dossier.is_some() { s.dossier = .None }
+    else { s.tab = .Home }
+}
+
+/// Asks for what the current profile shows. What was shown before stays up until then.
+fn AppState.refresh_profile(mut s: AppState) {
+    let id = s.people[s.profile.index()].id.clone()
+    if id.is_empty() { return }
+    s.ask(.Home { profile_id: id.clone() })
+    s.ask(.Channels { profile_id: id })
+    if s.brain is .Online { s.channels = []; s.channel = 0; s.drop_lost_wait() }
+}
+
+/// Makes `p` what Play waits for, in place of anything pressed earlier. Returns its `gen`.
+fn AppState.await_play(mut s: AppState, p: Playable) -> u64 {
+    s.play_gen += 1
+    let next = p.clone()
+    next.gen = s.play_gen
+    s.pending_play = .Some(next)
+    s.play_gen
+}
+
+/// Forgets what Play was waiting for: something newer was pressed.
+fn AppState.supersede_play(mut s: AppState) {
+    s.play_gen += 1
+    s.pending_play = .None
+}
+
+/// Stops waiting for a channel that is no longer listed.
+fn AppState.drop_lost_wait(mut s: AppState) {
+    if s.pending_play is .Some(p) && p.awaits_channel() && !s.channels.any({ ch => ch.id == p.channel }) { s.pending_play = .None }
+}
+
+/// The brain's id for whoever is chosen.
+fn AppState.who(s: AppState) -> str { s.people[s.profile.index()].id.clone() }
+
+fn AppState.open_dossier(mut s: AppState, id: str) {
+    let .Some(f) = s.find(id) else { return }
+    s.search = .None
+    let live = s.brain is .Online
+    s.dossier_gen += 1
+    s.dossier = .Some(DossierState { film: f.clone(), streams: if live { [] } else { sample_streams(f) }, seeking_streams: live })
+    if live {
+        s.ask(.Media { media_id: id.clone(), profile_id: s.who(), gen: s.dossier_gen })
+        // Which episode of a series to play is the shuffle's to say.
+        if !f.series { s.ask(.Streams { media_id: id.clone(), episode_id: .None, quick: false, gen: s.dossier_gen }) }
+    }
+}
+
+/// Plays a title from Home: its best version.
+fn AppState.play_title(mut s: AppState, f: FilmCard, audio: keeno.core.models.AudioPreset, mut c: ui.Cmds<AppMsg>) {
+    if !(s.brain is .Online) { s.tell("${f.title} is part of the sample library. Start keeno-brain to play your own films.", mut c); return }
+    if f.series { s.shuffle_series(f.id, mut c); return }
+    let gen = s.await_play(Playable { path: "", media_id: f.id.clone(), title: f.title.clone(), original: f.pairing(), audio, resume_at: f.progress.to_f64(), profile_id: s.who() })
+    s.ask(.Streams { media_id: f.id.clone(), episode_id: .None, quick: true, gen })
+}
+
+/// Plays the version picked in the dossier.
+fn AppState.play_selected(mut s: AppState, mut c: ui.Cmds<AppMsg>) {
+    let .Some(d) = s.dossier.clone() else { return }
+    if d.film.series { s.shuffle_series(d.film.id, mut c); return }
+    if !(s.brain is .Online) { s.play_title(d.film, d.audio, mut c); return }
+    s.supersede_play()
+    let .Some(o) = d.streams.get_cloned(d.selected) else { s.tell("Still looking for versions of ${d.film.title}.", mut c); return }
+    if o.path is .Some(path) {
+        s.outbox.push(.Play { film: Playable { path: path.clone(), media_id: d.film.id.clone(), title: d.film.title.clone(), original: d.film.pairing(), audio: d.audio, resume_at: d.film.progress.to_f64(), profile_id: s.who(), gen: s.play_gen } })
+    } else {
+        s.tell("Only versions saved on this Mac can play so far. ${o.source} playback needs an address keeno-brain doesn't give out yet.", mut c)
+    }
+}
+
+fn AppState.cache_to_ssd(mut s: AppState, mut c: ui.Cmds<AppMsg>) {
+    let .Some(d) = s.dossier.clone() else { return }
+    if d.film.place is .Ssd || (d.streams.get_view(d.selected) is .Some(o) && o.path.is_some()) {
+        s.tell("${d.film.title} is already on this Mac.", mut c)
+    } else {
+        s.tell("keeno-brain fills the SSD cache by itself. Saving a film on request isn't available yet.", mut c)
+    }
+}
+
+fn AppState.go_to_hit(mut s: AppState, ix: u64, mut c: ui.Cmds<AppMsg>) {
+    let .Some(o) = s.search.clone() else { return }
+    let .Some(hit) = s.hits(o.query).get_cloned(ix) else { return }
+    s.search = .None
+    match hit {
+        .Film { film } => s.open_dossier(film.id)
+        .Channel { ix: channel, .. } => update(mut s, .TuneIn { ix: channel }, mut c)
+        .Screen { tab } => update(mut s, .Go { tab }, mut c)
+    }
+}
+
+/// A short code that is easy to read out: no letters or digits that look alike.
+fn room_code(seed: u64) -> str {
+    let letters = "ACDEFHJKLMNPRTUVWXY34679"
+    // Times differ by little, so spread them out before taking digits.
+    let left = seed % 1_000_003 * 7_919 + 104_729
+    let out = ""
+    for _i in 0..4 {
+        let at = left % letters.len()
+        out.push(letters[at..at + 1])
+        left = left / letters.len()
+    }
+    out
+}
+
+// ---------------------------------------------------------------- channels
+
+/// Changes the open channel's mix, then deals what comes next from the new one. What is on air
+/// stays on.
+fn AppState.edit_mix(mut s: AppState, edit: |mut ChannelItem| -> ()) {
+    let ix = s.channel
+    if ix >= s.channels.len() { return }
+    let ch = s.channels[ix].clone()
+    edit(mut ch)
+    ch.up_next = []
+    if !(s.brain is .Online) { refill(mut ch, s.now_sec) }
+    s.channels[ix] = ch
+    s.save_channel(ix)
+}
+
+/// Stores a channel at the brain, one request at a time.
+fn AppState.save_channel(mut s: AppState, ix: u64) {
+    if !(s.brain is .Online) { return }
+    let next = UnsavedChannel { profile_id: s.who(), channel: s.channels[ix].clone() }
+    if s.saving {
+        // One without an id is being created. Its answer is compared with what it is by then.
+        if next.channel.id.is_empty() { return }
+        s.unsaved = [u.clone() for u in s.unsaved if u.channel.id != next.channel.id]
+        s.unsaved.push(next)
+    } else {
+        s.saving = true
+        s.ask(.SaveChannel { profile_id: next.profile_id.clone(), channel: next.channel.clone() })
+    }
+}
+
+/// Sends the next edit that waited.
+fn AppState.save_waiting(mut s: AppState) {
+    s.saving = false
+    let .Some(next) = s.unsaved.try_remove(0) else { return }
+    s.saving = true
+    s.ask(.SaveChannel { profile_id: next.profile_id.clone(), channel: next.channel.clone() })
+}
+
+/// The brain stored `saved`: a new channel gets its id, and one edited since is stored again.
+fn AppState.channel_saved(mut s: AppState, profile_id: str, saved: ChannelItem) {
+    if s.people[s.profile.index()].id == profile_id && !s.channels.any({ ch => ch.id == saved.id }) {
+        for i in 0..s.channels.len() {
+            if !s.channels[i].id.is_empty() { continue }
+            s.channels[i].id = saved.id.clone()
+            // Play was pressed before there was an id to ask with.
+            let waited = s.channels[i].play_once_stored
+            s.channels[i].play_once_stored = 0
+            if s.pending_play is .Some(p) && waited > 0 && p.gen == waited {
+                let next = p.clone()
+                next.channel = saved.id.clone()
+                s.pending_play = .Some(next)
+            }
+            s.ask_next(i)
+            if !s.channels[i].same_as(saved) { s.unsaved.push(UnsavedChannel { profile_id: profile_id.clone(), channel: s.channels[i].clone() }) }
+            break
+        }
+    }
+    s.save_waiting()
+    if s.saving { return }
+    // Another new one, made while this one was on its way.
+    for i in 0..s.channels.len() { if s.channels[i].id.is_empty() { s.save_channel(i); return } }
+}
+
+/// Whether both have the same name and mix.
+fn ChannelItem.same_as(a: ChannelItem, b: ChannelItem) -> bool {
+    if a.name != b.name || a.shows.len() != b.shows.len() { return false }
+    for i in 0..a.shows.len() {
+        let (x, y) = (a.shows[i].clone(), b.shows[i].clone())
+        if x.series_id != y.series_id || x.weight != y.weight || x.allowed != y.allowed || x.blocked != y.blocked { return false }
+    }
+    true
+}
+
+/// A series' seasons in the sample library. A brain is asked instead.
+fn AppState.seasons_of(s: AppState, id: str) -> Vec<u32> { if s.brain is .Online { [] } else { sample_seasons(id) } }
+
+/// Puts the next episode on air.
+fn AppState.advance(mut s: AppState, ix: u64) {
+    if s.brain is .Online { s.ask_next(ix); return }
+    let ch = s.channels[ix].clone()
+    refill(mut ch, s.now_sec)
+    if ch.up_next.try_remove(0) is .Some(first) {
+        let next = first.clone()
+        next.buffered = false
+        ch.history.push(keeno.core.shuffle.PlayRecord { episode_id: next.episode_id.clone(), series_id: next.series_id.clone(), played_at_sec: s.now_sec + ch.history.len().to_i64() })
+        ch.on_air = .Some(next)
+        ch.seed += 1
+    }
+    refill(mut ch, s.now_sec)
+    s.channels[ix] = ch
+}
+
+/// Asks the brain for a channel's next episode, which the brain then counts as played. One that is
+/// still being stored gets its first episode as soon as it has an id.
+fn AppState.ask_next(mut s: AppState, ix: u64) {
+    if s.channels[ix].id.is_empty() { return }
+    s.tune_gen += 1
+    s.channels[ix].tuning = s.tune_gen
+    s.ask(.Next { channel_id: s.channels[ix].id.clone(), gen: s.tune_gen })
+}
+
+/// Plays the next episode the brain picks. One on its way already will do: asking twice would skip it.
+fn AppState.play_next(mut s: AppState, ix: u64, mini: bool) {
+    let ch = s.channels[ix].clone()
+    let gen = s.await_play(Playable { path: "", media_id: "", title: ch.name.clone(), audio: ch.audio, mini, channel: ch.id.clone(), profile_id: s.who() })
+    if ch.id.is_empty() {
+        s.channels[ix].play_once_stored = gen
+        // Storing it may have failed the first time.
+        if !s.saving { s.save_channel(ix) }
+    } else if ch.tuning == 0 { s.ask_next(ix) }
+}
+
+/// How many episodes are lined up behind the one on air.
+const LINED_UP: u64 = 3
+
+/// Fills `up_next` with the core shuffle, from the sample episodes.
+fn refill(mut ch: ChannelItem, now_sec: i64) {
+    if ch.up_next.len() >= LINED_UP { return }
+    let shows: Vec<keeno.core.shuffle.ShowWeight> = []
+    for m in ch.shows {
+        shows.push(keeno.core.shuffle.ShowWeight { series_id: m.series_id.clone(), weight: m.weight, allowed_seasons: m.allowed.clone(), blocked_seasons: m.blocked.clone() })
+    }
+    let plays = ch.history.clone()
+    for a in ch.up_next {
+        plays.push(keeno.core.shuffle.PlayRecord { episode_id: a.episode_id.clone(), series_id: a.series_id.clone(), played_at_sec: now_sec + plays.len().to_i64() })
+    }
+    let episodes = [e.entry() for e in sample_episodes()]
+    let picks = keeno.core.shuffle.pick_sequence(shows, episodes, plays, keeno.core.shuffle.Config {}, now_sec, ch.seed, LINED_UP - ch.up_next.len())
+    for p in picks {
+        for e in sample_episodes() { if e.id == p.episode.episode_id { ch.up_next.push(e.airing()) } }
+    }
+}
+
+fn AppState.play_on_air(mut s: AppState, mini: bool, mut c: ui.Cmds<AppMsg>) {
+    let .Some(ch) = s.channels.get_cloned(s.channel) else { return }
+    let .Some(a) = ch.on_air else {
+        // Tuning in to a channel nothing has played on yet: the answer to `Next` starts it.
+        if s.brain is .Online { s.play_next(s.channel, mini) }
+        return
+    }
+    if !(s.brain is .Online) { s.tell("${a.series} is part of the sample library. Start keeno-brain to play your own channels.", mut c); return }
+    let gen = s.await_play(Playable { path: "", media_id: a.series_id.clone(), episode_id: .Some(a.episode_id.clone()), title: "${a.series} ${a.code}", audio: ch.audio, mini, channel: ch.id.clone(), profile_id: s.who() })
+    s.ask(.Streams { media_id: a.series_id.clone(), episode_id: .Some(a.episode_id.clone()), quick: true, gen })
+}
+
+/// Any series in one tap: its own channel, made the first time.
+fn AppState.shuffle_series(mut s: AppState, id: str, mut c: ui.Cmds<AppMsg>) {
+    let .Some(f) = s.find(id) else { return }
+    if !f.series { return }
+    // What was picked in the dossier goes with it.
+    let audio = if s.dossier is .Some(d) { d.audio } else { keeno.core.models.AudioPreset.Flat }
+    s.dossier = .None
+    s.tab = .Channels
+    for i in 0..s.channels.len() {
+        let only = s.channels[i].shows.view_of()
+        if only.len() == 1 && only[0].series_id == id {
+            if !(audio is .Flat) { s.channels[i].audio = audio }
+            update(mut s, .TuneIn { ix: i }, mut c)
+            return
+        }
+    }
+    let ch = ChannelItem {
+        id: if s.brain is .Online { "" } else { "shuffle-$id" }
+        name: f.title.clone()
+        shows: [ShowMix { series_id: id.clone(), title: f.title.clone(), seasons: s.seasons_of(id) }]
+        audio
+        seed: s.channels.len() + 7
+    }
+    s.channels.push(ch)
+    s.channel = s.channels.len() - 1
+    if !(s.brain is .Online) { s.advance(s.channel); return }
+    // A brain first has to store the channel. Its answer carries the id to shuffle with, and the
+    // first episode then plays.
+    s.save_channel(s.channel)
+    s.know_shows()
+    s.play_on_air(false, mut c)
+}
+
+fn AppState.new_channel(mut s: AppState) {
+    let shows: Vec<ShowMix> = []
+    for f in s.homes[s.profile.index()].library {
+        if f.series && shows.is_empty() { shows.push(ShowMix { series_id: f.id.clone(), title: f.title.clone(), seasons: s.seasons_of(f.id) }) }
+    }
+    if shows.is_empty() { return }
+    let ch = ChannelItem { id: if s.brain is .Online { "" } else { "new-${s.channels.len()}" }, name: "New Channel", shows, seed: s.channels.len() + 11 }
+    if !(s.brain is .Online) { refill(mut ch, s.now_sec) }
+    s.channels.push(ch)
+    s.channel = s.channels.len() - 1
+    s.save_channel(s.channel)
+    s.know_shows()
+}
+
+fn AppState.delete_channel(mut s: AppState, mut c: ui.Cmds<AppMsg>) {
+    if s.channel >= s.channels.len() { return }
+    if s.brain is .Online { s.tell("keeno-brain can't delete a channel yet.", mut c); return }
+    let _ = s.channels.try_remove(s.channel)
+    if s.channel >= s.channels.len() && s.channel > 0 { s.channel -= 1 }
+}
+
+/// Asks for the names and seasons of shows the open channel only has ids for.
+fn AppState.know_shows(mut s: AppState) {
+    if !(s.brain is .Online) || s.channel >= s.channels.len() { return }
+    let who = s.who()
+    for m in s.channels[s.channel].shows.clone() {
+        if m.seasons.is_empty() { s.ask(.Media { media_id: m.series_id.clone(), profile_id: who.clone(), gen: 0 }) }
+    }
+}
+
+// ---------------------------------------------------------------- setup
+
+fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for ch in s.chars() { out.push(ch + 0) }
+    out
+}
+
+/// Shows a credential as one dot per character.
+pub fn masked(secret: str) -> str { std.text.repeat("•", scalars(secret).len()) }
+
+/// The credential after its dots were edited to `shown`. Dots at either end stand for the old
+/// characters there, and anything else was typed or pasted. Dots alone can't say which characters
+/// were deleted, so a deletion starts over.
+pub fn typed_secret(old: str, shown: str) -> str {
+    let was = scalars(old)
+    let now = scalars(shown)
+    let dot = 0x2022u32
+    if now.len() == was.len() && now.all({ ch => ch == dot }) { return old.clone() }
+    let head: u64 = 0
+    while head < now.len() && head < was.len() && now[head] == dot { head += 1 }
+    let tail: u64 = 0
+    while tail < now.len() - head && tail < was.len() - head && now[now.len() - 1 - tail] == dot { tail += 1 }
+    let typed = [ch for ch in now[head..now.len() - tail] if ch != dot]
+    if typed.is_empty() { return "" }
+    let out = ""
+    if head + tail == was.len() {
+        for ch in was[..head] { out.push_scalar(ch) }
+        for ch in typed { out.push_scalar(ch) }
+        for ch in was[was.len() - tail..] { out.push_scalar(ch) }
+    } else {
+        for ch in typed { out.push_scalar(ch) }
+    }
+    out
+}
+
+/// Why this form can't be sent, or nothing.
+pub fn SetupState.fault(f: SetupState) -> str {
+    let url = std.text.trim(f.brain_url)
+    if !url.starts_with("http://") && !url.starts_with("https://") { return "The brain's address starts with http:// or https://." }
+    if std.text.trim(f.your_name).is_empty() || std.text.trim(f.their_name).is_empty() { return "Both of you need a name." }
+    let secrets = !f.addon.expose().is_empty() || !f.torbox.expose().is_empty()
+    if secrets && url.starts_with("http://") && !is_loopback(url) {
+        return "Keys can't travel over plain http:// to another machine. Use https://, or run Setup on the brain's own Mac."
+    }
+    let addon = std.text.trim(f.addon.expose())
+    if !addon.is_empty() && !addon.starts_with("https://") && !addon.starts_with("stremio://") { return "The addon's address starts with https:// or stremio://." }
+    let path = std.text.trim(f.ssd_path)
+    if !path.is_empty() && !path.starts_with("/") { return "The film folder needs its full path, starting with /." }
+    ""
+}
+
+/// Whether `url` can only reach this Mac.
+pub fn is_loopback(url: str) -> bool {
+    let rest = (try std.text.strip_prefix(url, "http://")).ok() ?? (try std.text.strip_prefix(url, "https://")).ok() ?? return false
+    let end = std.text.find_byte_from(rest, 0, { b => b == '/' || b == ':' || b == '?' || b == '#' }) ?? rest.len()
+    // `user@host` would hide the real host behind this one.
+    if rest.contains("@") { return false }
+    let host = rest[..end]
+    host == "127.0.0.1" || host == "localhost"
+}
+
+fn AppState.save_setup(mut s: AppState) {
+    let .Some(f) = s.setup.clone() else { return }
+    if f.saving { return }
+    let next = f.clone()
+    next.problem = f.fault()
+    if next.problem.is_empty() {
+        next.saving = true
+        s.brain_url = clean_base(f.brain_url)
+        s.brain = .Connecting
+        s.outbox.push(.Ask { ask: .Setup { form: f.clone() } })
+    }
+    s.setup = .Some(next)
+}
+
+/// The brain's address without spaces and without a slash at its end.
+pub fn clean_base(url: str) -> str {
+    let out = std.text.trim(url)
+    while out.ends_with("/") { out = (try std.text.strip_suffix(out, "/")).ok() ?? break }
+    out
+}

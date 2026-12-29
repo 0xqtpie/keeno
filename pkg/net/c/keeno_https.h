@@ -24,6 +24,7 @@ typedef enum {
 typedef enum {
     KEENO_HTTPS_GET = 0,
     KEENO_HTTPS_POST = 1,
+    KEENO_HTTPS_PATCH = 2,
 } keeno_https_method;
 
 // Starts a request and returns at once. Every input is copied. Never returns NULL: a request that
