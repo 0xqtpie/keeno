@@ -140,6 +140,11 @@ priv fn check_shows(mut store: keeno.store.Store, shows: Vec<ShowView>) needs { 
     }
 }
 
+priv fn delete_channel(mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    if !store.delete_channel(path_param(req, 0)?)? { fail missing("channel") }
+    http.Response.json(200, DeletedReply { deleted: true })
+}
+
 // ---------------------------------------------------------------- the next episode
 
 @derive(Copy, std.Json)
@@ -183,7 +188,13 @@ priv fn next_episode(state: State, mut store: keeno.store.Store, req: http.Reque
     let episodes: Vec<keeno.store.Episode> = []
     for show in view.shows { episodes.append_cloned(store.list_episodes(show.series_id)?) }
 
-    let picks = state.advancing.with { mut _turn => advance(mut store, channel.id, weights, episodes, count)? }
+    // One more than anybody asked for, to have its streams ready when this one ends.
+    let picks = state.advancing.with { mut _turn => advance(mut store, channel.id, weights, episodes, std.num.max(count, 2))? }
+    if picks.get_cloned(1) is .Some(after) {
+        // The episode to play now matters more than the one after it.
+        prewarm_episode(state, mut store, after.media_id, after.episode.id) ?? ()
+    }
+    picks.truncate(count)
     let next = picks.try_remove(0) ?? fail Refusal { status: 409, message: "the channel has no episodes to play" }
     keeno.brain.sse.publish(.NowPlaying(keeno.brain.sse.NowPlaying {
         profile_id: channel.profile_id.clone(), media_id: next.media_id.clone()

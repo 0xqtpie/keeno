@@ -1,0 +1,419 @@
+/// `keeno.brain.ssd_cache`: keeps copies of films on the host's SSD, so that they start at once and
+/// play without the internet. The oldest copies make room for new ones; pinned ones, and those being
+/// watched, stay.
+///
+/// A copy is two files in `{data_dir}/cache`: `{id}.media`, and `{id}.json` with what a player wants
+/// to know about it. The store has the rest. Copies are made one after another on a thread of their
+/// own. Whatever goes wrong here only costs the copy: the film still streams from where it was.
+namespace keeno.brain.ssd_cache
+
+/// What `--cache-gb` starts out as.
+pub const DEFAULT_GB: u64 = 100
+
+/// Copies waiting to be made. More are refused.
+priv const MAX_WAITING: u64 = 32
+
+/// Finished and failed copies remembered for whoever asked for them.
+priv const MAX_REPORTS: u64 = 64
+
+/// Bytes fetched or copied at a time: 8 MiB. `keeno.net` hands over whole answers only.
+priv const STEP: u64 = 8_388_608
+
+/// Tries for each step of a download.
+priv const TRIES: u64 = 3
+
+/// How long one step of a download may take.
+priv const STEP_MS: u32 = 30_000
+
+/// Seconds between two tries.
+priv const RETRY_NS: u64 = 1_000_000_000
+
+priv const PRIVATE_MODE: u32 = 0o600
+
+/// What a client sees of a copy, by the names the API uses. A stream that is gone from its source by
+/// now can't be asked again.
+@derive(std.Eq, std.Json, std.Show)
+pub struct Details {
+    pub title: str = ""
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub bitrate_kbps: u32 = 0
+    pub video_codec: str = "unknown"
+    pub hdr_format: str = "sdr"
+    pub audio_codec: str = "unknown"
+    pub audio_channels: u8 = 0
+    pub quality: str = "unknown"
+    pub has_embedded_subs: bool = false
+    pub is_direct_play: bool = false
+}
+
+/// Where a copy comes from.
+pub enum Origin {
+    /// An absolute path that has been checked.
+    File(str)
+    /// A web address, which may hold a debrid token.
+    Address(std.Redacted<str>)
+}
+
+/// A copy to make.
+pub struct Job {
+    pub id: str
+    pub stream_key: str
+    pub media_id: Option<str>
+    pub episode_id: Option<str>
+    pub pinned: bool
+    pub origin: Origin
+    /// About how large the source says it is, or 0.
+    pub expected_bytes: u64
+    pub details: Details
+}
+
+/// Why a copy wasn't made.
+@derive(Copy, std.Eq, std.Show)
+pub enum Failure {
+    /// Pinned copies and films being watched leave too little of the quota.
+    NoRoom
+    /// The source didn't give the file.
+    Unreachable
+    /// The disk is full, or the folder can't be written to.
+    Disk
+    /// The library couldn't be read or written.
+    Library
+    /// Somebody deleted it, or the daemon is stopping.
+    Cancelled
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Stage {
+    Waiting
+    /// So many bytes are here.
+    Running(u64)
+    Done(u64)
+    Failed(Failure)
+}
+
+/// How far one copy is.
+pub struct Report {
+    pub id: str
+    pub stream_key: str
+    pub media_id: Option<str>
+    pub episode_id: Option<str>
+    pub pinned: bool
+    pub stage: Stage
+    priv is_cancelled: bool = false
+}
+
+/// The copies being made. Has to be closed.
+pub struct Copier {
+    priv jobs: std.sync.Channel<Job>
+    priv board: std.sync.Mutex<Vec<Report>>
+}
+
+pub fn Copier.new() -> Copier { Copier { jobs: std.sync.Channel.unbounded<Job>(), board: std.sync.Mutex.new<Vec<Report>>([]) } }
+
+pub fn Copier.close(move copier: Copier) {
+    let Copier { jobs, board } = move copier
+    std.sync.Channel.release(move jobs)
+    let _ = std.sync.Mutex.into_inner(move board)
+}
+
+priv fn is_over(stage: Stage) -> bool { stage is .Done(_) | .Failed(_) }
+
+/// Lines a copy up. If the same stream is already waiting or being copied, this only pins it when
+/// `job` says so, and returns that copy's id. `.None` if too many wait.
+pub fn Copier.add(copier: Copier, move job: Job) -> Option<str> {
+    let id = job.id.clone()
+    let (known, is_full): (Option<str>, bool) = copier.board.with { mut board =>
+        for report in mut board {
+            if report.stream_key != job.stream_key || is_over(report.stage) || report.is_cancelled { continue }
+            report.pinned = report.pinned || job.pinned
+            return (.Some(report.id.clone()), false)
+        }
+        let waiting: u64 = 0
+        for report in board { if !is_over(report.stage) { waiting += 1 } }
+        if waiting >= MAX_WAITING { return (.None, true) }
+        while board.len() >= MAX_REPORTS {
+            let oldest: u64 = 0
+            while oldest < board.len() && !(board.get_view(oldest) is .Some(r) && is_over(r.stage)) { oldest += 1 }
+            if board.try_remove(oldest) is .None { break }
+        }
+        board.push(Report {
+            id: job.id.clone(), stream_key: job.stream_key.clone(), media_id: job.media_id.clone(), episode_id: job.episode_id.clone()
+            pinned: job.pinned, stage: .Waiting
+        })
+        (.None, false)
+    }
+    if is_full { return .None }
+    if known is .Some(_) { return known }
+    if copier.jobs.try_send(move job) is .Err(_) { copier.set_stage(id, .Failed(.Cancelled)) }
+    .Some(id)
+}
+
+/// How far the copy called `id` is, if it was asked for lately.
+pub fn Copier.report(copier: Copier, id: str) -> Option<Report> { copier.board.with { board => board.find({ r => r.id == id }) } }
+
+/// Copies that aren't finished, first come first.
+pub fn Copier.unfinished(copier: Copier) -> Vec<Report> { copier.board.with { board => [r.clone() for r in board if !is_over(r.stage)] } }
+
+/// Gives up on a copy that isn't finished. False if there is none by that id.
+pub fn Copier.cancel(copier: Copier, id: str) -> bool {
+    copier.board.with { mut board =>
+        for report in mut board {
+            if report.id == id && !is_over(report.stage) { report.is_cancelled = true; return true }
+        }
+        false
+    }
+}
+
+priv fn Copier.set_stage(copier: Copier, id: str, stage: Stage) {
+    copier.board.with { mut board => for report in mut board { if report.id == id { report.stage = stage } } }
+}
+
+priv fn Copier.is_cancelled(copier: Copier, id: str) -> bool { copier.board.with { board => board.any({ r => r.id == id && r.is_cancelled }) } }
+
+// ---------------------------------------------------------------- files
+
+pub fn folder(data_dir: str) -> str { std.path.join(data_dir, "cache") }
+
+/// Whether `id` is one of ours: 32 hexadecimal digits. Nothing else ever becomes a path.
+pub fn is_cache_id(id: str) -> bool { id.len() == 32 && std.bytes.of_str(id).all({ b => std.text.is_ascii_hexdigit(b) }) }
+
+/// The copy's file, or `.None` if it isn't there.
+pub fn media_path(data_dir: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_cache_id(id) { return .None }
+    let path = file_of(data_dir, id, "media")
+    let found = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    if found.kind == .File { .Some(path) } else { .None }
+}
+
+priv fn file_of(data_dir: str, id: str, ending: str) -> str { std.path.join(folder(data_dir), "$id.$ending") }
+
+/// What was known about the stream when it was copied.
+pub fn read_details(data_dir: str, id: str) -> Details needs { std.sys.Fs } {
+    if !is_cache_id(id) { return Details {} }
+    let text = std.sys.Fs.read_text(file_of(data_dir, id, "json")) catch { std.sys.IoError { .. } | std.Malformed { .. } => return Details {} }
+    std.json.decode<Details>(text) ?? Details {}
+}
+
+/// Removes a copy's files, which nothing in the store may name any more.
+priv fn remove_files(data_dir: str, id: str) needs { std.sys.Fs } {
+    if !is_cache_id(id) { return }
+    for ending in ["media", "json", "part"] { std.sys.Fs.remove(file_of(data_dir, id, ending)) ?? () }
+}
+
+/// Deletes a copy, pinned or not. Returns whether it existed.
+pub fn delete(mut store: keeno.store.Store, data_dir: str, id: str) -> bool needs { std.sys.Fs } fails { keeno.store.Error } {
+    if !store.delete_cache_entry(id)? { return false }
+    remove_files(data_dir, id)
+    true
+}
+
+/// Brings folder and store back in step after a crash or a deletion by hand: files without an entry
+/// go, and so do entries without a file. Then the oldest copies go until the rest fits `quota`, which
+/// may be smaller than last time. A quota of 0 switches copying off and leaves everything as it is.
+pub fn tidy(mut store: keeno.store.Store, data_dir: str, quota: u64) needs { std.sys.Fs } fails { keeno.store.Error } {
+    let kept: Set<str> = []
+    for entry in store.list_cache_entries()? {
+        if media_path(data_dir, entry.id) is .Some(_) { kept.insert(entry.id.clone()) } else { let _ = delete(mut store, data_dir, entry.id)? }
+    }
+    for found in std.sys.Fs.list(folder(data_dir)) ?? [] {
+        let parts = found.name.split_once(".") ?? continue
+        let (id, ending) = (parts.before.clone(), parts.after.clone())
+        if !is_cache_id(id) || !(ending is "media" | "json" | "part") { continue }
+        if ending == "part" || !kept.contains(id) { std.sys.Fs.remove(file_of(data_dir, id, ending)) ?? () }
+    }
+    if quota > 0 { let _ = make_room(mut store, data_dir, quota, 0, { _path => false })? }
+}
+
+/// Removes the oldest copies until `extra` more bytes fit `quota`. False if they can't, because what is
+/// left is pinned or `is_playing`. Nothing is removed for a file that could never fit.
+pub fn make_room(mut store: keeno.store.Store, data_dir: str, quota: u64, extra: u64, is_playing: |str| -> bool from {}) -> bool needs { std.sys.Fs } fails { keeno.store.Error } {
+    let used = bytes_used(mut store)?
+    if fits(used, extra, quota) { return true }
+    let movable: Vec<keeno.store.CacheEntry> = []
+    let freed: u64 = 0
+    for entry in store.list_lru_eviction_candidates(std.u64.MAX)? {
+        if is_playing(file_of(data_dir, entry.id, "media")) { continue }
+        freed += size_of(entry)
+        movable.push(entry.clone())
+        if fits(minus(used, freed), extra, quota) { break }
+    }
+    if extra > 0 && !fits(minus(used, freed), extra, quota) { return false }
+    for entry in movable {
+        // The entry goes first and only if still unpinned. A crash in between leaves a file for `tidy`.
+        if store.evict_unpinned_cache_entry(entry.id)? { remove_files(data_dir, entry.id) }
+    }
+    // Somebody may have pinned one of them meanwhile.
+    fits(bytes_used(mut store)?, extra, quota)
+}
+
+pub fn bytes_used(mut store: keeno.store.Store) -> u64 needs { std.sys.Fs } fails { keeno.store.Error } { std.num.max(store.total_cache_bytes()?, 0).to_u64() }
+
+priv fn size_of(entry: keeno.store.CacheEntry) -> u64 { std.num.max(entry.size_bytes, 0).to_u64() }
+
+priv fn minus(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+priv fn fits(used: u64, extra: u64, quota: u64) -> bool { used <= quota && extra <= quota - used }
+
+// ---------------------------------------------------------------- copying
+
+/// Makes the copies that were asked for until `stop` is set.
+pub fn run(copier: Copier, readers: keeno.brain.media.Readers, data_dir: str, quota: u64, stop: std.sync.WaitFlag) needs {
+    keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Stdio
+} {
+    let is_tidy = try {
+        let store = keeno.store.Store.open(keeno.store.db_path(data_dir))?
+        defer keeno.store.Store.close(move store)
+        tidy(mut store, data_dir, quota)?
+    }
+    if is_tidy is .Err(e) { std.sys.Stdio.eprintln("keeno-brain: can't tidy the cache: $e") }
+    while !stop.is_set() {
+        match move copier.jobs.recv_timeout(250_000_000) {
+            .Ok(job) => {
+                let id = job.id.clone()
+                match (try copy_one(copier, readers, data_dir, quota, stop, job)) {
+                    .Ok(size) => copier.set_stage(id, .Done(size))
+                    .Err(why) => {
+                        if why != .Cancelled { std.sys.Stdio.eprintln("keeno-brain: a film couldn't be cached: $why") }
+                        copier.set_stage(id, .Failed(why))
+                    }
+                }
+            }
+            .Err(.Timeout) => continue
+            .Err(.Closed) => return
+        }
+    }
+}
+
+/// Makes one copy and enters it in the store. Returns its size.
+priv fn copy_one(copier: Copier, readers: keeno.brain.media.Readers, data_dir: str, quota: u64, stop: std.sync.WaitFlag, job: Job) -> u64 needs {
+    keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs
+} fails { Failure } {
+    let store = keeno.store.Store.open(keeno.store.db_path(data_dir)) catch { _ => fail .Library }
+    defer keeno.store.Store.close(move store)
+    // It may have been finished since somebody asked for it again.
+    let known = store.get_cache_entry(job.stream_key) catch { _ => fail .Library }
+    if known is .Some(entry) && media_path(data_dir, entry.id) is .Some(_) {
+        if job.pinned { store.upsert_cache_entry(keeno.store.CacheEntry { pinned: true, ..entry.clone() }) catch { _ => fail .Library } }
+        return size_of(entry)
+    } else if known is .Some(entry) {
+        // Its file was deleted by hand.
+        delete(mut store, data_dir, entry.id) catch { _ => fail .Library }
+    }
+    make_folder(data_dir)?
+    // Room for all of it at once where the size is known, so that a film that can't fit doesn't push
+    // others out on its way to failing.
+    let expected: u64 = match job.origin {
+        .File(path) => (std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => fail .Unreachable }).len
+        .Address(_) => job.expected_bytes
+    }
+    let now = std.sys.Clock.now()
+    let has_room = make_room(mut store, data_dir, quota, expected, { path => readers.is_playing(path, now) }) catch { _ => fail .Library }
+    if !has_room { fail .NoRoom }
+    copier.set_stage(job.id, .Running(0))
+
+    let part = file_of(data_dir, job.id, "part")
+    errdefer remove_files(data_dir, job.id)
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .CreateNew, PRIVATE_MODE) catch { _ => fail .Disk }
+    let outcome = try { fill(copier, readers, mut store, data_dir, quota, stop, job, file)? }
+    let is_flushed = try { std.sys.Fs.sync(file, .Ordered)? }
+    let is_closed = try { std.sys.Fs.close(move file)? }
+    let size: u64 = match outcome { .Ok(n) => n, .Err(why) => fail why }
+    if is_flushed is .Err(_) || is_closed is .Err(_) { fail .Disk }
+    // An address that has expired often answers with a page that says so.
+    if size == 0 || size < job.expected_bytes / 100 { fail .Unreachable }
+
+    std.sys.Fs.write(file_of(data_dir, job.id, "json"), std.bytes.of_str(std.json.encode(job.details))) catch { std.sys.IoError { .. } => fail .Disk }
+    let path = file_of(data_dir, job.id, "media")
+    std.sys.Fs.rename(part, path) catch { std.sys.IoError { .. } => fail .Disk }
+    if copier.is_cancelled(job.id) { fail .Cancelled }
+    enter(copier, mut store, job, path, size) catch { _ => fail .Library }
+    copier.set_stage(job.id, .Done(size))
+    // A pin that came while the entry was being written.
+    if !job.pinned && copier.report(job.id) is .Some(report) && report.pinned {
+        if (store.get_cache_entry(job.stream_key) ?? .None) is .Some(entry) { store.upsert_cache_entry(keeno.store.CacheEntry { pinned: true, ..entry.clone() }) ?? () }
+    }
+    size
+}
+
+/// Enters a finished copy. Its title may have left the library while it was made.
+priv fn enter(copier: Copier, mut store: keeno.store.Store, job: Job, path: str, size: u64) needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+    let media_id: Option<str> = .None
+    let episode_id: Option<str> = .None
+    if job.media_id is .Some(id) && store.get_media(id)? is .Some(_) { media_id = .Some(id.clone()) }
+    if job.episode_id is .Some(id) && store.get_episode(id)? is .Some(_) { episode_id = .Some(id.clone()) }
+    // Pinned while it was being copied, perhaps.
+    let pinned = if copier.report(job.id) is .Some(report) { report.pinned } else { job.pinned }
+    store.upsert_cache_entry(keeno.store.CacheEntry {
+        id: job.id.clone(), stream_key: job.stream_key.clone(), media_id, episode_id, file_path: path.clone()
+        size_bytes: size.to_i64(), pinned, last_accessed_at: std.sys.Clock.wall().ns / 1_000_000
+    })?
+}
+
+/// The cache's folder, for its owner only.
+priv fn make_folder(data_dir: str) needs { std.sys.Fs } fails { Failure } {
+    let dir = folder(data_dir)
+    if std.sys.Fs.exists(dir) ?? false { return }
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { std.sys.IoError { .. } => fail .Disk }
+}
+
+/// Writes all of the origin to `file`, making room before each step, so that the cache is never
+/// larger than its quota. Returns the number of bytes.
+priv fn fill(
+    copier: Copier, readers: keeno.brain.media.Readers, mut store: keeno.store.Store, data_dir: str, quota: u64, stop: std.sync.WaitFlag
+    job: Job, file: std.os.Fd
+) -> u64 needs { keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs } fails { Failure } {
+    let done: u64 = 0
+    loop {
+        if stop.is_set() || copier.is_cancelled(job.id) { fail .Cancelled }
+        let (bytes, is_last) = match job.origin {
+            .File(path) => read_step(path, done)?
+            .Address(address) => fetch_step(address, done, stop)?
+        }
+        if !bytes.is_empty() {
+            let now = std.sys.Clock.now()
+            let has_room = make_room(mut store, data_dir, quota, done + bytes.len(), { path => readers.is_playing(path, now) }) catch { _ => fail .Library }
+            if !has_room { fail .NoRoom }
+            std.sys.Fs.write_all(file, bytes) catch { std.sys.IoError { .. } => fail .Disk }
+            done += bytes.len()
+            copier.set_stage(job.id, .Running(done))
+        }
+        if is_last { return done }
+    }
+}
+
+/// The next bytes of a file, and whether they are the last.
+priv fn read_step(path: str, at: u64) -> (Vec<u8>, bool) needs { std.sys.Fs } fails { Failure } {
+    let file = std.sys.Fs.open(path, .ReadNonBlock) catch { std.sys.IoError { .. } => fail .Unreachable }
+    defer std.sys.Fs.close_quiet(move file)
+    let bytes = std.bytes.Bytes.new()
+    let got: u64 = std.sys.Fs.read_at(file, at, STEP, mut bytes) catch { std.sys.IoError { .. } => fail .Unreachable }
+    (bytes.view_of().to_vec(), got < STEP)
+}
+
+/// The next bytes of a download, and whether they are the last.
+priv fn fetch_step(address: std.Redacted<str>, at: u64, stop: std.sync.WaitFlag) -> (Vec<u8>, bool) needs { keeno.net.HttpsClient } fails { Failure } {
+    let request = keeno.net.Request {
+        url: address.clone(), timeout_ms: STEP_MS, max_bytes: STEP
+        headers: [keeno.net.Header { name: "Range", value: std.Redacted.new("bytes=$at-${at + STEP - 1}") }]
+    }
+    for attempt in 0..TRIES {
+        if attempt > 0 && stop.wait_timeout(RETRY_NS) { fail .Cancelled }
+        let reply = keeno.net.HttpsClient.send(request) catch {
+            keeno.net.HttpsError.Unreachable | keeno.net.HttpsError.TimedOut => continue
+            // A server that sends the whole film whatever the range is no use: answers are held in memory.
+            keeno.net.HttpsError.InvalidUrl | keeno.net.HttpsError.InvalidHeader | keeno.net.HttpsError.BodyTooLarge => fail .Unreachable
+        }
+        match reply.status {
+            // Some servers send less than they are asked for, so only the next request finds the end.
+            206 => return (reply.body, reply.body.is_empty())
+            // Past the end.
+            416 if at > 0 => return ([], true)
+            // Small enough to come whole.
+            200 if at == 0 => return (reply.body, true)
+            429 | 500 | 502 | 503 | 504 => continue
+            _ => fail .Unreachable
+        }
+    }
+    fail .Unreachable
+}

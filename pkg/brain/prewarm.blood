@@ -1,0 +1,172 @@
+namespace keeno.brain.api
+
+// Pre-warming: looks for a title's streams before anybody presses Play, so that Play finds them ready.
+// A client asks for it when somebody lingers on a title, and a channel does for the episode after next.
+
+/// Titles whose streams are kept at once. The oldest go first.
+priv const MAX_WARM: u64 = 64
+
+/// Titles waiting to be looked for. More are turned away.
+priv const MAX_WARM_WAITING: u64 = 32
+
+/// How long streams stay good: five minutes. The links in them expire, so they are not kept for longer.
+priv const WARM_NS: u64 = 300_000_000_000
+
+/// [[ResolveRequest]] without `fast`, which it always is.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PrewarmRequest {
+    media_id: str
+    episode_id: Option<str>
+    imdb_id: Option<str>
+    kind: Option<str>
+    season: Option<u32>
+    episode: Option<u32>
+    /// Left out, the screen that last asked for streams.
+    client_caps: Option<CapsBody>
+}
+
+@derive(Copy, std.Json)
+priv struct PrewarmReply { queued: bool }
+
+/// What the sources offered for one title and one kind of screen.
+priv struct Warm {
+    key: str
+    streams: Vec<keeno.net.stremio.ResolvedStream>
+    source_errors: Vec<keeno.net.racer.SourceError>
+    since_ns: u64
+}
+
+priv struct WarmShelf {
+    entries: Vec<Warm>
+    /// Keys being looked for, or about to be.
+    pending: Set<str>
+    /// Goes up when the sources change. What was asked of the old ones is then not kept.
+    generation: u64
+    /// The screen that last asked for streams.
+    caps: Option<CapsBody>
+}
+
+priv struct WarmJob { key: str, body: ResolveRequest }
+
+/// Streams found ahead of time. Has to be closed.
+pub struct Warmer {
+    priv jobs: std.sync.Channel<WarmJob>
+    priv shelf: std.sync.Mutex<WarmShelf>
+}
+
+pub fn Warmer.new() -> Warmer {
+    Warmer { jobs: std.sync.Channel.unbounded<WarmJob>(), shelf: std.sync.Mutex.new(WarmShelf { entries: [], pending: [], generation: 0, caps: .None }) }
+}
+
+pub fn Warmer.close(move warmer: Warmer) {
+    let Warmer { jobs, shelf } = move warmer
+    std.sync.Channel.release(move jobs)
+    let _ = std.sync.Mutex.into_inner(move shelf)
+}
+
+/// Equal for the same title on the same screen.
+priv fn warm_key(wanted: Wanted, caps: CapsBody) -> str {
+    let text = "${wanted.kind} ${wanted.imdb_id} ${wanted.season} ${wanted.episode} ${std.json.encode(caps)}"
+    std.text.to_hex(std.hash.blake3(std.bytes.of_str(text)).to_vec())
+}
+
+/// The streams found for `key`, while they are good.
+priv fn find_warm(warmer: Warmer, key: str, now_ns: u64) -> Option<Warm> {
+    warmer.shelf.with { shelf => shelf.entries.find({ e => e.key == key && e.since_ns + WARM_NS > now_ns }) }
+}
+
+/// Forgets every stream found so far, and those being looked for. For when the sources changed.
+priv fn forget_warm(warmer: Warmer) { warmer.shelf.with { mut shelf => shelf.generation += 1; shelf.entries.clear() } }
+
+priv fn remember_caps(warmer: Warmer, caps: CapsBody) { warmer.shelf.with { mut shelf => shelf.caps = .Some(caps) } }
+
+/// The screen that last asked for streams, or one that suits any.
+priv fn last_caps(warmer: Warmer) -> CapsBody { warmer.shelf.with { shelf => shelf.caps } ?? CapsBody {} }
+
+/// Lines a title up. False if too many wait.
+priv fn Warmer.queue(warmer: Warmer, wanted: Wanted, body: ResolveRequest, now_ns: u64) -> bool {
+    let key = warm_key(wanted, body.client_caps)
+    // Nothing on the internet has a title without an IMDb id.
+    if wanted.imdb_id.is_empty() || find_warm(warmer, key, now_ns) is .Some(_) { return true }
+    let (is_new, is_full) = warmer.shelf.with { mut shelf =>
+        if shelf.pending.contains(key) { return (false, false) }
+        if shelf.pending.len() >= MAX_WARM_WAITING { return (false, true) }
+        (shelf.pending.insert(key.clone()), false)
+    }
+    if is_new && warmer.jobs.try_send(WarmJob { key: key.clone(), body: body.clone() }) is .Err(_) {
+        warmer.shelf.with { mut shelf => shelf.pending.remove(key) }
+        return false
+    }
+    !is_full
+}
+
+/// Answers at once. Finding nothing later on is no error: Play then looks for itself.
+priv fn prewarm_streams(state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let asked = read_json<PrewarmRequest>(req)?
+    let body = ResolveRequest {
+        media_id: asked.media_id.clone(), episode_id: asked.episode_id.clone(), imdb_id: asked.imdb_id.clone(), kind: asked.kind.clone()
+        season: asked.season, episode: asked.episode, client_caps: asked.client_caps ?? last_caps(state.warmer)
+    }
+    let wanted = what_to_find(mut store, body)?
+    http.Response.json(202, PrewarmReply { queued: state.warmer.queue(wanted, body, std.sys.Clock.now()) })
+}
+
+/// Lines up an episode that a channel is going to play.
+priv fn prewarm_episode(state: State, mut store: keeno.store.Store, media_id: str, episode_id: str) needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+    let body = ResolveRequest {
+        media_id: media_id.clone(), episode_id: .Some(episode_id.clone()), imdb_id: .None, kind: .None, season: .None, episode: .None
+        client_caps: last_caps(state.warmer)
+    }
+    let wanted = what_to_find(mut store, body) catch {
+        Refusal { .. } => return
+        _ => ?
+    }
+    let _ = state.warmer.queue(wanted, body, std.sys.Clock.now())
+}
+
+/// Looks for the titles that were lined up until `stop` is set.
+pub fn run_warmer(config: Config, state: State, stop: std.sync.WaitFlag) needs {
+    keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
+} {
+    while !stop.is_set() {
+        match move state.warmer.jobs.recv_timeout(250_000_000) {
+            .Ok(job) => {
+                if (try { warm(config, state, job)? }) is .Err(.Library) { std.sys.Stdio.eprintln("keeno-brain: the library failed while streams were looked for ahead of time") }
+                state.warmer.shelf.with { mut shelf => shelf.pending.remove(job.key) }
+            }
+            .Err(.Timeout) => continue
+            .Err(.Closed) => return
+        }
+    }
+}
+
+@derive(Copy)
+priv enum WarmFailure { Library }
+
+priv fn warm(config: Config, state: State, job: WarmJob) needs {
+    keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
+} fails { WarmFailure } {
+    // Read before the sources are, so that an edit in between is noticed.
+    let generation = state.warmer.shelf.with { shelf => shelf.generation }
+    let found = try {
+        let store = keeno.store.Store.open(keeno.store.db_path(config.data_dir))?
+        defer keeno.store.Store.close(move store)
+        let wanted = what_to_find(mut store, job.body)?
+        find_streams(config, state, mut store, job.body, wanted)?.result
+    } catch {
+        // The title is gone.
+        Refusal { .. } => return
+        _ => fail .Library
+    }
+    // Files are looked up when they are needed: a drive can be unplugged in the meantime.
+    let streams = [s.clone() for s in found.streams if !(s.candidate.source_kind is .Local | .CachedLocal)]
+    if !streams.any({ s => s.candidate.is_instant() }) { return }
+    let now = std.sys.Clock.now()
+    state.warmer.shelf.with { mut shelf =>
+        if shelf.generation != generation { return }
+        shelf.entries.retain { e => e.key != job.key && e.since_ns + WARM_NS > now }
+        while shelf.entries.len() >= MAX_WARM { let _ = shelf.entries.try_remove(0) }
+        shelf.entries.push(Warm { key: job.key.clone(), streams, source_errors: found.source_errors.clone(), since_ns: now })
+    }
+}

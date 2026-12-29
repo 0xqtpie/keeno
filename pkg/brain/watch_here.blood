@@ -10,32 +10,47 @@ priv const MAX_OFFERS: u64 = 2_048
 priv const OFFER_NS: u64 = 7_200_000_000_000
 
 /// A stream some client was offered, by the token it got.
-priv struct Offer { token: str, stream: Offered, since_ns: u64 }
+priv struct Offer {
+    token: str
+    stream: keeno.net.stremio.ResolvedStream
+    /// What it is a stream of.
+    title: TitleRef
+    since_ns: u64
+    /// Where TorBox last said the stream is.
+    link: Option<Link> = .None
+}
+
+priv struct Link { address: std.Redacted<str>, since_ns: u64 }
 
 priv enum Offered {
     /// A file's id, looked up again when it is used: its folder may be switched off by then.
     LocalFile(str)
+    /// The id of a copy in the SSD cache.
+    Cached(str)
     Address(std.Redacted<str>)
-    /// Only a torrent's hash, which nothing here can open.
+    /// Only a torrent's hash, which TorBox can turn into an address.
+    Torrent(str)
     Nowhere
 }
 
 priv fn offered(s: keeno.net.stremio.ResolvedStream) -> Offered {
     if s.candidate.source_kind == .Local { return .LocalFile(s.candidate.id.clone()) }
-    if keeno.brain.m3u.is_web_address(s.url.expose()) { .Address(s.url.clone()) } else { .Nowhere }
+    if s.candidate.source_kind == .CachedLocal { return .Cached(s.candidate.id.clone()) }
+    if keeno.brain.m3u.is_web_address(s.url.expose()) { return .Address(s.url.clone()) }
+    if !s.has_url() && s.info_hash is .Some(hash) { .Torrent(hash.clone()) } else { .Nowhere }
 }
 
 /// Whether [[start_hls]] has something to open for the stream's token.
-priv fn is_watchable_here(s: keeno.net.stremio.ResolvedStream) -> bool { !(offered(s) is .Nowhere) }
+priv fn is_watchable_here(s: keeno.net.stremio.ResolvedStream) -> bool { !(offered(s) is .Torrent(_) | .Nowhere) }
 
 /// Remembers what the tokens in a reply stand for.
-priv fn remember_offers(config: Config, state: State, streams: Vec<keeno.net.stremio.ResolvedStream>, now_ns: u64) {
+priv fn remember_offers(config: Config, state: State, title: TitleRef, streams: Vec<keeno.net.stremio.ResolvedStream>, now_ns: u64) {
     let fresh: Vec<Offer> = []
     let tokens: Set<str> = []
     for s in streams {
         let token = stream_token(config, s)
         if !tokens.insert(token.clone()) { continue }
-        fresh.push(Offer { token, stream: offered(s), since_ns: now_ns })
+        fresh.push(Offer { token, stream: s.clone(), title: title.clone(), since_ns: now_ns })
     }
     state.offers.with { mut offers =>
         offers.retain { o => o.since_ns + OFFER_NS > now_ns && !tokens.contains(o.token) }
@@ -46,6 +61,12 @@ priv fn remember_offers(config: Config, state: State, streams: Vec<keeno.net.str
             offers.reverse()
         }
     }
+}
+
+/// What a token stands for, unless it is unknown or too old.
+priv fn find_offer(state: State, token: str, now_ns: u64) -> Offer fails { Refusal } {
+    let found = state.offers.with { offers => offers.find({ o => o.token == token && o.since_ns + OFFER_NS > now_ns }) }
+    found ?? fail Refusal { status: 404, message: "no such stream, look for streams again" }
 }
 
 /// Exactly one of `media_id`, `local_file_id` and `stream_token`. A path or an address is an unknown
@@ -82,7 +103,7 @@ priv fn start_hls(config: Config, state: State, mut store: keeno.store.Store, re
     let input = match (body.media_id, body.local_file_id, body.stream_token) {
         (.Some(id), .None, .None) => keeno.brain.hls.Input.File(file_of_film(mut store, id)?)
         (.None, .Some(id), .None) => keeno.brain.hls.Input.File(checked_file(mut store, id)?)
-        (.None, .None, .Some(token)) => offered_input(state, mut store, token)?
+        (.None, .None, .Some(token)) => offered_input(config, state, mut store, token)?
         _ => fail bad("say what to watch with one of `media_id`, `local_file_id` and `stream_token`")
     }
     let id = state.hls.start(config.data_dir, config.ffmpeg, input, preset, body.start_sec.to_u64()) catch {
@@ -92,17 +113,16 @@ priv fn start_hls(config: Config, state: State, mut store: keeno.store.Store, re
     http.Response.json(201, HlsReply { session_id: id, playlist: "/api/v1/hls/$id/index.m3u8", audio_preset: preset_name(preset) })
 }
 
-priv fn offered_input(state: State, mut store: keeno.store.Store, token: str) -> keeno.brain.hls.Input needs { std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
-    let now = std.sys.Clock.now()
-    let stream: Option<Offered> = state.offers.with { offers =>
-        let offer = offers.find({ o => o.token == token && o.since_ns + OFFER_NS > now }) ?? return .None
-        .Some(offer.stream)
-    }
-    let .Some(offered) = stream else { fail Refusal { status: 404, message: "no such stream, look for streams again" } }
-    match offered {
+priv fn offered_input(config: Config, state: State, mut store: keeno.store.Store, token: str) -> keeno.brain.hls.Input needs { std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    match offered(find_offer(state, token, std.sys.Clock.now())?.stream) {
         .LocalFile(id) => .File(checked_file(mut store, id)?)
+        .Cached(id) => {
+            let path = keeno.brain.ssd_cache.media_path(config.data_dir, id) ?? fail missing("stream")
+            let _ = store.touch_cache_entry(id, now_ms())?
+            .File(path)
+        }
         .Address(address) => .Address(address)
-        .Nowhere => fail Refusal { status: 409, message: "that stream can only be played through TorBox" }
+        .Torrent(_) | .Nowhere => fail Refusal { status: 409, message: "that stream can only be played through TorBox" }
     }
 }
 
