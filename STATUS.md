@@ -3,7 +3,7 @@
 > Living handoff ledger. Update at the close of each milestone so any fresh thread starts at 100% velocity.
 
 ## Current State
-- **Phase:** **M1 Complete** (PR #2 merged, `111/111` tests green) → Parallel **M2 · Brain & Sources** (`milestone/m2-brain-sources`, `BEN-71`–`BEN-75`) + **M3 · Native Player Spike** (`milestone/m3-player-spike`, `BEN-76`–`BEN-78`)
+- **Phase:** **M0–M3 Complete** (PRs #1, #2, #3, #4 merged) → Parallel **M4 · Native Mac Cinema UI** (`milestone/m4-mac-ui`, `BEN-79`–`BEN-82`) + **M5 · Mobile PWA & Matchmaker** (`milestone/m5-mobile-pwa`, `BEN-83`–`BEN-85`)
 - **Repository:** `https://github.com/0xqtpie/keeno` (private during development)
 - **Linear Board:** [Keeno (`P-BEN-9`)](https://linear.app/benbenben/project/keeno-2c9ef4952f36) — Team `BENBENBEN` (`BEN`), label `personal`, 26 cards (`BEN-64`–`BEN-89`)
 - **Workspace Root:** `/Volumes/SharedStorage/Files/keeno`
@@ -13,9 +13,9 @@
 ## Milestones
 - [x] **M0 · Workspace & Deps** (`BEN-64`–`BEN-66`, [PR #1](https://github.com/0xqtpie/keeno/pull/1)) — `workspace.blood` (`0.0.26`), 6 `pkg/*` crates, `scripts/gate.sh` (75/75 self-tests), Homebrew `mpv 0.42.0` (`libmpv` API `2.6`), headless Retina Metal PNG verified
 - [x] **M1 · Core Domain & Store** (`BEN-67`–`BEN-70`, [PR #2](https://github.com/0xqtpie/keeno/pull/2)) — `keeno.core` (`caps: []`, models/ranker/shuffle/recs/OKLCH color worlds + `verify` property tests) + `keeno.store` (11 `bsqlite` WAL tables, `0600` perms, monotonic open timeout, multi-threaded concurrency tests; `111/111` tests green)
-- [ ] **M2 · Brain & Sources** (`BEN-71`–`BEN-75`) — `keeno.net` (`NSURLSession`), Stremio addons, TorBox, TMDb, Letterboxd, SSD scanner, HTTP/SSE server
-- [ ] **M3 · Native Player Spike** (`BEN-76`–`BEN-78`) — `keeno.player` (`libmpv` `vo=gpu-next` + `keeno_mpv_layer.m` `CAMetalLayer` sublayer, XDR EDR, DSP)
-- [ ] **M4 · Native Mac Cinema UI** (`BEN-79`–`BEN-82`) — `keeno.mac` Editorial Nocturne Metal app + headless PNG visual gate
+- [x] **M2 · Brain & Sources** (`BEN-71`–`BEN-75`, [PR #3](https://github.com/0xqtpie/keeno/pull/3)) — OS-native `NSURLSession` (`keeno.net.Live`), Stremio parallel racer + TorBox (`SharedRaces` + `race_to_play`), TMDb + `kmeans` OKLCH artwork pipeline, Letterboxd sync + live SSD `DirectoryWatcher`, and `keeno-brain` HTTP/SSE API server (`266/266` tests green)
+- [x] **M3 · Native Player Spike** (`BEN-76`–`BEN-78`, [PR #4](https://github.com/0xqtpie/keeno/pull/4)) — `libmpv` `vo=gpu-next` + VideoToolbox Metal sublayer (`keeno_mpv_layer.m`), live zero-pause `Flat`/`Dialogue Boost`/`Night Mode` DSP, ASS subtitle scaling, frosted Metal OSD + corner Mini-Player (`0` idle `CADisplayLink` wakeups, `0` dropped 4K frames)
+- [ ] **M4 · Native Mac Cinema UI** (`BEN-79`–`BEN-82`) — `keeno.mac` Editorial Nocturne Metal app + Fable 5.2 visual gate
 - [ ] **M5 · Mobile PWA & Match** (`BEN-83`–`BEN-85`) — Embedded `/remote` PWA, Tonight's Pick WS matchmaker, Throw Live URL, `ffmpeg -c:v copy` Watch Here
 - [ ] **M6 · Hardening & Launch Prep** (`BEN-86`–`BEN-87`) — Speculative pre-warmer, rolling LaCie SSD cache, `launchd`, public docs & secret audit
 - [ ] **Phase 2 · TV & Sommelier** (`BEN-88`–`BEN-89`) — AI Film Sommelier, optional YouTube module, `keeno-tv` Android TV / Fire TV
@@ -36,8 +36,9 @@
 - Sharing state with HTTP workers (Blood `0.0.26`): a struct marked `linear` is never `Shareable`, so `keeno.brain.api.State` is a plain struct that must still be closed; a layer can borrow such state only from a borrowed parameter, not from a local, hence `run_until_signal` in `pkg/brain/server.blood`.
 - `keeno-brain` reads the TMDb read access token from `$TMDB_BEARER_TOKEN`. Titles found by the folder follower get their details and artwork at the next `POST /api/v1/sources/sync`, 200 titles at a time.
 - `color` package keeps OKLab conversion private in `0.0.26` (`keeno.core.color_world` implements the published OKLab matrices and cross-checks against `color.parse_oklch`).
+- `pkg/http` quirks: `pkg/http` emits its own plain-text 400/408/413/431 before handlers; `req.param(i)` is not percent-decoded (decode before validating); `WorkerHandler` is `shareable`, so services it uses (including `HttpsClient`) must be `shareable`; `BoundServer` and forked tasks are linear (consume on every error path).
+- `libmpv 0.42` / macOS Metal quirks: `wid` still spawns a helper window, so `keeno_mpv_layer.m` hides it and reparents mpv's Metal view below `pkg/ui`'s transparent view; never enable window-level `GlassKnobs` over video; live-removing Night Mode `lavfi` filters freezes 4K for ~1s so `.Flat` bypasses live and clears on next seek/load; use `/opt/homebrew/include/mpv` (not `/opt/homebrew/include`) to preserve Blood's test cache; `on_input` with focus on the hidden player view catches any plain/Shift key without drawing a focus ring and preserves 0 idle `CADisplayLink` wakeups.
 - `design/` contains early HTML visual explorations (`visual-directions.html`, `visual-directions-v2.html`) and local poster assets; do not ship copyrighted film posters in public release builds.
 
 ## Next Step
-1. Fan out **M2 (`BEN-71`–`BEN-74`)** on `milestone/m2-brain-sources` AND **M3 (`BEN-76`–`BEN-77`)** on `milestone/m3-player-spike` simultaneously across disjoint lanes (`pkg/net` + `pkg/brain` vs `pkg/player`).
-2. Wire `BEN-75` (`keeno-brain` HTTP/SSE server) and `BEN-78` (frosted OSD + Mini-Player + 0-idle-wakeup proof), open PR #3 & PR #4, and run Astra 6.3 review loops.
+1. Fan out **M4 (`BEN-79`–`BEN-81` + Fable 5.2 `BEN-82`)** on `milestone/m4-mac-ui` AND **M5 (`BEN-83`–`BEN-85`)** on `milestone/m5-mobile-pwa` in parallel!
