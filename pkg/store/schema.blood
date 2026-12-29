@@ -159,16 +159,30 @@ priv fn applied_version(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fa
     std.num.max(int_at(row, 0)?, 0).to_u64()
 }
 
-/// Bring `db` up to [[SCHEMA_VERSION]]. All pending scripts commit together or not at all.
-priv fn migrate(mut db: bsqlite.Database, now_ms: i64) needs { std.sys.Fs } fails { Error } {
+/// Bring `db` up to [[SCHEMA_VERSION]], waiting for other connections only until `deadline`. All
+/// pending scripts commit together or not at all.
+priv fn migrate(mut db: bsqlite.Database, now_ms: i64, deadline: u64) needs { std.sys.Fs } fails { Error } {
+    wait_until(mut db, deadline)
     run_script(mut db, "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)")?
-    let before = applied_version(mut db)?
-    if before > SCHEMA_VERSION { fail .NewerSchema { found: before } }
-    if before == SCHEMA_VERSION { return }
+    wait_until(mut db, deadline)
+    if known_version(mut db)? == SCHEMA_VERSION { return }
+    wait_until(mut db, deadline)
+    apply_pending(mut db, now_ms)?
+}
+
+/// [[applied_version]], failing `NewerSchema` if a newer build has migrated `db`.
+priv fn known_version(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { Error } {
+    let applied = applied_version(mut db)?
+    if applied > SCHEMA_VERSION { fail .NewerSchema { found: applied } }
+    applied
+}
+
+/// Run the pending scripts under the write lock.
+priv fn apply_pending(mut db: bsqlite.Database, now_ms: i64) needs { std.sys.Fs } fails { Error } {
     run_script(mut db, "BEGIN IMMEDIATE")?
     errdefer roll_back(mut db)
-    // Another process may have migrated while this one waited for the write lock.
-    let applied = applied_version(mut db)?
+    // Another process, even a newer build, may have migrated while this one waited for the lock.
+    let applied = known_version(mut db)?
     let scripts = migrations()
     for i in applied..scripts.len() {
         run_script(mut db, scripts[i])?

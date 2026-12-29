@@ -31,12 +31,17 @@ pub fn Store.list_profiles(mut s: Store) -> Vec<Profile> needs { std.sys.Fs } fa
     [profile_from(row)? for row in found.rows]
 }
 
-/// Link `member_id` into the Together profile `together_id`. Linking twice changes nothing.
+/// Link the solo profile `member_id` into the Together profile `together_id`. Linking twice changes
+/// nothing. Any other pair of ids fails `InvalidMember`.
 pub fn Store.add_together_member(mut s: Store, together_id: str, member_id: str) needs { std.sys.Fs } fails { Error } {
-    let _ = run(mut s.db, """
-        INSERT INTO profile_members (together_profile_id, member_profile_id) VALUES (?1, ?2)
-        ON CONFLICT(together_profile_id, member_profile_id) DO NOTHING
+    // The no-op update makes a repeated link count as a row, so zero rows can only mean a bad pair.
+    let linked = run(mut s.db, """
+        INSERT INTO profile_members (together_profile_id, member_profile_id)
+        SELECT t.id, m.id FROM profiles AS t JOIN profiles AS m
+        WHERE t.id = ?1 AND t.kind = 'together' AND m.id = ?2 AND m.kind = 'solo'
+        ON CONFLICT(together_profile_id, member_profile_id) DO UPDATE SET member_profile_id = excluded.member_profile_id
     """, [text(together_id), text(member_id)])?
+    if linked == 0 { fail .InvalidMember }
 }
 
 /// Profiles linked into `together_id`, oldest first.
@@ -156,20 +161,34 @@ pub fn Store.list_local_files_for_media(mut s: Store, media_id: str) -> Vec<Loca
 
 // Watch state
 
+/// Record progress, unless the stored state was watched more recently: a heartbeat that arrives late
+/// from another device changes nothing. An `episode_id` that is not an episode of the series
+/// `media_id` fails `UnknownEpisode`.
 pub fn Store.upsert_watch_state(mut s: Store, w: WatchState) needs { std.sys.Fs } fails { Error } {
-    let _ = run(mut s.db, """
-        INSERT INTO watch_state (profile_id, media_id, episode_id, position_sec, duration_sec,
+    let episode_id = w.episode_id ?? ""
+    let saved = run(mut s.db, """
+        INSERT INTO watch_state (media_id, episode_id, profile_id, position_sec, duration_sec,
             completed, play_count, last_watched_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE ?2 = '' OR EXISTS ($EPISODE_OF_SERIES)
         ON CONFLICT(profile_id, media_id, episode_id) DO UPDATE SET
             position_sec = excluded.position_sec, duration_sec = excluded.duration_sec,
             completed = excluded.completed, play_count = excluded.play_count,
             last_watched_at = excluded.last_watched_at
+        WHERE excluded.last_watched_at >= watch_state.last_watched_at
     """, [
-        text(w.profile_id), text(w.media_id), text(w.episode_id ?? ""), .Int(w.position_sec), .Int(w.duration_sec),
+        text(w.media_id), text(episode_id), text(w.profile_id), .Int(w.position_sec), .Int(w.duration_sec),
         flag(w.completed), .Int(w.play_count), .Int(w.last_watched_at),
     ])?
+    if saved > 0 || episode_id == "" { return }
+    // Nothing was written: either the heartbeat was late, or the episode was refused.
+    if fetch(mut s.db, EPISODE_OF_SERIES, [text(w.media_id), text(episode_id)])?.is_empty() { fail .UnknownEpisode }
 }
+
+/// One row if episode `?2` belongs to series `?1`, else none.
+priv const EPISODE_OF_SERIES: str = """
+    SELECT 1 FROM episodes AS e JOIN media_items AS m ON m.id = e.series_id
+    WHERE e.id = ?2 AND m.id = ?1 AND m.kind = 'series'
+"""
 
 /// Pass `.None` as `episode_id` for a film.
 pub fn Store.get_watch_state(mut s: Store, profile_id: str, media_id: str, episode_id: Option<str>) -> Option<WatchState> needs { std.sys.Fs } fails { Error } {
@@ -230,17 +249,22 @@ pub fn Store.list_watchlist(mut s: Store, profile_id: str) -> Vec<MediaItem> nee
     [media_from(row)? for row in found.rows]
 }
 
-/// Titles on the watchlist of every profile linked into `together_id`, by title. Empty when no
-/// profiles are linked.
+/// Titles on the watchlist of every solo profile linked into the Together profile `together_id`, by
+/// title. Empty with fewer than two such members, or for any other kind of profile.
 pub fn Store.list_watchlist_overlap(mut s: Store, together_id: str) -> Vec<MediaItem> needs { std.sys.Fs } fails { Error } {
     let found = fetch(mut s.db, """
         SELECT ${MEDIA_COLUMNS} FROM media_items
         WHERE id IN (
             SELECT e.media_id FROM profile_members AS m
-            JOIN letterboxd_entries AS e ON e.profile_id = m.member_profile_id
-            WHERE m.together_profile_id = ?1 AND e.in_watchlist = 1
+            JOIN profiles AS t ON t.id = m.together_profile_id
+            JOIN profiles AS p ON p.id = m.member_profile_id
+            JOIN letterboxd_entries AS e ON e.profile_id = p.id
+            WHERE t.id = ?1 AND t.kind = 'together' AND p.kind = 'solo' AND e.in_watchlist = 1
             GROUP BY e.media_id
-            HAVING count(*) = (SELECT count(*) FROM profile_members WHERE together_profile_id = ?1)
+            HAVING count(*) >= 2 AND count(*) = (
+                SELECT count(*) FROM profile_members AS m JOIN profiles AS p ON p.id = m.member_profile_id
+                WHERE m.together_profile_id = ?1 AND p.kind = 'solo'
+            )
         )
         ORDER BY title, id
     """, [text(together_id)])?
