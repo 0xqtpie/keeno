@@ -16,7 +16,7 @@ pub struct CinemetaConfig {
 /// Why a lookup failed.
 @derive(Copy, std.Eq, std.Show)
 pub enum Error {
-    /// The IMDb id or catalog name could not be one, so nothing was sent.
+    /// The IMDb id, catalog name or genre could not be one, so nothing was sent.
     InvalidRequest
     /// No reply arrived.
     Network { error: keeno.net.HttpsError }
@@ -61,9 +61,10 @@ pub struct CinemetaMeta {
     pub episodes: Vec<CinemetaEpisode>
 }
 
-/// Longest catalog and longest list of search results.
+/// Longest catalog, longest page of one, and longest list of search results.
 pub const MAX_CATALOG: u64 = 40
-pub const MAX_FOUND: u64 = 20
+pub const MAX_PAGE: u64 = 60
+pub const MAX_SEARCH_ITEMS: u64 = 50
 
 /// Longest search sent, in bytes.
 pub const MAX_QUERY: u64 = 120
@@ -84,8 +85,27 @@ priv const MAX_URL: u64 = 512
 
 /// A catalog of films or series, such as `top`, best first.
 pub fn fetch_catalog(config: CinemetaConfig, kind: keeno.core.MediaKind, catalog: str) -> Vec<CinemetaMeta> needs { keeno.net.HttpsClient } fails { Error } {
+    fetch_catalog_page(config, kind, catalog, .None, 0, MAX_CATALOG)?
+}
+
+/// Part of a catalog: up to `max_items` titles, at most [[MAX_PAGE]], after the first `skip`. Cinemeta
+/// sends about 50 at a time, so a longer page takes another call. Past the end there are none.
+///
+/// `genre` is one that passes [[is_genre]]. The catalog `year` takes a year there, such as `2024`.
+pub fn fetch_catalog_page(
+    config: CinemetaConfig, kind: keeno.core.MediaKind, catalog: str, genre: Option<str>, skip: u32, max_items: u64
+) -> Vec<CinemetaMeta> needs { keeno.net.HttpsClient } fails { Error } {
     if !is_catalog_name(catalog) { fail .InvalidRequest }
-    fetch_list(config, "/catalog/${folder(kind)}/$catalog.json", kind, MAX_CATALOG)?
+    let extras: Vec<str> = []
+    if genre is .Some(name) {
+        if !is_genre(name) { fail .InvalidRequest }
+        let extra = "genre="
+        std.enc.push_percent(mut extra, name, .Component)
+        extras.push(extra)
+    }
+    if skip > 0 { extras.push("skip=$skip") }
+    let page = if extras.is_empty() { "" } else { "/${std.text.join(extras, "&")}" }
+    fetch_list(config, "/catalog/${folder(kind)}/$catalog$page.json", kind, std.num.min(max_items, MAX_PAGE))?
 }
 
 /// Films or series matching free text, best first. Blank text finds nothing. Text past [[MAX_QUERY]]
@@ -96,7 +116,7 @@ pub fn search(config: CinemetaConfig, kind: keeno.core.MediaKind, query: str) ->
     let path = "/catalog/${folder(kind)}/top/search="
     std.enc.push_percent(mut path, wanted, .Component)
     path.push(".json")
-    fetch_list(config, path, kind, MAX_FOUND)?
+    fetch_list(config, path, kind, MAX_SEARCH_ITEMS)?
 }
 
 /// Details of one title, with every episode of a series. Fails `NotFound` when Cinemeta answers about
@@ -124,6 +144,14 @@ pub fn is_imdb_id(id: str) -> bool {
     !digits.is_empty() && id.len() <= 20 && std.bytes.of_str(digits).all({ b => std.text.is_ascii_digit(b) })
 }
 
+/// Whether `name` can be a genre: ASCII letters, spaces and hyphens, at most 40 bytes, or a year of four
+/// digits. The name becomes part of addresses.
+pub fn is_genre(name: str) -> bool {
+    let bytes = std.bytes.of_str(name)
+    if bytes.len() == 4 && bytes.all({ b => std.text.is_ascii_digit(b) }) { return true }
+    !name.trim().is_empty() && bytes.len() <= 40 && bytes.all({ b => std.text.is_ascii_alpha(b) || b == ' ' || b == '-' })
+}
+
 /// The public hosts pictures come from: Cinemeta's own, which sends new titles on to its `live` one,
 /// and those it or TMDb refers to.
 priv const IMAGE_HOSTS: [str; 8] = [
@@ -146,7 +174,7 @@ pub fn is_image_url(url: str) -> bool {
 priv fn folder(kind: keeno.core.MediaKind) -> str { match kind { .Movie => "movie", .Series => "series" } }
 
 priv fn is_catalog_name(name: str) -> bool {
-    !name.is_empty() && name.len() <= 40 && std.bytes.of_str(name).all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' })
+    !name.is_empty() && name.len() <= 32 && std.bytes.of_str(name).all({ b => std.text.is_ascii_alnum(b) })
 }
 
 priv fn fetch_body(config: CinemetaConfig, path: str) -> Vec<u8> needs { keeno.net.HttpsClient } fails { Error } {

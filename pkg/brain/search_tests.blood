@@ -103,6 +103,53 @@ test "a search finds the library's titles first, then Cinemeta's, and each once"
     }
 }
 
+/// `count` titles with a poster each, with ids from `tt$from` on.
+priv fn many_metas(name: str, from: u64, count: u64) -> str {
+    std.text.join(["{\"id\":\"tt${from + i}\",\"name\":\"$name $i\",\"poster\":\"$POSTER\"}" for i in 0..count], ",")
+}
+
+test "a search answers with up to 50 titles, or as many as it is asked for, and knows all their pictures" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    let replies = [
+        list_page("movie/top/search=saga", many_metas("Saga", 1_000, 70)), list_page("series/top/search=saga", many_metas("Saga Show", 2_000, 70))
+        list_page("movie/top/search=lone", many_metas("Lone", 3_000, 30)), list_page("series/top/search=lone", many_metas("Lone Show", 4_000, 30))
+        Timed { url: LARGE_POSTER.clone(), body: red_png(400, 600) }
+    ].to_vec()
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-search")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        {
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            for i in 0..45u64 { store.upsert_media(film("saga-$i", "Saga Part $i"))? }
+        }
+        provide { Api(online(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                // The library has 45, of which 40 are shown.
+                let usual = server.get("/api/v1/search?q=saga").json<SearchReply>()?.results
+                assert usual.len() == 50 && [c.in_library for c in usual if c.in_library].len() == 40
+                let all = server.get("/api/v1/search?q=saga&limit=100").json<SearchReply>()?.results
+                assert all.len() == 100 && [c.id.clone() for c in all.slice(0, 50)] == [c.id.clone() for c in usual]
+                assert server.get("/api/v1/search?q=saga&limit=1").json<SearchReply>()?.results.len() == 1
+                let lone = server.get("/api/v1/search?q=lone").json<SearchReply>()?.results
+                assert lone.len() == 50 && [c.kind.clone() for c in lone if c.kind == "series"].len() == 25
+                assert server.get("/api/v1/search?q=lone&limit=100").json<SearchReply>()?.results.len() == 60
+
+                // A picture costs its own request and no question about the title.
+                let asked = count_of(sent)
+                assert server.get("/api/v1/art/imdb%3Att1049/poster_md").status == 200 && server.get("/api/v1/art/imdb%3Att2049/poster_md").status == 200
+                assert count_of(sent) == asked + 2
+
+                for odd in ["0", "101", "-1", "ten", "1.5", "99999999999999999999999"] { assert is_error(server.get("/api/v1/search?q=saga&limit=$odd"), 400) }
+                assert server.get("/api/v1/search?q=lone&limit=").json<SearchReply>()?.results.len() == 50
+            }
+        }
+    }
+}
+
 test "opening a film from the catalog puts it in the library, with its pictures and palette" {
     let sent = std.sync.Shared.new_atomic<u64>(0)
     defer std.sync.Shared.release_atomic(move sent)
