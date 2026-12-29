@@ -1,0 +1,212 @@
+namespace keeno.net.tmdb
+
+priv const API: str = "https://api.themoviedb.org/3"
+
+priv fn cfg() -> TmdbConfig { TmdbConfig { bearer_token: std.Redacted.new("s3cret-reader") } }
+
+priv fn reply(path: str, status: u16, body: str) -> keeno.net.Canned {
+    keeno.net.Canned { url: "$API$path", response: keeno.net.Response { status, body: std.bytes.of_str(body) } }
+}
+
+/// Answers any request that carries the right headers and keeps the token out of the URL.
+priv layer StrictHttps(body: str): keeno.net.HttpsClient {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        let authorized = false
+        for h in req.headers {
+            if h.name == "Authorization" && std.Redacted.eq_str(h.value, "Bearer s3cret-reader") { authorized = true }
+        }
+        let url = req.url.expose()
+        if !authorized || url.contains("s3cret") || url.contains("api_key") { fail .Unreachable }
+        keeno.net.Response { status: 200, body: std.bytes.of_str(body) }
+    }
+}
+
+priv const MOOD_PATH: str = "/movie/843?append_to_response=credits,images,external_ids,recommendations"
+
+priv const MOOD: str = """
+{
+  "adult": false, "id": 843, "imdb_id": "tt0118694", "title": "In the Mood for Love",
+  "original_title": "花樣年華", "original_language": "cn", "release_date": "2000-09-29", "runtime": 99,
+  "overview": "Two neighbors form a strong bond.", "vote_average": 8.1, "popularity": 31.4,
+  "genres": [{"id": 18, "name": "Drama"}, {"id": 10749, "name": "Romance"}],
+  "poster_path": "/poster.jpg", "backdrop_path": "/backdrop.jpg",
+  "credits": {
+    "cast": [{"id": 1, "name": "Maggie Cheung", "character": "Su Li-zhen"}],
+    "crew": [
+      {"name": "William Chang", "job": "Editor"},
+      {"name": "Wong Kar-wai", "job": "Director"},
+      {"name": "Wong Kar-wai", "job": "Screenplay"},
+      {"name": "Christopher Doyle", "job": "Director of Photography"},
+      {"name": "Mark Lee Ping-Bing", "job": "Director of Photography"}
+    ]
+  },
+  "images": {
+    "backdrops": [
+      {"aspect_ratio": 1.778, "width": 3840, "height": 2160, "vote_average": 5.1, "vote_count": 9},
+      {"aspect_ratio": 1.664, "width": 1920, "height": 1154, "vote_average": 5.8, "vote_count": 4},
+      {"aspect_ratio": 0.667, "width": 1000, "height": 1500, "vote_average": 9.9, "vote_count": 1}
+    ],
+    "posters": []
+  },
+  "external_ids": {"imdb_id": "tt0118694", "wikidata_id": null},
+  "recommendations": {"page": 1, "results": [{"id": 11104, "title": "Chungking Express"}, {"id": 18329}]}
+}
+"""
+
+test "a film keeps its native title, camera credits and artwork shape" {
+    provide { keeno.net.FakeHttps([reply(MOOD_PATH, 200, MOOD)]) } {
+        let m = fetch_movie(cfg(), 843)?
+        assert m == TmdbMedia {
+            tmdb_id: 843
+            imdb_id: .Some("tt0118694")
+            kind: .Movie
+            title: "In the Mood for Love"
+            original_title: .Some("花樣年華")
+            year: .Some(2000)
+            runtime_min: .Some(99)
+            aspect_ratio: .Some(1.66)
+            director: .Some("Wong Kar-wai")
+            cinematographer: .Some("Christopher Doyle, Mark Lee Ping-Bing")
+            overview: "Two neighbors form a strong bond."
+            genres: ["Drama", "Romance"]
+            poster_path: .Some("/poster.jpg")
+            backdrop_path: .Some("/backdrop.jpg")
+            similar_tmdb_ids: [11104, 18329]
+        }
+    }
+}
+
+test "a series reads its TV fields and takes a runtime from the latest episode" {
+    let body = """
+    {"id": 1396, "name": "Breaking Bad", "original_name": "Breaking Bad", "first_air_date": "2008-01-20",
+     "episode_run_time": [], "last_episode_to_air": {"id": 62161, "runtime": 56},
+     "external_ids": {"imdb_id": "tt0903747"}, "credits": {"crew": []},
+     "recommendations": {"results": [{"id": 60059}]}}
+    """
+    let path = "/tv/1396?append_to_response=credits,images,external_ids,recommendations"
+    provide { keeno.net.FakeHttps([reply(path, 200, body)]) } {
+        let m = fetch_series(cfg(), 1396)?
+        assert m.kind == .Series
+        assert m.title == "Breaking Bad"
+        assert m.original_title == .None
+        assert m.year == .Some(2008)
+        assert m.runtime_min == .Some(56)
+        assert m.imdb_id == .Some("tt0903747")
+        assert m.director == .None
+        assert m.similar_tmdb_ids == [60059]
+    }
+}
+
+test "missing and null fields become empty values" {
+    let body = """
+    {"id": 7, "title": "Lost Reel", "original_title": "Lost Reel", "release_date": "", "runtime": 0,
+     "overview": null, "imdb_id": "", "poster_path": null, "genres": null, "credits": {"crew": null},
+     "images": {"backdrops": [{"aspect_ratio": null, "width": 1920, "height": 0}]}}
+    """
+    provide { StrictHttps(body) } {
+        assert fetch_movie(cfg(), 7)? == TmdbMedia {
+            tmdb_id: 7, imdb_id: .None, kind: .Movie, title: "Lost Reel", original_title: .None, year: .None,
+            runtime_min: .None, aspect_ratio: .None, director: .None, cinematographer: .None, overview: "",
+            genres: [], poster_path: .None, backdrop_path: .None, similar_tmdb_ids: [],
+        }
+    }
+}
+
+test "a season lists its episodes" {
+    let body = """
+    {"id": 3572, "season_number": 1, "episodes": [
+      {"id": 62085, "episode_number": 1, "name": "Pilot", "overview": "A teacher turns.", "runtime": 59,
+       "still_path": "/still.jpg", "air_date": "2008-01-20"},
+      {"id": 62086, "episode_number": 2, "name": "", "overview": "", "runtime": null, "still_path": null, "air_date": null}
+    ]}
+    """
+    provide { keeno.net.FakeHttps([reply("/tv/1396/season/1", 200, body)]) } {
+        assert fetch_season(cfg(), 1396, 1)? == [
+            TmdbEpisode {
+                tmdb_id: 62085, season: 1, episode: 1, title: "Pilot", overview: "A teacher turns.",
+                runtime_min: .Some(59), still_path: .Some("/still.jpg"), air_date: .Some("2008-01-20"),
+            },
+            TmdbEpisode {
+                tmdb_id: 62086, season: 1, episode: 2, title: "Episode 2", overview: "",
+                runtime_min: .None, still_path: .None, air_date: .None,
+            },
+        ]
+    }
+}
+
+test "search encodes its text and leaves people out" {
+    let body = """
+    {"page": 1, "results": [
+      {"id": 843, "media_type": "movie", "title": "In the Mood for Love", "original_title": "花樣年華", "release_date": "2000-09-29"},
+      {"id": 1328, "media_type": "person", "name": "Wong Kar-wai"},
+      {"id": 60, "media_type": "tv", "name": "Mood", "original_name": "Mood", "first_air_date": "2022-03-01", "poster_path": "/m.jpg"}
+    ]}
+    """
+    // "花樣 & mood?api=1#x" has to stay one value, whatever its characters mean in a URL.
+    let path = "/search/multi?include_adult=false&query=%E8%8A%B1%E6%A8%A3%20%26%20mood%3Fapi%3D1%23x"
+    provide { keeno.net.FakeHttps([reply(path, 200, body)]) } {
+        let hits = search_multi(cfg(), "  花樣 & mood?api=1#x ")?
+        assert hits.len() == 2
+        assert hits[0].kind == .Movie
+        assert hits[0].original_title == .Some("花樣年華")
+        assert hits[0].year == .Some(2000)
+        assert hits[1].kind == .Series
+        assert hits[1].title == "Mood"
+        assert hits[1].poster_path == .Some("/m.jpg")
+        // No canned reply matches a blank search, so this proves nothing was sent.
+        assert search_multi(cfg(), " \t")? == []
+    }
+}
+
+test "the token goes in the Authorization header and nowhere else" {
+    provide { StrictHttps(MOOD) } { assert fetch_movie(cfg(), 843)?.tmdb_id == 843 }
+    assert !"${cfg()}".contains("s3cret")
+}
+
+test "hostile and truncated replies fail BadResponse" {
+    let bodies = [
+        "", "null", "[]", "{}", "{\"id\": 843}", "{\"id\": -1, \"title\": \"x\"}", "{\"id\": \"843\", \"title\": \"x\"}",
+        "{\"id\": 99999999999999999999999, \"title\": \"x\"}", "{\"id\": 843, \"title\": \"x\", \"runtime\": 4294967296}",
+        "{\"id\": 843, \"title\": \"x\", \"genres\": {}}", "<html>502</html>",
+    ]
+    for body in bodies {
+        provide { StrictHttps(body) } {
+            assert (try fetch_movie(cfg(), 843)) == .Err(Error.BadResponse)
+            assert (try fetch_season(cfg(), 843, 1)) == .Err(Error.BadResponse)
+            assert (try search_multi(cfg(), "x")) == .Err(Error.BadResponse)
+        }
+    }
+    // Cut everywhere, including inside the CJK title.
+    let whole = std.bytes.of_str(MOOD.trim())
+    for end in 0..whole.len() {
+        let replies = [keeno.net.Canned {
+            url: "$API$MOOD_PATH", response: keeno.net.Response { status: 200, body: whole.slice(0, end) },
+        }]
+        provide { keeno.net.FakeHttps(replies) } {
+            assert (try fetch_movie(cfg(), 843)) == .Err(Error.BadResponse)
+        }
+    }
+}
+
+test "each refusal has its own error" {
+    let cases: Vec<(u16, Error)> = [
+        (401, .Unauthorized), (403, .Unauthorized), (404, .NotFound), (429, .RateLimited), (503, .Status { status: 503 }),
+    ]
+    for (status, error) in cases {
+        provide { keeno.net.FakeHttps([reply(MOOD_PATH, status, "{}")]) } {
+            assert (try fetch_movie(cfg(), 843)) == .Err(error)
+        }
+    }
+    provide { keeno.net.FakeHttps([]) } {
+        assert (try fetch_movie(cfg(), 843)) == .Err(Error.Network { error: .Unreachable })
+    }
+}
+
+test "artwork shapes snap to the nearest cinema ratio" {
+    let cases: Vec<(f64, f64)> = [(1.0, 1.33), (1.375, 1.37), (1.667, 1.66), (1.778, 1.78), (1.85, 1.85), (2.21, 2.2), (2.35, 2.39), (9.0, 2.76)]
+    for (shape, want) in cases { assert snap(shape) == want }
+}
+
+test "artwork addresses join the base, size and path" {
+    assert cfg().image_url("w500", "/abc.jpg") == "https://image.tmdb.org/t/p/w500/abc.jpg"
+}

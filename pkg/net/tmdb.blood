@@ -1,0 +1,367 @@
+/// TMDb metadata: films, series, seasons, and search, read through [[keeno.net.HttpsClient]].
+///
+/// The token travels only in the `Authorization` header, never in a URL. Every reply is untrusted:
+/// a missing or null field becomes an empty value, and anything else unexpected fails `BadResponse`.
+namespace keeno.net.tmdb
+
+/// Where TMDb lives and the API read access token that opens it.
+@derive(std.Show)
+pub struct TmdbConfig {
+    pub bearer_token: std.Redacted<str>
+    pub base_url: str = "https://api.themoviedb.org/3"
+    pub image_base_url: str = "https://image.tmdb.org/t/p"
+}
+
+/// Why a lookup failed. Nothing here holds a URL or token, so errors are safe to log.
+@derive(Copy, std.Eq, std.Show)
+pub enum Error {
+    /// No reply arrived.
+    Network { error: keeno.net.HttpsError }
+    /// TMDb refused the token.
+    Unauthorized
+    /// TMDb has no such title or season.
+    NotFound
+    /// Too many requests. Safe to retry later.
+    RateLimited
+    /// Any other status than 200.
+    Status { status: u16 }
+    /// The reply was not the JSON this client expects.
+    BadResponse
+}
+
+/// A film or series as TMDb describes it.
+@derive(std.Eq, std.Show)
+pub struct TmdbMedia {
+    pub tmdb_id: u64
+    pub imdb_id: Option<str>
+    pub kind: keeno.core.MediaKind
+    pub title: str
+    /// The original-language title, only when it differs from `title`.
+    pub original_title: Option<str>
+    pub year: Option<u32>
+    /// Length of the film, or of a typical episode.
+    pub runtime_min: Option<u32>
+    /// Shape of the best-voted backdrop, snapped to one of [[CINEMA_RATIOS]]. It describes the
+    /// artwork, which need not have been cropped like the film.
+    pub aspect_ratio: Option<f64>
+    /// Everyone credited, joined with `, `. TMDb rarely lists one for a series.
+    pub director: Option<str>
+    /// Directors of photography, joined with `, `.
+    pub cinematographer: Option<str>
+    pub overview: str
+    pub genres: Vec<str>
+    /// Artwork paths for [[TmdbConfig.image_url]], such as `/abc.jpg`.
+    pub poster_path: Option<str>
+    pub backdrop_path: Option<str>
+    /// TMDb's recommendations, best first. They have the same `kind` as this title.
+    pub similar_tmdb_ids: Vec<u64>
+}
+
+/// One episode of a season.
+@derive(std.Eq, std.Show)
+pub struct TmdbEpisode {
+    pub tmdb_id: u64
+    pub season: u32
+    pub episode: u32
+    pub title: str
+    pub overview: str
+    pub runtime_min: Option<u32>
+    pub still_path: Option<str>
+    /// ISO 8601 date, such as `2005-03-24`.
+    pub air_date: Option<str>
+}
+
+/// One film or series found by [[search_multi]].
+@derive(std.Eq, std.Show)
+pub struct SearchHit {
+    pub tmdb_id: u64
+    pub kind: keeno.core.MediaKind
+    pub title: str
+    /// The original-language title, only when it differs from `title`.
+    pub original_title: Option<str>
+    pub year: Option<u32>
+    pub overview: str
+    pub poster_path: Option<str>
+    pub backdrop_path: Option<str>
+}
+
+/// Aspect ratios films and series are really framed in, narrowest first.
+pub const CINEMA_RATIOS: [f64; 9] = [1.33, 1.37, 1.66, 1.78, 1.85, 2.0, 2.2, 2.39, 2.76]
+
+/// Address of an artwork file at a TMDb size, such as `w500` or `original`. It needs no token.
+pub fn TmdbConfig.image_url(cfg: TmdbConfig, size: str, path: str) -> str {
+    "${cfg.image_base_url}/$size$path"
+}
+
+/// Details of one film.
+pub fn fetch_movie(cfg: TmdbConfig, tmdb_id: u64) -> TmdbMedia needs { keeno.net.HttpsClient } fails { Error } {
+    media_from(get<MediaWire>(cfg, "/movie/$tmdb_id?$DETAILS")?, .Movie)?
+}
+
+/// Details of one series.
+pub fn fetch_series(cfg: TmdbConfig, tmdb_id: u64) -> TmdbMedia needs { keeno.net.HttpsClient } fails { Error } {
+    media_from(get<MediaWire>(cfg, "/tv/$tmdb_id?$DETAILS")?, .Series)?
+}
+
+/// Every episode of one season, in TMDb's order. Season 0 holds specials.
+pub fn fetch_season(cfg: TmdbConfig, tmdb_id: u64, season: u32) -> Vec<TmdbEpisode> needs { keeno.net.HttpsClient } fails { Error } {
+    let reply = get<SeasonWire>(cfg, "/tv/$tmdb_id/season/$season")?
+    [TmdbEpisode {
+        tmdb_id: e.id
+        season
+        episode: e.episode_number
+        title: filled(e.name) ?? "Episode ${e.episode_number}"
+        overview: filled(e.overview) ?? ""
+        runtime_min: positive(e.runtime)
+        still_path: filled(e.still_path)
+        air_date: filled(e.air_date)
+    } for e in reply.episodes]
+}
+
+/// Films and series matching free text, best first. People are left out, and blank text finds
+/// nothing.
+pub fn search_multi(cfg: TmdbConfig, query: str) -> Vec<SearchHit> needs { keeno.net.HttpsClient } fails { Error } {
+    let wanted = query.trim()
+    if wanted.is_empty() { return [] }
+    let path = "/search/multi?include_adult=false&query="
+    std.enc.push_percent(mut path, wanted, .Component)
+
+    let hits: Vec<SearchHit> = []
+    for r in get<SearchWire>(cfg, path)?.results {
+        let kind: keeno.core.MediaKind = match r.media_type ?? "" {
+            "movie" => .Movie
+            "tv" => .Series
+            _ => continue
+        }
+        let .Some(title) = either(r.title, r.name) else { continue }
+        hits.push(SearchHit {
+            tmdb_id: r.id
+            kind
+            original_title: distinct(either(r.original_title, r.original_name), title)
+            year: year_of(either(r.release_date, r.first_air_date))
+            overview: filled(r.overview) ?? ""
+            poster_path: filled(r.poster_path)
+            backdrop_path: filled(r.backdrop_path)
+            title
+        })
+    }
+    hits
+}
+
+// ---- Requests ----
+
+/// Fetches everything a dossier shows in one round trip.
+priv const DETAILS: str = "append_to_response=credits,images,external_ids,recommendations"
+
+priv fn get<T: std.Json>(cfg: TmdbConfig, path: str) -> T needs { keeno.net.HttpsClient } fails { Error } {
+    let req = keeno.net.Request {
+        headers: [
+            keeno.net.Header { name: "Authorization", value: std.Redacted.new("Bearer ${cfg.bearer_token.expose()}") }
+            keeno.net.Header { name: "Accept", value: std.Redacted.new("application/json") }
+        ]
+        ..keeno.net.Request.get("${cfg.base_url}$path")
+    }
+    let reply = try { keeno.net.HttpsClient.send(req)? } catch { error => fail .Network { error } }
+    match reply.status {
+        200 => std.json.decode_bytes<T>(reply.body) catch { std.json.Bad { .. } => fail .BadResponse }
+        401 | 403 => fail .Unauthorized
+        404 => fail .NotFound
+        429 => fail .RateLimited
+        status => fail .Status { status }
+    }
+}
+
+// ---- Wire format ----
+// TMDb leaves out or nulls almost any field, so only identifiers and lists the reply is useless
+// without are required. Films and series share these structs: films fill `title` and
+// `release_date`, series fill `name` and `first_air_date`.
+
+@derive(std.Json)
+priv struct MediaWire {
+    priv id: u64
+    priv imdb_id: Option<str>
+    priv title: Option<str>
+    priv name: Option<str>
+    priv original_title: Option<str>
+    priv original_name: Option<str>
+    priv release_date: Option<str>
+    priv first_air_date: Option<str>
+    priv runtime: Option<u32>
+    priv episode_run_time: Option<Vec<u32>>
+    priv last_episode_to_air: Option<RuntimeWire>
+    priv overview: Option<str>
+    priv genres: Option<Vec<NamedWire>>
+    priv poster_path: Option<str>
+    priv backdrop_path: Option<str>
+    priv credits: Option<CreditsWire>
+    priv images: Option<ImagesWire>
+    priv external_ids: Option<ExternalIdsWire>
+    priv recommendations: Option<RecommendationsWire>
+}
+
+@derive(Copy, std.Json)
+priv struct RuntimeWire { priv runtime: Option<u32> }
+
+@derive(std.Json)
+priv struct NamedWire { priv name: Option<str> }
+
+@derive(std.Json)
+priv struct CreditsWire { priv crew: Option<Vec<CrewWire>> }
+
+@derive(std.Json)
+priv struct CrewWire { priv name: Option<str>, priv job: Option<str> }
+
+@derive(std.Json)
+priv struct ImagesWire { priv backdrops: Option<Vec<BackdropWire>> }
+
+@derive(std.Json)
+priv struct BackdropWire {
+    priv aspect_ratio: Option<f64>
+    priv width: Option<f64>
+    priv height: Option<f64>
+    priv vote_average: Option<f64>
+    priv vote_count: Option<f64>
+}
+
+@derive(std.Json)
+priv struct ExternalIdsWire { priv imdb_id: Option<str> }
+
+@derive(std.Json)
+priv struct RecommendationsWire { priv results: Option<Vec<IdWire>> }
+
+@derive(Copy, std.Json)
+priv struct IdWire { priv id: u64 }
+
+@derive(std.Json)
+priv struct SeasonWire { priv episodes: Vec<EpisodeWire> }
+
+@derive(std.Json)
+priv struct EpisodeWire {
+    priv id: u64
+    priv episode_number: u32
+    priv name: Option<str>
+    priv overview: Option<str>
+    priv runtime: Option<u32>
+    priv still_path: Option<str>
+    priv air_date: Option<str>
+}
+
+@derive(std.Json)
+priv struct SearchWire { priv results: Vec<HitWire> }
+
+@derive(std.Json)
+priv struct HitWire {
+    priv id: u64
+    priv media_type: Option<str>
+    priv title: Option<str>
+    priv name: Option<str>
+    priv original_title: Option<str>
+    priv original_name: Option<str>
+    priv release_date: Option<str>
+    priv first_air_date: Option<str>
+    priv overview: Option<str>
+    priv poster_path: Option<str>
+    priv backdrop_path: Option<str>
+}
+
+// ---- Mapping ----
+
+priv fn media_from(m: MediaWire, kind: keeno.core.MediaKind) -> TmdbMedia fails { Error } {
+    let .Some(title) = either(m.title, m.name) else { fail .BadResponse }
+    let crew = if m.credits is .Some(c) { c.crew ?? [] } else { [] }
+    let external_imdb: Option<str> = if m.external_ids is .Some(ids) { ids.imdb_id.clone() } else { .None }
+    let backdrops = if m.images is .Some(images) { images.backdrops ?? [] } else { [] }
+    let similar = if m.recommendations is .Some(r) { r.results ?? [] } else { [] }
+    TmdbMedia {
+        tmdb_id: m.id
+        imdb_id: either(m.imdb_id, external_imdb)
+        kind
+        original_title: distinct(either(m.original_title, m.original_name), title)
+        year: year_of(either(m.release_date, m.first_air_date))
+        runtime_min: runtime_of(m)
+        aspect_ratio: ratio_of(backdrops)
+        director: credited(crew, "Director")
+        cinematographer: credited(crew, "Director of Photography")
+        overview: filled(m.overview) ?? ""
+        genres: [name for g in m.genres ?? [] if filled(g.name) is .Some(name)]
+        poster_path: filled(m.poster_path)
+        backdrop_path: filled(m.backdrop_path)
+        similar_tmdb_ids: [r.id for r in similar]
+        title
+    }
+}
+
+/// The text, unless it is missing or blank.
+priv fn filled(text: Option<str>) -> Option<str> {
+    if text is .Some(t) && !t.trim_view().is_empty() { .Some(t.clone()) } else { .None }
+}
+
+/// The first of two texts that is filled in.
+priv fn either(a: Option<str>, b: Option<str>) -> Option<str> {
+    if filled(a) is .Some(t) { .Some(t) } else { filled(b) }
+}
+
+/// TMDb writes 0 for an unknown length.
+priv fn positive(n: Option<u32>) -> Option<u32> {
+    if n is .Some(v) && v > 0 { .Some(v) } else { .None }
+}
+
+priv fn distinct(original: Option<str>, title: str) -> Option<str> {
+    if original is .Some(t) && t != title { .Some(t.clone()) } else { .None }
+}
+
+/// The year of an ISO 8601 date, if it is one cinema could have.
+priv fn year_of(date: Option<str>) -> Option<u32> {
+    let .Some(text) = date else { return .None }
+    let parts = text.split("-")
+    let .Some(head) = parts.get_view(0) else { return .None }
+    let year = std.num.parse_u64(head) ?? 0
+    if year >= 1870 && year < 2200 { .Some(year.to_u32()) } else { .None }
+}
+
+/// Newer series leave `episode_run_time` empty, so the latest episode stands in.
+priv fn runtime_of(m: MediaWire) -> Option<u32> {
+    if positive(m.runtime) is .Some(v) { return .Some(v) }
+    for v in m.episode_run_time ?? [] { if v > 0 { return .Some(v) } }
+    if m.last_episode_to_air is .Some(e) { positive(e.runtime) } else { .None }
+}
+
+priv fn credited(crew: Vec<CrewWire>, job: str) -> Option<str> {
+    let names: Vec<str> = []
+    for c in crew {
+        if c.job is .Some(j) && j == job && filled(c.name) is .Some(name) && !names.contains(name) { names.push(name) }
+    }
+    if names.is_empty() { .None } else { .Some(std.text.join(names, ", ")) }
+}
+
+/// The shape of the best-voted usable backdrop. The first wins a tie.
+priv fn ratio_of(backdrops: Vec<BackdropWire>) -> Option<f64> {
+    let best: Option<f64> = .None
+    let best_average = -1.0
+    let best_count = -1.0
+    for b in backdrops {
+        let .Some(shape) = shape_of(b) else { continue }
+        let average = b.vote_average ?? 0.0
+        let count = b.vote_count ?? 0.0
+        if average > best_average || (average == best_average && count > best_count) {
+            best = .Some(snap(shape))
+            best_average = average
+            best_count = count
+        }
+    }
+    best
+}
+
+/// Width over height. Portrait art and nonsense numbers say nothing about a film's frame.
+priv fn shape_of(b: BackdropWire) -> Option<f64> {
+    let shape = b.aspect_ratio ?? ((b.width ?? 0.0) / (b.height ?? 0.0))
+    if std.f64.is_finite(shape) && shape >= 1.0 { .Some(shape) } else { .None }
+}
+
+priv fn snap(shape: f64) -> f64 {
+    let best = CINEMA_RATIOS[0]
+    for ratio in CINEMA_RATIOS {
+        if std.f64.abs(ratio - shape) < std.f64.abs(best - shape) { best = ratio }
+    }
+    best
+}

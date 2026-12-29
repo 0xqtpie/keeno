@@ -1,0 +1,188 @@
+namespace keeno.brain.artwork
+
+priv const OXBLOOD: [u8; 3] = [92, 18, 22]
+priv const AMBER: [u8; 3] = [214, 138, 48]
+priv const HAL_RED: [u8; 3] = [226, 20, 12]
+priv const PITCH: [u8; 3] = [3, 3, 4]
+priv const GLARE: [u8; 3] = [255, 255, 255]
+
+/// A picture of `field` with a centered rectangle of `detail` covering `share` of each side.
+priv fn picture(w: u32, h: u32, field: [u8; 3], detail: [u8; 3], share: f64) -> image.Image {
+    let pixels: Vec<u8> = []
+    let half_w = w.to_f64() * share / 2.0
+    let half_h = h.to_f64() * share / 2.0
+    for y in 0..h {
+        for x in 0..w {
+            let dx = std.f64.abs(x.to_f64() + 0.5 - w.to_f64() / 2.0)
+            let dy = std.f64.abs(y.to_f64() + 0.5 - h.to_f64() / 2.0)
+            let c = if dx < half_w && dy < half_h { detail } else { field }
+            pixels.push(c[0])
+            pixels.push(c[1])
+            pixels.push(c[2])
+            pixels.push(255)
+        }
+    }
+    image.Image { w, h, pixels }
+}
+
+/// The promises every palette makes: a dark-room ground and readable ink.
+priv fn check_world(w: keeno.core.color_world.ColorWorld) {
+    let ground_l = keeno.core.color_world.oklch_lightness(w.ground)
+    assert ground_l >= 0.14 && ground_l <= 0.19
+    for ink in [w.ink_accent, w.ink_primary, w.ink_muted] {
+        assert keeno.core.color_world.wcag_contrast(ink, w.ground) >= 4.5
+        assert keeno.core.color_world.wcag_contrast(ink, w.surface) >= 4.5
+    }
+}
+
+test "palettes keep the film's colors and stay legible" {
+    provide { std.tasks.PoolTasks } {
+        let mood = extract_color_world_from_image(image.png_encode(picture(320, 180, OXBLOOD, AMBER, 0.5))?)?
+        check_world(mood)
+        // Amber: red over green over blue.
+        assert mood.ink_accent.r > mood.ink_accent.g && mood.ink_accent.g > mood.ink_accent.b
+
+        let hal = extract_color_world_from_image(image.png_encode(picture(320, 180, PITCH, HAL_RED, 0.12))?)?
+        check_world(hal)
+        // HAL's eye covers about 1% of the frame and still sets the accent.
+        assert hal.ink_accent.r.to_u32() > hal.ink_accent.g.to_u32() + 60
+        assert hal.ink_accent.r.to_u32() > hal.ink_accent.b.to_u32() + 60
+
+        let glare = extract_color_world_from_image(image.png_encode(picture(320, 180, GLARE, GLARE, 0.0))?)?
+        check_world(glare)
+    }
+}
+
+test "extraction is repeatable and reads JPEG too" {
+    provide { std.tasks.PoolTasks } {
+        let jpeg = image.jpeg_encode(picture(300, 450, OXBLOOD, AMBER, 0.4), 90)?
+        let first = extract_color_world_from_image(jpeg)?
+        check_world(first)
+        assert extract_color_world_from_image(jpeg)? == first
+    }
+}
+
+test "placeholders get the default world" {
+    provide { std.tasks.PoolTasks } {
+        let dot = image.png_encode(picture(1, 1, HAL_RED, HAL_RED, 1.0))?
+        assert extract_color_world_from_image(dot)? == keeno.core.color_world.default_world()
+
+        let unseen = picture(64, 64, HAL_RED, HAL_RED, 1.0)
+        for i in 0..64 * 64u64 { unseen.pixels[i * 4 + 3] = 0 }
+        assert extract_color_world_from_image(image.png_encode(unseen)?)? == keeno.core.color_world.default_world()
+
+        // Thin strips scale down to one pixel across, not zero.
+        check_world(extract_color_world_from_image(image.png_encode(picture(4000, 2, HAL_RED, HAL_RED, 1.0))?)?)
+        check_world(extract_color_world_from_image(image.png_encode(picture(2, 4000, HAL_RED, HAL_RED, 1.0))?)?)
+    }
+}
+
+test "damaged bytes are refused, never trapped on" {
+    provide { std.tasks.PoolTasks } {
+        let png = image.png_encode(picture(40, 30, OXBLOOD, AMBER, 0.5))?
+        let jpeg = image.jpeg_encode(picture(40, 30, OXBLOOD, AMBER, 0.5), 90)?
+        assert (try extract_color_world_from_image([])) == .Err(Error.Unreadable)
+        assert (try extract_color_world_from_image("<html>404</html>")) == .Err(Error.Unreadable)
+        for end in 0..png.len() - 12 {
+            assert (try extract_color_world_from_image(png.slice(0, end))) == .Err(Error.Unreadable)
+        }
+        // One flipped byte anywhere: checksums catch most of these in a PNG, nothing does in a JPEG.
+        for at in 0..jpeg.len() {
+            let bent = jpeg.clone()
+            bent[at] = bent[at] ^ 0xff
+            if (try extract_color_world_from_image(bent)) is .Ok(world) { check_world(world) }
+        }
+        // A cut JPEG may still show a picture, so only its palette's promises can be checked.
+        for end in 0..jpeg.len() {
+            if (try extract_color_world_from_image(jpeg.slice(0, end))) is .Ok(world) { check_world(world) }
+        }
+    }
+}
+
+test "an image claiming a vast size is refused before it is decoded" {
+    provide { std.tasks.PoolTasks } {
+        // A PPM header is all it takes to claim 40000 by 40000 pixels.
+        assert (try extract_color_world_from_image("P6\n40000 40000\n255\n")) == .Err(Error.TooLarge)
+    }
+}
+
+test "every variant shrinks to its width, lands on disk and decodes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-art")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let poster = image.png_encode(picture(1000, 1500, OXBLOOD, AMBER, 0.5))?
+        let still = image.png_encode(picture(1920, 804, PITCH, HAL_RED, 0.2))?
+        let cases: Vec<(ArtVariant, Vec<u8>, u32, u32, str)> = [
+            (.PosterSm, poster.clone(), 342, 513, "poster_sm.jpg")
+            (.PosterMd, poster, 500, 750, "poster_md.jpg")
+            (.BackdropHd, still.clone(), 1280, 536, "backdrop_hd.jpg")
+            (.StillMd, still, 640, 268, "still_md.jpg")
+        ]
+        for (variant, raw, width, height, file) in cases {
+            let art = resize_and_cache_art(dir, "tmdb:843", variant, raw)?
+            assert art.path == "$dir/art/tmdb:843/$file"
+            assert (art.width, art.height) == (width, height)
+            let stored = image.decode(std.sys.Fs.read(art.path)?, image.Caps.default())?
+            assert (stored.w, stored.h) == (width, height)
+            match art.color_world {
+                .Some(world) => {
+                    check_world(world)
+                    assert world == extract_color_world_from_image(raw)?
+                }
+                .None => assert variant == .StillMd
+            }
+        }
+        // Only the four finished files remain: no temporary ones.
+        assert std.sys.Fs.list("$dir/art/tmdb:843")?.len() == 4
+    }
+}
+
+test "small artwork is never enlarged, and storing again replaces it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-art")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let small = resize_and_cache_art(tmp.path(), "a", .BackdropHd, image.png_encode(picture(300, 200, OXBLOOD, AMBER, 0.5))?)?
+        assert (small.width, small.height) == (300, 200)
+        let next = resize_and_cache_art(tmp.path(), "a", .BackdropHd, image.png_encode(picture(200, 100, PITCH, HAL_RED, 0.5))?)?
+        assert next.path == small.path
+        let stored = image.decode(std.sys.Fs.read(next.path)?, image.Caps.default())?
+        assert (stored.w, stored.h) == (200, 100)
+    }
+}
+
+test "transparent artwork lands on black, not on hidden colors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-art")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ghost = picture(64, 64, GLARE, GLARE, 1.0)
+        for i in 0..64 * 64u64 { ghost.pixels[i * 4 + 3] = 0 }
+        let art = resize_and_cache_art(tmp.path(), "ghost", .PosterSm, image.png_encode(ghost)?)?
+        let stored = image.decode(std.sys.Fs.read(art.path)?, image.Caps.default())?
+        assert stored.pixels[0] < 8
+    }
+}
+
+test "ids that could leave the cache are refused before anything is written" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-art")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let png = image.png_encode(picture(32, 32, OXBLOOD, AMBER, 0.5))?
+        let long: str = ""
+        for _ in 0..129 { long.push("a") }
+        for id in ["", ".", "..", "../etc", "a/b", "/etc", "a\\b", "a\0b", "a..b", ".hidden", "a b", "é", "a\n", long] {
+            assert (try resize_and_cache_art(tmp.path(), id, .PosterSm, png)) == .Err(Error.InvalidMediaId)
+        }
+        assert std.sys.Fs.list(tmp.path())?.is_empty()
+    }
+}
+
+test "an unwritable cache is an error, not a trap" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-art")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.write_text(tmp.join("art"), "a file where the directory should go")?
+        let png = image.png_encode(picture(32, 32, OXBLOOD, AMBER, 0.5))?
+        assert (try resize_and_cache_art(tmp.path(), "a", .PosterSm, png)) is .Err(Error.Write { .. })
+    }
+}
