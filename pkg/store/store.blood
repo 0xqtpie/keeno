@@ -1,10 +1,136 @@
 /// `keeno.store`: where Keeno keeps profiles, media, and watch state.
+///
+/// [[Store.open]] returns one SQLite connection in WAL mode. Each thread or process opens its own;
+/// readers never block the writer, and writers queue for up to [[BUSY_TIMEOUT_MS]].
 namespace keeno.store
 
-/// Newest schema this build understands. `0` means no migrations exist yet.
-pub const SCHEMA_VERSION: u64 = 0
+/// How long a write waits for another connection's transaction before failing `Busy`.
+pub const BUSY_TIMEOUT_MS: i64 = 5000
+
+priv const OPEN_RETRY_MS: i64 = 10
+priv const OPEN_RETRIES: i64 = BUSY_TIMEOUT_MS / OPEN_RETRY_MS
+
+/// Every way the store can fail. Nothing here holds a stored value, so errors are safe to log.
+@derive(Copy, std.Eq, std.Show)
+pub enum Error {
+    /// Another connection held the write lock past [[BUSY_TIMEOUT_MS]]. Safe to retry.
+    Busy
+    /// The write broke a schema rule, such as a missing parent row.
+    Constraint { kind: bsqlite.ConstraintKind }
+    /// A newer Keeno wrote this database. It is left as it was.
+    NewerSchema { found: u64 }
+    /// The file could not be switched to WAL.
+    WalUnavailable
+    /// A stored value did not have the type this build expects.
+    BadRow { column: u64 }
+    /// The database file could not be created.
+    File
+    /// Any other database failure.
+    Engine { error: bsqlite.Error }
+}
+
+/// One open database connection. Close it with [[Store.close]].
+pub linear struct Store {
+    priv db: bsqlite.Database
+}
 
 /// Database file inside `data_dir`, such as `/data/keeno.db`.
 pub fn db_path(data_dir: str) -> str {
     std.path.join(data_dir, "${keeno.core.brand()}.db")
+}
+
+/// Open the database at `path`, creating and migrating it as needed. A new file is readable only by
+/// its owner, because `sources` holds addon URLs and tokens.
+pub fn Store.open(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    create_private(path)?
+    // The busy timeout only exists once a connection does, so opening waits for its turn here.
+    for _ in 0..OPEN_RETRIES {
+        match move (try open_now(path)) {
+            .Ok(s) => return move s,
+            .Err(.Busy) => std.sys.Clock.sleep(std.time.millis(OPEN_RETRY_MS)),
+            .Err(e) => fail e,
+        }
+    }
+    open_now(path)?
+}
+
+/// A private database that lives in memory and disappears on close. It has no WAL.
+pub fn Store.open_memory() -> Store needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let db = try { bsqlite.Database.open_memory_rw()? } catch { e => fail open_error(e) }
+    errdefer bsqlite.Database.close(move db)
+    configure(mut db)?
+    upgrade(mut db)?
+    Store { db: move db }
+}
+
+/// Close the connection. The last one out folds the WAL back into the main file.
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { db } = move s
+    bsqlite.Database.close(move db)
+}
+
+/// Schema version recorded in the database, equal to [[SCHEMA_VERSION]] after a successful open.
+pub fn Store.schema_version(mut s: Store) -> u64 needs { std.sys.Fs } fails { Error } {
+    applied_version(mut s.db)?
+}
+
+priv fn open_now(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail open_error(e) }
+    errdefer bsqlite.Database.close(move db)
+    configure(mut db)?
+    enable_wal(mut db)?
+    upgrade(mut db)?
+    Store { db: move db }
+}
+
+/// Create `path` with mode 0600 if it is missing. SQLite's `-wal` and `-shm` files copy its mode.
+priv fn create_private(path: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        if std.path.parent_view(path) is .Some(dir) && dir != "" { std.sys.Fs.make_dir_all(dir)? }
+        if std.sys.Fs.exists(path)? { return }
+        let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o600)?
+    } catch { std.sys.IoError { .. } => fail .File }
+}
+
+/// Settings that SQLite keeps per connection, so every open sets them again.
+priv fn configure(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    run_script(mut db, "PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}")?
+    run_script(mut db, "PRAGMA foreign_keys = ON")?
+}
+
+priv fn enable_wal(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    run_script(mut db, "PRAGMA journal_mode = WAL")?
+    let mode = fetch(mut db, "PRAGMA journal_mode", [])?
+    let .Some(row) = mode.get(0) else { fail .WalUnavailable }
+    if text_at(row, 0)? != "wal" { fail .WalUnavailable }
+}
+
+priv fn upgrade(mut db: bsqlite.Database) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    migrate(mut db, std.sys.Clock.wall().ns / 1_000_000)?
+}
+
+/// Run SQL that takes no values. Only fixed text from this package belongs here.
+priv fn run_script(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { Error } {
+    try { let _ = db.exec(sql)? } catch { e => fail store_error(db, e) }
+}
+
+/// Run one write with bound values, returning how many rows it changed.
+priv fn run(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { Error } {
+    try { db.exec_params(sql, params)? } catch { e => fail store_error(db, e) }
+}
+
+/// Run one read with bound values.
+priv fn fetch(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+    try { db.query_params(sql, params)? } catch { e => fail store_error(db, e) }
+}
+
+priv fn open_error(error: bsqlite.Error) -> Error {
+    if error is .Busy { .Busy } else { .Engine { error } }
+}
+
+priv fn store_error(db: bsqlite.Database, error: bsqlite.Error) -> Error {
+    if error is .Constraint && db.last_constraint_kind() is .Some(kind) { return .Constraint { kind } }
+    open_error(error)
 }
