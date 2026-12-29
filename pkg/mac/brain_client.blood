@@ -17,7 +17,8 @@ pub enum BrainAsk {
     Media { media_id: str, profile_id: str, gen: u64, kind: str = "" }
     /// `quick` settles for the first version that starts at once, to play it: `gen` is
     /// `AppState.play_gen`. Otherwise every source answers, for the dossier `gen` names.
-    Streams { media_id: str, episode_id: Option<str>, quick: bool, gen: u64, kind: str = "" }
+    /// `caps` says what this Mac's screen can show.
+    Streams { media_id: str, episode_id: Option<str>, quick: bool, gen: u64, kind: str = "", caps: keeno.core.models.ClientCaps = keeno.core.models.ClientCaps.dell_sdr() }
     /// Looks for titles in the library and the whole online catalog. `gen` is `AppState.search_gen`.
     Search { query: str, gen: u64 }
     /// Puts a channel's next episode on air. `gen` is `ChannelItem.tuning`.
@@ -245,10 +246,11 @@ priv struct ResolveWire {
     @std.Json(omit_empty)
     kind: Option<str>
     fast: bool
+    client_caps: CapsWire
 }
 
 /// `keeno.core.models.ClientCaps` as the brain reads it.
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct CapsWire {
     max_width: u32
     max_height: u32
@@ -259,6 +261,14 @@ priv struct CapsWire {
     supports_av1: bool
     max_audio_channels: u8
     max_bitrate_kbps: u32
+}
+
+priv fn CapsWire.of(caps: keeno.core.models.ClientCaps) -> CapsWire {
+    CapsWire {
+        max_width: caps.max_width, max_height: caps.max_height, supports_hdr10: caps.supports_hdr10, supports_dv: caps.supports_dv
+        can_tonemap_dv_p5: caps.can_tonemap_dv_p5, supports_hevc: caps.supports_hevc, supports_av1: caps.supports_av1
+        max_audio_channels: caps.max_audio_channels, max_bitrate_kbps: caps.max_bitrate_kbps
+    }
 }
 
 @derive(std.Json)
@@ -443,9 +453,9 @@ priv fn answer(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsClie
             let w = std.json.decode_bytes<SearchWire>(get_within(base, "search?q=${escaped(query)}", SEARCH_MS)?) ?? fail BrainError.Garbled
             .Found { films: [film_of(x) for x in w.results], note: w.note ?? "", gen }
         }
-        .Streams { media_id, episode_id, quick, gen, kind } => {
+        .Streams { media_id, episode_id, quick, gen, kind, caps } => {
             let far = is_catalog_id(media_id) && !kind.is_empty()
-            let body = std.json.encode(ResolveWire { media_id: media_id.clone(), episode_id: episode_id.clone(), kind: if far { .Some(kind.clone()) } else { .None }, fast: quick })
+            let body = std.json.encode(ResolveWire { media_id: media_id.clone(), episode_id: episode_id.clone(), kind: if far { .Some(kind.clone()) } else { .None }, fast: quick, client_caps: CapsWire.of(caps) })
             let w = std.json.decode_bytes<StreamsWire>(post(base, "streams/resolve", body, SOURCES_MS)?) ?? fail BrainError.Garbled
             .Streams { media_id: media_id.clone(), episode_id: episode_id.clone(), streams: [stream_of(x) for x in w.streams], quick, gen }
         }
@@ -573,22 +583,17 @@ pub fn join_url(base: str, room: str) -> str { "$base/remote/match?room=${escape
 
 /// A title worth having ready before Play is pressed.
 @derive(std.Eq, std.Show)
-pub struct Prewarm { pub media_id: str, pub series: bool, pub imdb_id: str }
+pub struct Prewarm { pub media_id: str, pub series: bool, pub imdb_id: str, pub caps: keeno.core.models.ClientCaps = keeno.core.models.ClientCaps.dell_sdr() }
 
 /// Has the brain find and open a title's best version. Nobody waits for the answer: without it Play
 /// only takes longer.
 pub fn prewarm(base: str, want: Prewarm) needs { keeno.net.HttpsClient } {
-    let caps = keeno.core.models.ClientCaps.dell_sdr()
     let body = PrewarmWire {
         media_id: want.media_id.clone()
         kind: if want.series { "series" } else { "movie" }
         imdb_id: if want.imdb_id.is_empty() { .None } else { .Some(want.imdb_id.clone()) }
-        // What `streams/resolve` assumes of a client that doesn't say, so that both pick the same version.
-        client_caps: CapsWire {
-            max_width: caps.max_width, max_height: caps.max_height, supports_hdr10: caps.supports_hdr10, supports_dv: caps.supports_dv
-            can_tonemap_dv_p5: caps.can_tonemap_dv_p5, supports_hevc: caps.supports_hevc, supports_av1: caps.supports_av1
-            max_audio_channels: caps.max_audio_channels, max_bitrate_kbps: caps.max_bitrate_kbps
-        }
+        // The same as `BrainAsk.Streams` sends later: the brain keeps what it found for one kind of screen.
+        client_caps: CapsWire.of(want.caps)
     }
     let _ = try post(base, "streams/prewarm", std.json.encode(body), SOURCES_MS)
 }
@@ -883,11 +888,9 @@ fn AppState.heard(mut s: AppState, move reply: BrainReply, mut c: ui.Cmds<AppMsg
             }
             if d.film.kept { fuller.kept = true; fuller.place = .Ssd }
             next.film = fuller
-            if film.series {
-                next.seeking_streams = false
-                next.show_episodes(episodes)
-            }
+            if film.series { next.seeking_streams = false }
             s.dossier = .Some(next)
+            if film.series { s.list_episodes(episodes) }
             if !d.film.in_library {
                 // It is the household's now. Its picture may have a better source, too.
                 s.ask(.Library { profile_id: s.who() })

@@ -281,7 +281,7 @@ pub struct DossierState {
     pub season: u32 = 0
     /// How many of its episodes to show.
     pub rows: u64 = EPISODE_PAGE
-    /// The id of the episode Play starts, empty to shuffle.
+    /// The id of the episode Play starts, always one of the season on show. Empty until any is listed.
     pub episode: str = ""
     /// Versions of the film, or of the chosen episode. Best first.
     pub streams: Vec<StreamOption> = []
@@ -308,13 +308,29 @@ pub fn DossierState.chosen(d: DossierState) -> Option<EpisodeItem> {
     .None
 }
 
-/// Lists a series' episodes, open at the season that is under way, or else at the first.
-fn DossierState.show_episodes(mut d: DossierState, episodes: Vec<EpisodeItem>) {
-    d.episodes = episodes.clone()
-    d.season = d.seasons().get_cloned(0) ?? 0
-    for e in episodes {
-        if e.progress > 0.0 || (!d.film.episode.is_empty() && d.film.episode.starts_with(e.code())) { d.season = e.season; break }
-    }
+/// The first episode of a season.
+fn DossierState.first_of(d: DossierState, season: u32) -> Option<EpisodeItem> {
+    let first: Option<EpisodeItem> = .None
+    for e in d.episodes { if e.season == season && (first is .None || (first is .Some(f) && e.episode < f.episode)) { first = .Some(e.clone()) } }
+    first
+}
+
+/// Where to go on with a series: the episode under way, or else the first of the first season.
+/// Specials count only for a series that has nothing else.
+fn DossierState.next_up(d: DossierState) -> Option<EpisodeItem> {
+    let start = d.seasons().get_cloned(0) ?? return .None
+    let regular = [e.clone() for e in d.episodes if e.season > 0 || start == 0]
+    for e in regular { if !d.film.episode.is_empty() && d.film.episode.starts_with(e.code()) { return .Some(e.clone()) } }
+    for e in regular { if e.progress > 0.0 { return .Some(e.clone()) } }
+    d.first_of(start)
+}
+
+/// Opens an episode's season, far enough down to see the episode.
+fn DossierState.turn_to(mut d: DossierState, e: EpisodeItem) {
+    d.season = e.season
+    let before: u64 = 0
+    for other in d.episodes { if other.season == e.season && other.episode < e.episode { before += 1 } }
+    d.rows = EPISODE_PAGE * (before / EPISODE_PAGE + 1)
 }
 
 @derive(std.Eq, std.Show)
@@ -486,6 +502,8 @@ pub struct AppState {
     pub now_sec: i64 = 0
     pub brain: BrainLink = .Sample
     pub brain_url: str = DEFAULT_BRAIN
+    /// What the screen the window is on can show.
+    pub caps: keeno.core.models.ClientCaps = keeno.core.models.ClientCaps.dell_sdr()
     /// What Play is waiting for. Without a path, for a version to play; without a `media_id` either,
     /// for its channel to pick an episode.
     pub pending_play: Option<Playable> = .None
@@ -808,7 +826,8 @@ pub fn update(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
         .CacheToSsd => s.cache_to_ssd(mut c)
         .ShuffleSeries { id } => s.shuffle_series(id, mut c)
         .PickSeason { season } => {
-            if s.dossier is .Some(d) && d.seasons().contains(season) { s.dossier = .Some(DossierState { season, rows: EPISODE_PAGE, ..d.clone() }) }
+            // Play goes along to the new season, and never starts an episode that is out of sight.
+            if s.dossier is .Some(d) && season != d.season && d.first_of(season) is .Some(e) { s.pick_episode(e.id) }
         }
         .MoreEpisodes => { if s.dossier is .Some(d) { s.dossier = .Some(DossierState { rows: d.rows + EPISODE_PAGE, ..d.clone() }) } }
         .PickEpisode { id } => s.pick_episode(id)
@@ -989,7 +1008,7 @@ fn AppState.warm(mut s: AppState, f: FilmCard) {
     s.warmed = [w.clone() for w in s.warmed if w.at <= s.now_sec && s.now_sec - w.at < WARM_S]
     if s.warmed.any({ w => w.id == f.id }) { return }
     s.warmed.push(Warmed { id: f.id.clone(), at: s.now_sec })
-    s.outbox.push(.Prewarm { want: Prewarm { media_id: f.id.clone(), series: f.series, imdb_id: f.imdb_id.clone() } })
+    s.outbox.push(.Prewarm { want: Prewarm { media_id: f.id.clone(), series: f.series, imdb_id: f.imdb_id.clone(), caps: s.caps } })
 }
 
 /// Esc: closes the topmost layer, and otherwise returns Home.
@@ -1047,13 +1066,19 @@ fn AppState.open_film(mut s: AppState, f: FilmCard) {
     if live {
         s.warm(f)
         s.ask(.Media { media_id: id.clone(), profile_id: s.who(), gen: s.dossier_gen, kind: f.kind() })
-        // Which episode of a series to play is the shuffle's to say, until one is chosen.
-        if !f.series { s.ask(.Streams { media_id: id, episode_id: .None, quick: false, gen: s.dossier_gen, kind: f.kind() }) }
-    } else if f.series && s.dossier is .Some(d) {
-        let next = d.clone()
-        next.show_episodes([e.item() for e in sample_episodes() if e.series_id == id])
-        s.dossier = .Some(next)
+        // Those of a series are asked for once its episodes are known, and one is chosen.
+        if !f.series { s.ask(.Streams { media_id: id, episode_id: .None, quick: false, gen: s.dossier_gen, kind: f.kind(), caps: s.caps }) }
+    } else if f.series {
+        s.list_episodes([e.item() for e in sample_episodes() if e.series_id == id])
     }
+}
+
+/// Lists a series' episodes in its dossier, and chooses the one to go on with unless one is chosen.
+fn AppState.list_episodes(mut s: AppState, episodes: Vec<EpisodeItem>) {
+    let .Some(d) = s.dossier.clone() else { return }
+    let next = DossierState { episodes: episodes.clone(), ..d.clone() }
+    s.dossier = .Some(next.clone())
+    if next.chosen() is .None && next.next_up() is .Some(e) { s.pick_episode(e.id) }
 }
 
 fn AppState.pick_episode(mut s: AppState, id: str) {
@@ -1062,12 +1087,13 @@ fn AppState.pick_episode(mut s: AppState, id: str) {
     let .Some(e) = next.chosen() else { return }
     // A second click changes nothing, unless there is something to try again.
     if d.episode == id && (d.seeking_streams || !d.streams.is_empty()) { return }
+    if d.season != e.season || d.episode.is_empty() { next.turn_to(e) }
     let live = s.brain is .Online
     s.dossier_gen += 1
     next.seeking_streams = live
     if !live { next.streams = sample_streams(FilmCard { series: false, runtime_min: e.runtime_min, ..d.film.clone() }) }
     s.dossier = .Some(next)
-    s.ask(.Streams { media_id: d.film.id.clone(), episode_id: .Some(id.clone()), quick: false, gen: s.dossier_gen, kind: d.film.kind() })
+    s.ask(.Streams { media_id: d.film.id.clone(), episode_id: .Some(id.clone()), quick: false, gen: s.dossier_gen, kind: d.film.kind(), caps: s.caps })
 }
 
 /// Plays an episode's best version, or the one picked if the episode is the chosen one.
@@ -1078,7 +1104,7 @@ fn AppState.play_episode(mut s: AppState, id: str, mut c: ui.Cmds<AppMsg>) {
         if e.id != id { continue }
         if !(s.brain is .Online) { s.play_title(d.film, d.audio, mut c); return }
         let gen = s.await_play(episode_to_play(d, e, s.who()))
-        s.ask(.Streams { media_id: d.film.id.clone(), episode_id: .Some(id.clone()), quick: true, gen, kind: d.film.kind() })
+        s.ask(.Streams { media_id: d.film.id.clone(), episode_id: .Some(id.clone()), quick: true, gen, kind: d.film.kind(), caps: s.caps })
         return
     }
 }
@@ -1118,7 +1144,7 @@ fn AppState.play_title(mut s: AppState, f: FilmCard, audio: keeno.core.models.Au
     if f.series && !f.in_library { s.open_film(f); return }
     if f.series { s.shuffle_series(f.id, mut c); return }
     let gen = s.await_play(Playable { path: "", media_id: f.id.clone(), title: f.title.clone(), original: f.pairing(), audio, resume_at: f.progress.to_f64(), profile_id: s.who() })
-    s.ask(.Streams { media_id: f.id.clone(), episode_id: .None, quick: true, gen, kind: f.kind() })
+    s.ask(.Streams { media_id: f.id.clone(), episode_id: .None, quick: true, gen, kind: f.kind(), caps: s.caps })
 }
 
 /// Plays the version picked in the dossier. A series without a chosen episode is shuffled.
@@ -1234,7 +1260,7 @@ fn AppState.told(mut s: AppState, event: FeedEvent, mut c: ui.Cmds<AppMsg>) {
             })
             // Their Home may be old, or not here at all. A new one that comes before the film starts counts.
             if whose != s.who() { s.ask(.Home { profile_id: whose }) }
-            s.ask(.Streams { media_id: media_id.clone(), episode_id: episode_id.clone(), quick: true, gen })
+            s.ask(.Streams { media_id: media_id.clone(), episode_id: episode_id.clone(), quick: true, gen, caps: s.caps })
         }
         .ThrowChannel { title } => s.tell("${if title.is_empty() { "Live channels" } else { title }} can't be sent to this Mac yet.", mut c)
         .Matched { room_id, media_id, title } => {
@@ -1245,6 +1271,7 @@ fn AppState.told(mut s: AppState, event: FeedEvent, mut c: ui.Cmds<AppMsg>) {
             s.match_night.found = .Some(f.clone())
             if s.tab is .Match { s.tell("You both want ${f.title}. Press Space to play it.", mut c) }
         }
+        .LibraryChanged => s.see_synced()
         // For the film that plays, if one does.
         .Play | .Pause | .TogglePause | .SeekBy { .. } | .SeekTo { .. } | .Audio { .. } | .Next => {}
     }
@@ -1432,7 +1459,7 @@ fn AppState.play_on_air(mut s: AppState, mini: bool, mut c: ui.Cmds<AppMsg>) {
     }
     if !(s.brain is .Online) { s.tell("${a.series} is part of the sample library. Start keeno-brain to play your own channels.", mut c); return }
     let gen = s.await_play(Playable { path: "", media_id: a.series_id.clone(), episode_id: .Some(a.episode_id.clone()), title: "${a.series} ${a.code}", audio: ch.audio, mini, channel: ch.id.clone(), profile_id: s.who() })
-    s.ask(.Streams { media_id: a.series_id.clone(), episode_id: .Some(a.episode_id.clone()), quick: true, gen })
+    s.ask(.Streams { media_id: a.series_id.clone(), episode_id: .Some(a.episode_id.clone()), quick: true, gen, caps: s.caps })
 }
 
 /// Any series in one tap: its own channel, made the first time.

@@ -1,0 +1,150 @@
+namespace keeno.store
+
+// One title, one row. A film can reach the library twice: as `film:heat:1995` from a file's name, and
+// as `imdb:tt0113277` because somebody opened it in the catalog. Once both are known to be the same,
+// everything moves to one row. The other id stays as an alias, so that the next scan and a client that
+// still holds it find the row that is left.
+
+/// Titles that came from the online catalog, which are named by their IMDb id.
+pub fn Store.list_catalog_titles(mut s: Store, kind: keeno.core.MediaKind) -> Vec<MediaItem> needs { std.sys.Fs } fails { Error } {
+    // `;` follows `:`.
+    let found = fetch(mut s.db, "SELECT ${MEDIA_COLUMNS} FROM media_items WHERE id >= 'imdb:' AND id < 'imdb;' AND kind = ?1 ORDER BY id", [text(media_kind_text(kind))])?
+    [media_from(row)? for row in found.rows]
+}
+
+/// From now on `alias` names the title `media_id` too. A title that has `alias` as its own id keeps it.
+pub fn Store.add_media_alias(mut s: Store, alias: str, media_id: str) needs { std.sys.Fs } fails { Error } {
+    if alias == media_id { return }
+    let _ = run(mut s.db, """
+        INSERT INTO media_aliases (alias, media_id) VALUES (?1, ?2)
+        ON CONFLICT(alias) DO UPDATE SET media_id = excluded.media_id
+    """, [text(alias), text(media_id)])?
+}
+
+/// Moves files, episodes, progress, watchlists, channels and cached copies from the title `from` to
+/// `into`, all or nothing, then drops `from`. What `into` lacks is filled in, except for artwork, which
+/// is kept by id. Returns whether that happened: two titles of different kinds, or with different IMDb
+/// ids, are not the same one.
+pub fn Store.merge_media(mut s: Store, from: str, into: str) -> bool needs { std.sys.Fs } fails { Error } {
+    run_script(mut s.db, "BEGIN IMMEDIATE")?
+    errdefer roll_back(mut s.db)
+    let merged = merge_now(mut s, from, into)?
+    run_script(mut s.db, "COMMIT")?
+    merged
+}
+
+/// Merges all titles of one kind with this IMDb id. The one from the catalog stays, or else the oldest.
+/// Returns the id of what is left, or `.None` if there is no such title.
+pub fn Store.unite_media(mut s: Store, kind: keeno.core.MediaKind, imdb_id: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    if !imdb_id.starts_with("tt") { return .None }
+    let found = fetch(mut s.db, "SELECT id FROM media_items WHERE imdb_id = ?1 AND kind = ?2 ORDER BY rowid", [text(imdb_id), text(media_kind_text(kind))])?
+    let ids = [text_at(row, 0)? for row in found.rows]
+    let kept = ids.find({ id => id.starts_with("imdb:") }) ?? ids.get_cloned(0) ?? return .None
+    for id in ids { if id != kept { let _ = s.merge_media(id, kept)? } }
+    .Some(kept.clone())
+}
+
+/// [[Store.unite_media]] for every IMDb id that more than one title has. Returns how many ids that were.
+pub fn Store.unite_split_titles(mut s: Store) -> u64 needs { std.sys.Fs } fails { Error } {
+    let found = fetch(mut s.db, "SELECT kind, imdb_id FROM media_items WHERE imdb_id IS NOT NULL GROUP BY kind, imdb_id HAVING count(*) > 1", [])?
+    let split = [(text_at(row, 0)?, text_at(row, 1)?) for row in found.rows]
+    for (kind, imdb_id) in split {
+        let _ = s.unite_media(if kind == "series" { .Series } else { .Movie }, imdb_id)?
+    }
+    split.len()
+}
+
+/// The body of [[Store.merge_media]], under the write lock.
+priv fn merge_now(mut s: Store, from: str, into: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let old = s.get_media(from)? ?? return false
+    let kept = s.get_media(into)? ?? return false
+    if old.id == kept.id || old.kind != kept.kind { return false }
+    if old.imdb_id is .Some(a) && kept.imdb_id is .Some(b) && a != b { return false }
+
+    // Episodes that both have, by their old id.
+    let now_at: Map<str, str> = []
+    let there: Map<str, str> = []
+    for e in s.list_episodes(kept.id)? { there.insert("${e.season} ${e.episode}", e.id.clone()) }
+    for e in s.list_episodes(old.id)? {
+        let .Some(same) = there.get_cloned("${e.season} ${e.episode}") else {
+            let _ = run(mut s.db, "UPDATE episodes SET series_id = ?2 WHERE id = ?1", [text(e.id), text(kept.id)])?
+            continue
+        }
+        for table in ["local_files", "ssd_cache", "channel_history", "episode_aliases"] {
+            let _ = run(mut s.db, "UPDATE $table SET episode_id = ?2 WHERE episode_id = ?1", [text(e.id), text(same)])?
+        }
+        let _ = run(mut s.db, """
+            INSERT INTO episode_aliases (alias, episode_id) VALUES (?1, ?2)
+            ON CONFLICT(alias) DO UPDATE SET episode_id = excluded.episode_id
+        """, [text(e.id), text(same)])?
+        fill_episode(mut s, same, e)?
+        now_at.insert(e.id.clone(), same)
+    }
+
+    let seen = fetch(mut s.db, "SELECT ${WATCH_COLUMNS} FROM watch_state WHERE media_id = ?1", [text(old.id)])?
+    for row in seen.rows {
+        let state = watch_state_from(row)?
+        state.media_id = kept.id.clone()
+        if state.episode_id is .Some(id) && now_at.get_cloned(id) is .Some(same) { state.episode_id = .Some(same) }
+        if s.get_watch_state(state.profile_id, kept.id, state.episode_id)? is .Some(other) {
+            // The latest viewing says where to go on, and both count.
+            let plays = std.i64.saturating_add(state.play_count, other.play_count)
+            if other.last_watched_at > state.last_watched_at { state = other }
+            state.play_count = plays
+        }
+        s.upsert_watch_state(state)?
+    }
+    let listed = fetch(mut s.db, "SELECT ${LETTERBOXD_COLUMNS} FROM letterboxd_entries WHERE media_id = ?1", [text(old.id)])?
+    for row in listed.rows {
+        let entry = letterboxd_from(row)?
+        entry.media_id = kept.id.clone()
+        if s.get_letterboxd_entry(entry.profile_id, kept.id)? is .Some(other) {
+            entry.in_watchlist = entry.in_watchlist || other.in_watchlist
+            entry.watched = entry.watched || other.watched
+            if other.rating_half_stars is .Some(_) && (entry.rating_half_stars is .None || other.synced_at > entry.synced_at) { entry.rating_half_stars = other.rating_half_stars }
+            if entry.lists_json == "[]" { entry.lists_json = other.lists_json.clone() }
+            entry.synced_at = std.num.max(entry.synced_at, other.synced_at)
+        }
+        s.upsert_letterboxd_entry(entry)?
+    }
+    for table in ["local_files", "ssd_cache", "media_aliases"] {
+        let _ = run(mut s.db, "UPDATE $table SET media_id = ?2 WHERE media_id = ?1", [text(old.id), text(kept.id)])?
+    }
+    // A channel names its shows in JSON, where an id stands between quotes.
+    let _ = run(mut s.db, """
+        UPDATE channels SET shows_json = replace(shows_json, ?1, ?2), season_filters_json = replace(season_filters_json, ?1, ?2)
+    """, [text(std.json.encode(old.id)), text(std.json.encode(kept.id))])?
+
+    // Takes along what was copied above, and what the next lookup finds out again.
+    let _ = run(mut s.db, "DELETE FROM media_items WHERE id = ?1", [text(old.id)])?
+    s.add_media_alias(old.id, kept.id)?
+    s.upsert_media(MediaItem {
+        // The old row is gone, so its TMDb id is free.
+        tmdb_id: either(kept.tmdb_id, old.tmdb_id), imdb_id: either(kept.imdb_id, old.imdb_id)
+        original_title: either(kept.original_title, old.original_title), year: either(kept.year, old.year)
+        runtime_min: either(kept.runtime_min, old.runtime_min), aspect_ratio: either(kept.aspect_ratio, old.aspect_ratio)
+        director: either(kept.director, old.director), cinematographer: either(kept.cinematographer, old.cinematographer)
+        overview: either(kept.overview, old.overview), genres_json: if kept.genres_json == "[]" { old.genres_json } else { kept.genres_json }
+        updated_at: std.num.max(kept.updated_at, old.updated_at)
+        ..kept
+    })?
+    true
+}
+
+/// Gives episode `id` what it lacks and `from` has. A title that only counts, such as `Episode 7`, is
+/// what the scanner writes when a file's name has none, and Cinemeta before an episode is announced.
+priv fn fill_episode(mut s: Store, id: str, from: Episode) needs { std.sys.Fs } fails { Error } {
+    let e = s.get_episode(id)? ?? return
+    let full = Episode {
+        title: if is_nameless(e) && !from.title.is_empty() { from.title.clone() } else { e.title.clone() }
+        overview: either(e.overview, from.overview), runtime_min: either(e.runtime_min, from.runtime_min)
+        still_path: either(e.still_path, from.still_path), air_date: either(e.air_date, from.air_date)
+        ..e.clone()
+    }
+    if full != e { s.upsert_episode(full)? }
+}
+
+priv fn is_nameless(e: Episode) -> bool { e.title.is_empty() || e.title == "TBA" || e.title == "Episode ${e.episode}" }
+
+/// `a` if it holds something, otherwise `b`.
+priv fn either<T: std.Clone>(a: Option<T>, b: Option<T>) -> Option<T> { if a is .Some(_) { a.clone() } else { b.clone() } }

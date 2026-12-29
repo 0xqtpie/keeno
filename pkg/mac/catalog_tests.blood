@@ -214,10 +214,16 @@ priv fn part(season: u32, episode: u32) -> EpisodeItem { EpisodeItem { id: "s1:s
 
 /// A series' dossier with `episodes`, as the brain fills it.
 priv fn series_sheet(episodes: Vec<EpisodeItem>) -> AppState {
+    let s = opened_sheet(episodes)
+    s.outbox = []
+    s
+}
+
+/// The same, with what the brain was asked for it still in the outbox.
+priv fn opened_sheet(episodes: Vec<EpisodeItem>) -> AppState {
     let s = household([FilmCard { series: true, ..title("s1", "Show") }])
     let _ = act(mut s, [.OpenFilm { id: "s1" }])
     let _ = act(mut s, [.Brain { reply: .Media { film: FilmCard { series: true, ..title("s1", "Show") }, seasons: [1, 2], ratings: [], gen: s.dossier_gen, episodes: episodes.clone() } }])
-    s.outbox = []
     s
 }
 
@@ -228,7 +234,7 @@ priv fn versions(id: str, tokens: Vec<str>, quick: bool, gen: u64) -> AppMsg {
 test "a series lists its seasons, and opens at the one under way" {
     let s = series_sheet([part(0, 1), part(2, 1), part(1, 1), part(1, 2)])
     let d = sheet(s)?
-    assert d.seasons() == [1, 2, 0] && d.season == 1 && d.episode.is_empty() && !d.seeking_streams
+    assert d.seasons() == [1, 2, 0] && d.season == 1 && d.episode == "s1:s1e1" && d.seeking_streams
     let _ = act(mut s, [.PickSeason { season: 0 }])
     assert sheet(s)?.season == 0
     let _ = act(mut s, [.PickSeason { season: 9 }])
@@ -236,7 +242,9 @@ test "a series lists its seasons, and opens at the one under way" {
     s = series_sheet([part(1, 1), EpisodeItem { progress: 0.5, left_min: 11, ..part(2, 1) }])
     assert sheet(s)?.season == 2
     // Specials alone are still something to watch.
-    assert sheet(series_sheet([part(0, 1)]))?.seasons() == [0]
+    assert sheet(series_sheet([part(0, 1)]))?.seasons() == [0] && sheet(series_sheet([part(0, 1)]))?.episode == "s1:s0e1"
+    let none = sheet(series_sheet([]))?
+    assert none.episode.is_empty() && !none.seeking_streams
     // A daily show is listed in parts, and seasons counted in years or by the dozen have room.
     let long = [part(1, n) for n in 1..400u32]
     s = series_sheet(long)
@@ -247,8 +255,102 @@ test "a series lists its seasons, and opens at the one under way" {
     for w in [700.0f32, 1280.0] { assert drawn(series_sheet(years), w, 900.0) > 60 }
 }
 
+/// The episodes whose versions the brain was asked for, slowly or to play at once.
+priv fn sought(mut s: AppState, at_once: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in questions(mut s) { if a is .Streams { episode_id, quick, .. } && quick == at_once { out.push((episode_id ?? "").clone()) } }
+    out
+}
+
+test "a series opens at S01E01, not at a special, and has its versions looked up" {
+    // As Cinemeta lists The Office: specials first.
+    let s = opened_sheet([part(0, 3), part(0, 4), part(2, 1), part(1, 2), part(1, 1)])
+    let d = sheet(s)?
+    assert (d.chosen() ?? fail std.NotFound {}).code() == "S01E01" && d.season == 1
+    assert sought(mut s, false) == ["s1:s1e1"]
+    // Space plays that one.
+    let _ = act(mut s, [versions("s1:s1e1", ["pilot"], false, s.dossier_gen), .PlaySelected])
+    let .Some(Effect.Play { film }) = s.outbox.get_cloned(0) else { fail std.NotFound {} }
+    assert film.episode_id == .Some("s1:s1e1") && film.title == "Show S01E01"
+    // A special that was begun doesn't come before the first season, and an episode under way does.
+    let special = EpisodeItem { progress: 0.4, left_min: 9, ..part(0, 3) }
+    assert sheet(series_sheet([special.clone(), part(1, 1)]))?.episode == "s1:s1e1"
+    assert sheet(series_sheet([special, part(1, 1), EpisodeItem { progress: 0.4, left_min: 9, ..part(3, 2) }]))?.episode == "s1:s3e2"
+    // One far down a long season is on the page, too.
+    let long = [part(1, n) for n in 1..200u32]
+    long.push(EpisodeItem { progress: 0.4, left_min: 9, ..part(1, 200) })
+    assert sheet(series_sheet(long))?.rows >= 200
+}
+
+test "another season takes Play along, and leaves the last one's versions behind" {
+    let s = series_sheet([part(0, 3), part(1, 1), part(1, 2)])
+    let _ = act(mut s, [.PickSeason { season: 0 }, versions("s1:s0e3", ["special"], false, s.dossier_gen + 1)])
+    let _ = act(mut s, [versions("s1:s0e3", ["special", "other"], false, s.dossier_gen), .PickStream { ix: 1 }])
+    let special = sheet(s)?
+    assert special.episode == "s1:s0e3" && special.streams.len() == 2 && special.selected == 1
+    let old = s.dossier_gen
+    s.outbox = []
+
+    let _ = act(mut s, [.PickSeason { season: 1 }])
+    let d = sheet(s)?
+    assert d.season == 1 && (d.chosen() ?? fail std.NotFound {}).code() == "S01E01"
+    assert d.streams.is_empty() && d.selected == 0 && d.seeking_streams && s.dossier_gen > old
+    assert sought(mut s, false) == ["s1:s1e1"]
+    // Late answers about the special change nothing, and Space at once is about S01E01.
+    let _ = act(mut s, [versions("s1:s0e3", ["special"], false, old), .PlaySelected])
+    assert sheet(s)?.streams.is_empty() && sought(mut s, true) == ["s1:s1e1"]
+    assert (s.pending_play.clone() ?? fail std.NotFound {}).episode_id == .Some("s1:s1e1")
+    // The season on show again asks for nothing, and keeps the episode picked in it.
+    let _ = act(mut s, [.PickEpisode { id: "s1:s1e2" }])
+    s.outbox = []
+    let _ = act(mut s, [.PickSeason { season: 1 }])
+    assert sheet(s)?.episode == "s1:s1e2" && s.outbox.is_empty()
+}
+
+test "Home fills in by itself once the brain has catalogs" {
+    let s = household([])
+    let _ = act(mut s, [.Feed { event: feed_event("sync_complete", "{\"films\":0}") ?? fail std.NotFound {} }])
+    let asks = questions(mut s)
+    assert asks.any({ a => a is .Home { profile_id } && profile_id == "p2" }) && asks.any({ a => a is .Library { .. } })
+    let popular = HomeData { shelves: [Shelf { kind: .Other, title: "Popular Films", items: [far("imdb:tt1", "Dune")] }], loaded: true }
+    let _ = act(mut s, [.Brain { reply: .Home { profile_id: "p2", data: popular } }])
+    assert s.homes[2].shelves.len() == 1 && s.homes[2].shelves[0].items[0].title == "Dune"
+    // Without a brain there is nobody to ask.
+    s = AppState.sample()
+    let _ = act(mut s, [.Feed { event: .LibraryChanged }])
+    assert s.outbox.is_empty()
+}
+
+test "the brain hears what this screen can show, the same for warming up and for playing" {
+    let xdr = keeno.core.models.ClientCaps.macbook_xdr()
+    let s = household([title("m1", "Heat"), FilmCard { series: true, ..title("s1", "Show") }])
+    s.caps = xdr
+    let _ = act(mut s, [.OpenFilm { id: "m1" }, .PlayFilm { id: "m1" }])
+    let warmed: u64 = 0
+    let asked: u64 = 0
+    for e in s.outbox {
+        match e {
+            .Prewarm { want } => { assert want.caps == xdr; warmed += 1 }
+            .Ask { ask } => { if ask is .Streams { caps, .. } { assert caps == xdr; asked += 1 } }
+            _ => {}
+        }
+    }
+    assert warmed == 1 && asked == 2
+
+    let sent = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move sent)
+    provide { std.sys.Host, Recorder(sent, []) } {
+        prewarm(HOST, Prewarm { media_id: "m1", series: false, imdb_id: "", caps: xdr })
+        let _ = ask_brain(HOST, .Streams { media_id: "m1", episode_id: .None, quick: true, gen: 1, caps: xdr })
+    }
+    let bodies = wire(sent)
+    let says = "\"client_caps\":{\"max_width\":3840,\"max_height\":2160,\"supports_hdr10\":true,\"supports_dv\":true,\"can_tonemap_dv_p5\":true,"
+    assert bodies.len() == 2 && bodies[0].contains(says) && bodies[1].contains(says)
+}
+
 test "the chosen episode is the one that plays" {
     let s = series_sheet([part(1, 1), EpisodeItem { progress: 0.5, left_min: 11, ..part(1, 2) }])
+    assert sheet(s)?.episode == "s1:s1e2"
     let _ = act(mut s, [.SetAudio { to: .DialogueBoost }, .PickEpisode { id: "s1:s1e1" }])
     let first = s.dossier_gen
     let _ = act(mut s, [.PickEpisode { id: "s1:s1e2" }, .PickEpisode { id: "s1:s1e2" }, .PickEpisode { id: "nothing" }])
@@ -267,7 +369,7 @@ test "the chosen episode is the one that plays" {
 }
 
 test "an episode's own button plays it without waiting for every source" {
-    let s = series_sheet([part(1, 1), part(1, 2)])
+    let s = series_sheet([part(1, 2), part(1, 1)])
     let _ = act(mut s, [.PlayEpisode { id: "s1:s1e2" }, .PlayEpisode { id: "nothing" }])
     let asks = questions(mut s)
     assert asks.len() == 1 && asks[0] is .Streams { episode_id, quick, .. } && episode_id == .Some("s1:s1e2") && quick
@@ -278,9 +380,12 @@ test "an episode's own button plays it without waiting for every source" {
     s.outbox = []
     let _ = act(mut s, [.PickEpisode { id: "s1:s1e1" }, .PlaySelected])
     assert questions(mut s).any({ a => a is .Streams { episode_id, quick, .. } && episode_id == .Some("s1:s1e1") && quick })
-    // Without a chosen episode the series is shuffled, as before.
-    s = series_sheet([part(1, 1)])
+    // A series that lists no episodes is shuffled, and any other is when asked.
+    s = series_sheet([])
     let _ = act(mut s, [.PlaySelected])
+    assert s.dossier.is_none() && s.tab is .Channels && s.channels.len() == 1
+    s = series_sheet([part(1, 1)])
+    let _ = act(mut s, [.ShuffleSeries { id: "s1" }])
     assert s.dossier.is_none() && s.tab is .Channels && s.channels.len() == 1
 }
 

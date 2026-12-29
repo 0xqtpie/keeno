@@ -216,12 +216,10 @@ priv fn read_stream(entry: std.json.DocNode, addon_id: str, index: u64) -> Optio
     let filename = ""
     let binge_group = ""
     let video_size: u64 = 0
-    let web_ready = true
     if entry.get("behaviorHints") is .Some(hints) {
         filename = text_field(hints, "filename")
         binge_group = text_field(hints, "bingeGroup")
         video_size = number_field(hints, "videoSize") ?? 0
-        if hints.get("notWebReady") is .Some(flag) { web_ready = !(flag.as_bool() ?? false) }
     }
 
     let file_index = number_field(entry, "fileIdx")
@@ -231,7 +229,8 @@ priv fn read_stream(entry: std.json.DocNode, addon_id: str, index: u64) -> Optio
     }
     let candidate = describe_release(badge, details, redact_urls(filename))
     candidate.id = id
-    candidate.is_direct_play = !url.is_empty() && web_ready && !filename.ends_with(".mkv")
+    // `notWebReady` and `.mkv` only trouble browsers. libmpv opens every container.
+    candidate.is_direct_play = !url.is_empty()
     if video_size > 0 { candidate.size_bytes = video_size }
     .Some(ResolvedStream {
         candidate
@@ -321,7 +320,53 @@ priv fn describe_release(
         seeders: read_seeders(details, badge)
         has_embedded_subs: has_any(words, subs)
         is_direct_play: false
+        is_foreign_dub: is_foreign_dub(if filename.is_empty() { first_line(details) } else { filename.clone() })
     }
+}
+
+/// How release names mark a voice track in English, and in the languages that films are dubbed into.
+priv const ENGLISH_TAGS: [str; 3] = ["eng", "english", "en"]
+priv const DUB_TAGS: [str; 38] = [
+    "dubbed", "dub", "pl", "polish", "pldub", "lektor", "ita", "italian", "rus", "russian", "fre", "french", "truefrench", "vff", "vfq", "ger", "german"
+    "spa", "spanish", "esp", "latino", "castellano", "hindi", "hin", "tamil", "tam", "telugu", "tel", "malayalam", "kannada", "bengali", "ukr", "ukrainian"
+    "tur", "turkish", "dublado", "portuguese", "hungarian"
+]
+
+/// Whether the first voice track that a release name mentions is a foreign dub: `ITA.ENG` is one,
+/// `ENG.ITA`, `MULTi` and a name without any language are not. Languages count only after the year, the
+/// episode or the resolution, because films are called `The Italian Job` too.
+pub fn is_foreign_dub(name: str) -> bool {
+    let words = std.text.split(release_words([name.clone()]).trim(), " ")
+    let start = words.len()
+    for i in 0..words.len() { if i > 0 && is_year_or_episode(words[i]) { start = i + 1 } }
+    if start >= words.len() {
+        start = words.len()
+        for i in 0..words.len() { if read_resolution(" ${words[i]} ").1 > 0 { start = i + 1; break } }
+    }
+    let tags = words[start..].to_vec()
+    let leads = false
+    let known = false
+    for i in 0..tags.len() {
+        let tag = tags[i].clone()
+        let next = tags.get_cloned(i + 1) ?? ""
+        // `MULTi SUBS` and `Sub ITA` say nothing about the voices.
+        if is_subtitle_word(next) || (i > 0 && is_subtitle_word(tags[i - 1])) { continue }
+        if tag == "multi" { return false }
+        if known { continue }
+        let english = ENGLISH_TAGS.any({ t => t == tag })
+        known = english || DUB_TAGS.any({ t => t == tag })
+        leads = known && !english
+    }
+    leads
+}
+
+priv fn is_subtitle_word(word: str) -> bool { word == "sub" || word == "subs" || word == "subbed" || word == "subtitles" }
+
+/// `2014`, `s01`, `s01e02` or `s01e02e03`.
+priv fn is_year_or_episode(word: str) -> bool {
+    let digits = std.bytes.of_str(word).all({ b => std.text.is_ascii_digit(b) })
+    if digits { return word.len() == 4 && (word.starts_with("19") || word.starts_with("20")) }
+    word.len() >= 3 && word.starts_with("s") && std.text.is_ascii_digit(word.byte(1)) && std.bytes.of_str(word[1..]).all({ b => std.text.is_ascii_digit(b) || b == 'e' })
 }
 
 priv fn first_line(text: str) -> str {

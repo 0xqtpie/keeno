@@ -594,6 +594,9 @@ static const Option kCommon[] = {
     {"volume-max", "100", false},
     // Stream URLs carry account tokens, so mpv must check certificates.
     {"tls-verify", "yes", true},
+    // Films stream from far away: read a minute ahead, and pick a dropped connection up where it broke.
+    {"cache", "yes", false}, {"demuxer-max-bytes", "256MiB", false}, {"demuxer-readahead-secs", "60", false},
+    {"stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5", false},
     // Subtitles render exactly as their script says until the viewer resizes them.
     {"sub-ass-override", "no", true},
 };
@@ -976,4 +979,22 @@ int32_t keeno_mpv_set_frost(keeno_mpv_t id, double x, double y, double w, double
     if (!stage) return KEENO_MPV_E_NO_WINDOW;
     on_main(^{ [stage frost:NSMakeRect(x, y, MAX(w, 0), MAX(h, 0)) radius:MAX(corner_radius, 0) shown:shown != 0]; });
     return 0;
+}
+
+// --------------------------------------------------------------------- screen
+
+int32_t keeno_mpv_screen(keeno_mpv_screen_t *out) {
+    if (!out) return KEENO_MPV_E_ARGUMENT;
+    if (!pthread_main_np()) return KEENO_MPV_E_MAIN_THREAD;
+    @autoreleasepool {
+        NSWindow *host = NSApp ? find_host_window() : nil;
+        NSScreen *screen = host.screen ?: NSScreen.mainScreen;
+        if (!screen) return 0;
+        NSSize size = [screen convertRectToBacking:screen.frame].size;
+        // What the panel can do at all. How much it lends right now changes with every other window.
+        out->headroom = screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
+        out->width = (uint32_t)MAX(size.width, 0);
+        out->height = (uint32_t)MAX(size.height, 0);
+        return 1;
+    }
 }

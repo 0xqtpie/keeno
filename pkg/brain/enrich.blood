@@ -72,14 +72,14 @@ pub fn enrich_library(mut store: keeno.store.Store, cache_dir: str, config: keen
                 .Found(details) => {
                     store_details(mut store, batch[i].id, details, now_ms)?
                     if details.has_all_art {
-                        store.record_enrichment(batch[i].id, true, now_ms)?
+                        note_lookup(mut store, batch[i].id, true, now_ms)?
                         summary.enriched += 1
                     } else {
                         summary.failed += 1
                     }
                 }
                 .Unknown => {
-                    store.record_enrichment(batch[i].id, false, now_ms)?
+                    note_lookup(mut store, batch[i].id, false, now_ms)?
                     summary.not_found += 1
                 }
                 .Failed => summary.failed += 1
@@ -102,17 +102,20 @@ pub fn enrich_title(
     poster_url: Option<str>, backdrop_url: Option<str>, now_ms: i64
 ) needs { keeno.net.HttpsClient, std.sys.Fs, std.tasks.Tasks } fails { keeno.store.Error } {
     let .Some(item) = store.get_media(id)? else { return }
+    let id = item.id.clone()
     if config is .Some(tmdb) {
         match look_up(cache_dir, tmdb, item) {
             .Found(details) => {
                 store_details(mut store, id, details, now_ms)?
-                if details.has_all_art { store.record_enrichment(id, true, now_ms)? }
+                if details.has_all_art { note_lookup(mut store, id, true, now_ms)? }
             }
-            .Unknown => store.record_enrichment(id, false, now_ms)?
+            .Unknown => note_lookup(mut store, id, false, now_ms)?
             .Failed | .Stopped(_) => {}
         }
     }
     let row = store.get_media(id)? ?? return
+    // TMDb may have shown it to be a title that was here already.
+    id = row.id.clone()
     let poster_from: Option<str> = if row.poster_path is .None { poster_url.clone() } else { .None }
     let backdrop_from: Option<str> = if row.backdrop_path is .None { backdrop_url.clone() } else { .None }
     let (poster, backdrop) = scope {
@@ -146,24 +149,35 @@ pub fn enrich_title(
     store.upsert_media(now)?
 }
 
+/// Most redirects between a picture's address and the picture.
+priv const MAX_HOPS: u64 = 3
+
 /// The bytes at an address Cinemeta gave, or `.None`. Its smallest posters have a larger twin.
+///
+/// Every address on the way there has to be on a known picture host, so that neither a reply nor a
+/// redirect can point the brain at something on the home network.
 pub fn fetch_image(url: Option<str>) -> Option<Vec<u8>> needs { keeno.net.HttpsClient } {
     let .Some(given) = url else { return .None }
-    if !keeno.net.cinemeta.is_image_url(given) { return .None }
     let small = "https://images.metahub.space/poster/small/"
     let address = if given.starts_with(small) { "https://images.metahub.space/poster/medium/${given[small.len()..]}" } else { given.clone() }
-    let reply = keeno.net.HttpsClient.send(keeno.net.Request.get(address)) catch {
-        keeno.net.HttpsError.Unreachable | keeno.net.HttpsError.TimedOut | keeno.net.HttpsError.InvalidHeader | keeno.net.HttpsError.InvalidUrl | keeno.net.HttpsError.BodyTooLarge => return .None
+    for _ in 0..MAX_HOPS + 1 {
+        if !keeno.net.cinemeta.is_image_url(address) { return .None }
+        let reply = keeno.net.HttpsClient.send(keeno.net.Request { follow_redirects: false, ..keeno.net.Request.get(address) }) catch {
+            keeno.net.HttpsError.Unreachable | keeno.net.HttpsError.TimedOut | keeno.net.HttpsError.InvalidHeader | keeno.net.HttpsError.InvalidUrl | keeno.net.HttpsError.BodyTooLarge => return .None
+        }
+        if reply.status == 200 { return .Some(reply.body) }
+        if reply.status < 300 || reply.status > 399 { return .None }
+        address = reply.location ?? return .None
     }
-    if reply.status == 200 { .Some(reply.body) } else { .None }
+    .None
 }
 
 priv fn look_up(cache_dir: str, config: keeno.net.tmdb.TmdbConfig, item: keeno.store.MediaItem) -> Finding needs {
     keeno.net.HttpsClient, std.sys.Fs, std.tasks.Tasks
 } {
     let media = try {
-        // A title that is named by its IMDb id must never turn into another of the same name.
-        let imdb_id: Option<str> = if item.id.starts_with("imdb:") { item.imdb_id.clone() } else { .None }
+        // A title whose IMDb id is known must never turn into another of the same name.
+        let imdb_id = item.imdb_id.clone()
         let known: Option<u64> = if item.tmdb_id is .Some(id) && id > 0 { .Some(id.to_u64()) }
             else if imdb_id is .Some(id) { keeno.net.tmdb.find_by_imdb(config, item.kind, id)? }
             else { find(config, item)? }
@@ -220,7 +234,7 @@ priv fn best_match(item: keeno.store.MediaItem, hits: Vec<keeno.net.tmdb.SearchH
 }
 
 /// Whether two titles differ at most in case, spacing, punctuation and accents.
-priv fn same_title(a: str, b: str) -> bool {
+pub fn same_title(a: str, b: str) -> bool {
     a != "" && keeno.brain.scanner.media_id(.Movie, plain(a), .None) == keeno.brain.scanner.media_id(.Movie, plain(b), .None)
 }
 
@@ -251,7 +265,7 @@ pub fn plain(title: str) -> str {
 priv fn download(config: keeno.net.tmdb.TmdbConfig, size: str, path: Option<str>, mut has_all: bool) -> Option<Vec<u8>> needs { keeno.net.HttpsClient } {
     let .Some(name) = path else { return .None }
     if !is_image_path(name) { return .None }
-    let reply = keeno.net.HttpsClient.send(keeno.net.Request.get(config.image_url(size, name))) catch {
+    let reply = keeno.net.HttpsClient.send(keeno.net.Request { follow_redirects: false, ..keeno.net.Request.get(config.image_url(size, name)) }) catch {
         keeno.net.HttpsError.BodyTooLarge | keeno.net.HttpsError.InvalidUrl | keeno.net.HttpsError.InvalidHeader => return .None
         keeno.net.HttpsError.Unreachable | keeno.net.HttpsError.TimedOut => { has_all = false; return .None }
     }
@@ -280,16 +294,26 @@ priv fn cache_art(cache_dir: str, media_id: str, variant: keeno.brain.artwork.Ar
     .Some(art.path)
 }
 
+/// Notes a lookup, unless the title has been merged with another. That one has its own.
+priv fn note_lookup(mut store: keeno.store.Store, id: str, complete: bool, now_ms: i64) needs { std.sys.Fs } fails { keeno.store.Error } {
+    if store.get_media(id)? is .Some(m) && m.id == id { store.record_enrichment(id, complete, now_ms)? }
+}
+
+/// Stores what was found. If that shows the title to be one that the library has under another id, the
+/// two become one.
 priv fn store_details(mut store: keeno.store.Store, id: str, details: Details, now_ms: i64) needs { std.sys.Fs } fails { keeno.store.Error } {
     // Read again, because the lookup took a while.
     let .Some(row) = store.get_media(id)? else { return }
+    // Merged meanwhile. The artwork is filed under the old id.
+    if row.id != id { return }
     let found = details.media
+    let imdb_id = either(row.imdb_id, found.imdb_id)
     let tmdb_id = found.tmdb_id.to_i64()
     // A film can be here twice under two spellings. Only one row may carry the TMDb id.
     let is_taken = if store.get_media_by_tmdb(row.kind, tmdb_id)? is .Some(other) { other.id != id } else { false }
     store.upsert_media(keeno.store.MediaItem {
         tmdb_id: if is_taken || tmdb_id <= 0 { row.tmdb_id } else { .Some(tmdb_id) }
-        imdb_id: if row.id.starts_with("imdb:") { row.imdb_id } else { either(found.imdb_id, row.imdb_id) }
+        imdb_id: imdb_id.clone()
         original_title: either(found.original_title, row.original_title)
         year: either(row.year, whole(found.year))
         runtime_min: either(whole(found.runtime_min), row.runtime_min)
@@ -304,6 +328,7 @@ priv fn store_details(mut store: keeno.store.Store, id: str, details: Details, n
         updated_at: now_ms
         ..row
     })?
+    if imdb_id is .Some(known) && keeno.net.cinemeta.is_imdb_id(known) { let _ = store.unite_media(details.media.kind, known)? }
 }
 
 /// `a` if it holds something, otherwise `b`.

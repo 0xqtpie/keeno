@@ -15,11 +15,18 @@ priv const RETRY_NS: u64 = 60_000_000_000
 /// How long to leave a title alone that Cinemeta has nothing about: 10 minutes.
 priv const MISS_NS: u64 = 600_000_000_000
 
-/// Longest that Home waits for the popular titles. Clients give Home up after 6 s.
-priv const HOME_WAIT_MS: u32 = 3_000
+/// How long the episodes of a series are good for: 6 hours. A show that still runs gets new ones.
+priv const EPISODES_NS: u64 = 21_600_000_000_000
 
 /// Longest wait when nobody waits.
 priv const QUIET_WAIT_MS: u32 = 10_000
+
+/// Longest wait for new episodes of a series that has some. Clients give a title up after a while, and
+/// the episodes that are there already are worth showing.
+priv const MORE_WAIT_MS: u32 = 4_000
+
+/// How often the popular titles are looked at when nobody asks for them: every 5 seconds.
+priv const LOOK_NS: u64 = 5_000_000_000
 
 /// Titles whose pictures are remembered, and failures.
 priv const MAX_KNOWN: u64 = 2_000
@@ -42,6 +49,10 @@ pub struct Catalog {
     priv known: std.sync.Mutex<Map<str, Glimpse>>
     /// What found nothing, and until when not to try it again.
     priv misses: std.sync.Mutex<Map<str, u64>>
+    /// Series whose episodes Cinemeta has told, by library id, and until when that will do.
+    priv hydrated: std.sync.Mutex<Map<str, u64>>
+    /// Holds a permit when [[run_catalog]] should look now.
+    priv wanted: std.sync.Semaphore
     /// Requests for the same thing at the same time ask once.
     priv flights: std.sync.SingleFlight<str, (), AddFailure>
 }
@@ -49,15 +60,17 @@ pub struct Catalog {
 pub fn Catalog.new() -> Catalog {
     Catalog {
         popular: std.sync.Mutex.new(Popular {}), known: std.sync.Mutex.new<Map<str, Glimpse>>([])
-        misses: std.sync.Mutex.new<Map<str, u64>>([]), flights: std.sync.SingleFlight.new()
+        misses: std.sync.Mutex.new<Map<str, u64>>([]), hydrated: std.sync.Mutex.new<Map<str, u64>>([])
+        wanted: std.sync.Semaphore.new(0), flights: std.sync.SingleFlight.new()
     }
 }
 
 pub fn Catalog.close(move catalog: Catalog) {
-    let Catalog { popular, known, misses, flights } = move catalog
+    let Catalog { popular, known, misses, hydrated, wanted: _, flights } = move catalog
     let _ = std.sync.Mutex.into_inner(move popular)
     let _ = std.sync.Mutex.into_inner(move known)
     let _ = std.sync.Mutex.into_inner(move misses)
+    let _ = std.sync.Mutex.into_inner(move hydrated)
     std.sync.SingleFlight.release(move flights)
 }
 
@@ -82,6 +95,18 @@ priv fn Catalog.miss(catalog: Catalog, what: str, until_ns: u64) {
     }
 }
 
+fn Catalog.is_hydrated(catalog: Catalog, series_id: str, now_ns: u64) -> bool { catalog.hydrated.with { done => (done.get_cloned(series_id) ?? 0) > now_ns } }
+
+fn Catalog.hydrate(catalog: Catalog, series_id: str, now_ns: u64) {
+    catalog.hydrated.with { mut done =>
+        if done.len() >= MAX_KNOWN { done.clear() }
+        done.insert(series_id.clone(), now_ns + EPISODES_NS)
+    }
+}
+
+/// Has [[run_catalog]] look at once, whether there is something to ask for or it should stop.
+fn Catalog.wake(catalog: Catalog) { if catalog.wanted.available_permits() == 0 { catalog.wanted.release(1) } }
+
 // ---------------------------------------------------------------- ids
 
 /// The IMDb id in `imdb:tt0113277`, or `.None` for any other id.
@@ -104,60 +129,63 @@ priv fn known_title(mut store: keeno.store.Store, id: str) -> Option<keeno.store
     if imdb_id_in(id) is .Some(imdb_id) { store.get_media_by_imdb(imdb_id)? } else { .None }
 }
 
+/// The id an episode goes by now. One that isn't there keeps the id it was asked for with.
+priv fn known_episode(mut store: keeno.store.Store, id: Option<str>) -> Option<str> needs { std.sys.Fs } fails { keeno.store.Error } {
+    let given = id.clone() ?? return .None
+    if store.get_episode(given)? is .Some(e) { .Some(e.id.clone()) } else { .Some(given) }
+}
+
 // ---------------------------------------------------------------- popular titles
 
 priv struct PopularTitles { films: Vec<keeno.net.cinemeta.CinemetaMeta>, series: Vec<keeno.net.cinemeta.CinemetaMeta> }
 
-/// What is popular now. Asks Cinemeta only when the last answer is too old, and shows that one if it
-/// doesn't answer.
-priv fn popular_titles(config: Config, state: State) -> PopularTitles needs { keeno.net.HttpsClient, std.sys.Clock, std.tasks.Tasks } {
+/// What was popular when Cinemeta was last asked, at once. If that is too old, or nothing yet, asking
+/// again is left to [[run_catalog]], which tells every client when there is something new.
+priv fn popular_titles(config: Config, state: State) -> PopularTitles needs { std.sys.Clock } {
     if !config.enable_cinemeta { return PopularTitles { films: [], series: [] } }
-    if is_popular_due(state, std.sys.Clock.now()) { refresh_popular(config, state, "popular", HOME_WAIT_MS) }
+    if is_popular_due(state, std.sys.Clock.now()) { state.catalog.wake() }
     state.catalog.popular.with { p => PopularTitles { films: p.films.titles.clone(), series: p.series.titles.clone() } }
 }
 
 priv fn is_popular_due(state: State, now_ns: u64) -> bool { state.catalog.popular.with { p => p.films.until_ns <= now_ns || p.series.until_ns <= now_ns } }
 
-/// Asks for the lists that are due. `flight` names those who wait equally long.
-priv fn refresh_popular(config: Config, state: State, flight: str, timeout_ms: u32) needs { keeno.net.HttpsClient, std.sys.Clock, std.tasks.Tasks } {
-    let _ = state.catalog.flights.run_cloned(flight.clone(), { =>
-        scope {
-            let films = fork { refresh_list(config, state, .Movie, timeout_ms) }
-            refresh_list(config, state, .Series, timeout_ms)
-            (move films).join_ok()
-        }
-        .Ok(())
-    }) catch { std.tasks.Cancelled {} => return }
+/// Asks for the lists that are due. If that changed what is popular, tells every client, since somebody
+/// may be looking at a Home without it.
+priv fn refresh_popular(config: Config, state: State) needs { http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.tasks.Tasks } {
+    let has_news = scope {
+        let films = fork { refresh_list(config, state, .Movie) }
+        let series = refresh_list(config, state, .Series)
+        (move films).join_ok() || series
+    }
+    if has_news {
+        let _ = keeno.brain.sse.publish(.SyncComplete(keeno.brain.sse.SyncComplete { files_added: 0, files_updated: 0, letterboxd_stored: 0, failures: 0 }))
+    }
 }
 
-priv fn refresh_list(config: Config, state: State, kind: keeno.core.MediaKind, timeout_ms: u32) needs { keeno.net.HttpsClient, std.sys.Clock } {
+/// Asks for one list if it is due. Returns whether it changed.
+priv fn refresh_list(config: Config, state: State, kind: keeno.core.MediaKind) -> bool needs { keeno.net.HttpsClient, std.sys.Clock } {
     let until = state.catalog.popular.with { p => match kind { .Movie => p.films.until_ns, .Series => p.series.until_ns } }
-    if until > std.sys.Clock.now() { return }
-    let titles = keeno.net.cinemeta.fetch_catalog(keeno.net.cinemeta.CinemetaConfig { timeout_ms, ..config.cinemeta.clone() }, kind, "top") ?? []
+    if until > std.sys.Clock.now() { return false }
+    let titles = keeno.net.cinemeta.fetch_catalog(keeno.net.cinemeta.CinemetaConfig { timeout_ms: QUIET_WAIT_MS, ..config.cinemeta.clone() }, kind, "top") ?? []
     state.catalog.remember(titles)
     let now = std.sys.Clock.now()
     state.catalog.popular.with { mut p =>
         let before = match kind { .Movie => p.films.clone(), .Series => p.series.clone() }
         // An old list beats none.
-        let next = if titles.is_empty() { PopularList { titles: before.titles, until_ns: std.num.max(before.until_ns, now + RETRY_NS) } } else { PopularList { titles: titles.clone(), until_ns: now + POPULAR_NS } }
+        let next = if titles.is_empty() { PopularList { titles: before.titles.clone(), until_ns: std.num.max(before.until_ns, now + RETRY_NS) } } else { PopularList { titles: titles.clone(), until_ns: now + POPULAR_NS } }
+        let has_news = !titles.is_empty() && [t.imdb_id.clone() for t in titles] != [t.imdb_id.clone() for t in before.titles]
         match kind { .Movie => { p.films = next }, .Series => { p.series = next } }
+        has_news
     }
 }
 
-/// Keeps the popular titles fresh until `stop` is set, so that Home seldom has to wait for them.
+/// Keeps the popular titles fresh until `stop` is set, so that Home never has to wait for them. After
+/// setting `stop`, call [[Catalog.wake]].
 pub fn run_catalog(config: Config, state: State, stop: std.sync.WaitFlag) needs { http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.tasks.Tasks } {
     if !config.enable_cinemeta { return }
     while !stop.is_set() {
-        if is_popular_due(state, std.sys.Clock.now()) {
-            let had_none = state.catalog.popular.with { p => p.films.titles.is_empty() }
-            refresh_popular(config, state, "quiet popular", QUIET_WAIT_MS)
-            // Somebody may be looking at a Home without them.
-            let has_some = state.catalog.popular.with { p => !p.films.titles.is_empty() }
-            if had_none && has_some {
-                keeno.brain.sse.publish(.SyncComplete(keeno.brain.sse.SyncComplete { files_added: 0, files_updated: 0, letterboxd_stored: 0, failures: 0 }))
-            }
-        }
-        let _ = stop.wait_timeout(5_000_000_000)
+        if is_popular_due(state, std.sys.Clock.now()) { refresh_popular(config, state) }
+        let _ = state.catalog.wanted.acquire_timeout(1, std.time.nanos(LOOK_NS))
     }
 }
 
@@ -238,13 +266,43 @@ priv fn add_title(config: Config, state: State, imdb_id: str, kind: Option<keeno
         .Err(why) => return .Err(.Refused(why))
     }
     state.catalog.remember([found.clone()])
-    let row = row_of(found, now_ms())
     let stored = try {
         let store = keeno.store.Store.open(keeno.store.db_path(config.data_dir))?
         defer keeno.store.Store.close(move store)
+        let row = adopt(mut store, found)? ?? row_of(found, now_ms())
         store.add_title(row, episode_rows(row, found))?
+        if !found.episodes.is_empty() { state.catalog.hydrate(row.id, std.sys.Clock.now()) }
     }
     match stored { .Ok(_) => .Ok(()), .Err(error) => .Err(.Library(error)) }
+}
+
+/// The library's own row for a title that Cinemeta has just told about, now with its IMDb id and what
+/// else it lacked. The scanner and Letterboxd name a title before anybody knows its IMDb id. `.None` if
+/// there is no such row, or it may be another title of that name.
+priv fn adopt(mut store: keeno.store.Store, found: keeno.net.cinemeta.CinemetaMeta) -> Option<keeno.store.MediaItem> needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+    let online = row_of(found, now_ms())
+    let names = [found.title.clone(), keeno.brain.enrich.plain(found.title)]
+    let ids = [keeno.brain.scanner.media_id(found.kind, name, found.year) for name in names]
+    // The files of a series seldom say when it began.
+    if found.kind == .Series { for name in names { ids.push(keeno.brain.scanner.media_id(.Series, name, .None)) } }
+    for id in ids {
+        let row = store.get_media(id)? ?? continue
+        if row.kind != found.kind || row.imdb_id is .Some(_) { continue }
+        // Two films of one name are common.
+        if row.year != online.year && !(row.kind == .Series && row.year is .None) { continue }
+        let full = keeno.store.MediaItem {
+            imdb_id: online.imdb_id.clone(), year: online.year
+            runtime_min: if row.runtime_min is .None { online.runtime_min } else { row.runtime_min }
+            director: if row.director is .None { online.director.clone() } else { row.director.clone() }
+            overview: if row.overview is .None { online.overview.clone() } else { row.overview.clone() }
+            genres_json: if row.genres_json == "[]" { online.genres_json.clone() } else { row.genres_json.clone() }
+            updated_at: online.updated_at
+            ..row.clone()
+        }
+        store.upsert_media(full)?
+        return .Some(full)
+    }
+    .None
 }
 
 /// Cinemeta's details of a title whose kind may be unknown.
@@ -279,8 +337,9 @@ priv fn fetch_title(config: Config, state: State, imdb_id: str, kind: Option<kee
 
 priv fn no_answer() -> Refusal { Refusal { status: 502, message: "the online catalog didn't answer, try again" } }
 
-/// Fills in what a title still lacks: the pictures and palette of one that came from Cinemeta, and the
-/// episodes of a series that has none. What can't be had now is tried again later.
+/// Fills in what a title still lacks: the pictures and palette of one that Cinemeta told about, and the
+/// episodes of a series, of which the library may hold just those on disk. What can't be had now is
+/// tried again later.
 priv fn complete_title(config: Config, state: State, mut store: keeno.store.Store, move media: keeno.store.MediaItem) -> keeno.store.MediaItem needs {
     keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
 } fails { Refusal, keeno.store.Error } {
@@ -288,19 +347,23 @@ priv fn complete_title(config: Config, state: State, mut store: keeno.store.Stor
     if !config.enable_cinemeta || !keeno.net.cinemeta.is_imdb_id(imdb_id) { return media }
     let now = std.sys.Clock.now()
     let episodes = "episodes ${media.id}"
-    if media.kind == .Series && store.list_episodes(media.id)?.is_empty() && !state.catalog.is_missed(episodes, now) {
-        run_once(state, episodes, { => add_episodes(config, state, media, episodes) })?
+    if media.kind == .Series && !state.catalog.is_hydrated(media.id, now) && !state.catalog.is_missed(episodes, now) {
+        let has_some = !store.list_episodes(media.id)?.is_empty()
+        let timeout_ms = if has_some { std.num.min(MORE_WAIT_MS, config.cinemeta.timeout_ms) } else { config.cinemeta.timeout_ms }
+        run_once(state, episodes, { => add_episodes(config, state, media, episodes, timeout_ms) })?
     }
     let pictures = "pictures ${media.id}"
-    if imdb_id_in(media.id) is .Some(_) && media.palette_json is .None && !state.catalog.is_missed(pictures, now) {
+    // A title from disk waits for TMDb, unless Cinemeta has said already where its pictures are.
+    let is_told = imdb_id_in(media.id) is .Some(_) || state.catalog.glimpse(imdb_id) is .Some(_)
+    if is_told && media.palette_json is .None && !state.catalog.is_missed(pictures, now) {
         run_once(state, pictures, { => add_pictures(config, state, media, imdb_id, pictures) })?
         return store.get_media(media.id)? ?? media
     }
     media
 }
 
-priv fn add_episodes(config: Config, state: State, series: keeno.store.MediaItem, what: str) -> Result<(), AddFailure> needs { keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs } {
-    let found = match try keeno.net.cinemeta.fetch_meta(config.cinemeta, .Series, series.imdb_id ?? "") {
+priv fn add_episodes(config: Config, state: State, series: keeno.store.MediaItem, what: str, timeout_ms: u32) -> Result<(), AddFailure> needs { keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs } {
+    let found = match try keeno.net.cinemeta.fetch_meta(keeno.net.cinemeta.CinemetaConfig { timeout_ms, ..config.cinemeta.clone() }, .Series, series.imdb_id ?? "") {
         .Ok(t) => t
         .Err(why) => {
             state.catalog.miss(what, std.sys.Clock.now() + (if why is .NotFound { MISS_NS } else { RETRY_NS }))
@@ -312,6 +375,7 @@ priv fn add_episodes(config: Config, state: State, series: keeno.store.MediaItem
         let store = keeno.store.Store.open(keeno.store.db_path(config.data_dir))?
         defer keeno.store.Store.close(move store)
         store.add_title(series, episode_rows(series, found))?
+        if !found.episodes.is_empty() { state.catalog.hydrate(series.id, std.sys.Clock.now()) }
     }
     match stored { .Ok(_) => .Ok(()), .Err(error) => .Err(.Library(error)) }
 }
@@ -369,10 +433,12 @@ priv fn fetch_art(config: Config, state: State, id: str, variant: keeno.brain.ar
 
 // ---------------------------------------------------------------- streams of titles nobody opened
 
-/// The request with the id the library knows its title by. For a title that isn't there, what its
+/// The request with the ids the library knows its title and episode by. For a title that isn't there, what its
 /// `imdb:` id says is filled in, so that its streams can be looked for all the same.
 priv fn name_title(state: State, mut store: keeno.store.Store, body: ResolveRequest) -> ResolveRequest needs { std.sys.Fs } fails { keeno.store.Error } {
-    if known_title(mut store, body.media_id)? is .Some(m) { return ResolveRequest { media_id: m.id.clone(), ..body.clone() } }
+    if known_title(mut store, body.media_id)? is .Some(m) {
+        return ResolveRequest { media_id: m.id.clone(), episode_id: known_episode(mut store, body.episode_id)?, ..body.clone() }
+    }
     let imdb_id = imdb_id_in(body.media_id) ?? return body.clone()
     let kind = body.kind.clone()
     if kind is .None && state.catalog.glimpse(imdb_id) is .Some(seen) { kind = .Some(media_kind_name(seen.kind)) }

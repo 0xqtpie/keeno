@@ -36,6 +36,25 @@ priv fn titles_of(cards: Vec<Card>) -> Vec<str> { [c.title.clone() for c in card
 
 priv fn shelf_of(home: HomeView, kind: str) -> Vec<Card> { for s in home.shelves { if s.kind == kind { return s.items.clone() } }; [] }
 
+priv fn warm_state(config: Config) -> State needs { http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.tasks.Tasks } {
+    let state = State.new()
+    refresh_popular(config, state)
+    move state
+}
+
+/// The API of a daemon that has asked for the popular titles already.
+priv layer WarmApi(config: Config): http.WorkerHandler needs { Services } {
+    let state: State = warm_state(config)
+    defer State.close(move state)
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        keeno.brain.server.reply_to(config, state, meta, req)
+    }
+}
+
+priv const HEAT: str = """
+{"meta": {"id": "tt0113277", "type": "movie", "name": "Heat", "releaseInfo": "1995", "runtime": "170 min", "director": ["Michael Mann"]}}
+"""
+
 test "a search finds the library's titles first, then Cinemeta's, and each once" {
     let sent = std.sync.Shared.new_atomic<u64>(0)
     defer std.sync.Shared.release_atomic(move sent)
@@ -205,7 +224,7 @@ test "an empty library's Home shows what is popular, and asks for it once" {
     provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
         let temp = std.r#test.TempDir.with_prefix("keeno-search")?
         defer std.r#test.TempDir.close_quiet(move temp)
-        provide { Api(online(temp.path())) } {
+        provide { WarmApi(online(temp.path())) } {
             provide { keeno.brain.server.ApiExchange } {
                 let server = http.TestServer.new(keeno.brain.server.http_config())?
                 let who = new_profile(server, "{\"name\":\"Ada\"}")?
@@ -284,13 +303,13 @@ test "a picture on a popular shelf is fetched once, when it is asked for" {
     defer std.sync.Shared.release_atomic(move sent)
     let replies = dune_pages()
     replies.append_move([
-        list_page("movie/top", "{\"id\":\"tt15239678\",\"name\":\"Dune: Part Two\",\"poster\":\"$POSTER\",\"background\":\"$BACKDROP\"},{\"id\":\"tt77\",\"name\":\"Plain\",\"poster\":\"http://insecure.test/x\"},{\"id\":\"tt78\",\"name\":\"Text\",\"poster\":\"https://a.test/text\"}")
-        list_page("series/top", ""), Timed { url: "https://a.test/text", body: std.bytes.of_str("not a picture") }
+        list_page("movie/top", "{\"id\":\"tt15239678\",\"name\":\"Dune: Part Two\",\"poster\":\"$POSTER\",\"background\":\"$BACKDROP\"},{\"id\":\"tt77\",\"name\":\"Plain\",\"poster\":\"http://insecure.test/x\"},{\"id\":\"tt78\",\"name\":\"Text\",\"poster\":\"https://images.metahub.space/text\"}")
+        list_page("series/top", ""), Timed { url: "https://images.metahub.space/text", body: std.bytes.of_str("not a picture") }
     ].to_vec())
     provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
         let temp = std.r#test.TempDir.with_prefix("keeno-search")?
         defer std.r#test.TempDir.close_quiet(move temp)
-        provide { Api(online(temp.path())) } {
+        provide { WarmApi(online(temp.path())) } {
             provide { keeno.brain.server.ApiExchange } {
                 let server = http.TestServer.new(keeno.brain.server.http_config())?
                 let who = new_profile(server, "{\"name\":\"Ada\"}")?
@@ -359,6 +378,228 @@ test "streams of a title nobody opened are looked for ahead of time" {
                 assert is_error(post(server, warm, "{\"media_id\":\"imdb:tt0386676\",\"kind\":\"series\"}"), 400)
                 assert is_error(post(server, warm, "{\"media_id\":\"imdb:nonsense\",\"kind\":\"movie\"}"), 404)
                 assert server.get("/api/v1/library").json<LibraryView>()?.items.is_empty()
+            }
+        }
+    }
+}
+
+/// The names of Home's shelves, or what was sent instead.
+priv fn shelf_names(server: http.TestServer, who: str) -> Vec<str> needs { http.Exchange } {
+    let home = server.get("/api/v1/home?profile_id=$who")
+    let view: Option<HomeView> = try { home.json<HomeView>()? }
+    if view is .Some(v) { [s.kind.clone() for s in v.shelves] } else { ["status ${home.status}"] }
+}
+
+/// Opens Home while Cinemeta takes its time, then waits for word that the titles are there.
+priv fn home_before_and_after(config: Config, state: State, slow_ms: i64) needs { Services } fails { std.Malformed, std.json.Bad, http.RouteConflict } {
+    let stop = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move stop)
+    provide { keeno.brain.server.ApiWorker(config, state) } {
+        provide { keeno.brain.server.ApiExchange } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            let who = new_profile(server, "{\"name\":\"Ada\"}")?
+            assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+            // Home leaves a note for the one who asks.
+            assert shelf_names(server, who).is_empty()
+            assert state.catalog.wanted.available_permits() == 1
+            scope {
+                let asking = fork { run_catalog(config, state, stop) }
+                let started = std.sys.Clock.now()
+                for _ in 0..3 { assert shelf_names(server, who).is_empty() }
+                assert (std.sys.Clock.now() - started) / 1_000_000 < slow_ms.to_u64()
+
+                let heard = false
+                let until = started + 10_000_000_000
+                while !heard && std.sys.Clock.now() < until {
+                    heard = events().any({ e => e.starts_with("sync_complete") })
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+                stop.notify_all()
+                state.catalog.wake()
+                (move asking).join_ok()
+                assert heard
+            }
+            assert shelf_names(server, who) == ["popular_movies", "popular_series"]
+            // The same titles again are no news.
+            state.catalog.popular.with { mut p => p.films.until_ns = 0; p.series.until_ns = 0 }
+            refresh_popular(config, state)
+            assert events().is_empty()
+        }
+    }
+}
+
+test "Home doesn't wait for Cinemeta, and hears when the popular titles are there" {
+    let slow_ms: i64 = 700
+    let replies = [
+        Timed { after_ms: slow_ms, ..list_page("movie/top", "{\"id\":\"tt0113277\",\"name\":\"Heat\"}") }
+        Timed { after_ms: slow_ms, ..list_page("series/top", "{\"id\":\"tt0386676\",\"name\":\"The Office\"}") }
+    ].to_vec()
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-search")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let state = State.new()
+        defer State.close(move state)
+        home_before_and_after(online(temp.path()), state, slow_ms)?
+    }
+}
+
+test "episodes are asked for again after a while, however many there are" {
+    let catalog = Catalog.new()
+    defer Catalog.close(move catalog)
+    assert !catalog.is_hydrated("rome", 5)
+    catalog.hydrate("rome", 5)
+    assert catalog.is_hydrated("rome", 4 + EPISODES_NS) && !catalog.is_hydrated("rome", 5 + EPISODES_NS) && !catalog.is_hydrated("lost", 5)
+}
+
+test "a series with one episode on disk gets the rest, and keeps that one" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    let replies = [meta_page("series", "tt0386676", OFFICE), meta_page("movie", "tt0386676", "{}")].to_vec()
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-search")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let shows = temp.join("shows")?
+        std.sys.Fs.make_dir_all(shows)?
+        std.sys.Fs.write(std.path.join(shows, "The.Office.S01E02.1080p.mkv"), b"episode")?
+        provide { Api(online(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let who = new_profile(server, "{\"name\":\"Ada\"}")?
+                assert post(server, "/api/v1/sources", "{\"kind\":\"local_dir\",\"name\":\"Shows\",\"config\":{\"path\":\"$shows\"}}").status == 201
+                assert post(server, "/api/v1/sources/sync", "{}").status == 200
+                assert server.get("/api/v1/media/series%3Athe-office").json<Dossier>()?.episodes.len() == 1
+                let mine = "series:the-office:s1e2"
+                assert post(server, "/api/v1/watch/progress", "{\"profile_id\":\"$who\",\"media_id\":\"series:the-office\",\"episode_id\":\"$mine\",\"position_sec\":60,\"duration_sec\":1300}").status == 200
+
+                // Opened in the catalog, it is the series on disk.
+                assert server.get("/api/v1/media/imdb%3Att0386676?kind=series").json<Dossier>()?.media.id == "series:the-office"
+                {
+                    // As after a restart, with only the one episode there.
+                    let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+                    defer keeno.store.Store.close(move store)
+                    assert store.list_episodes("series:the-office")?.len() == 3 && store.list_media()?.len() == 1
+                }
+                for id in ["series%3Athe-office", "imdb%3Att0386676"] {
+                    let office = server.get("/api/v1/media/$id?profile_id=$who").json<Dossier>()?
+                    assert office.media.id == "series:the-office" && office.imdb_id == .Some("tt0386676") && office.media.year == .Some(2005)
+                    assert [(e.id.clone(), e.title.clone()) for e in office.episodes] == [("series:the-office:s1e1", "Pilot"), (mine.clone(), "Diversity Day"), ("series:the-office:s2e1", "The Dundies")]
+                    assert office.episodes[1].progress is .Some(p) && p.position_sec == 60
+                    assert office.local_files.len() == 1 && office.local_files[0].episode_id == .Some(mine.clone())
+                }
+                // The next scan finds nothing new.
+                assert post(server, "/api/v1/sources/sync", "{}").status == 200
+                assert server.get("/api/v1/library").json<LibraryView>()?.items.len() == 1
+            }
+        }
+    }
+}
+
+test "a series that has some episodes and an IMDb id is asked about, once in a while" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    provide { Bench, TimedHttps([meta_page("series", "tt0386676", OFFICE)].to_vec(), sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-search")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        {
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            store.upsert_media(keeno.store.MediaItem { kind: .Series, imdb_id: .Some("tt0386676"), ..film("office", "The Office") })?
+            store.upsert_episode(keeno.store.Episode { id: "mine", series_id: "office", title: "Episode 1", overview: .None, ..episode("x", 1) })?
+            store.upsert_media(keeno.store.MediaItem { kind: .Series, imdb_id: .Some("tt99999"), ..film("away", "Away") })?
+            store.upsert_episode(keeno.store.Episode { id: "away-1", series_id: "away", ..episode("x", 1) })?
+        }
+        provide { Api(online(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                for _ in 0..3 {
+                    let office = server.get("/api/v1/media/office").json<Dossier>()?
+                    assert [e.id.clone() for e in office.episodes].contains("mine") && office.episodes.len() >= 3 && count_of(sent) == 1
+                }
+                // Without an answer, what is there is shown.
+                for _ in 0..2 { assert server.get("/api/v1/media/away").json<Dossier>()?.episodes.len() == 1 && count_of(sent) == 2 }
+            }
+        }
+    }
+}
+
+test "a file of a title from the catalog joins it, by its name or once TMDb knows it" {
+    let samurai = "{\"id\":346,\"title\":\"Seven Samurai\",\"release_date\":\"1954-04-26\",\"external_ids\":{\"imdb_id\":\"tt0047478\"}}"
+    let replies = [
+        meta_page("movie", "tt0113277", HEAT)
+        meta_page("movie", "tt0047478", "{\"meta\":{\"id\":\"tt0047478\",\"type\":\"movie\",\"name\":\"Shichinin no samurai\",\"releaseInfo\":\"1954\"}}")
+        Timed { url: "$TMDB/find/tt0113277?external_source=imdb_id", body: std.bytes.of_str("{\"movie_results\":[{\"id\":949}],\"tv_results\":[]}") }
+        Timed { url: "$TMDB/movie/949?$DETAILS_QUERY", body: std.bytes.of_str("{\"id\":949,\"title\":\"Heat\",\"release_date\":\"1995-12-15\",\"external_ids\":{\"imdb_id\":\"tt0113277\"}}") }
+        Timed { url: "$TMDB/search/multi?include_adult=false&query=Seven%20Samurai", body: std.bytes.of_str("{\"results\":[{\"id\":346,\"media_type\":\"movie\",\"title\":\"Seven Samurai\",\"release_date\":\"1954-04-26\"}]}") }
+        Timed { url: "$TMDB/find/tt0047478?external_source=imdb_id", body: std.bytes.of_str("{\"movie_results\":[{\"id\":346}],\"tv_results\":[]}") }
+        Timed { url: "$TMDB/movie/346?$DETAILS_QUERY", body: std.bytes.of_str(samurai) }
+    ].to_vec()
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-search")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let films = temp.join("films")?
+        std.sys.Fs.make_dir_all(films)?
+        std.sys.Fs.write(std.path.join(films, "Heat.1995.1080p.x264.mkv"), b"film")?
+        std.sys.Fs.write(std.path.join(films, "Seven.Samurai.1954.1080p.x264.mkv"), b"film")?
+        provide { Api(Config { tmdb: .Some(tmdb_config()), ..online(temp.path()) }) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let who = new_profile(server, "{\"name\":\"Ada\"}")?
+                for id in ["imdb:tt0113277", "imdb:tt0047478"] {
+                    assert server.get("/api/v1/media/$id?kind=movie").json<Dossier>()?.media.id == id
+                    assert post(server, "/api/v1/watch/progress", "{\"profile_id\":\"$who\",\"media_id\":\"$id\",\"position_sec\":600,\"duration_sec\":10000}").status == 200
+                }
+                assert post(server, "/api/v1/sources", "{\"kind\":\"local_dir\",\"name\":\"Films\",\"config\":{\"path\":\"$films\"}}").status == 201
+                for round in 0..2 {
+                    let done = post(server, "/api/v1/sources/sync", "{}").json<SyncReply>()?
+                    assert done.metadata.status == "ok" && done.sources[0].added == (if round == 0 { 2 } else { 0 })
+                    assert server.get("/api/v1/library").json<LibraryView>()?.items.len() == 2
+                    // The scanner's id for the film leads to the same one.
+                    for (id, other, imdb_id, tmdb_id) in [("imdb:tt0113277", "film:heat:1995", "tt0113277", 949i64), ("imdb:tt0047478", "film:seven-samurai:1954", "tt0047478", 346)] {
+                        for name in [id.clone(), other.clone()] {
+                            let one = server.get("/api/v1/media/$name?profile_id=$who").json<Dossier>()?
+                            assert one.media.id == id && one.imdb_id == .Some(imdb_id.clone()) && one.tmdb_id == .Some(tmdb_id) && one.local_files.len() == 1
+                            assert one.media.progress is .Some(p) && p.position_sec == 600
+                            let streams = post(server, "/api/v1/streams/resolve", "{\"media_id\":\"$name\"}").json<ResolveReply>()?.streams
+                            assert streams.len() == 1 && streams[0].height == 1080
+                        }
+                    }
+                    assert shelf_of(server.get("/api/v1/home?profile_id=$who").json<HomeView>()?, "continue_watching").len() == 2
+                }
+            }
+        }
+    }
+}
+
+test "a film on disk is the one that is opened in the catalog, and another of its name isn't" {
+    let replies = [
+        meta_page("movie", "tt0113277", HEAT)
+        meta_page("movie", "tt0093164", "{\"meta\":{\"id\":\"tt0093164\",\"type\":\"movie\",\"name\":\"Heat\",\"releaseInfo\":\"1986\"}}")
+        meta_page("movie", "tt55", "{\"meta\":{\"id\":\"tt55\",\"type\":\"movie\",\"name\":\"Heat\",\"releaseInfo\":\"1995\"}}")
+    ].to_vec()
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-search")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let films = temp.join("films")?
+        std.sys.Fs.make_dir_all(films)?
+        std.sys.Fs.write(std.path.join(films, "Heat.1995.1080p.x264.mkv"), b"film")?
+        provide { Api(online(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                assert post(server, "/api/v1/sources", "{\"kind\":\"local_dir\",\"name\":\"Films\",\"config\":{\"path\":\"$films\"}}").status == 201
+                assert post(server, "/api/v1/sources/sync", "{}").status == 200
+                assert server.get("/api/v1/media/imdb%3Att0093164?kind=movie").json<Dossier>()?.media.id == "imdb:tt0093164"
+                let heat = server.get("/api/v1/media/imdb%3Att0113277?kind=movie").json<Dossier>()?
+                assert heat.media.id == "film:heat:1995" && heat.media.director == .Some("Michael Mann") && heat.media.runtime_min == .Some(170) && heat.local_files.len() == 1
+                // Its place is taken now.
+                assert server.get("/api/v1/media/imdb%3Att55?kind=movie").json<Dossier>()?.media.id == "imdb:tt55"
+                assert server.get("/api/v1/library").json<LibraryView>()?.items.len() == 3
             }
         }
     }

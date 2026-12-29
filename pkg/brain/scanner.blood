@@ -451,6 +451,24 @@ priv fn placeholder(id: str, kind: keeno.core.MediaKind, title: str, year: Optio
     }
 }
 
+/// The library's title that a file or a list calls `title`, whose [[media_id]] is `key`. If only the
+/// online catalog had brought it so far, `key` names it from now on.
+priv fn find_title(mut store: keeno.store.Store, key: str, kind: keeno.core.MediaKind, title: str, year: Option<u32>) -> Option<keeno.store.MediaItem> needs { std.sys.Fs } fails { keeno.store.Error } {
+    if store.get_media(key)? is .Some(m) { return .Some(m) }
+    // Two films of one name are common. The files of a series seldom say when it began.
+    if kind == .Movie && year is .None { return .None }
+    let same = [m.clone() for m in store.list_catalog_titles(kind)? if is_named(m, title, year)]
+    if same.len() != 1 { return .None }
+    let found = same.get_cloned(0) ?? return .None
+    store.add_media_alias(key, found.id)?
+    .Some(found)
+}
+
+priv fn is_named(m: keeno.store.MediaItem, title: str, year: Option<u32>) -> bool {
+    if year is .Some(y) && m.year != Option.Some(y.to_i64()) { return false }
+    keeno.brain.enrich.same_title(title, m.title) || keeno.brain.enrich.same_title(title, m.original_title ?? "")
+}
+
 // Scanning
 
 @derive(Copy, std.Eq, std.Show)
@@ -483,7 +501,7 @@ pub fn scan_directory_until(mut store: keeno.store.Store, source_id: str, root_d
     // A stray `.gitignore` must not hide films.
     options.no_ignore = true
     let walker = walk.Walk.new(move options)
-    let shelf = Shelf { media_id: "", files: [], episodes: [] }
+    let shelf = Shelf { key: "", media_id: "", files: [], episodes: [] }
     let summary = ScanSummary {}
     while walker.next() is .Some(entry) {
         if is_over() { break }
@@ -514,18 +532,27 @@ priv fn available_folder(dir: str) -> Option<str> needs { std.sys.Fs } {
 /// What the store knows about one title. A scan visits a series' episodes together, so keeping the
 /// latest title spares it a full reload for each file.
 priv struct Shelf {
+    /// What the files call it, see [[media_id]].
+    priv key: str
+    /// Its id in the library, or `key` if it isn't there.
     priv media_id: str
     priv files: Vec<keeno.store.LocalFile>
     priv episodes: Vec<keeno.store.Episode>
 }
 
-priv fn Shelf.load(mut shelf: Shelf, mut store: keeno.store.Store, media: str) needs { std.sys.Fs } fails { Error } {
-    if shelf.media_id == media { return }
+priv fn Shelf.load(mut shelf: Shelf, mut store: keeno.store.Store, key: str) needs { std.sys.Fs } fails { Error } {
+    if shelf.key == key { return }
     try {
-        shelf.files = store.list_local_files_for_media(media)?
-        shelf.episodes = store.list_episodes(media)?
-        shelf.media_id = media.clone()
+        let known = store.get_media(key)?
+        shelf.fill(mut store, if known is .Some(m) { m.id } else { key })?
+        shelf.key = key.clone()
     } catch { error => fail .Store { error } }
+}
+
+priv fn Shelf.fill(mut shelf: Shelf, mut store: keeno.store.Store, media: str) needs { std.sys.Fs } fails { keeno.store.Error } {
+    shelf.files = store.list_local_files_for_media(media)?
+    shelf.episodes = store.list_episodes(media)?
+    shelf.media_id = media.clone()
 }
 
 priv fn index_file(mut store: keeno.store.Store, mut shelf: Shelf, source_id: str, root: str, path: str, now_ms: i64) -> Outcome needs { std.sys.Fs } fails { Error } {
@@ -534,8 +561,8 @@ priv fn index_file(mut store: keeno.store.Store, mut shelf: Shelf, source_id: st
     if stat.len < SAMPLE_MAX_BYTES && split_words(stem(leaf(path))).any({ word => word.text == "sample" }) { return .Skipped }
 
     let parsed = identify(root, path)
-    let media = media_id(parsed.kind, parsed.title, parsed.year)
-    shelf.load(mut store, media)?
+    let key = media_id(parsed.kind, parsed.title, parsed.year)
+    shelf.load(mut store, key)?
     let id = file_id(source_id, path)
     let known = shelf.files.find_index({ file => file.id == id })
     let size_bytes = stat.len.to_i64()
@@ -544,27 +571,27 @@ priv fn index_file(mut store: keeno.store.Store, mut shelf: Shelf, source_id: st
 
     let file = keeno.store.LocalFile {
         id, source_id: source_id.clone(), path: path.clone(), size_bytes, mtime
-        media_id: .Some(media.clone()), episode_id: .None
+        media_id: .None, episode_id: .None
         video_codec: video_codec_name(parsed.video_codec), hdr_format: hdr_name(parsed.hdr_format)
         audio_codec: audio_codec_name(parsed.audio_codec)
         width: if parsed.width is .Some(n) { .Some(n.to_i64()) } else { .None }
         height: if parsed.height is .Some(n) { .Some(n.to_i64()) } else { .None }
     }
     try {
-        if store.get_media(media)? is .None {
-            store.upsert_media(placeholder(media, parsed.kind, parsed.title, parsed.year, now_ms))?
+        if find_title(mut store, key, parsed.kind, parsed.title, parsed.year)? is .Some(m) {
+            // It may have come from the catalog, or have been merged while the scan went on.
+            if m.id != shelf.media_id { shelf.fill(mut store, m.id)? }
+        } else {
+            store.upsert_media(placeholder(key, parsed.kind, parsed.title, parsed.year, now_ms))?
         }
+        file.media_id = .Some(shelf.media_id.clone())
         if parsed.season is .Some(season) && parsed.episode is .Some(number) {
             file.episode_id = .Some(shelf.episode(mut store, season, number, parsed.episode_title)?)
         }
         store.upsert_local_file(file)?
     } catch { error => fail .Store { error } }
-    if known is .Some(i) {
-        shelf.files[i] = file
-        return .Updated
-    }
-    shelf.files.push(file)
-    .Added
+    if shelf.files.find_index({ f => f.id == file.id }) is .Some(i) { shelf.files[i] = file } else { shelf.files.push(file) }
+    if known is .Some(_) { .Updated } else { .Added }
 }
 
 /// Id of an episode of the loaded series, storing a placeholder for it if it's new.
@@ -759,7 +786,7 @@ priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
 /// playback. If the whole folder is unavailable, removals are ignored.
 pub fn apply_watch_event(mut store: keeno.store.Store, source_id: str, root_dir: str, event: WatchEvent, now_sec: i64) -> bool needs { std.sys.Fs } fails { Error } {
     let .Some(root) = available_folder(root_dir) else { fail .FolderUnavailable }
-    let shelf = Shelf { media_id: "", files: [], episodes: [] }
+    let shelf = Shelf { key: "", media_id: "", files: [], episodes: [] }
     match event {
         .Added(path) | .Modified(path) => {
             let outcome = index_file(mut store, mut shelf, source_id, root, path, now_sec * 1000)?
@@ -931,7 +958,8 @@ priv fn place_film(mut store: keeno.store.Store, wished: Vec<(str, str)>, film: 
     let taken = false
     // Letterboxd may have named the film before without its year.
     for candidate in [id.clone(), media_id(film.kind, film.title, .None)] {
-        let .Some(row) = store.get_media(candidate)? else { continue }
+        let known = if candidate == id { find_title(mut store, id, film.kind, film.title, film.year)? } else { store.get_media(candidate)? }
+        let .Some(row) = known else { continue }
         if conflicts(row.year, year) || conflicts(row.tmdb_id, film.tmdb_id) {
             if candidate == id { taken = true }
             continue
@@ -944,7 +972,7 @@ priv fn place_film(mut store: keeno.store.Store, wished: Vec<(str, str)>, film: 
                 ..row.clone()
             })?
         }
-        return candidate.clone()
+        return row.id.clone()
     }
     if film.year is .None {
         // Without a year, only an unambiguous title will do.
