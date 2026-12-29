@@ -31,7 +31,8 @@ We use **Linear** as the real-time Kanban board and **GitHub PRs** (`0xqtpie/kee
 ### Branch & PR Structure
 - **One feature branch + one GitHub PR per milestone** (or per independent parallel lane on large milestones):
   - Example: `milestone/m0-workspace`, `milestone/m1-core-store`, `milestone/m3-player-spike`, `milestone/m4-mac-ui`.
-  - Include the Linear issue identifier(s) in branch names and PR descriptions (e.g., `Closes KEE-12`) so Linear auto-links PRs.
+  - Include the Linear issue identifier(s) in branch names and PR descriptions (e.g., `Closes BEN-64`) so Linear auto-links PRs.
+- **Linear Project:** `Keeno` (`P-BEN-9`, Team `BENBENBEN`, key `BEN`, label `personal`, URL: `https://linear.app/benbenben/project/keeno-2c9ef4952f36`).
 - **Granularity:** Keep Linear issues meaningful (~3–6 tasks per milestone, never noisy micro-tickets).
 
 ### Real-Time Status Transitions (Every Agent Owns Its Cards)
@@ -53,9 +54,9 @@ Every PR touching UI, color worlds, typography, or playback MUST include concret
 
 ---
 
-## 3. Modular Lanes & Parallelism
+## 3. Modular Lanes & Parallel Throughput
 
-Once `keeno.core` types are locked, independent lanes can run in parallel using isolated worktrees (`isolation: "worktree"`). Within a single lane or package, prefer a single writer (`isolation: "shared"`).
+**Maximize throughput:** Whenever tickets have no sequential dependency and touch disjoint modules/files, run parallel subagents in isolated worktrees (`isolation: "worktree"`) rather than serializing them. Within a single tightly coupled package or overlapping file set, use a single writer (`isolation: "shared"`). Once `keeno.core` types are locked in M1, fan out aggressively across independent lanes (`keeno.net`/`keeno.brain`, `keeno.player`, `keeno.mac`, `/remote` PWA).
 
 | Lane | Packages | Focus |
 | :--- | :--- | :--- |
@@ -74,9 +75,18 @@ Once `keeno.core` types are locked, independent lanes can run in parallel using 
 - **Senior Systems Reviewer & Specialist (Astra 6.3):** Read-only milestone reviews targeting real failure modes (Blood traps, `NSURLSession` secret isolation, Obj-C/FFI memory lifetimes, concurrency races). Narrow code-write escape hatch if Opus stalls on Metal/`CAMetalLayer`/`libmpv` FFI or compiler/linker bugs.
 - **Fast Sweep Specialist (Sol 6.2):** Parallel audits before release (secret leaks, unchecked `[i]` indexing, `std.SecureMap` usage).
 
-### Review Rules (Anti-Bloat)
-- Every review finding MUST state: **"How would a real user hit this?"**
-- Cap review loops at **1–2 passes** per milestone. Fix real bugs and ship; ignore speculative/hypothetical bike-shedding.
+### Converging Review Protocol (Progress-Gated, Hard Fuse at 3)
+
+1. **Strict 2-Tier Severity Filter:** Every review finding MUST state **"How would a real user hit this?"** with file:line (or screenshot region) evidence and be tagged:
+   - **`BLOCKER` (Must fix + re-review):** Correctness bugs, Blood traps on untrusted input (`[i]`, missing `fails`), security/TLS/secret violations (`pkg/tls` with secrets, leaked keys), FFI/Obj-C lifetime or leak bugs, failing `./scripts/gate.sh`, or severe visual/UX regressions (contrast fail, broken layout, static glare).
+   - **`NON-BLOCKING` (Never blocks merge):** Naming tweaks, style preferences, speculative edge cases with no realistic user trigger, or redundant tests. Orchestrator either fixes trivial ones inline or drops them.
+2. **Fresh Reviewer Rule:** Every review pass *and* every re-review spawns a **fresh** reviewer subagent (never re-arguing with an earlier reviewer thread), passing the live diff/PNGs + original brief + prior accepted `BLOCKER`s + what was fixed.
+3. **Orchestrator Triage (BS Filter):** Before dispatching fixes back to a builder, Neon filters every `BLOCKER` (*"Real user impact? Would Fable call BS?"*). Accepted blockers go to Opus/Fable in **one batched fix commit** + `./scripts/gate.sh`.
+4. **Progress-Gated Loop & Exit Criteria:**
+   - **Exit immediately on `0` accepted `BLOCKER`s** (most PRs close in 1–2 passes; `NON-BLOCKING` items never trigger another pass).
+   - **Re-review scope:** Pass 2+ is scoped strictly to verifying accepted `BLOCKER` fixes and catching regressions introduced by those fixes — never opening a brand-new wishlist.
+   - **Immediate Stall Breaker:** If the exact same `BLOCKER` persists across two consecutive passes, or fixes oscillate (trading one bug for another), **stop spinning immediately** — invoke the scoped specialist escape hatch (Astra for stuck Metal/`libmpv`/compiler bugs, Fable for stuck UI) or escalate directly to the user.
+   - **Hard Fuse (Max 3 code/systems passes):** If 3 passes have not reached `0` accepted `BLOCKER`s, pause and escalate the exact blocker/trade-off to the user.
 
 ---
 
