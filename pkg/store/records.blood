@@ -1,0 +1,373 @@
+namespace keeno.store
+
+// One record per table, plus the conversions between SQLite cells and Blood values. All `*_at`
+// fields are Unix milliseconds, and ids are chosen by the caller.
+
+/// Whose taste a profile stands for.
+@derive(Copy, std.Eq, std.Show)
+pub enum ProfileKind { Solo, Together }
+
+@derive(std.Eq, std.Show)
+pub struct Profile {
+    pub id: str
+    pub name: str
+    pub kind: ProfileKind
+    pub letterboxd_handle: Option<str>
+    pub avatar_color: str
+    pub created_at: i64
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SourceKind { StremioAddon, Torbox, LocalDir, M3u }
+
+@derive(std.Show)
+pub struct Source {
+    pub id: str
+    pub kind: SourceKind
+    pub name: str
+    /// Often holds an API token or a private addon URL, so it never prints.
+    pub config_json: std.Redacted<str>
+    pub enabled: bool
+    /// Lower comes first.
+    pub priority: i64
+    pub created_at: i64
+}
+
+@derive(std.Eq, std.Show)
+pub struct MediaItem {
+    pub id: str
+    pub kind: keeno.core.MediaKind
+    pub tmdb_id: Option<i64>
+    pub imdb_id: Option<str>
+    pub title: str
+    pub original_title: Option<str>
+    pub year: Option<i64>
+    pub runtime_min: Option<i64>
+    /// Width over height, such as `2.39`.
+    pub aspect_ratio: Option<f64>
+    pub director: Option<str>
+    pub cinematographer: Option<str>
+    pub overview: Option<str>
+    pub genres_json: str
+    pub poster_path: Option<str>
+    pub backdrop_path: Option<str>
+    pub palette_json: Option<str>
+    pub updated_at: i64
+}
+
+@derive(std.Eq, std.Show)
+pub struct Episode {
+    pub id: str
+    pub series_id: str
+    /// 0 holds specials.
+    pub season: i64
+    pub episode: i64
+    pub title: str
+    pub overview: Option<str>
+    pub runtime_min: Option<i64>
+    pub still_path: Option<str>
+    /// ISO date, such as `1987-09-28`.
+    pub air_date: Option<str>
+}
+
+@derive(std.Eq, std.Show)
+pub struct LocalFile {
+    pub id: str
+    pub source_id: str
+    pub path: str
+    pub size_bytes: i64
+    pub mtime: i64
+    /// `None` until the scanner has matched the file to a title.
+    pub media_id: Option<str>
+    pub episode_id: Option<str>
+    pub video_codec: Option<str>
+    pub hdr_format: Option<str>
+    pub audio_codec: Option<str>
+    pub width: Option<i64>
+    pub height: Option<i64>
+}
+
+@derive(std.Eq, std.Show)
+pub struct WatchState {
+    pub profile_id: str
+    pub media_id: str
+    /// `None` for a movie.
+    pub episode_id: Option<str>
+    pub position_sec: i64
+    pub duration_sec: i64
+    pub completed: bool
+    pub play_count: i64
+    pub last_watched_at: i64
+}
+
+@derive(std.Eq, std.Show)
+pub struct LetterboxdEntry {
+    pub profile_id: str
+    pub media_id: str
+    pub in_watchlist: bool
+    pub watched: bool
+    /// 1 to 10, so `7` is three and a half stars.
+    pub rating_half_stars: Option<i64>
+    pub lists_json: str
+    pub synced_at: i64
+}
+
+@derive(std.Eq, std.Show)
+pub struct Channel {
+    pub id: str
+    pub profile_id: str
+    pub name: str
+    pub shows_json: str
+    pub season_filters_json: str
+    pub audio_preset: str
+    /// `None` plays until stopped.
+    pub sleep_min: Option<i64>
+    pub created_at: i64
+}
+
+@derive(std.Eq, std.Show)
+pub struct ChannelPlay {
+    pub channel_id: str
+    pub episode_id: str
+    pub played_at: i64
+}
+
+@derive(std.Eq, std.Show)
+pub struct CacheEntry {
+    pub id: str
+    /// Names the stream this file was fetched from.
+    pub stream_key: str
+    pub media_id: Option<str>
+    pub episode_id: Option<str>
+    pub file_path: str
+    pub size_bytes: i64
+    /// Kept through eviction.
+    pub pinned: bool
+    pub last_accessed_at: i64
+}
+
+// Column lists, in the order the `*_from` readers below expect.
+priv const PROFILE_COLUMNS: str = "id, name, kind, letterboxd_handle, avatar_color, created_at"
+priv const SOURCE_COLUMNS: str = "id, kind, name, config_json, enabled, priority, created_at"
+priv const MEDIA_COLUMNS: str = "id, kind, tmdb_id, imdb_id, title, original_title, year, runtime_min, aspect_ratio, director, cinematographer, overview, genres_json, poster_path, backdrop_path, palette_json, updated_at"
+priv const EPISODE_COLUMNS: str = "id, series_id, season, episode, title, overview, runtime_min, still_path, air_date"
+priv const LOCAL_FILE_COLUMNS: str = "id, source_id, path, size_bytes, mtime, media_id, episode_id, video_codec, hdr_format, audio_codec, width, height"
+priv const WATCH_COLUMNS: str = "profile_id, media_id, episode_id, position_sec, duration_sec, completed, play_count, last_watched_at"
+priv const LETTERBOXD_COLUMNS: str = "profile_id, media_id, in_watchlist, watched, rating_half_stars, lists_json, synced_at"
+priv const CHANNEL_COLUMNS: str = "id, profile_id, name, shows_json, season_filters_json, audio_preset, sleep_min, created_at"
+priv const CACHE_COLUMNS: str = "id, stream_key, media_id, episode_id, file_path, size_bytes, pinned, last_accessed_at"
+
+priv fn profile_from(r: bsqlite.OutRow) -> Profile fails { Error } {
+    let kind = match text_at(r, 2)? {
+        "solo" => ProfileKind.Solo,
+        "together" => ProfileKind.Together,
+        _ => fail .BadRow { column: 2 },
+    }
+    Profile {
+        id: text_at(r, 0)?,
+        name: text_at(r, 1)?,
+        kind,
+        letterboxd_handle: maybe_text_at(r, 3)?,
+        avatar_color: text_at(r, 4)?,
+        created_at: int_at(r, 5)?,
+    }
+}
+
+priv fn source_from(r: bsqlite.OutRow) -> Source fails { Error } {
+    let kind = match text_at(r, 1)? {
+        "stremio_addon" => SourceKind.StremioAddon,
+        "torbox" => SourceKind.Torbox,
+        "local_dir" => SourceKind.LocalDir,
+        "m3u" => SourceKind.M3u,
+        _ => fail .BadRow { column: 1 },
+    }
+    Source {
+        id: text_at(r, 0)?,
+        kind,
+        name: text_at(r, 2)?,
+        config_json: std.Redacted.new(text_at(r, 3)?),
+        enabled: flag_at(r, 4)?,
+        priority: int_at(r, 5)?,
+        created_at: int_at(r, 6)?,
+    }
+}
+
+priv fn media_from(r: bsqlite.OutRow) -> MediaItem fails { Error } {
+    let kind = match text_at(r, 1)? {
+        "movie" => keeno.core.MediaKind.Movie,
+        "series" => keeno.core.MediaKind.Series,
+        _ => fail .BadRow { column: 1 },
+    }
+    MediaItem {
+        id: text_at(r, 0)?,
+        kind,
+        tmdb_id: maybe_int_at(r, 2)?,
+        imdb_id: maybe_text_at(r, 3)?,
+        title: text_at(r, 4)?,
+        original_title: maybe_text_at(r, 5)?,
+        year: maybe_int_at(r, 6)?,
+        runtime_min: maybe_int_at(r, 7)?,
+        aspect_ratio: maybe_real_at(r, 8)?,
+        director: maybe_text_at(r, 9)?,
+        cinematographer: maybe_text_at(r, 10)?,
+        overview: maybe_text_at(r, 11)?,
+        genres_json: text_at(r, 12)?,
+        poster_path: maybe_text_at(r, 13)?,
+        backdrop_path: maybe_text_at(r, 14)?,
+        palette_json: maybe_text_at(r, 15)?,
+        updated_at: int_at(r, 16)?,
+    }
+}
+
+priv fn episode_from(r: bsqlite.OutRow) -> Episode fails { Error } {
+    Episode {
+        id: text_at(r, 0)?,
+        series_id: text_at(r, 1)?,
+        season: int_at(r, 2)?,
+        episode: int_at(r, 3)?,
+        title: text_at(r, 4)?,
+        overview: maybe_text_at(r, 5)?,
+        runtime_min: maybe_int_at(r, 6)?,
+        still_path: maybe_text_at(r, 7)?,
+        air_date: maybe_text_at(r, 8)?,
+    }
+}
+
+priv fn local_file_from(r: bsqlite.OutRow) -> LocalFile fails { Error } {
+    LocalFile {
+        id: text_at(r, 0)?,
+        source_id: text_at(r, 1)?,
+        path: text_at(r, 2)?,
+        size_bytes: int_at(r, 3)?,
+        mtime: int_at(r, 4)?,
+        media_id: maybe_text_at(r, 5)?,
+        episode_id: maybe_text_at(r, 6)?,
+        video_codec: maybe_text_at(r, 7)?,
+        hdr_format: maybe_text_at(r, 8)?,
+        audio_codec: maybe_text_at(r, 9)?,
+        width: maybe_int_at(r, 10)?,
+        height: maybe_int_at(r, 11)?,
+    }
+}
+
+priv fn watch_state_from(r: bsqlite.OutRow) -> WatchState fails { Error } {
+    let episode = text_at(r, 2)?
+    WatchState {
+        profile_id: text_at(r, 0)?,
+        media_id: text_at(r, 1)?,
+        episode_id: if episode == "" { .None } else { .Some(episode) },
+        position_sec: int_at(r, 3)?,
+        duration_sec: int_at(r, 4)?,
+        completed: flag_at(r, 5)?,
+        play_count: int_at(r, 6)?,
+        last_watched_at: int_at(r, 7)?,
+    }
+}
+
+priv fn letterboxd_from(r: bsqlite.OutRow) -> LetterboxdEntry fails { Error } {
+    LetterboxdEntry {
+        profile_id: text_at(r, 0)?,
+        media_id: text_at(r, 1)?,
+        in_watchlist: flag_at(r, 2)?,
+        watched: flag_at(r, 3)?,
+        rating_half_stars: maybe_int_at(r, 4)?,
+        lists_json: text_at(r, 5)?,
+        synced_at: int_at(r, 6)?,
+    }
+}
+
+priv fn channel_from(r: bsqlite.OutRow) -> Channel fails { Error } {
+    Channel {
+        id: text_at(r, 0)?,
+        profile_id: text_at(r, 1)?,
+        name: text_at(r, 2)?,
+        shows_json: text_at(r, 3)?,
+        season_filters_json: text_at(r, 4)?,
+        audio_preset: text_at(r, 5)?,
+        sleep_min: maybe_int_at(r, 6)?,
+        created_at: int_at(r, 7)?,
+    }
+}
+
+priv fn channel_play_from(r: bsqlite.OutRow) -> ChannelPlay fails { Error } {
+    ChannelPlay { channel_id: text_at(r, 0)?, episode_id: text_at(r, 1)?, played_at: int_at(r, 2)? }
+}
+
+priv fn cache_entry_from(r: bsqlite.OutRow) -> CacheEntry fails { Error } {
+    CacheEntry {
+        id: text_at(r, 0)?,
+        stream_key: text_at(r, 1)?,
+        media_id: maybe_text_at(r, 2)?,
+        episode_id: maybe_text_at(r, 3)?,
+        file_path: text_at(r, 4)?,
+        size_bytes: int_at(r, 5)?,
+        pinned: flag_at(r, 6)?,
+        last_accessed_at: int_at(r, 7)?,
+    }
+}
+
+priv fn profile_kind_text(k: ProfileKind) -> str {
+    match k { .Solo => "solo", .Together => "together" }
+}
+
+priv fn source_kind_text(k: SourceKind) -> str {
+    match k { .StremioAddon => "stremio_addon", .Torbox => "torbox", .LocalDir => "local_dir", .M3u => "m3u" }
+}
+
+priv fn media_kind_text(k: keeno.core.MediaKind) -> str {
+    match k { .Movie => "movie", .Series => "series" }
+}
+
+// Readers for one cell. The type must match exactly: SQLite would otherwise hand back whatever a
+// foreign tool had stored.
+
+priv fn text_at(r: bsqlite.OutRow, column: u64) -> str fails { Error } {
+    let .Some(s) = maybe_text_at(r, column)? else { fail .BadRow { column } }
+    s
+}
+
+priv fn int_at(r: bsqlite.OutRow, column: u64) -> i64 fails { Error } {
+    let .Some(n) = maybe_int_at(r, column)? else { fail .BadRow { column } }
+    n
+}
+
+priv fn flag_at(r: bsqlite.OutRow, column: u64) -> bool fails { Error } { int_at(r, column)? != 0 }
+
+priv fn maybe_text_at(r: bsqlite.OutRow, column: u64) -> Option<str> fails { Error } {
+    let .Some(cell) = r.vals.get_view(column) else { fail .BadRow { column } }
+    if cell.is_null() { return .None }
+    let .Some(text) = cell.as_str() else { fail .BadRow { column } }
+    .Some(text)
+}
+
+priv fn maybe_int_at(r: bsqlite.OutRow, column: u64) -> Option<i64> fails { Error } {
+    let .Some(cell) = r.vals.get_view(column) else { fail .BadRow { column } }
+    if cell.is_null() { return .None }
+    let .Some(n) = cell.as_i64() else { fail .BadRow { column } }
+    .Some(n)
+}
+
+priv fn maybe_real_at(r: bsqlite.OutRow, column: u64) -> Option<f64> fails { Error } {
+    let .Some(cell) = r.vals.get_view(column) else { fail .BadRow { column } }
+    if cell.is_null() { return .None }
+    let .Some(x) = cell.as_f64() else { fail .BadRow { column } }
+    .Some(x)
+}
+
+// Values to bind.
+
+priv fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+priv fn flag(b: bool) -> bsqlite.OwnedVal { bsqlite.OwnedVal.bool(b) }
+
+priv fn maybe_text(s: Option<str>) -> bsqlite.OwnedVal {
+    if s is .Some(value) { text(value) } else { .Null }
+}
+
+priv fn maybe_int(n: Option<i64>) -> bsqlite.OwnedVal {
+    if n is .Some(value) { .Int(value) } else { .Null }
+}
+
+priv fn maybe_real(x: Option<f64>) -> bsqlite.OwnedVal {
+    if x is .Some(value) { .Real(value) } else { .Null }
+}
