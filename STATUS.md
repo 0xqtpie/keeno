@@ -3,7 +3,7 @@
 > Living handoff ledger. Update at the close of each milestone so any fresh thread starts at 100% velocity.
 
 ## Current State
-- **Phase:** **M0–M3 Complete** (PRs #1, #2, #3, #4 merged) → Parallel **M4 · Native Mac Cinema UI** (`milestone/m4-mac-ui`, `BEN-79`–`BEN-82`) + **M5 · Mobile PWA & Matchmaker** (`milestone/m5-mobile-pwa`, `BEN-83`–`BEN-85`)
+- **Phase:** **M0–M5 Complete** (PRs #1–#6 merged, `357/357` tests green) → Final Milestone **M6 · Hardening & Launch Prep** (`milestone/m6-hardening-launch`, `BEN-86`–`BEN-87`) + End-to-End Live Playback Wiring for User Testing!
 - **Repository:** `https://github.com/0xqtpie/keeno` (private during development)
 - **Linear Board:** [Keeno (`P-BEN-9`)](https://linear.app/benbenben/project/keeno-2c9ef4952f36) — Team `BENBENBEN` (`BEN`), label `personal`, 26 cards (`BEN-64`–`BEN-89`)
 - **Workspace Root:** `/Volumes/SharedStorage/Files/keeno`
@@ -15,9 +15,9 @@
 - [x] **M1 · Core Domain & Store** (`BEN-67`–`BEN-70`, [PR #2](https://github.com/0xqtpie/keeno/pull/2)) — `keeno.core` (`caps: []`, models/ranker/shuffle/recs/OKLCH color worlds + `verify` property tests) + `keeno.store` (11 `bsqlite` WAL tables, `0600` perms, monotonic open timeout, multi-threaded concurrency tests; `111/111` tests green)
 - [x] **M2 · Brain & Sources** (`BEN-71`–`BEN-75`, [PR #3](https://github.com/0xqtpie/keeno/pull/3)) — OS-native `NSURLSession` (`keeno.net.Live`), Stremio parallel racer + TorBox (`SharedRaces` + `race_to_play`), TMDb + `kmeans` OKLCH artwork pipeline, Letterboxd sync + live SSD `DirectoryWatcher`, and `keeno-brain` HTTP/SSE API server (`266/266` tests green)
 - [x] **M3 · Native Player Spike** (`BEN-76`–`BEN-78`, [PR #4](https://github.com/0xqtpie/keeno/pull/4)) — `libmpv` `vo=gpu-next` + VideoToolbox Metal sublayer (`keeno_mpv_layer.m`), live zero-pause `Flat`/`Dialogue Boost`/`Night Mode` DSP, ASS subtitle scaling, frosted Metal OSD + corner Mini-Player (`0` idle `CADisplayLink` wakeups, `0` dropped 4K frames)
-- [ ] **M4 · Native Mac Cinema UI** (`BEN-79`–`BEN-82`) — `keeno.mac` Editorial Nocturne Metal app + Fable 5.2 visual gate
-- [ ] **M5 · Mobile PWA & Match** (`BEN-83`–`BEN-85`) — Embedded `/remote` PWA, Tonight's Pick WS matchmaker, Throw Live URL, `ffmpeg -c:v copy` Watch Here
-- [ ] **M6 · Hardening & Launch Prep** (`BEN-86`–`BEN-87`) — Speculative pre-warmer, rolling LaCie SSD cache, `launchd`, public docs & secret audit
+- [x] **M4 · Native Mac Cinema UI** (`BEN-79`–`BEN-82`, [PR #6](https://github.com/0xqtpie/keeno/pull/6)) — Editorial Nocturne Metal app (`pkg/mac/**`), dynamic Per-Film Color Worlds, true aspect-ratio Hero + edge-breaking native titles, Archival Dossier, Comfort Channels, Unified Library, First-Run Setup (`PATCH /profiles`), Fable 5.2 visual polish & 5 Retina Metal PNGs (`357/357` tests green)
+- [x] **M5 · Mobile PWA & Match** (`BEN-83`–`BEN-85`, [PR #5](https://github.com/0xqtpie/keeno/pull/5)) — Embedded Editorial Nocturne `/remote` iPhone/iPad PWA, Throw-to-Screen live URL/M3U drawer, Tonight's Pick live WebSocket swipe Matchmaker, `ffmpeg -c:v copy` Watch Here HLS handoff + 3 Chrome viewport PNGs
+- [ ] **M6 · Hardening & Launch Prep** (`BEN-86`–`BEN-87`) — End-to-end stream playback proxy/redemption, speculative `< 1s` pre-warmer, rolling LaCie SSD LRU cache, `launchd`, public README & Sol 6.2 security sweep
 - [ ] **Phase 2 · TV & Sommelier** (`BEN-88`–`BEN-89`) — AI Film Sommelier, optional YouTube module, `keeno-tv` Android TV / Fire TV
 
 ## Host Environment Notes (Mac mini Apple Silicon)
@@ -38,7 +38,8 @@
 - `color` package keeps OKLab conversion private in `0.0.26` (`keeno.core.color_world` implements the published OKLab matrices and cross-checks against `color.parse_oklch`).
 - `pkg/http` quirks: `pkg/http` emits its own plain-text 400/408/413/431 before handlers; `req.param(i)` is not percent-decoded (decode before validating); `WorkerHandler` is `shareable`, so services it uses (including `HttpsClient`) must be `shareable`; `BoundServer` and forked tasks are linear (consume on every error path).
 - `libmpv 0.42` / macOS Metal quirks: `wid` still spawns a helper window, so `keeno_mpv_layer.m` hides it and reparents mpv's Metal view below `pkg/ui`'s transparent view; never enable window-level `GlassKnobs` over video; live-removing Night Mode `lavfi` filters freezes 4K for ~1s so `.Flat` bypasses live and clears on next seek/load; use `/opt/homebrew/include/mpv` (not `/opt/homebrew/include`) to preserve Blood's test cache; `on_input` with focus on the hidden player view catches any plain/Shift key without drawing a focus ring and preserves 0 idle `CADisplayLink` wakeups.
+- `pkg/ui` alpha & preview quirks: `ui.Color` blends in linear light, so overlay scrims below `0.95` alpha let bright content bleed through — use `VEIL = 0.97` for sheets; `overlay: true` layers block page keys; use `snap_children: true` on stills to avoid `fade_exit` ghosts; `--preview-home --film <id>` renders any sample Color World (`itmfl`, `drive-my-car`, `2001`, `br2049`, `late-spring`, `le-samourai`).
 - `design/` contains early HTML visual explorations (`visual-directions.html`, `visual-directions-v2.html`) and local poster assets; do not ship copyrighted film posters in public release builds.
 
 ## Next Step
-1. Fan out **M4 (`BEN-79`–`BEN-81` + Fable 5.2 `BEN-82`)** on `milestone/m4-mac-ui` AND **M5 (`BEN-83`–`BEN-85`)** on `milestone/m5-mobile-pwa` in parallel!
+1. Complete **M6 (`BEN-86` + `BEN-87`)** on `milestone/m6-hardening-launch` in parallel (wire live stream playback redemption + remote SSE throw handling in `keeno-mac`, speculative `< 1s` pre-warmer + rolling LaCie SSD cache, `launchd` KeepAlive plist, public `README.md`, and **Sol 6.2** final security/trap audit) → ready for real household daily-driver user testing with Stremio/TorBox/Letterboxd!
