@@ -1,0 +1,522 @@
+/// Client for Stremio addons such as AIOStreams, Torrentio and StremThru Torz.
+///
+/// An addon's URL is a credential: it carries the user's debrid token in its path. It stays in a
+/// `std.Redacted`, and no error here repeats it. Everything an addon answers is untrusted.
+namespace keeno.net.stremio
+
+/// Streams read from one answer. Addons send tens; this only bounds a hostile one.
+const MAX_STREAMS: u64 = 1_000
+
+const GIB: u64 = 1_073_741_824
+const MIB: u64 = 1_048_576
+
+/// An addon the user configured.
+@derive(std.Show)
+pub struct AddonConfig {
+    pub id: str
+    pub name: str
+    /// The address the user pasted: `https://` or `stremio://`, usually ending in `/manifest.json`.
+    pub manifest_url: std.Redacted<str>
+    /// Orders streams the ranker finds equally good: higher first.
+    pub priority: i32
+}
+
+/// Why an addon gave no answer. Never holds the addon's address.
+@derive(Copy, std.Eq, std.Show)
+pub enum Error {
+    /// The configured address is not `https://` or `stremio://`.
+    BadAddonUrl
+    /// A series was asked for without a season and an episode.
+    MissingEpisode
+    Unreachable
+    TimedOut
+    Status { code: u16 }
+    /// The answer was cut short, was not JSON, or lacks what the protocol requires.
+    BadJson
+}
+
+/// What an addon says about itself.
+@derive(std.Eq, std.Show)
+pub struct AddonManifest {
+    pub id: str
+    pub name: str
+    pub version: str
+    /// Media types it serves, such as `movie` and `series`.
+    pub types: Vec<str>
+    /// Whether it can be asked for streams. Some addons only offer catalogs or subtitles.
+    pub has_streams: bool
+}
+
+/// A stream with what it takes to play it.
+@derive(std.Show)
+pub struct ResolvedStream {
+    pub candidate: keeno.core.models.StreamCandidate
+    /// Where to play it. Empty when the addon named only a torrent: resolve `info_hash` through
+    /// TorBox. Redacted because debrid links carry tokens.
+    pub url: std.Redacted<str>
+    /// The torrent's v1 info hash in lowercase hex.
+    pub info_hash: Option<str>
+    pub addon_id: str
+    /// Streams of one series that share this value are the same release.
+    pub binge_group: Option<str>
+    /// Which file of the torrent to play, for season packs.
+    pub file_index: Option<u64> = .None
+}
+
+pub fn ResolvedStream.has_url(stream: ResolvedStream) -> bool {
+    !stream.url.expose().is_empty()
+}
+
+pub fn fetch_manifest(addon: AddonConfig) -> AddonManifest
+    needs { keeno.net.HttpsClient } fails { Error } {
+    let body = fetch_body(resource_url(addon, "manifest.json")?)?
+    let doc = read_json(body)?
+    let root = doc.root()
+    let id = text_field(root, "id")
+    if id.is_empty() { fail .BadJson }
+    AddonManifest {
+        id
+        name: text_field(root, "name")
+        version: text_field(root, "version")
+        types: text_list(root, "types")
+        has_streams: serves_streams(root)
+    }
+}
+
+/// Every stream the addon offers for a film, or for one episode of a series. Entries that can't
+/// be played, such as notices and web links, are left out.
+pub fn fetch_streams(
+    addon: AddonConfig,
+    kind: keeno.core.MediaKind,
+    imdb_id: str,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> Vec<ResolvedStream> needs { keeno.net.HttpsClient } fails { Error } {
+    let resource = stream_resource(kind, imdb_id, season, episode)?
+    let body = fetch_body(resource_url(addon, resource)?)?
+    let doc = read_json(body)?
+    let root = doc.root()
+    let .Some(entries) = root.get("streams") else { fail .BadJson }
+    if !entries.is_array() { fail .BadJson }
+    let streams: Vec<ResolvedStream> = []
+    let index: u64 = 0
+    let it = entries.elems()
+    while index < MAX_STREAMS && it.next(entries) is .Some(entry) {
+        match move read_stream(entry, addon.id, index) {
+            .Some(stream) => streams.push(stream)
+            .None => {}
+        }
+        index += 1
+    }
+    streams
+}
+
+// ---------------------------------------------------------------- requests
+
+/// `stream/movie/tt0083658.json`, or `stream/series/tt0436992%3A1%3A2.json` for an episode.
+priv fn stream_resource(
+    kind: keeno.core.MediaKind,
+    imdb_id: str,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> str fails { Error } {
+    let (folder, id) = match kind {
+        .Movie => ("movie", imdb_id.clone())
+        .Series => {
+            let .Some(s) = season else { fail .MissingEpisode }
+            let .Some(e) = episode else { fail .MissingEpisode }
+            ("series", "$imdb_id:$s:$e")
+        }
+    }
+    let resource = "stream/$folder/"
+    std.enc.push_percent(mut resource, id, .Component)
+    resource.push(".json")
+    resource
+}
+
+/// The address of one of the addon's resources. Only TLS addresses are accepted, because the
+/// path is a credential.
+priv fn resource_url(addon: AddonConfig, resource: str) -> str fails { Error } {
+    let pasted = addon.manifest_url.expose().trim()
+    let address = pasted.strip_prefix("https://") ?? (pasted.strip_prefix("stremio://") ?? "")
+    let cut = address.split_once("?") ?? std.text.Pair { before: address.clone(), after: "" }
+    let base = cut.before.strip_suffix("/manifest.json") ?? cut.before.trim_matches("/")
+    if base.is_empty() || base.starts_with("/") { fail .BadAddonUrl }
+    let query = if cut.after.is_empty() { "" } else { "?${cut.after}" }
+    "https://$base/$resource$query"
+}
+
+priv fn fetch_body(url: str) -> Vec<u8>
+    needs { keeno.net.HttpsClient } fails { Error } {
+    let response = keeno.net.HttpsClient.send(keeno.net.Request.get(url)) catch {
+        keeno.net.HttpsError.Unreachable => fail .Unreachable
+        keeno.net.HttpsError.TimedOut => fail .TimedOut
+    }
+    if response.status < 200 || response.status > 299 { fail .Status { code: response.status } }
+    response.body
+}
+
+/// Reads the whole answer before any of it is used, so a cut-off one is refused.
+priv fn read_json(body: [u8]) -> std.json.Doc fails { Error } {
+    std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => fail .BadJson }
+}
+
+// ---------------------------------------------------------------- answers
+
+/// The field's text, or "" when it is missing or not text.
+priv fn text_field(node: std.json.DocNode, key: str) -> str {
+    let .Some(value) = node.get(key) else { return "" }
+    value.as_str() ?? ""
+}
+
+priv fn number_field(node: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(value) = node.get(key) else { return .None }
+    value.as_u64()
+}
+
+priv fn text_list(node: std.json.DocNode, key: str) -> Vec<str> {
+    let texts: Vec<str> = []
+    let .Some(list) = node.get(key) else { return texts }
+    if !list.is_array() { return texts }
+    let it = list.elems()
+    while it.next(list) is .Some(entry) {
+        if entry.as_str() is .Some(text) { texts.push(text.clone()) }
+    }
+    texts
+}
+
+/// A manifest lists each resource as a name, or as an object with a `name`.
+priv fn serves_streams(manifest: std.json.DocNode) -> bool {
+    let .Some(resources) = manifest.get("resources") else { return false }
+    if !resources.is_array() { return false }
+    let it = resources.elems()
+    while it.next(resources) is .Some(entry) {
+        let name = entry.as_str() ?? text_field(entry, "name")
+        if name == "stream" { return true }
+    }
+    false
+}
+
+/// One entry of `streams`, or `.None` if Keeno can't play it.
+priv fn read_stream(entry: std.json.DocNode, addon_id: str, index: u64) -> Option<ResolvedStream> {
+    // libmpv also opens local files and devices, so an addon may only name web addresses.
+    let given = text_field(entry, "url")
+    let url = if is_web_url(given) { given } else { "" }
+    let info_hash = normal_hash(text_field(entry, "infoHash"))
+    if url.is_empty() && info_hash.is_none() { return .None }
+
+    let badge = text_field(entry, "name")
+    let details = text_field(entry, "description")
+    if details.is_empty() { details = text_field(entry, "title") }
+    let filename = ""
+    let binge_group = ""
+    let video_size: u64 = 0
+    let web_ready = true
+    if entry.get("behaviorHints") is .Some(hints) {
+        filename = text_field(hints, "filename")
+        binge_group = text_field(hints, "bingeGroup")
+        video_size = number_field(hints, "videoSize") ?? 0
+        if hints.get("notWebReady") is .Some(flag) { web_ready = !(flag.as_bool() ?? false) }
+    }
+
+    let file_index = number_field(entry, "fileIdx")
+    let id = match info_hash {
+        .Some(hash) => "$addon_id:$hash:${file_index ?? 0}"
+        .None => "$addon_id:#$index"
+    }
+    let candidate = describe_release(badge, details, filename)
+    candidate.id = id
+    candidate.is_direct_play = !url.is_empty() && web_ready && !filename.ends_with(".mkv")
+    if video_size > 0 { candidate.size_bytes = video_size }
+    .Some(ResolvedStream {
+        candidate
+        url: std.Redacted.new(url)
+        info_hash
+        addon_id: addon_id.clone()
+        binge_group: if binge_group.is_empty() { .None } else { .Some(binge_group) }
+        file_index
+    })
+}
+
+priv fn is_web_url(url: str) -> bool { url.starts_with("https://") || url.starts_with("http://") }
+
+/// The hash in lowercase, or `.None` if it is not 40 hex digits.
+pub fn normal_hash(hash: str) -> Option<str> {
+    if hash.len() != 40 { return .None }
+    for i in 0..hash.len() {
+        if !std.text.is_ascii_hexdigit(hash.byte(i)) { return .None }
+    }
+    .Some(std.text.ascii_lower_str(hash))
+}
+
+// ---------------------------------------------------------------- release names
+
+/// Reads the facts addons only give as text: scene release names, badges and emoji lines.
+/// `badge` is the addon's short label, such as `[TB+] Torrentio 4k`.
+priv fn describe_release(
+    badge: str,
+    details: str,
+    filename: str,
+) -> keeno.core.models.StreamCandidate {
+    let words = release_words([filename.clone(), badge.clone(), details.clone()])
+    let (width, height) = read_resolution(words)
+    let quality_tag = read_quality(words)
+    let subs: Vec<str> = ["esub", "esubs", "msub", "msubs", "multisub", "multisubs", "multi sub", "multi subs"]
+    let title = if filename.is_empty() { first_line(details) } else { filename.clone() }
+    keeno.core.models.StreamCandidate {
+        id: ""
+        source_kind: .StremioAddon
+        title: if title.is_empty() { first_line(badge) } else { title }
+        cached: read_cached(badge, details)
+        width
+        height
+        bitrate_kbps: read_bitrate(details)
+        size_bytes: read_size(details, badge)
+        video_codec: read_video_codec(words)
+        hdr_format: read_hdr(words, quality_tag)
+        audio_codec: read_audio_codec(words)
+        audio_channels: read_channels(words)
+        quality_tag
+        seeders: read_seeders(details, badge)
+        has_embedded_subs: has_any(words, subs)
+        is_direct_play: false
+    }
+}
+
+priv fn first_line(text: str) -> str {
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    ""
+}
+
+/// The text as lowercase ASCII words with one space around each, so ` web dl ` finds `WEB-DL`,
+/// `web.dl` and `[WEB DL]`. A `+` stays where it belongs to a name, as in `HDR10+` and `DD+5.1`,
+/// but not where it joins two, as in `DV+HDR10`.
+priv fn release_words(texts: Vec<str>) -> str {
+    let words = " "
+    for text in texts {
+        for line in text.lines() {
+            let end = line.trim_end().len()
+            // A `.ts` file is a broadcast recording, not a telesync.
+            if std.text.ascii_lower_str(line).trim_end().ends_with(".ts") { end -= 3 }
+            for i in 0..end {
+                let c = line.byte(i)
+                if std.text.is_ascii_alnum(c) {
+                    words.push_byte(std.text.ascii_lower(c))
+                } else if c == '+' && !(i + 1 < end && std.text.is_ascii_alpha(line.byte(i + 1))) {
+                    words.push_byte('+')
+                } else if !words.ends_with(" ") {
+                    words.push_byte(' ')
+                }
+            }
+            if !words.ends_with(" ") { words.push_byte(' ') }
+        }
+    }
+    words
+}
+
+priv fn has_any(words: str, wanted: Vec<str>) -> bool {
+    for word in wanted {
+        if words.contains(" $word ") { return true }
+    }
+    false
+}
+
+/// Like `has_any`, but the word may run into a channel count, as in `DDP5.1`.
+priv fn has_audio(words: str, wanted: Vec<str>) -> bool {
+    for word in wanted {
+        let at: u64 = 0
+        while at < words.len() {
+            let found = words.find_from(" $word", at) catch { NotFound { .. } => break }
+            at = found + word.len() + 1
+            if at < words.len() && (words.byte(at) == ' ' || std.text.is_ascii_digit(words.byte(at))) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `(0, 0)` when the text does not say. An explicit line count beats `4K`, which also appears in
+/// 1080p releases of 4K restorations.
+priv fn read_resolution(words: str) -> (u32, u32) {
+    if has_any(words, ["2160p", "2160i"]) { return (3840, 2160) }
+    if has_any(words, ["1440p"]) { return (2560, 1440) }
+    if has_any(words, ["1080p", "1080i"]) { return (1920, 1080) }
+    if has_any(words, ["720p"]) { return (1280, 720) }
+    if has_any(words, ["576p", "576i"]) { return (1024, 576) }
+    if has_any(words, ["480p", "480i"]) { return (854, 480) }
+    if has_any(words, ["4k", "uhd"]) { return (3840, 2160) }
+    (0, 0)
+}
+
+priv fn read_video_codec(words: str) -> keeno.core.models.VideoCodec {
+    if has_any(words, ["hevc", "x265", "h265", "h 265", "x 265"]) { return .Hevc }
+    if has_any(words, ["av1"]) { return .Av1 }
+    if has_any(words, ["h264", "x264", "h 264", "x 264", "avc"]) { return .H264 }
+    if has_any(words, ["vp9"]) { return .Vp9 }
+    .Unknown
+}
+
+/// Release names rarely give the Dolby Vision profile, so it follows from how they are made: disc
+/// remuxes carry 7, and anything with an HDR10 base layer is 8. The rest is 5, which has no
+/// fallback, so guessing it never shows green and purple on a screen that can't cope.
+priv fn read_hdr(
+    words: str,
+    quality: keeno.core.models.QualityTag,
+) -> keeno.core.models.HdrFormat {
+    let plus = has_any(words, ["hdr10+", "hdr10plus", "hdr10 plus", "hdr+"])
+    let hdr10 = has_any(words, ["hdr", "hdr10"])
+    if has_any(words, ["dv", "dovi", "dolby vision", "dolbyvision", "dvp5", "dvp7", "dvp8"]) {
+        if has_any(words, ["p5", "dvp5", "profile 5"]) { return .DvProfile5 }
+        if has_any(words, ["p7", "dvp7", "profile 7"]) { return .DvProfile7 }
+        if has_any(words, ["p8", "dvp8", "profile 8"]) { return .DvProfile8 }
+        if quality == .Remux { return .DvProfile7 }
+        if plus || hdr10 || quality == .Bluray { return .DvProfile8 }
+        return .DvProfile5
+    }
+    if plus { return .Hdr10Plus }
+    if hdr10 { return .Hdr10 }
+    if has_any(words, ["hlg"]) { return .Hlg }
+    .Sdr
+}
+
+/// The best track when several are named. Bare `Atmos` counts as TrueHD, its carrier on discs.
+priv fn read_audio_codec(words: str) -> keeno.core.models.AudioCodec {
+    if has_audio(words, ["truehd", "true hd"]) { return .TrueHd }
+    if has_audio(words, ["dts", "dtshd", "dtsx"]) { return .Dts }
+    let plus: Vec<str> = ["ddp", "ddpa", "dd+", "eac3", "e ac3", "e ac 3", "dolby digital plus"]
+    if has_audio(words, plus) { return .Eac3 }
+    if has_audio(words, ["flac"]) { return .Flac }
+    if has_audio(words, ["dd", "ac3", "ac 3", "dolby digital"]) { return .Ac3 }
+    if has_audio(words, ["atmos"]) { return .TrueHd }
+    if has_audio(words, ["opus"]) { return .Opus }
+    if has_audio(words, ["aac"]) { return .Aac }
+    .Unknown
+}
+
+/// 0 when the text does not say.
+priv fn read_channels(words: str) -> u8 {
+    if has_layout(words, "7 1 ") || has_any(words, ["8ch"]) { return 8 }
+    if has_layout(words, "5 1 ") || has_any(words, ["6ch"]) { return 6 }
+    if has_layout(words, "2 0 ") || has_any(words, ["2ch"]) { return 2 }
+    0
+}
+
+/// Whether a `5.1`-like layout appears, also as part of `DDP5.1` but not of `2015 1`.
+priv fn has_layout(words: str, layout: str) -> bool {
+    let at = words.find(layout) catch { NotFound { .. } => return false }
+    at == 0 || !std.text.is_ascii_digit(words.byte(at - 1))
+}
+
+/// Words that also occur in film titles (`Charlotte's Web`, `Cam`) count only when nothing
+/// clearer is there.
+priv fn read_quality(words: str) -> keeno.core.models.QualityTag {
+    if has_any(words, ["hdcam", "camrip", "hdts", "telesync", "hdtc", "telecine"]) { return .Cam }
+    if has_any(words, ["remux", "bdremux"]) { return .Remux }
+    if has_any(words, ["webrip", "web rip"]) { return .WebRip }
+    if has_any(words, ["web dl", "webdl"]) { return .WebDl }
+    if has_any(words, ["bluray", "blu ray", "bdrip", "brrip", "bdmv"]) { return .Bluray }
+    if has_any(words, ["hdtv", "pdtv"]) { return .Hdtv }
+    if has_any(words, ["web"]) { return .WebDl }
+    if has_any(words, ["cam", "ts", "tc"]) { return .Cam }
+    .Unknown
+}
+
+/// Whether the debrid service already holds the file. The badge decides; in the details only
+/// unmistakable marks count, because they repeat the release name (`Instant Family`).
+priv fn read_cached(badge: str, details: str) -> bool {
+    let badge_words = release_words([badge.clone()])
+    let detail_words = release_words([details.clone()])
+    if has_any(badge_words, ["uncached", "not cached", "not ready", "download"]) { return false }
+    if has_any(detail_words, ["uncached", "not cached", "not ready", "tb download"]) { return false }
+    if badge.contains("⏳") || badge.contains("⬇") { return false }
+    badge.contains("⚡") || details.contains("⚡")
+        || has_any(badge_words, ["tb+", "instant", "cached"])
+        || has_any(detail_words, ["tb+", "tb instant", "instant tb", "cached"])
+}
+
+priv fn read_size(details: str, badge: str) -> u64 {
+    let units: Vec<(str, u64)> = [("gb", GIB), ("gib", GIB), ("mb", MIB), ("mib", MIB)]
+    first_quantity(details, units) ?? (first_quantity(badge, units) ?? 0)
+}
+
+priv fn read_bitrate(details: str) -> u32 {
+    let units: Vec<(str, u64)> = [("mbps", 1_000), ("mb/s", 1_000), ("kbps", 1), ("kb/s", 1)]
+    std.num.min(first_quantity(details, units) ?? 0, 4_000_000).to_u32()
+}
+
+priv fn read_seeders(details: str, badge: str) -> u32 {
+    for text in [details.clone(), badge.clone()] {
+        for mark in ["👤", "👥", "🌱"] {
+            if number_after(text, mark) is .Some(n) { return n }
+        }
+    }
+    0
+}
+
+/// The first number followed by one of `units`, times that unit: `💾 12.5 GB`.
+priv fn first_quantity(text: str, units: Vec<(str, u64)>) -> Option<u64> {
+    let lower = std.text.ascii_lower_str(text)
+    let len = lower.len()
+    let i: u64 = 0
+    while i < len {
+        if !std.text.is_ascii_digit(lower.byte(i)) {
+            i += 1
+            continue
+        }
+        let (whole, whole_end) = read_digits(lower, i)
+        let thousandths: u64 = 0
+        let end = whole_end
+        let has_fraction = end + 1 < len && (lower.byte(end) == '.' || lower.byte(end) == ',')
+        if has_fraction && std.text.is_ascii_digit(lower.byte(end + 1)) {
+            let scale: u64 = 100
+            end += 1
+            while end < len && std.text.is_ascii_digit(lower.byte(end)) {
+                thousandths += (lower.byte(end) - '0').to_u64() * scale
+                scale /= 10
+                end += 1
+            }
+        }
+        i = end
+        while end < len && lower.byte(end) == ' ' { end += 1 }
+        for unit in units {
+            if lower.matches_at(end, unit.0) && !continues_unit(lower, end + unit.0.len()) {
+                return .Some(whole * unit.1 + thousandths * unit.1 / 1_000)
+            }
+        }
+    }
+    .None
+}
+
+/// Whether the unit ending at `at` is only the start of another one, like the `mb` of `mbps`.
+priv fn continues_unit(text: str, at: u64) -> bool {
+    if at >= text.len() { return false }
+    let c = text.byte(at)
+    c == '/' || std.text.is_ascii_alnum(c)
+}
+
+/// The number starting at `from` and the offset after it. Stops counting at 9_999_999, so callers
+/// can multiply the result by a gibibyte.
+priv fn read_digits(text: str, from: u64) -> (u64, u64) {
+    let n: u64 = 0
+    let at = from
+    while at < text.len() && std.text.is_ascii_digit(text.byte(at)) {
+        n = std.num.min(n * 10 + (text.byte(at) - '0').to_u64(), 9_999_999)
+        at += 1
+    }
+    (n, at)
+}
+
+/// The number right after `mark`, past spaces, a colon, and the invisible U+FE0F that styles an
+/// emoji.
+priv fn number_after(text: str, mark: str) -> Option<u32> {
+    let at = text.find(mark) catch { NotFound { .. } => return .None }
+    at += mark.len()
+    if text.matches_at(at, "\u{fe0f}") { at += 3 }
+    while at < text.len() && (text.byte(at) == ' ' || text.byte(at) == ':') { at += 1 }
+    if at >= text.len() || !std.text.is_ascii_digit(text.byte(at)) { return .None }
+    .Some(read_digits(text, at).0.to_u32())
+}

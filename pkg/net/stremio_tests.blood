@@ -1,0 +1,287 @@
+namespace keeno.net.stremio
+
+const TORRENTIO: str = """
+{"streams":[
+ {"name":"[TB+] Torrentio\\n4k DV | HDR","title":"Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX\\n👤 412 💾 27.5 GB ⚙️ ThePirateBay","url":"https://torrentio.test/resolve/torbox/s3cret/a.mkv","behaviorHints":{"bingeGroup":"torrentio|4k|web-dl|FLUX","filename":"Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX.mkv"}},
+ {"name":"[TB download] Torrentio\\n1080p","title":"Dune Part Two 2024 1080p BluRay x264 DTS-HD MA 7.1\\n👤 57 💾 912.5 MB ⚙️ 1337x","url":"https://torrentio.test/resolve/torbox/s3cret/b.mkv"},
+ {"name":"Torrentio\\n720p","title":"Dune.Part.Two.2024.720p.WEBRip.x265.10bit.AAC2.0\\n👤 9 💾 1 GB","infoHash":"ABCDEF0123456789ABCDEF0123456789ABCDEF01","fileIdx":3}
+]}
+"""
+
+const AIOSTREAMS: str = """
+{"streams":[
+ {"name":"[TB⚡] AIOStreams 2160p","description":"🎥 BluRay REMUX 🎞️ HEVC\\n📺 DV | HDR10+ 🎧 Atmos | TrueHD 🔊 7.1\\n📦 71.25 GB 📊 58 Mbps\\n📄 Dune.Part.Two.2024.UHD.BluRay.2160p.REMUX-FraMeSToR.mkv","url":"https://aio.test/playback/s3cret","behaviorHints":{"videoSize":76504104960,"notWebReady":true,"filename":"Dune.Part.Two.2024.UHD.BluRay.2160p.REMUX-FraMeSToR.mkv"}},
+ {"name":"[TB⏳] AIOStreams 1080p","description":"🎥 WEB-DL 🎞️ AVC\\n🎧 DD+ 5.1\\n📦 8 GB 👥 31","url":"https://aio.test/playback/other"},
+ {"name":"[❌] AIOStreams","description":"Torrentio: request timed out","externalUrl":"https://aio.test/help"}
+]}
+"""
+
+const STREMTHRU: str = """
+{"streams":[
+ {"name":"⚡ [TB] StremThru Torz\\n1080p","description":"💿 BluRay 🎞️ AV1\\n🎧 Opus 5.1 📺 HDR10\\n📦 6.2 GB 🌱 12","infoHash":"0123456789abcdef0123456789abcdef01234567","fileIdx":0,"behaviorHints":{"bingeGroup":"torz:1080p"}}
+]}
+"""
+
+priv fn addon(manifest_url: str) -> AddonConfig {
+    AddonConfig {
+        id: "aio"
+        name: "AIOStreams"
+        manifest_url: std.Redacted.new(manifest_url.clone())
+        priority: 0
+    }
+}
+
+priv fn answer(url: str, status: u16, body: str) -> Vec<keeno.net.Canned> {
+    [keeno.net.Canned {
+        url: url.clone()
+        response: keeno.net.Response { status, body: std.bytes.of_str(body) }
+    }]
+}
+
+/// The streams an addon at `addon.test` offers for a film when it answers with `body`.
+priv fn film_streams(body: str) -> Result<Vec<ResolvedStream>, Error> {
+    let replies = answer("https://addon.test/s3cret/stream/movie/tt15239678.json", 200, body)
+    provide { keeno.net.FakeHttps(replies) } {
+        try fetch_streams(addon("https://addon.test/s3cret/manifest.json"), .Movie, "tt15239678", .None, .None)
+    }
+}
+
+priv fn read(body: str) -> Vec<ResolvedStream> {
+    match move film_streams(body) {
+        .Ok(streams) => streams
+        .Err(_) => []
+    }
+}
+
+priv fn film_error(body: str) -> Option<Error> {
+    match film_streams(body) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+}
+
+priv fn release(name: str) -> keeno.core.models.StreamCandidate { describe_release("", name, "") }
+
+test "Torrentio streams keep their release facts" {
+    let streams = read(TORRENTIO)
+    assert streams.len() == 3
+    let web = streams[0].candidate.clone()
+    assert web.cached
+    assert (web.width, web.height) == (3840, 2160)
+    assert web.video_codec == .Hevc
+    assert web.hdr_format == .DvProfile8
+    assert web.audio_codec == .Eac3
+    assert web.audio_channels == 6
+    assert web.quality_tag == .WebDl
+    assert web.seeders == 412
+    assert web.size_bytes == 27 * GIB + GIB / 2
+    assert web.source_kind == .StremioAddon
+    assert web.title == "Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX.mkv"
+    assert std.Redacted.eq_str(streams[0].url, "https://torrentio.test/resolve/torbox/s3cret/a.mkv")
+    assert streams[0].binge_group == .Some("torrentio|4k|web-dl|FLUX")
+    assert streams[0].info_hash == .None
+
+    let disc = streams[1].candidate.clone()
+    assert !disc.cached
+    assert disc.height == 1080
+    assert disc.video_codec == .H264
+    assert disc.hdr_format == .Sdr
+    assert disc.audio_codec == .Dts
+    assert disc.audio_channels == 8
+    assert disc.quality_tag == .Bluray
+    assert disc.size_bytes == 912 * MIB + MIB / 2
+}
+
+test "a torrent without a link keeps its hash and file" {
+    let torrent = read(TORRENTIO)[2].clone()
+    assert !torrent.has_url()
+    assert torrent.info_hash == .Some("abcdef0123456789abcdef0123456789abcdef01")
+    assert torrent.file_index == .Some(3)
+    assert torrent.addon_id == "aio"
+    assert torrent.candidate.quality_tag == .WebRip
+    assert torrent.candidate.audio_codec == .Aac
+    assert torrent.candidate.audio_channels == 2
+    assert !torrent.candidate.is_direct_play
+}
+
+test "AIOStreams streams keep their release facts, and its notices are left out" {
+    let streams = read(AIOSTREAMS)
+    assert streams.len() == 2
+    let remux = streams[0].candidate.clone()
+    assert remux.cached
+    assert remux.quality_tag == .Remux
+    assert remux.hdr_format == .DvProfile7
+    assert remux.audio_codec == .TrueHd
+    assert remux.audio_channels == 8
+    assert remux.size_bytes == 76_504_104_960
+    assert remux.bitrate_kbps == 58_000
+    assert !remux.is_direct_play
+
+    let web = streams[1].candidate.clone()
+    assert !web.cached
+    assert web.video_codec == .H264
+    assert web.audio_codec == .Eac3
+    assert web.seeders == 31
+    assert web.is_direct_play
+}
+
+test "StremThru Torz streams keep their release facts" {
+    let streams = read(STREMTHRU)
+    assert streams.len() == 1
+    let stream = streams[0].candidate.clone()
+    assert stream.cached
+    assert stream.height == 1080
+    assert stream.video_codec == .Av1
+    assert stream.audio_codec == .Opus
+    assert stream.hdr_format == .Hdr10
+    assert stream.seeders == 12
+}
+
+test "resolution prefers a line count over 4K" {
+    assert release("Blade.Runner.1982.4K.Remastered.1080p.BluRay").height == 1080
+    assert release("Dune 2021 4K").height == 2160
+    assert release("Dune.2021.480p").height == 480
+    assert release("Dune 2021").height == 0
+}
+
+test "Dolby Vision without a stated profile is guessed on the safe side" {
+    assert release("Show.S01E01.2160p.WEB-DL.DV.H.265").hdr_format == .DvProfile5
+    assert release("Show.S01E01.2160p.WEB-DL.DV.P8.H.265").hdr_format == .DvProfile8
+    assert release("Film.2160p.BluRay.DoVi.x265").hdr_format == .DvProfile8
+    assert release("Film.2160p.WEB-DL.DV+HDR10.x265").hdr_format == .DvProfile8
+    assert release("Film.2160p.BluRay.REMUX.Dolby.Vision.HEVC").hdr_format == .DvProfile7
+    assert release("Film.2160p.WEB-DL.HDR10+.x265").hdr_format == .Hdr10Plus
+    assert release("Film.2160p.HDTV.HLG.x265").hdr_format == .Hlg
+}
+
+test "audio names are read with and without a channel count" {
+    assert release("Film.TrueHD7.1.Atmos.DDP5.1").audio_codec == .TrueHd
+    assert release("Film DD+5.1").audio_codec == .Eac3
+    assert release("Film DD5.1").audio_codec == .Ac3
+    assert release("Film.E-AC-3.2.0").audio_codec == .Eac3
+    assert release("Film.FLAC2.0").audio_codec == .Flac
+    assert release("Film Atmos").audio_codec == .TrueHd
+    // Not every word that starts with a codec's letters is one.
+    assert release("Ddr.Dtsomething.Aachen").audio_codec == .Unknown
+}
+
+test "words from a film's title don't pass for release facts" {
+    assert release("Charlottes.Web.2006.1080p.BluRay").quality_tag == .Bluray
+    assert release("Cam.2018.1080p.NF.WEB-DL").quality_tag == .WebDl
+    assert !release("Instant.Family.2018.1080p.WEB-DL").cached
+    assert release("News.2024.1080p.H264.ts").quality_tag == .Unknown
+}
+
+test "cinema recordings are recognised" {
+    for name in ["Dune.2024.HDCAM.x264", "Dune.2024.1080p.HDTS", "Dune 2024 TS x264", "Dune.2024.TELESYNC.WEB"] {
+        assert release(name).quality_tag == .Cam
+    }
+}
+
+test "cache badges are read in every style, and waiting ones are not" {
+    for badge in ["[TB+] Torrentio", "[TB⚡] Comet", "⚡ TorBox", "TB Instant", "Cached | TB"] {
+        assert describe_release(badge, "", "").cached
+    }
+    for badge in ["[TB download] Torrentio", "[TB⏳] AIOStreams", "[TB⬇️] Comet", "Uncached TB", "⚡ Not Cached", "Torrentio"] {
+        assert !describe_release(badge, "", "").cached
+    }
+}
+
+test "huge and odd numbers don't trap" {
+    let odd = describe_release("", "💾 99999999999999999999999 GB 👤 99999999999999999999 📊 99999999999 Mbps", "")
+    assert odd.seeders == 9_999_999
+    assert odd.bitrate_kbps == 4_000_000
+    assert odd.size_bytes == 9_999_999 * GIB
+    let cut = describe_release("👤", "💾 1. 2.GB 3.12345678901234567890123 GB 👤 x 👥", "7.")
+    assert cut.seeders == 0
+    assert cut.size_bytes > 3 * GIB && cut.size_bytes < 4 * GIB
+    assert describe_release("", "45 Mb/s of 3 MB", "").size_bytes == 3 * MIB
+}
+
+test "malformed answers are errors, never traps" {
+    for body in ["", "<html>502</html>", "{", "[]", "null", "{}", "{\"streams\":null}", "{\"streams\":{}}", "{\"streams\":[]} trailing"] {
+        assert film_error(body) == .Some(Error.BadJson)
+    }
+    // Cut an ordinary answer at every length.
+    let whole = STREMTHRU.trim()
+    let bytes = std.bytes.of_str(whole)
+    for end in 0..bytes.len() {
+        assert (try read_json(bytes.view_of()[0..end])).is_err()
+    }
+}
+
+test "wrong field types cost only their own stream" {
+    let streams = read("{\"streams\":[7,null,[],{},{\"url\":5},{\"url\":\"https://a.test/1\",\"name\":[],\"title\":{},\"behaviorHints\":7,\"fileIdx\":-1},{\"infoHash\":\"xyz\"},{\"url\":\"https://a.test/2\",\"behaviorHints\":{\"videoSize\":\"big\",\"filename\":null}}]}")
+    assert streams.len() == 2
+    assert streams[0].file_index == .None
+    assert streams[0].candidate.id == "aio:#5"
+}
+
+test "an addon can't point the player at local files" {
+    assert read("{\"streams\":[{\"url\":\"file:///etc/passwd\"},{\"url\":\"/etc/passwd\"},{\"url\":\"av://avfoundation:0\"}]}").is_empty()
+}
+
+test "episodes are asked for by season and number" {
+    let url = "https://addon.test/s3cret/stream/series/tt0436992%3A1%3A2.json"
+    let replies = answer(url, 200, "{\"streams\":[{\"url\":\"https://a.test/1\"}]}")
+    provide { keeno.net.FakeHttps(replies) } {
+        let config = addon("https://addon.test/s3cret/manifest.json")
+        assert fetch_streams(config, .Series, "tt0436992", .Some(1), .Some(2))?.len() == 1
+        assert (try fetch_streams(config, .Series, "tt0436992", .Some(1), .None)).err() == .Some(Error.MissingEpisode)
+    }
+}
+
+test "every way of pasting an address reaches the same addon" {
+    for pasted in [
+        "https://addon.test/s3cret/manifest.json",
+        " stremio://addon.test/s3cret/manifest.json\n",
+        "https://addon.test/s3cret/",
+        "https://addon.test/s3cret",
+    ] {
+        assert resource_url(addon(pasted), "manifest.json")? == "https://addon.test/s3cret/manifest.json"
+    }
+    assert resource_url(addon("https://a.test/manifest.json?k=v"), "x.json")? == "https://a.test/x.json?k=v"
+    for pasted in ["", "https://", "https:///manifest.json", "http://addon.test/manifest.json", "addon.test"] {
+        assert (try resource_url(addon(pasted), "x.json")) == .Err(Error.BadAddonUrl)
+    }
+}
+
+test "a manifest says whether the addon has streams" {
+    let url = "https://addon.test/s3cret/manifest.json"
+    let named = answer(url, 200, "{\"id\":\"com.aio\",\"name\":\"AIOStreams\",\"version\":\"2.1.0\",\"types\":[\"movie\",\"series\"],\"resources\":[{\"name\":\"stream\",\"types\":[\"movie\"]},\"meta\"]}")
+    provide { keeno.net.FakeHttps(named) } {
+        let manifest = fetch_manifest(addon(url))?
+        assert manifest == AddonManifest {
+            id: "com.aio"
+            name: "AIOStreams"
+            version: "2.1.0"
+            types: ["movie", "series"]
+            has_streams: true
+        }
+    }
+    let catalog = answer(url, 200, "{\"id\":\"cinemeta\",\"resources\":[\"catalog\"]}")
+    provide { keeno.net.FakeHttps(catalog) } { assert !fetch_manifest(addon(url))?.has_streams }
+    let broken = answer(url, 200, "{\"name\":\"no id\"}")
+    provide { keeno.net.FakeHttps(broken) } {
+        assert (try fetch_manifest(addon(url))) == .Err(Error.BadJson)
+    }
+}
+
+test "errors and printed values never show an addon's address or a stream's link" {
+    let config = addon("https://addon.test/s3cret/manifest.json")
+    assert !"$config".contains("s3cret")
+    assert !"$config".contains("addon.test")
+    let streams = read(TORRENTIO)
+    assert streams.len() == 3
+    assert !"$streams".contains("s3cret")
+
+    let down = answer("https://addon.test/s3cret/stream/movie/tt1.json", 503, "s3cret")
+    provide { keeno.net.FakeHttps(down) } {
+        let refused = (try fetch_streams(config, .Movie, "tt1", .None, .None)).err()
+        assert refused == .Some(Error.Status { code: 503 })
+        assert !"$refused".contains("s3cret")
+        let missing = (try fetch_streams(config, .Movie, "tt2", .None, .None)).err()
+        assert missing == .Some(Error.Unreachable)
+        assert !"$missing".contains("s3cret")
+    }
+}
