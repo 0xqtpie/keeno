@@ -31,12 +31,13 @@ enum {
     KEENO_MPV_BUFFERING = 1u << 3,
     KEENO_MPV_IDLE = 1u << 4,
     KEENO_MPV_MUTED = 1u << 5,
-    KEENO_MPV_ON_SCREEN = 1u << 6, // mpv's video view is inside the app's window
+    KEENO_MPV_ON_SCREEN = 1u << 6, // mpv's video view is inside the app's window, or its PiP window
+    KEENO_MPV_SUB_VISIBLE = 1u << 7, // the selected subtitle track, if any, is drawn
 };
 
 // Doubles are NaN while mpv has no value for them; tracks are 0 when off.
 typedef struct {
-    double time_pos, duration, fps, volume, sub_delay, sub_scale;
+    double time_pos, duration, fps, volume, sub_delay, sub_scale, speed;
     int64_t width, height, cache_percent, audio_track, sub_track;
     uint64_t tracks_rev;
     uint32_t flags, events_dropped;
@@ -49,6 +50,9 @@ enum {
     KEENO_MPV_EV_PROPERTY_CHANGED = 4, // coalesced; never sent for time_pos alone
     KEENO_MPV_EV_REQUEST_FAILED = 5,   // a request made on the main thread failed later
     KEENO_MPV_EV_SHUTDOWN = 6,
+    // The viewer left Picture in Picture with one of its own buttons; the video is already back.
+    KEENO_MPV_EVENT_PIP_RETURNED = 7, // to go on watching: the app's window is in front again
+    KEENO_MPV_EVENT_PIP_CLOSED = 8,   // to stop watching: playback goes on until the app stops it
 };
 
 typedef struct {
@@ -94,6 +98,15 @@ int32_t keeno_mpv_set_frame(keeno_mpv_t id, double x, double y, double w, double
 // Fades a blur of the video in or out inside one rectangle, behind the UI. When the window resizes it
 // keeps its distance to the left, right and bottom edges.
 int32_t keeno_mpv_set_frost(keeno_mpv_t id, double x, double y, double w, double h, double corner_radius, uint32_t shown);
+
+// Moves the video to a small window that floats over every app and space, or back, without
+// interrupting playback. Its buttons work while the app is in the background; the ones that end it
+// send KEENO_MPV_EVENT_PIP_*, this call does not. The window reopens where the viewer last left it.
+// Headless players have no video to move: KEENO_MPV_E_NO_WINDOW.
+int32_t keeno_mpv_set_pip(keeno_mpv_t id, uint32_t enabled);
+// Takes the app's window into or out of its own full-screen space, after the caller returns. Does
+// nothing, successfully, for a headless player or once the window is gone.
+int32_t keeno_mpv_toggle_fullscreen(keeno_mpv_t id);
 
 // The screen that the app's window is on, or else the main one.
 typedef struct {

@@ -8,6 +8,9 @@
 // stays alive: invisible, click-through, a child of the app's window, and exactly as big as the
 // container. The window comes from mpv's documented `window-id` property.
 //
+// Picture in Picture moves mpv's view on, into a second `KeenoVideoView` in a floating panel of ours,
+// and mpv's window with it: mpv stops drawing whenever that window is covered or on another space.
+//
 // Threads. mpv's video thread runs blocks on the main thread and waits for them while the core waits
 // for it. The main thread must therefore never wait for an attached core: there, requests are
 // asynchronous and state is read from the cache that the event thread fills.
@@ -32,6 +35,7 @@ static const double kTeardownWaitS = 2.0;
 
 @interface KeenoVideoView : NSView
 @property(nonatomic, copy) void (^onResize)(void);
+@property(nonatomic, copy) void (^onLiveResize)(BOOL started);
 @end
 
 @implementation KeenoVideoView
@@ -39,6 +43,14 @@ static const double kTeardownWaitS = 2.0;
 - (void)setFrameSize:(NSSize)size {
     [super setFrameSize:size];
     if (self.onResize) self.onResize();
+}
+- (void)viewWillStartLiveResize {
+    [super viewWillStartLiveResize];
+    if (self.onLiveResize) self.onLiveResize(YES);
+}
+- (void)viewDidEndLiveResize {
+    [super viewDidEndLiveResize];
+    if (self.onLiveResize) self.onLiveResize(NO);
 }
 @end
 
@@ -69,17 +81,193 @@ static NSWindow *find_host_window(void) {
     return nil;
 }
 
+// ---------------------------------------------------------- picture in picture
+
+typedef enum { PipClose, PipReturn, PipTogglePause } PipAction;
+
+static const NSWindowCollectionBehavior kPipSpaces =
+    NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
+static const CGFloat kPipWidth = 400, kPipMinWidth = 260, kPipMaxWidth = 720, kPipMargin = 20;
+
+// Works on the first click, while another app is in front.
+@interface KeenoPipButton : NSButton
+@end
+
+@implementation KeenoPipButton
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+@end
+
+// Covers the floating window: drags it from anywhere, and shows its buttons while the pointer is inside.
+@interface KeenoPipOverlay : NSView
+@property(nonatomic, copy) void (^onAction)(PipAction action);
+@property(nonatomic) BOOL paused;
+@end
+
+@implementation KeenoPipOverlay {
+    NSView *_controls;
+    KeenoPipButton *_playButton;
+}
+
+- (instancetype)initWithFrame:(NSRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    _controls = [[NSView alloc] initWithFrame:self.bounds];
+    _controls.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    _controls.wantsLayer = YES;
+    _controls.layer.backgroundColor = [NSColor colorWithSRGBRed:0.043 green:0.039 blue:0.047 alpha:0.32].CGColor;
+    _controls.alphaValue = 0;
+    [self addSubview:_controls];
+    CGFloat w = frame.size.width, h = frame.size.height, corner = 28, play = 44, inset = 10;
+    [self addButton:PipClose size:corner at:NSMakePoint(inset, h - inset - corner) hold:NSViewMaxXMargin | NSViewMinYMargin];
+    [self addButton:PipReturn size:corner at:NSMakePoint(w - inset - corner, h - inset - corner) hold:NSViewMinXMargin | NSViewMinYMargin];
+    _playButton = [self addButton:PipTogglePause size:play at:NSMakePoint((w - play) / 2, (h - play) / 2)
+                             hold:NSViewMinXMargin | NSViewMaxXMargin | NSViewMinYMargin | NSViewMaxYMargin];
+    [self label:_playButton symbol:@"pause.fill" text:@"Pause" points:18];
+    [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+                                                      options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect
+                                                        owner:self userInfo:nil]];
+    return self;
+}
+
+- (KeenoPipButton *)addButton:(PipAction)action size:(CGFloat)size at:(NSPoint)origin hold:(NSAutoresizingMaskOptions)hold {
+    KeenoPipButton *b = [[KeenoPipButton alloc] initWithFrame:NSMakeRect(origin.x, origin.y, size, size)];
+    b.tag = action;
+    b.target = self; // not retained
+    b.action = @selector(pressed:);
+    b.bordered = NO;
+    b.imagePosition = NSImageOnly;
+    b.contentTintColor = [NSColor colorWithWhite:1 alpha:0.92];
+    b.autoresizingMask = hold;
+    b.wantsLayer = YES;
+    b.layer.cornerRadius = size / 2;
+    b.layer.backgroundColor = [NSColor colorWithSRGBRed:0.043 green:0.039 blue:0.047 alpha:0.72].CGColor;
+    b.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.14].CGColor;
+    b.layer.borderWidth = 0.5;
+    if (action == PipClose) [self label:b symbol:@"xmark" text:@"Close" points:12];
+    if (action == PipReturn) [self label:b symbol:@"pip.exit" text:@"Return to Keeno" points:13];
+    [_controls addSubview:b];
+    return b;
+}
+
+- (void)label:(NSButton *)b symbol:(NSString *)symbol text:(NSString *)text points:(CGFloat)points {
+    NSImageSymbolConfiguration *size = [NSImageSymbolConfiguration configurationWithPointSize:points weight:NSFontWeightSemibold];
+    b.image = [[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:text] imageWithSymbolConfiguration:size];
+    b.accessibilityLabel = text;
+}
+
+- (void)setPaused:(BOOL)paused {
+    if (_paused == paused) return;
+    _paused = paused;
+    [self label:_playButton symbol:paused ? @"play.fill" : @"pause.fill" text:paused ? @"Play" : @"Pause" points:18];
+}
+
+- (void)pressed:(NSButton *)sender {
+    if (self.onAction) self.onAction((PipAction)sender.tag);
+}
+
+- (void)showControls:(BOOL)shown {
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = shown ? 0.12 : 0.25;
+        self->_controls.animator.alphaValue = shown ? 1 : 0;
+    }];
+}
+- (void)mouseEntered:(NSEvent *)event { (void)event; [self showControls:YES]; }
+- (void)mouseExited:(NSEvent *)event { (void)event; [self showControls:NO]; }
+
+- (NSView *)hitTest:(NSPoint)point {
+    NSView *hit = [super hitTest:point];
+    return !hit || [hit isKindOfClass:KeenoPipButton.class] ? hit : self;
+}
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+- (void)mouseDown:(NSEvent *)event { [self.window performWindowDragWithEvent:event]; }
+@end
+
+// Floats over every app and space, and never takes the keyboard. Being a panel, it is never mistaken
+// for the app's window.
+@interface KeenoPipWindow : NSPanel
+@property(nonatomic, readonly) KeenoVideoView *box;
+@property(nonatomic, readonly) KeenoPipOverlay *overlay;
+@end
+
+@implementation KeenoPipWindow
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithContentRect:frame
+                            styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskResizable | NSWindowStyleMaskNonactivatingPanel
+                              backing:NSBackingStoreBuffered defer:NO];
+    if (!self) return nil;
+    self.releasedWhenClosed = NO;
+    self.title = @"Keeno";
+    self.level = NSFloatingWindowLevel;
+    self.collectionBehavior = kPipSpaces;
+    self.hidesOnDeactivate = NO;
+    self.canHide = NO; // hiding Keeno keeps the film
+    self.excludedFromWindowsMenu = YES;
+    self.restorable = NO;
+    self.animationBehavior = NSWindowAnimationBehaviorNone;
+    self.opaque = NO; // for the rounded corners
+    self.backgroundColor = NSColor.clearColor;
+    self.hasShadow = YES;
+
+    NSView *root = self.contentView;
+    root.wantsLayer = YES;
+    root.layer.backgroundColor = [NSColor colorWithSRGBRed:0.043 green:0.039 blue:0.047 alpha:1].CGColor; // #0b0a0c
+    root.layer.cornerRadius = 12;
+    root.layer.cornerCurve = kCACornerCurveContinuous;
+    root.layer.masksToBounds = YES;
+    root.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.16].CGColor;
+    root.layer.borderWidth = 0.5;
+    _box = [[KeenoVideoView alloc] initWithFrame:root.bounds];
+    _box.wantsLayer = YES;
+    _box.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
+    _box.layer.masksToBounds = YES;
+    _box.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [root addSubview:_box];
+    _overlay = [[KeenoPipOverlay alloc] initWithFrame:root.bounds];
+    _overlay.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [root addSubview:_overlay];
+    return self;
+}
+- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeMainWindow { return NO; }
+@end
+
+// Where the viewer last left the floating window, for every player until the app quits. Empty until
+// they move or resize it. Main thread only.
+static NSRect g_pip_frame;
+
+// Gives `from` the film's shape, holding the corner nearest to the edge of `area` and staying inside it.
+// It is at most `most` wide.
+static NSRect pip_frame(NSRect from, CGFloat aspect, NSRect area, CGFloat most) {
+    CGFloat w = round(MAX(kPipMinWidth, MIN(from.size.width, most))), h = round(w / aspect);
+    CGFloat x = NSMidX(from) > NSMidX(area) ? NSMaxX(from) - w : NSMinX(from);
+    CGFloat y = NSMidY(from) > NSMidY(area) ? NSMaxY(from) - h : NSMinY(from);
+    return NSMakeRect(MAX(NSMinX(area), MIN(x, NSMaxX(area) - w)), MAX(NSMinY(area), MIN(y, NSMaxY(area) - h)), w, h);
+}
+
+// The screen that shows the middle of `frame`, or nil.
+static NSScreen *screen_under(NSRect frame) {
+    for (NSScreen *s in NSScreen.screens)
+        if (NSPointInRect(NSMakePoint(NSMidX(frame), NSMidY(frame)), s.frame)) return s;
+    return nil;
+}
+
 // Main thread only.
 @interface KeenoStage : NSObject
 @property(nonatomic, readonly) BOOL onScreen;
+@property(nonatomic, copy) void (^onPip)(PipAction action); // after the stage has acted on it
 @end
 
 @implementation KeenoStage {
     __weak NSWindow *_host;
     __weak NSWindow *_previousKey;
-    KeenoVideoView *_container;
+    KeenoVideoView *_container; // in the app's window
+    KeenoVideoView *_box;       // where the video is: `_container`, or the one in `_pip`
+    KeenoPipWindow *_pip;       // nil unless in Picture in Picture
+    NSRect _pipPlaced;          // where we last put `_pip`; anywhere else, the viewer did
+    CGFloat _pipAspect;
+    BOOL _pipResizing;
     NSVisualEffectView *_frost; // behind the app's controls, over the video
     NSWindow *_mpvWindow;
+    NSWindowCollectionBehavior _mpvSpaces; // its own, for when it is in the app's window
     __weak NSWindow *_stray; // hidden, and not adopted yet
     NSView *_video; // mpv's view, backed by its Metal layer
     NSImage *_appIcon;
@@ -89,6 +277,7 @@ static NSWindow *find_host_window(void) {
     NSUInteger _frostChanges;
     NSSize _moveSize;
     CGFloat _aspect;
+    BOOL _playing, _paused, _frostShown;
     BOOL _closed;
 }
 
@@ -108,6 +297,7 @@ static NSWindow *find_host_window(void) {
     __weak KeenoStage *weak = self;
     _container.onResize = ^{ [weak layoutVideo]; };
     [root addSubview:_container positioned:NSWindowBelow relativeTo:metal_subview(root)];
+    _box = _container;
 
     // mpv resizes and updates its window before ordering it in, so it is never seen.
     _observers = [NSMutableArray array];
@@ -145,11 +335,12 @@ static NSWindow *find_host_window(void) {
         [self hideStray:found];
         [self releaseMpvWindow];
         _mpvWindow = found;
+        _mpvSpaces = found.collectionBehavior;
         _video = video;
         ((CAMetalLayer *)video.layer).wantsExtendedDynamicRangeContent = YES;
         video.autoresizingMask = NSViewNotSizable; // -layoutVideo places it
-        [_container addSubview:video];
-        [host addChildWindow:found ordered:NSWindowAbove];
+        [_box addSubview:video];
+        [self tieMpvWindow];
         if (found.isKeyWindow) [(_previousKey ?: host) makeKeyWindow];
     }
     // mpv puts its own icon in the Dock each time it configures video.
@@ -157,7 +348,34 @@ static NSWindow *find_host_window(void) {
     [self layoutVideo];
 }
 
-- (void)setPlaying:(BOOL)playing { _container.hidden = !playing; }
+// mpv's window follows the video, at the same level and on the same spaces.
+- (void)tieMpvWindow {
+    NSWindow *home = _box.window;
+    if (!_mpvWindow || !home) return;
+    if (_mpvWindow.parentWindow != home) {
+        [_mpvWindow.parentWindow removeChildWindow:_mpvWindow];
+        [home addChildWindow:_mpvWindow ordered:NSWindowAbove];
+    }
+    _mpvWindow.level = home.level;
+    _mpvWindow.canHide = home.canHide;
+    _mpvWindow.collectionBehavior = _pip ? kPipSpaces : _mpvSpaces;
+}
+
+- (void)setPlaying:(BOOL)playing {
+    _playing = playing;
+    [self showBox];
+}
+
+- (void)showBox {
+    _container.hidden = !_playing || _pip;
+    _pip.box.hidden = !_playing;
+    if (_frost) _frost.hidden = !_frostShown || _pip;
+}
+
+- (void)setPaused:(BOOL)paused {
+    _paused = paused;
+    _pip.overlay.paused = paused;
+}
 
 - (NSRect)fromTopLeft:(NSRect)r {
     NSView *root = _host.contentView;
@@ -189,10 +407,11 @@ static NSWindow *find_host_window(void) {
         _frost.alphaValue = 0;
         [root addSubview:_frost positioned:NSWindowAbove relativeTo:_container];
     }
+    _frostShown = shown;
     if (shown) {
         _frost.frame = [self fromTopLeft:topLeft];
         _frost.layer.cornerRadius = radius;
-        _frost.hidden = NO;
+        _frost.hidden = _pip != nil; // nothing to blur while the video is elsewhere
     }
     NSUInteger change = ++_frostChanges;
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
@@ -204,15 +423,15 @@ static NSWindow *find_host_window(void) {
     }];
 }
 
-// At rest, video and swapchain are exactly the container's size. While the container moves they stay
+// At rest, video and swapchain are exactly the size of their box. While the box changes size they stay
 // at `_moveSize` and are scaled instead: changing the layer's size under a running swapchain shows
 // cropped frames. Scaling follows the picture inside the black bars, so neither end jumps.
 - (void)layoutVideo {
-    NSSize box = _container.bounds.size;
+    NSSize box = _box.bounds.size;
     CATransform3D scale = CATransform3DIdentity;
-    if (!_animation) {
-        [self fitMpvWindowTo:_container.frame];
-        _video.frame = _container.bounds;
+    if (!_animation && !_pipResizing) {
+        [self fitMpvWindowTo:_box.frame];
+        _video.frame = _box.bounds;
     } else {
         NSSize full = _moveSize;
         _video.frame = NSMakeRect(0, 0, full.width, full.height);
@@ -224,14 +443,15 @@ static NSWindow *find_host_window(void) {
     }
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    _container.layer.sublayerTransform = scale;
+    _box.layer.sublayerTransform = scale;
     [CATransaction commit];
 }
 
+// `frame` is one for the box.
 - (void)fitMpvWindowTo:(NSRect)frame {
-    NSWindow *host = _host;
-    if (!host || !_mpvWindow || _closed) return;
-    NSRect r = [host convertRectToScreen:[host.contentView convertRect:frame toView:nil]];
+    NSWindow *home = _box.window;
+    if (!home || !_mpvWindow || _closed) return;
+    NSRect r = [home convertRectToScreen:[_box.superview convertRect:frame toView:nil]];
     r.size.width = MAX(r.size.width, kMinMpvWindow.width);
     r.size.height = MAX(r.size.height, kMinMpvWindow.height);
     if (!NSEqualRects(r, _mpvWindow.frame)) [_mpvWindow setFrame:r display:NO];
@@ -286,13 +506,123 @@ static NSWindow *find_host_window(void) {
     }];
 }
 
+// ---- Picture in Picture. `aspect` is the film's width over height, or 0 while unknown.
+
+- (void)enterPip:(CGFloat)aspect {
+    NSWindow *host = _host;
+    if (_closed || !host) return;
+    if (_pip) {
+        [_pip orderFrontRegardless];
+        return;
+    }
+    NSScreen *screen = NSIsEmptyRect(g_pip_frame) ? nil : screen_under(g_pip_frame);
+    NSRect from = g_pip_frame;
+    if (!screen) {
+        screen = host.screen ?: NSScreen.mainScreen;
+        NSRect area = screen.visibleFrame;
+        from = NSMakeRect(NSMaxX(area) - kPipMargin - kPipWidth, NSMinY(area) + kPipMargin, kPipWidth, 0);
+    }
+    _pip = [[KeenoPipWindow alloc] initWithFrame:from];
+    __weak KeenoStage *weak = self;
+    _pip.box.onResize = ^{ [weak layoutVideo]; };
+    _pip.box.onLiveResize = ^(BOOL started) { [weak pipResizing:started]; };
+    _pip.overlay.onAction = ^(PipAction action) { [weak pipPressed:action]; };
+    _pip.overlay.paused = _paused;
+    _pipAspect = 0;
+    [self shapePip:aspect > 0 ? aspect : 16.0 / 9.0 from:from on:screen];
+
+    // A window must be on screen before mpv's can be its child.
+    _pip.alphaValue = 0;
+    [_pip orderFrontRegardless];
+    [self moveVideoTo:_pip.box];
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.18;
+        self->_pip.animator.alphaValue = 1;
+    }];
+}
+
+- (void)leavePip {
+    KeenoPipWindow *pip = _pip;
+    if (!pip) return;
+    [self rememberPip];
+    _pip = nil;
+    _pipResizing = NO;
+    [self moveVideoTo:_container];
+    [pip orderOut:nil];
+    // One of its buttons may still be handling the click that led here.
+    dispatch_async(dispatch_get_main_queue(), ^{ [pip close]; });
+}
+
+- (void)moveVideoTo:(KeenoVideoView *)box {
+    _moves++; // a Mini-Player move still running ends without us
+    _animation = 0;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _box = box;
+    if (_video) [box addSubview:_video];
+    [self tieMpvWindow];
+    [self showBox];
+    [self layoutVideo];
+    [CATransaction commit];
+}
+
+- (void)rememberPip {
+    if (!NSEqualRects(_pip.frame, _pipPlaced)) g_pip_frame = _pip.frame;
+}
+
+- (void)shapePip:(CGFloat)aspect from:(NSRect)from on:(NSScreen *)screen {
+    aspect = MAX(0.5, MIN(aspect, 2.8)); // beyond these the buttons no longer fit, so there are bars
+    if (fabs(aspect - _pipAspect) < 0.001) return;
+    _pipAspect = aspect;
+    NSRect area = screen ? screen.visibleFrame : from;
+    CGFloat most = MAX(kPipMinWidth, MIN(kPipMaxWidth, area.size.height * 0.8 * aspect));
+    _pipPlaced = pip_frame(from, aspect, area, most);
+    _pip.minSize = NSMakeSize(kPipMinWidth, kPipMinWidth / aspect);
+    _pip.maxSize = NSMakeSize(most, most / aspect);
+    _pip.aspectRatio = NSMakeSize(aspect, 1);
+    [_pip setFrame:_pipPlaced display:YES];
+    _pipPlaced = _pip.frame;
+}
+
+// The next film may have another shape.
+- (void)fitPipToAspect:(CGFloat)aspect {
+    if (!_pip || !(aspect > 0)) return;
+    [self rememberPip];
+    [self shapePip:aspect from:_pip.frame on:_pip.screen ?: _host.screen];
+}
+
+// Scales the picture while an edge is dragged, and resizes the swapchain once at the end.
+- (void)pipResizing:(BOOL)started {
+    if (!_pip) return;
+    _moveSize = _box.bounds.size;
+    _aspect = _pipAspect;
+    _pipResizing = started;
+    [self layoutVideo];
+}
+
+- (void)pipPressed:(PipAction)action {
+    if (action != PipTogglePause) [self leavePip];
+    if (action == PipReturn) {
+        NSWindow *host = _host;
+        [NSApp activate];
+        if (host.miniaturized) [host deminiaturize:nil];
+        [host makeKeyAndOrderFront:nil];
+    }
+    if (self.onPip) self.onPip(action);
+}
+
+- (void)toggleFullScreen {
+    if (!_closed) [_host toggleFullScreen:nil];
+}
+
 // First half of closing: the app's window is clean at once, while mpv still owns its view.
 - (void)detach {
+    [self leavePip];
     _closed = YES;
     [_container removeFromSuperview];
     [_frost removeFromSuperview];
     _frost = nil;
-    if (_mpvWindow) [_host removeChildWindow:_mpvWindow];
+    [_mpvWindow.parentWindow removeChildWindow:_mpvWindow];
 }
 
 // Second half, once mpv has closed its window. Leaves nothing that must be freed on the main thread.
@@ -301,7 +631,7 @@ static NSWindow *find_host_window(void) {
     _observers = nil;
     if (!_mpvWindow && (_mpvWindow = _stray)) _video = metal_subview(_mpvWindow.contentView);
     [self releaseMpvWindow];
-    _container = nil;
+    _container = _box = nil;
 }
 
 // mpv 0.42 never frees its Window, View or Metal layer:
@@ -363,7 +693,8 @@ static NSWindow *find_host_window(void) {
     }
     sub_scale = 1.0;
     state = (keeno_mpv_snapshot_t){.time_pos = NAN, .duration = NAN, .fps = NAN, .volume = NAN,
-                                   .sub_delay = 0, .sub_scale = 1, .cache_percent = 100, .flags = KEENO_MPV_IDLE};
+                                   .sub_delay = 0, .sub_scale = 1, .speed = 1, .cache_percent = 100,
+                                   .flags = KEENO_MPV_IDLE | KEENO_MPV_SUB_VISIBLE};
     return self;
 }
 - (void)dealloc {
@@ -403,9 +734,8 @@ static keeno_mpv_t enroll(KeenoPlayer *p) {
     return id;
 }
 
-// Keeps `mpv` alive between begin_call and end_call.
-static KeenoPlayer *begin_call(keeno_mpv_t id) {
-    KeenoPlayer *p = lookup(id, false);
+// Keeps `mpv` alive until end_call. Nil when `p` is nil or closing.
+static KeenoPlayer *begin_call_on(KeenoPlayer *p) {
     if (!p) return nil;
     pthread_mutex_lock(&p->mu);
     bool ok = !p->closing;
@@ -413,6 +743,8 @@ static KeenoPlayer *begin_call(keeno_mpv_t id) {
     pthread_mutex_unlock(&p->mu);
     return ok ? p : nil;
 }
+
+static KeenoPlayer *begin_call(keeno_mpv_t id) { return begin_call_on(lookup(id, false)); }
 
 static int32_t end_call(KeenoPlayer *p, int32_t result) {
     pthread_mutex_lock(&p->mu);
@@ -458,6 +790,7 @@ static const struct {
     {"volume", AS_DOUBLE, FIELD(volume), NAN},
     {"sub-delay", AS_DOUBLE, FIELD(sub_delay), 0},
     {"sub-scale", AS_DOUBLE, FIELD(sub_scale), 1},
+    {"speed", AS_DOUBLE, FIELD(speed), 1},
     {"video-params/dw", AS_INT, FIELD(width), 0},
     {"video-params/dh", AS_INT, FIELD(height), 0},
     {"cache-buffering-state", AS_INT, FIELD(cache_percent), 100},
@@ -469,6 +802,7 @@ static const struct {
     {"paused-for-cache", AS_FLAG, KEENO_MPV_BUFFERING, 0},
     {"idle-active", AS_FLAG, KEENO_MPV_IDLE, 0},
     {"mute", AS_FLAG, KEENO_MPV_MUTED, 0},
+    {"sub-visibility", AS_FLAG, KEENO_MPV_SUB_VISIBLE, 1},
     {"track-list", AS_TEXT, KEENO_MPV_TEXT_TRACKS, 0},
     {"hwdec-current", AS_TEXT, KEENO_MPV_TEXT_HWDEC, 0},
     {"current-vo", AS_TEXT, KEENO_MPV_TEXT_VO, 0},
@@ -515,7 +849,7 @@ static void property_changed(KeenoPlayer *p, uint64_t index, const mpv_event_pro
     } else if (kind == AS_INT) {
         *(int64_t *)field = data ? *(const int64_t *)data : (int64_t)kWatched[index].missing;
     } else if (kind == AS_FLAG) {
-        bool on = data && *(const int *)data;
+        bool on = data ? *(const int *)data != 0 : kWatched[index].missing != 0;
         p->state.flags = on ? p->state.flags | (uint32_t)at : p->state.flags & ~(uint32_t)at;
     } else {
         free(p->text[at]);
@@ -523,19 +857,25 @@ static void property_changed(KeenoPlayer *p, uint64_t index, const mpv_event_pro
         if (at == KEENO_MPV_TEXT_TRACKS) p->state.tracks_rev++;
     }
     if (field != (char *)&p->state.time_pos || kind != AS_DOUBLE) push_event_locked(p, KEENO_MPV_EV_PROPERTY_CHANGED, 0, 0);
-    bool idle = p->state.flags & KEENO_MPV_IDLE;
+    uint32_t flags = p->state.flags;
     pthread_mutex_unlock(&p->mu);
-    if (p->stage && kind == AS_FLAG && at == KEENO_MPV_IDLE) {
+    if (p->stage && kind == AS_FLAG && (at == KEENO_MPV_IDLE || at == KEENO_MPV_PAUSED)) {
         KeenoStage *stage = p->stage;
-        dispatch_async(dispatch_get_main_queue(), ^{ [stage setPlaying:!idle]; });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (at == KEENO_MPV_IDLE) [stage setPlaying:!(flags & KEENO_MPV_IDLE)];
+            else [stage setPaused:(flags & KEENO_MPV_PAUSED) != 0];
+        });
     }
 }
 
 static void video_reconfigured(KeenoPlayer *p) {
     int64_t wid = 0;
     if (!p->stage || mpv_get_property(p->mpv, "window-id", MPV_FORMAT_INT64, &wid) < 0 || !wid) return;
+    double aspect = 0; // unknown before the first frame
+    (void)mpv_get_property(p->mpv, "video-params/aspect", MPV_FORMAT_DOUBLE, &aspect);
     dispatch_async(dispatch_get_main_queue(), ^{
         [p->stage adoptWindowId:wid];
+        [p->stage fitPipToAspect:aspect];
         pthread_mutex_lock(&p->mu);
         if (p->stage.onScreen) p->state.flags |= KEENO_MPV_ON_SCREEN;
         pthread_mutex_unlock(&p->mu);
@@ -640,6 +980,14 @@ static int configure(KeenoPlayer *p, uint32_t mode) {
     return 0;
 }
 
+// The viewer used a button in the floating window.
+static void pip_used(KeenoPlayer *p, PipAction action) {
+    if (!(p = begin_call_on(p))) return;
+    if (action == PipTogglePause) (void)mpv_command_async(p->mpv, 0, (const char *[]){"cycle", "pause", NULL});
+    else push_event(p, action == PipReturn ? KEENO_MPV_EVENT_PIP_RETURNED : KEENO_MPV_EVENT_PIP_CLOSED, 0, 0);
+    (void)end_call(p, 0);
+}
+
 int32_t keeno_mpv_create(uint32_t mode, uint64_t *id) {
     if (!id) return KEENO_MPV_E_ARGUMENT;
     *id = 0;
@@ -651,6 +999,8 @@ int32_t keeno_mpv_create(uint32_t mode, uint64_t *id) {
             NSWindow *host = NSApp ? find_host_window() : nil;
             if (!host) return KEENO_MPV_E_NO_WINDOW;
             p->stage = [[KeenoStage alloc] initWithHost:host];
+            __weak KeenoPlayer *weak = p;
+            p->stage.onPip = ^(PipAction action) { pip_used(weak, action); };
         }
         int32_t r = KEENO_MPV_E_CREATE;
         p->mpv = mpv_create();
@@ -816,8 +1166,10 @@ int32_t keeno_mpv_command(keeno_mpv_t id, const uint8_t *a, size_t an, const uin
     int32_t r = KEENO_MPV_E_ARGUMENT;
     if (args[0] && args[1] && args[2] && an) {
         if (!strcmp(args[0], "loadfile") || !strcmp(args[0], "stop")) drop_idle_look_ahead(p);
-        const char *argv[4] = {args[0], bn ? args[1] : NULL, bn && cn ? args[2] : NULL, NULL};
-        r = run_command(p, argv);
+        const char *argv[] = {args[0], bn ? args[1] : NULL, bn && cn ? args[2] : NULL, NULL};
+        // mpv would keep the last film's hand-picked tracks and ignore `alang` and `slang`.
+        const char *load[] = {args[0], args[1], "replace", "-1", "aid=auto,sid=auto", NULL};
+        r = run_command(p, !strcmp(args[0], "loadfile") && bn && !cn ? load : argv);
     }
     for (int i = 0; i < 3; i++) free(args[i]);
     return end_call(p, r);
@@ -958,15 +1310,21 @@ int64_t keeno_mpv_error_text(int32_t code, uint8_t *buf, size_t cap) {
     return copy_text(s, buf, cap);
 }
 
+// Width over height, or 0 while unknown.
+static double film_aspect(KeenoPlayer *p) {
+    pthread_mutex_lock(&p->mu);
+    double aspect = p->state.height > 0 ? (double)p->state.width / (double)p->state.height : 0;
+    pthread_mutex_unlock(&p->mu);
+    return aspect;
+}
+
 int32_t keeno_mpv_set_frame(keeno_mpv_t id, double x, double y, double w, double h, double corner_radius, uint32_t animated) {
     if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || !isfinite(corner_radius)) return KEENO_MPV_E_ARGUMENT;
     KeenoPlayer *p = lookup(id, false);
     if (!p) return KEENO_MPV_E_HANDLE;
     KeenoStage *stage = p->stage;
     if (!stage) return KEENO_MPV_E_NO_WINDOW;
-    pthread_mutex_lock(&p->mu);
-    double aspect = p->state.height > 0 ? (double)p->state.width / (double)p->state.height : 0;
-    pthread_mutex_unlock(&p->mu);
+    double aspect = film_aspect(p);
     on_main(^{ [stage moveTo:NSMakeRect(x, y, w, h) radius:MAX(corner_radius, 0) aspect:aspect animated:animated != 0]; });
     return 0;
 }
@@ -978,6 +1336,29 @@ int32_t keeno_mpv_set_frost(keeno_mpv_t id, double x, double y, double w, double
     KeenoStage *stage = p->stage;
     if (!stage) return KEENO_MPV_E_NO_WINDOW;
     on_main(^{ [stage frost:NSMakeRect(x, y, MAX(w, 0), MAX(h, 0)) radius:MAX(corner_radius, 0) shown:shown != 0]; });
+    return 0;
+}
+
+int32_t keeno_mpv_set_pip(keeno_mpv_t id, uint32_t enabled) {
+    KeenoPlayer *p = lookup(id, false);
+    if (!p) return KEENO_MPV_E_HANDLE;
+    KeenoStage *stage = p->stage;
+    if (!stage) return KEENO_MPV_E_NO_WINDOW;
+    double aspect = film_aspect(p);
+    on_main(^{
+        if (enabled) [stage enterPip:aspect];
+        else [stage leavePip];
+    });
+    return 0;
+}
+
+int32_t keeno_mpv_toggle_fullscreen(keeno_mpv_t id) {
+    KeenoPlayer *p = lookup(id, false);
+    if (!p) return KEENO_MPV_E_HANDLE;
+    KeenoStage *stage = p->stage;
+    // Even on the main thread not at once: AppKit would call the app's window code from inside the
+    // app's own update.
+    if (stage) dispatch_async(dispatch_get_main_queue(), ^{ [stage toggleFullScreen]; });
     return 0;
 }
 
