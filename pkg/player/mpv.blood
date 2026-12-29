@@ -1,11 +1,54 @@
 /// `keeno.player`: native playback over `libmpv`.
 namespace keeno.player
 
-/// The `libmpv` C client API (`mpv/client.h`).
+/// The `libmpv` C client API (`mpv/client.h`) and Keeno's bridge to it (`c/keeno_mpv_layer.h`).
+/// Use `Player` rather than the `player_*` operations.
 pub extern service Mpv {
     /// Packed as `major << 16 | minor`.
     fn client_api_version() -> u64 = "mpv_client_api_version"
+
+    fn player_create(mode: u32, mut id: u64) -> i32 = "keeno_mpv_create"
+    fn player_destroy(id: u64) -> () = "keeno_mpv_destroy"
+    fn player_command(id: u64, name: [u8], first: [u8], second: [u8]) -> i32 = "keeno_mpv_command"
+    fn player_set_text(id: u64, name: [u8], value: [u8]) -> i32 = "keeno_mpv_set_text"
+    fn player_set_number(id: u64, name: [u8], value: f64) -> i32 = "keeno_mpv_set_number"
+    fn player_set_flag(id: u64, name: [u8], on: u32) -> i32 = "keeno_mpv_set_flag"
+    fn player_set_audio(id: u64, graph: [u8], looks_ahead: u32) -> i32 = "keeno_mpv_set_audio"
+    fn player_toggle_pause(id: u64) -> i32 = "keeno_mpv_toggle_pause"
+    fn player_seek(id: u64, seconds: f64, absolute: u32) -> i32 = "keeno_mpv_seek"
+    fn player_set_sub_scale(id: u64, scale: f64) -> i32 = "keeno_mpv_set_sub_scale"
+    fn player_set_ass_override(id: u64, on: u32) -> i32 = "keeno_mpv_set_ass_override"
+    fn player_snapshot(id: u64, mut out: RawSnapshot) -> i32 = "keeno_mpv_snapshot"
+    fn player_next_event(id: u64, mut out: RawEvent) -> i32 = "keeno_mpv_next_event"
+    fn player_text(id: u64, which: u32, mut buf: [u8]) -> i64 = "keeno_mpv_text"
+    fn player_error_text(code: i32, mut buf: [u8]) -> i64 = "keeno_mpv_error_text"
+    fn player_set_frame(id: u64, x: f64, y: f64, w: f64, h: f64, corner_radius: f64, animated: u32) -> i32 = "keeno_mpv_set_frame"
 }
+
+/// `keeno_mpv_snapshot_t`.
+@repr(C)
+@derive(Copy)
+pub struct RawSnapshot {
+    time_pos: f64 = 0.0
+    duration: f64 = 0.0
+    fps: f64 = 0.0
+    volume: f64 = 0.0
+    sub_delay: f64 = 0.0
+    sub_scale: f64 = 0.0
+    width: i64 = 0
+    height: i64 = 0
+    cache_percent: i64 = 0
+    audio_track: i64 = 0
+    sub_track: i64 = 0
+    tracks_rev: u64 = 0
+    flags: u32 = 0
+    events_dropped: u32 = 0
+}
+
+/// `keeno_mpv_event_t`.
+@repr(C)
+@derive(Copy)
+pub struct RawEvent { kind: u32 = 0, detail: i32 = 0, error: i32 = 0 }
 
 /// Version of the `libmpv` client API, which moves separately from mpv's release number.
 @derive(Copy, std.Eq, std.Show)
@@ -20,3 +63,390 @@ pub fn ApiVersion.from_packed(packed: u64) -> ApiVersion {
 pub fn api_version() -> ApiVersion needs { Mpv } {
     ApiVersion.from_packed(Mpv.client_api_version())
 }
+
+/// Why a player request was refused.
+@derive(Copy, std.Eq, std.Show)
+pub enum Error {
+    /// The player was closed, or never opened.
+    Closed
+    /// A value `libmpv` cannot take, such as NaN or text with a NUL.
+    BadArgument
+    /// `Player.attach` found no window drawn by `pkg/ui`, or a headless player has no frame to move.
+    NoWindow
+    /// `Player.attach` was called off the main thread.
+    NotMainThread
+    /// Too many players are open.
+    TooMany
+    /// `libmpv` could not start.
+    Unavailable
+    /// `libmpv` refused with this `mpv_error` code. `Error.message` explains it.
+    Mpv { code: i32 }
+}
+
+fn Error.from_code(code: i32) -> Error {
+    match code {
+        -1001 => .Closed
+        -1002 => .BadArgument
+        -1003 => .NoWindow
+        -1004 => .NotMainThread
+        -1005 => .TooMany
+        -1006 => .Unavailable
+        _ => .Mpv { code }
+    }
+}
+
+fn Error.code(e: Error) -> i32 {
+    match e {
+        .Closed => -1001
+        .BadArgument => -1002
+        .NoWindow => -1003
+        .NotMainThread => -1004
+        .TooMany => -1005
+        .Unavailable => -1006
+        .Mpv { code } => code
+    }
+}
+
+/// A short explanation in English.
+pub fn Error.message(e: Error) -> str needs { Mpv } {
+    let buf = Vec.filled<u8>(128, 0)
+    let n = Mpv.player_error_text(Error.code(e), mut buf.view_of_mut())
+    text_of(buf, n)
+}
+
+priv fn text_of(buf: [u8], n: i64) -> str {
+    if n <= 0 { return "" }
+    std.text.from_utf8_lossy(buf[..std.num.min(n.to_u64(), buf.len())])
+}
+
+priv fn check(code: i32) -> () fails { Error } {
+    if code < 0 { fail Error.from_code(code) }
+}
+
+/// Why a file stopped playing.
+@derive(Copy, std.Eq, std.Show)
+pub enum EndReason { Finished, Stopped, Quit, Failed, Redirected, Unknown }
+
+/// Something that happened in the player since the last `Player.next_event`.
+@derive(Copy, std.Eq, std.Show)
+pub enum Event {
+    FileLoaded
+    /// `error` is an `mpv_error` code, `0` unless `reason` is `Failed`. A film that plays to its end
+    /// stays open on its last frame instead: see `Playback.ended`.
+    EndFile { reason: EndReason, error: i32 }
+    /// Playback started, or resumed after a seek.
+    PlaybackRestart
+    /// `Player.playback` or `Player.list_tracks` may have changed. Not sent for the position alone.
+    PropertyChanged
+    /// A request made on the main thread was accepted but failed later.
+    RequestFailed { error: Error }
+    /// `libmpv` stopped. Close the player.
+    Shutdown
+}
+
+fn Event.from_raw(raw: RawEvent) -> Option<Event> {
+    match raw.kind {
+        1 => .Some(Event.FileLoaded)
+        2 => {
+            let reason: EndReason = match raw.detail {
+                0 => .Finished
+                2 => .Stopped
+                3 => .Quit
+                4 => .Failed
+                5 => .Redirected
+                _ => .Unknown
+            }
+            .Some(Event.EndFile { reason, error: raw.error })
+        }
+        3 => .Some(Event.PlaybackRestart)
+        4 => .Some(Event.PropertyChanged)
+        5 => .Some(Event.RequestFailed { error: Error.from_code(raw.error) })
+        6 => .Some(Event.Shutdown)
+        _ => .None
+    }
+}
+
+/// What the player is doing now. Times are in seconds, and `.None` until known.
+@derive(Copy, std.Eq, std.Show)
+pub struct Playback {
+    pub time_pos: Option<f64>
+    pub duration: Option<f64>
+    pub fps: Option<f64>
+    pub paused: bool
+    /// The film played to its end and is paused on the last frame.
+    pub ended: bool
+    pub seeking: bool
+    /// Paused by `libmpv` until enough has downloaded; `cache_percent` says how much has.
+    pub buffering: bool
+    pub cache_percent: i64
+    /// Nothing is loaded.
+    pub idle: bool
+    /// Display size in pixels, `0` without video.
+    pub video_w: i64
+    pub video_h: i64
+    /// `0` to `100`.
+    pub volume: Option<f64>
+    pub muted: bool
+    /// Selected track ids, `0` when off.
+    pub audio_track: i64
+    pub sub_track: i64
+    pub sub_delay: f64
+    pub sub_scale: f64
+    /// Changes whenever `Player.list_tracks` does.
+    pub tracks_rev: u64
+    /// Video is showing inside the app's window.
+    pub on_screen: bool
+    /// Events lost because nobody called `Player.next_event`.
+    pub events_dropped: u32
+}
+
+priv fn known(x: f64) -> Option<f64> { if x == x { .Some(x) } else { .None } }
+
+fn Playback.from_raw(raw: RawSnapshot) -> Playback {
+    Playback {
+        time_pos: known(raw.time_pos)
+        duration: known(raw.duration)
+        fps: known(raw.fps)
+        paused: raw.flags & 1 != 0
+        ended: raw.flags & 2 != 0
+        seeking: raw.flags & 4 != 0
+        buffering: raw.flags & 8 != 0
+        cache_percent: raw.cache_percent
+        idle: raw.flags & 16 != 0
+        video_w: raw.width
+        video_h: raw.height
+        volume: known(raw.volume)
+        muted: raw.flags & 32 != 0
+        audio_track: raw.audio_track
+        sub_track: raw.sub_track
+        sub_delay: raw.sub_delay
+        sub_scale: raw.sub_scale
+        tracks_rev: raw.tracks_rev
+        on_screen: raw.flags & 64 != 0
+        events_dropped: raw.events_dropped
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TrackKind { Video, Audio, Subtitle }
+
+/// One track of the loaded file. Ids start at 1 and count each kind separately.
+@derive(std.Eq, std.Show)
+pub struct Track {
+    pub id: i64
+    pub kind: TrackKind
+    /// Language tag as the file spells it, such as `eng`.
+    pub lang: Option<str>
+    pub title: Option<str>
+    pub codec: Option<str>
+    pub selected: bool
+    /// From a separate file, such as one `Player.add_external_subtitle` loaded.
+    pub external: bool
+}
+
+/// Reads `libmpv`'s `track-list` JSON. Entries of unknown kinds are left out.
+pub fn parse_tracks(json: str) -> Vec<Track> fails { std.json.Bad } {
+    let out: Vec<Track> = []
+    if json.is_empty() { return out }
+    let list = std.json.Cursor.new(std.bytes.of_str(json))
+    while list.next_elem()? is .Some(entry) {
+        let kind: TrackKind = match entry.str_or("type", "")? {
+            "video" => .Video
+            "audio" => .Audio
+            "sub" => .Subtitle
+            _ => continue
+        }
+        out.push(Track {
+            id: entry.field("id")?.as_i64()?
+            kind
+            lang: entry.opt_str("lang")?
+            title: entry.opt_str("title")?
+            codec: entry.opt_str("codec")?
+            selected: entry.bool_or("selected", false)?
+            external: entry.bool_or("external", false)?
+        })
+    }
+    out
+}
+
+/// A `libmpv` player. Copies name the same player, and after `close` every request on any of them
+/// fails with `Error.Closed`.
+///
+/// Requests report failure directly, with one exception. On an attached player's main thread they
+/// return at once, and a later failure arrives as `Event.RequestFailed`: `libmpv` draws with
+/// that thread's help, so waiting there could deadlock.
+@derive(Copy, std.Eq)
+pub struct Player { priv id: u64 }
+
+/// Whether an attached player makes sound.
+@derive(Copy, std.Eq, std.Show)
+pub enum Sound { On, Silent }
+
+priv fn open(mode: u32) -> Player needs { Mpv } fails { Error } {
+    let id: u64 = 0
+    check(Mpv.player_create(mode, mut id))?
+    Player { id }
+}
+
+/// Plays without a window or sound, for tests.
+pub fn Player.headless() -> Player needs { Mpv } fails { Error } { open(2)? }
+
+/// Plays behind the UI of the app's window, hidden until a file loads. Call it on the main thread
+/// once the window is open, and keep one player for the whole run: its GPU setup stays warm
+/// between films. The UI must leave the picture's area transparent.
+pub fn Player.attach(sound: Sound) -> Player needs { Mpv } fails { Error } {
+    open(if sound is .Silent { 3 } else { 1 })?
+}
+
+/// Stops playback and frees the player. Closing it again does nothing.
+pub fn Player.close(p: Player) -> () needs { Mpv } { Mpv.player_destroy(p.id) }
+
+/// Replaces what is playing with a path or URL. Success means the request was accepted: the file
+/// then reports `Event.FileLoaded`, or `Event.EndFile` with `EndReason.Failed`.
+pub fn Player.load_url(p: Player, url: str) -> () needs { Mpv } fails { Error } {
+    if url.is_empty() { fail .BadArgument }
+    check(Mpv.player_command(p.id, "loadfile", url, ""))?
+}
+
+pub fn Player.stop(p: Player) -> () needs { Mpv } fails { Error } {
+    check(Mpv.player_command(p.id, "stop", "", ""))?
+}
+
+pub fn Player.play(p: Player) -> () needs { Mpv } fails { Error } {
+    check(Mpv.player_set_flag(p.id, "pause", 0))?
+}
+
+pub fn Player.pause(p: Player) -> () needs { Mpv } fails { Error } {
+    check(Mpv.player_set_flag(p.id, "pause", 1))?
+}
+
+pub fn Player.toggle_pause(p: Player) -> () needs { Mpv } fails { Error } {
+    check(Mpv.player_toggle_pause(p.id))?
+}
+
+/// Jumps to `seconds` from the start.
+pub fn Player.seek_abs(p: Player, seconds: f64) -> () needs { Mpv } fails { Error } {
+    check(Mpv.player_seek(p.id, seconds, 1))?
+}
+
+/// Skips `seconds` forward, or back when negative.
+pub fn Player.seek_rel(p: Player, seconds: f64) -> () needs { Mpv } fails { Error } {
+    check(Mpv.player_seek(p.id, seconds, 0))?
+}
+
+/// Sets the volume, clamped to `0` to `100`.
+pub fn Player.set_volume(p: Player, percent: f64) -> () needs { Mpv } fails { Error } {
+    let volume = if percent < 0.0 { 0.0 } else if percent > 100.0 { 100.0 } else { percent }
+    check(Mpv.player_set_number(p.id, "volume", volume))?
+}
+
+pub fn Player.set_mute(p: Player, muted: bool) -> () needs { Mpv } fails { Error } {
+    check(Mpv.player_set_flag(p.id, "mute", if muted { 1 } else { 0 }))?
+}
+
+/// Switches the Audio Clarity preset while playing, without a pause, a gap or a seek.
+///
+/// Leaving Night Mode turns its filter off at once but keeps it in `Player.audio_filters`, passing
+/// audio through untouched, until the next seek, stop or load.
+pub fn Player.set_audio_preset(p: Player, preset: keeno.core.models.AudioPreset) -> () needs { Mpv } fails { Error } {
+    check(Mpv.player_set_audio(p.id, audio_filter(preset), if preset is .NightMode { 1 } else { 0 }))?
+}
+
+priv fn set_track(p: Player, name: str, track_id: i64) -> () needs { Mpv } fails { Error } {
+    if track_id < 0 { fail .BadArgument }
+    check(Mpv.player_set_text(p.id, name, if track_id == 0 { "no" } else { "$track_id" }))?
+}
+
+/// Selects an audio track by id, `0` for none.
+pub fn Player.set_audio_track(p: Player, track_id: i64) -> () needs { Mpv } fails { Error } {
+    set_track(p, "aid", track_id)?
+}
+
+/// Selects a subtitle track by id, `0` for none.
+pub fn Player.set_subtitle_track(p: Player, track_id: i64) -> () needs { Mpv } fails { Error } {
+    set_track(p, "sid", track_id)?
+}
+
+/// Loads a subtitle file for the current film and selects it.
+pub fn Player.add_external_subtitle(p: Player, path_or_url: str) -> () needs { Mpv } fails { Error } {
+    if path_or_url.is_empty() { fail .BadArgument }
+    check(Mpv.player_command(p.id, "sub-add", path_or_url, "select"))?
+}
+
+/// Shows subtitles `seconds` later, or earlier when negative.
+pub fn Player.set_sub_delay(p: Player, seconds: f64) -> () needs { Mpv } fails { Error } {
+    check(Mpv.player_set_number(p.id, "sub-delay", seconds))?
+}
+
+/// Resizes subtitles, clamped by `clamp_sub_scale`. ASS subtitles keep their own styling.
+pub fn Player.set_sub_scale(p: Player, scale: f64) -> () needs { Mpv } fails { Error } {
+    check(Mpv.player_set_sub_scale(p.id, clamp_sub_scale(scale)))?
+}
+
+/// Whether to replace the styling of ASS subtitles with plain text. Off by default.
+pub fn Player.set_ass_override(p: Player, enabled: bool) -> () needs { Mpv } fails { Error } {
+    check(Mpv.player_set_ass_override(p.id, if enabled { 1 } else { 0 }))?
+}
+
+/// Where video sits in the window, in points from the top left of its content.
+@derive(Copy, std.Eq, std.Show)
+pub struct VideoFrame {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub corner_radius: f64 = 0.0
+}
+
+/// The whole window, following its size.
+pub fn VideoFrame.fill() -> VideoFrame { VideoFrame { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+
+/// Moves the video, as the Mini-Player does, without interrupting playback. A frame without a width
+/// or height fills the window. Any other keeps its distance from the top left when the window
+/// resizes, so send a new one to follow another corner.
+pub fn Player.set_frame(p: Player, frame: VideoFrame, animated: bool) -> () needs { Mpv } fails { Error } {
+    check(Mpv.player_set_frame(p.id, frame.x, frame.y, frame.w, frame.h, frame.corner_radius, if animated { 1 } else { 0 }))?
+}
+
+/// The player's state, from a cache that `libmpv` keeps current. Cheap enough for every frame.
+pub fn Player.playback(p: Player) -> Playback needs { Mpv } fails { Error } {
+    let raw = RawSnapshot {}
+    check(Mpv.player_snapshot(p.id, mut raw))?
+    Playback.from_raw(raw)
+}
+
+/// Takes the oldest unread event.
+pub fn Player.next_event(p: Player) -> Option<Event> needs { Mpv } fails { Error } {
+    let raw = RawEvent {}
+    let n = Mpv.player_next_event(p.id, mut raw)
+    check(n)?
+    if n == 0 { .None } else { Event.from_raw(raw) }
+}
+
+priv fn cached_text(p: Player, which: u32) -> str needs { Mpv } fails { Error } {
+    let size: u64 = 1024
+    loop {
+        let buf = Vec.filled<u8>(size, 0)
+        let n = Mpv.player_text(p.id, which, mut buf.view_of_mut())
+        if n < 0 { fail Error.from_code(n.to_i32()) }
+        if n.to_u64() <= size { break text_of(buf, n) }
+        size = n.to_u64()
+    }
+}
+
+/// The tracks of the loaded file.
+pub fn Player.list_tracks(p: Player) -> Vec<Track> needs { Mpv } fails { Error, std.json.Bad } {
+    parse_tracks(cached_text(p, 0)?)?
+}
+
+/// The hardware decoder in use, such as `videotoolbox`. Empty or `no` when decoding in software.
+pub fn Player.hwdec_current(p: Player) -> str needs { Mpv } fails { Error } { cached_text(p, 1)? }
+
+/// The `libmpv` video output in use, such as `gpu-next`.
+pub fn Player.video_output(p: Player) -> str needs { Mpv } fails { Error } { cached_text(p, 2)? }
+
+/// The audio filter graph as `libmpv` reports it, empty when there is none.
+pub fn Player.audio_filters(p: Player) -> str needs { Mpv } fails { Error } { cached_text(p, 3)? }
+
+/// `libmpv`'s `sub-ass-override` mode. `no` renders ASS subtitles exactly as written.
+pub fn Player.ass_override_mode(p: Player) -> str needs { Mpv } fails { Error } { cached_text(p, 4)? }

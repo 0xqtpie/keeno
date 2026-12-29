@@ -4,10 +4,327 @@ test "a packed version splits into major and minor" {
     assert ApiVersion.from_packed(0x2_0006) == ApiVersion { major: 2, minor: 6 }
 }
 
+test "each audio preset maps to its exact filter graph" {
+    assert audio_filter(.Flat) == ""
+    assert audio_filter(.DialogueBoost) == "lavfi=[highpass=f=80,equalizer=f=2500:t=q:w=1.2:g=4,acompressor=threshold=-20dB:ratio=2.5:attack=15:release=150]"
+    assert audio_filter(.NightMode) == "lavfi=[highpass=f=60,dynaudnorm=f=150:g=15:p=0.9:m=10:s=12]"
+}
+
+test "subtitle size stays readable, even for NaN and infinity" {
+    let zero: f64 = 0.0
+    assert clamp_sub_scale(1.3) == 1.3
+    assert clamp_sub_scale(0.5) == 0.5 && clamp_sub_scale(2.5) == 2.5
+    assert clamp_sub_scale(0.1) == 0.5 && clamp_sub_scale(-4.0) == 0.5 && clamp_sub_scale(9.0) == 2.5
+    assert clamp_sub_scale(1.0 / zero) == 2.5 && clamp_sub_scale(-1.0 / zero) == 0.5
+    assert clamp_sub_scale(zero / zero) == 1.0
+}
+
+test "track lists parse with optional fields, and unknown kinds are skipped" {
+    let tracks = parse_tracks(r#"[{"id":1,"type":"video","codec":"hevc","selected":true},{"id":9,"type":"data"},{"id":2,"type":"audio","lang":"jpn","title":"Commentary","external":true}]"#)?
+    assert tracks.len() == 2
+    assert tracks[0] == Track { id: 1, kind: .Video, lang: .None, title: .None, codec: .Some("hevc"), selected: true, external: false }
+    assert tracks[1] == Track { id: 2, kind: .Audio, lang: .Some("jpn"), title: .Some("Commentary"), codec: .None, selected: false, external: true }
+    assert parse_tracks("")?.is_empty() && parse_tracks("[]")?.is_empty()
+}
+
+test "malformed track lists fail instead of trapping" {
+    for bad in ["{", "[{]", "[1]", "null", r#"[{"type":"audio"}]"#, r#"[{"id":"x","type":"sub"}]"#] {
+        assert (try parse_tracks(bad)).is_err()
+    }
+}
+
 @target(os: "macos")
-test "libmpv loads and reports client API 2.x" {
+test "libmpv loads and reports client API 2.6 or later" {
     provide { Mpv } {
-        assert Mpv.client_api_version() != 0
-        assert api_version().major == 2
+        let v = api_version()
+        assert v.major == 2 && v.minor >= 6
+    }
+}
+
+@target(os: "macos")
+test "requests on a player that never opened or was closed fail as Closed" {
+    provide { Mpv } {
+        let open = Player.headless()?
+        open.close()
+        open.close()
+        for p in [open, Player { id: 0 }, Player { id: std.u64.MAX }] {
+            p.close()
+            assert (try p.play()) == Result.Err(Error.Closed)
+            assert (try p.load_url("/x.mkv")) == Result.Err(Error.Closed)
+            assert (try p.seek_abs(1.0)) == Result.Err(Error.Closed)
+            assert (try p.set_audio_preset(.NightMode)) == Result.Err(Error.Closed)
+            assert (try p.set_sub_scale(1.0)) == Result.Err(Error.Closed)
+            assert (try p.playback()).is_err() && (try p.next_event()).is_err() && (try p.hwdec_current()).is_err()
+        }
+    }
+}
+
+@target(os: "macos")
+test "a closed player's id never reaches the next player" {
+    provide { Mpv } {
+        let old = Player.headless()?
+        old.close()
+        let new = Player.headless()?
+        defer new.close()
+        old.close()
+        assert (try old.pause()) == Result.Err(Error.Closed)
+        new.pause()?
+    }
+}
+
+@target(os: "macos")
+test "attaching without an app window, or moving a headless player, is refused" {
+    provide { Mpv } {
+        assert (try Player.attach(.Silent)).is_err()
+        let p = Player.headless()?
+        defer p.close()
+        assert (try p.set_frame(VideoFrame.fill(), true)) == Result.Err(Error.NoWindow)
+    }
+}
+
+@target(os: "macos")
+test "values libmpv cannot take are typed errors" {
+    provide { Mpv } {
+        let p = Player.headless()?
+        defer p.close()
+        let zero: f64 = 0.0
+        assert (try p.seek_abs(zero / zero)) == Result.Err(Error.BadArgument)
+        assert (try p.set_sub_delay(1.0 / zero)) == Result.Err(Error.BadArgument)
+        assert (try p.set_volume(zero / zero)) == Result.Err(Error.BadArgument)
+        assert (try p.load_url("")) == Result.Err(Error.BadArgument)
+        assert (try p.load_url("/a\0b.mkv")) == Result.Err(Error.BadArgument)
+        assert (try p.set_audio_track(-1)) == Result.Err(Error.BadArgument)
+        let refused = (try p.seek_abs(1.0)).err() ?? Error.Closed
+        assert refused is .Mpv { .. }
+        assert !refused.message().is_empty() && Error.NoWindow.message() == "no app window to play in"
+    }
+}
+
+@target(os: "macos")
+test "opening more players than there are slots is refused, and closing frees a slot" {
+    provide { Mpv } {
+        let players: Vec<Player> = []
+        let refused: Option<Error> = .None
+        for _i in 0..64 {
+            match try Player.headless() {
+                .Ok(p) => players.push(p)
+                .Err(e) => {
+                    refused = .Some(e)
+                    break
+                }
+            }
+        }
+        for p in players { p.close() }
+        assert refused == .Some(Error.TooMany)
+        Player.headless()?.close()
+    }
+}
+
+// ------------------------------------------------------- playback of a real file
+
+const FFMPEG: str = "/opt/homebrew/bin/ffmpeg"
+
+const SUBTITLES: str = """
+[Script Info]
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, Alignment, Encoding
+Style: Default,Georgia,20,&H0000FFFF,2,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:08.00,Default,,0,0,0,,{\\i1}Keeno{\\i0}
+"""
+
+/// Writes `film.mkv` (8s of H.264, two AAC tracks and one ASS track) and `extra.ass` into `dir`.
+priv fn make_film(dir: str) -> () needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let subs = std.path.join(dir, "extra.ass")
+    std.sys.write_text(subs, SUBTITLES)?
+    let cmd = std.sys.command(FFMPEG)
+    cmd.args = [
+        "-v", "error", "-f", "lavfi", "-i", "testsrc=s=320x180:r=24:d=8", "-f", "lavfi", "-i", "sine=f=440:d=8", "-f", "lavfi", "-i", "sine=f=880:d=8", "-i", subs,
+        "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:s", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-c:s", "ass",
+        "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=jpn", "-metadata:s:a:1", "title=Commentary", "-metadata:s:s:0", "language=eng", std.path.join(dir, "film.mkv"),
+    ]
+    let _ = std.sys.Process.run_status(cmd)?
+}
+
+/// Waits up to 5s for `ready`.
+priv fn settles(p: Player, ready: |Playback| -> bool) -> bool needs { Mpv, std.sys.Clock } fails { Error } {
+    for _i in 0..500 {
+        if ready(p.playback()?) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// Waits up to 5s for an event that `wanted` accepts, discarding others.
+priv fn sees(p: Player, wanted: |Event| -> bool) -> bool needs { Mpv, std.sys.Clock } fails { Error } {
+    for _i in 0..500 {
+        while p.next_event()? is .Some(e) {
+            if wanted(e) { return true }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// Waits up to 5s for the film to move on by `seconds`. False if it pauses, seeks or buffers meanwhile.
+priv fn plays_on(p: Player, seconds: f64) -> bool needs { Mpv, std.sys.Clock } fails { Error } {
+    let until = (p.playback()?.time_pos ?? 0.0) + seconds
+    let clean = true
+    let arrived = settles(p) { s =>
+        if s.paused || s.seeking || s.buffering { clean = false }
+        !clean || (s.time_pos ?? 0.0) >= until
+    }?
+    clean && arrived
+}
+
+priv fn near(x: Option<f64>, want: f64, slack: f64) -> bool {
+    let .Some(v) = x else { return false }
+    v > want - slack && v < want + slack
+}
+
+@target(os: "macos")
+test "a film loads, reports its tracks, pauses, seeks, ends and stops" {
+    provide { std.sys.Host, Mpv } {
+        let dir = std.r#test.TempDir.with_prefix("keeno-player")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        make_film(dir.path())?
+        let p = Player.headless()?
+        defer p.close()
+        p.load_url(dir.join("film.mkv")?)?
+        assert sees(p) { e => e is .FileLoaded }?
+        assert sees(p) { e => e is .PlaybackRestart }?
+        assert settles(p) { s => !s.idle && s.video_w == 320 && s.video_h == 180 && near(s.fps, 24.0, 0.1) && near(s.duration, 8.0, 0.2) }?
+        assert p.video_output()? == "null" && !p.playback()?.on_screen
+
+        let tracks = p.list_tracks()?
+        assert tracks.len() == 4
+        assert tracks[0].kind is .Video && tracks[0].codec == .Some("h264")
+        assert tracks[1] == Track { id: 1, kind: .Audio, lang: .Some("eng"), title: .None, codec: .Some("aac"), selected: true, external: false }
+        assert tracks[2].id == 2 && tracks[2].lang == .Some("jpn") && tracks[2].title == .Some("Commentary")
+        assert tracks[3].kind is .Subtitle && tracks[3].codec == .Some("ass")
+
+        p.pause()?
+        assert settles(p) { s => s.paused }?
+        p.toggle_pause()?
+        assert settles(p) { s => !s.paused }?
+        p.pause()?
+        p.seek_abs(4.0)?
+        assert settles(p) { s => s.paused && !s.seeking && near(s.time_pos, 4.0, 0.1) }?
+        p.seek_rel(-2.0)?
+        assert settles(p) { s => !s.seeking && near(s.time_pos, 2.0, 0.1) }?
+
+        p.set_volume(250.0)?
+        p.set_mute(true)?
+        assert settles(p) { s => s.muted && s.volume == .Some(100.0) }?
+
+        p.seek_abs(7.8)?
+        p.play()?
+        assert settles(p) { s => s.ended && s.paused }?
+        p.stop()?
+        assert sees(p) { e => e == Event.EndFile { reason: .Stopped, error: 0 } }?
+        assert settles(p) { s => s.idle && s.time_pos.is_none() }?
+        assert p.list_tracks()?.is_empty()
+    }
+}
+
+@target(os: "macos")
+test "audio presets switch while playing without a pause, a seek or lost time" {
+    provide { std.sys.Host, Mpv } {
+        let dir = std.r#test.TempDir.with_prefix("keeno-player")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        make_film(dir.path())?
+        let p = Player.headless()?
+        defer p.close()
+        p.load_url(dir.join("film.mkv")?)?
+        assert sees(p) { e => e is .PlaybackRestart }?
+        assert settles(p) { s => (s.time_pos ?? 0.0) > 0.2 }?
+        assert p.audio_filters()? == ""
+
+        let media_start = p.playback()?.time_pos ?? 0.0
+        let clock_start = std.sys.Clock.now()
+        // Every ordered pair of presets, so also Night Mode to each of the others.
+        let presets: [keeno.core.models.AudioPreset; 6] = [.DialogueBoost, .NightMode, .DialogueBoost, .Flat, .NightMode, .Flat]
+        for preset in presets {
+            p.set_audio_preset(preset)?
+            assert plays_on(p, 0.3)?
+            let graph = p.audio_filters()?
+            assert graph.contains("equalizer=f=2500") == (preset is .DialogueBoost)
+            if preset is .NightMode { assert graph.contains("highpass=f=60") && graph.contains("dynaudnorm=f=150:g=15") }
+        }
+        let wall = (std.sys.Clock.now() - clock_start).to_f64() / 1.0e9
+        assert near(p.playback()?.time_pos, media_start + wall, 0.12)
+        while p.next_event()? is .Some(e) { assert e is .PropertyChanged }
+
+        p.pause()?
+        assert settles(p) { s => s.paused }? && !plays_on(p, 0.0)?
+        p.play()?
+
+        // The switched-off Night Mode graph goes with the next seek, leaving no filters at all.
+        assert p.audio_filters()?.contains("dynaudnorm")
+        p.seek_abs(1.0)?
+        assert sees(p) { e => e is .PlaybackRestart }?
+        assert p.audio_filters()? == ""
+    }
+}
+
+@target(os: "macos")
+test "subtitles and audio tracks switch, resize and shift while keeping ASS styling" {
+    provide { std.sys.Host, Mpv } {
+        let dir = std.r#test.TempDir.with_prefix("keeno-player")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        make_film(dir.path())?
+        let p = Player.headless()?
+        defer p.close()
+        p.load_url(dir.join("film.mkv")?)?
+        assert sees(p) { e => e is .PlaybackRestart }?
+
+        p.set_subtitle_track(1)?
+        p.set_audio_track(2)?
+        assert settles(p) { s => s.sub_track == 1 && s.audio_track == 2 }?
+        p.set_subtitle_track(0)?
+        assert settles(p) { s => s.sub_track == 0 && s.audio_track == 2 }?
+
+        // libmpv ignores sub-scale for ASS in mode `no`, and `force` would discard the styling.
+        assert p.ass_override_mode()? == "no"
+        p.set_sub_scale(1.5)?
+        assert settles(p) { s => s.sub_scale == 1.5 }?
+        assert p.ass_override_mode()? == "scale"
+        p.set_ass_override(true)?
+        p.set_sub_scale(99.0)?
+        assert settles(p) { s => s.sub_scale == 2.5 }?
+        assert p.ass_override_mode()? == "force"
+        p.set_ass_override(false)?
+        p.set_sub_scale(1.0)?
+        p.set_sub_delay(-0.75)?
+        assert settles(p) { s => s.sub_scale == 1.0 && s.sub_delay == -0.75 }?
+        assert p.ass_override_mode()? == "no"
+
+        p.add_external_subtitle(dir.join("extra.ass")?)?
+        assert settles(p) { s => s.sub_track == 2 }?
+        let last = p.list_tracks()?.get_cloned(4) ?? Track { id: 0, kind: .Video, lang: .None, title: .None, codec: .None, selected: false, external: false }
+        assert last.id == 2 && last.kind is .Subtitle && last.external && last.selected
+        assert (try p.add_external_subtitle(dir.join("missing.ass")?)).is_err()
+    }
+}
+
+@target(os: "macos")
+test "a missing or unplayable file ends with an error and the player stays usable" {
+    provide { std.sys.Host, Mpv } {
+        let dir = std.r#test.TempDir.with_prefix("keeno-player")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        make_film(dir.path())?
+        std.sys.write_text(dir.join("junk.mkv")?, "not a film")?
+        let p = Player.headless()?
+        defer p.close()
+        for bad in ["missing.mkv", "junk.mkv"] {
+            p.load_url(dir.join(bad)?)?
+            assert sees(p) { e => e is .EndFile { reason: .Failed, error } && error < 0 }?
+        }
+        p.load_url(dir.join("film.mkv")?)?
+        assert sees(p) { e => e is .FileLoaded }?
     }
 }
