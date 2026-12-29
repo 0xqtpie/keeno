@@ -4,7 +4,7 @@ namespace keeno.brain.api
 
 /// What the client's screen and decoders can do. What it leaves out is taken to be a 4K SDR screen
 /// with stereo speakers.
-@derive(Copy, std.Json)
+@derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct CapsBody {
     max_width: u32 = 3840
@@ -16,6 +16,8 @@ priv struct CapsBody {
     supports_av1: bool = true
     max_audio_channels: u8 = 2
     max_bitrate_kbps: u32 = 200_000
+    /// Code of the language to hear, such as `ja`. Comes before what the profile prefers.
+    preferred_audio_lang: Option<str> = .None
 }
 
 /// `imdb_id`, `kind`, `season` and `episode` fill in what the library doesn't know.
@@ -33,6 +35,8 @@ priv struct ResolveRequest {
     /// Answer as soon as one stream can start at once in the client's full resolution, for pressing
     /// Play. Send false to hear from every source, for a list to choose from.
     fast: bool = true
+    /// Whose taste in languages counts. Left out, titles are wanted in their original language.
+    profile_id: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -50,7 +54,7 @@ priv struct StreamView {
     /// The file, for a stream on the host's own disks.
     local_path: Option<str>
     title: str
-    /// A UI line: `4K DV · TorBox · Instant`, or why the client can't play the stream.
+    /// A UI line: `4K DV · ENG · TorBox · Instant`, or why the client can't play the stream.
     summary: str
     playable: bool
     instant: bool
@@ -64,6 +68,10 @@ priv struct StreamView {
     hdr_format: str
     audio_codec: str
     audio_channels: u8
+    /// Codes of the voice tracks the source names, such as `en`, the leading one first.
+    languages: Vec<str>
+    /// Whether it says to have several voice tracks, whichever they are.
+    multi_audio: bool
     quality: str
     seeders: u32
     has_embedded_subs: bool
@@ -83,6 +91,8 @@ priv struct Wanted {
     imdb_id: str
     season: Option<u32>
     episode: Option<u32>
+    /// What the voices should speak.
+    language: keeno.core.models.Language
 }
 
 /// The sources that are asked for streams.
@@ -129,15 +139,15 @@ priv fn resolve_streams(config: Config, state: State, mut store: keeno.store.Sto
     for e in result.source_errors {
         problems.push(SourceProblem { source_id: e.addon_id.clone(), reason: source_failure(e.failure) })
     }
-    let caps = client_caps(body.client_caps)
+    let caps = client_caps(body.client_caps, wanted.language)
     http.Response.json(200, ResolveReply { streams: [stream_view(config, title, s, files, caps) for s in result.streams], source_errors: problems })
 }
 
-priv fn client_caps(c: CapsBody) -> keeno.core.models.ClientCaps {
+priv fn client_caps(c: CapsBody, language: keeno.core.models.Language) -> keeno.core.models.ClientCaps {
     keeno.core.models.ClientCaps {
         max_width: c.max_width, max_height: c.max_height, supports_hdr10: c.supports_hdr10, supports_dv: c.supports_dv
         can_tonemap_dv_p5: c.can_tonemap_dv_p5, supports_hevc: c.supports_hevc, supports_av1: c.supports_av1
-        max_audio_channels: c.max_audio_channels, max_bitrate_kbps: c.max_bitrate_kbps
+        max_audio_channels: c.max_audio_channels, max_bitrate_kbps: c.max_bitrate_kbps, preferred_audio_lang: language
     }
 }
 
@@ -159,7 +169,7 @@ priv fn find_streams(config: Config, state: State, mut store: keeno.store.Store,
     let files = playable_files(mut store, body, wanted, title.episode_id)?
     let sources = stream_sources(mut store)?
     if wanted.imdb_id.is_empty() { sources.addons.clear() }
-    let caps = client_caps(body.client_caps)
+    let caps = client_caps(body.client_caps, wanted.language)
     let local = cached_streams(config, mut store, title)?
     let has_copy = keeno.core.ranker.pick_best([s.candidate.clone() for s in local], caps) is .Some(_)
     for f in files { local.push(local_stream(f)) }
@@ -231,7 +241,7 @@ priv fn what_to_find(mut store: keeno.store.Store, body: ResolveRequest) -> Want
     }
     let known: Option<str> = if media is .Some(m) { m.imdb_id.clone() } else { .None }
     let imdb_id = known ?? body.imdb_id.clone() ?? ""
-    let wanted = Wanted { kind, imdb_id: if is_imdb_id(imdb_id) { imdb_id } else { "" }, season: .None, episode: .None }
+    let wanted = Wanted { kind, imdb_id: if is_imdb_id(imdb_id) { imdb_id } else { "" }, season: .None, episode: .None, language: wanted_language(mut store, body, media)? }
     if kind == .Movie { return wanted }
 
     if body.episode_id is .Some(id) {
@@ -245,6 +255,25 @@ priv fn what_to_find(mut store: keeno.store.Store, body: ResolveRequest) -> Want
     }
     if wanted.season is .None || wanted.episode is .None { fail bad("say which episode with `episode_id`, or `season` and `episode`") }
     wanted
+}
+
+/// What the voices should speak: what the request says, or else what the profile prefers, or else the
+/// language the title was made in. That is taken to be English until TMDb has said otherwise.
+priv fn wanted_language(mut store: keeno.store.Store, body: ResolveRequest, media: Option<keeno.store.MediaItem>) -> keeno.core.models.Language needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let asked: Option<keeno.core.models.Language> = .None
+    if body.profile_id is .Some(id) {
+        let profile = store.get_profile(id)? ?? fail bad("no such profile")
+        // `original` is no code.
+        asked = keeno.core.models.Language.from_code(profile.audio_pref)
+    }
+    if body.client_caps.preferred_audio_lang is .Some(code) {
+        asked = .Some(keeno.core.models.Language.from_code(code) ?? fail bad("`preferred_audio_lang` is a code such as `en`"))
+    }
+    asked ?? (if media is .Some(m) { original_language(m) } else { keeno.core.models.Language.english() })
+}
+
+priv fn original_language(m: keeno.store.MediaItem) -> keeno.core.models.Language {
+    keeno.core.models.Language.from_code(m.original_language ?? "") ?? keeno.core.models.Language.english()
 }
 
 /// `tt` and digits. The id becomes part of an address.
@@ -294,8 +323,8 @@ priv fn check_watchlist_streams(mut store: keeno.store.Store) -> u64 needs { kee
     for check in store.list_stream_checks()? { checks.insert(check.media_id.clone(), check.clone()) }
     let folders = keeno.brain.scanner.active_folders(mut store)?
     let seen: Set<str> = []
-    // Film, IMDb id, and when it was last asked about.
-    let due: Vec<(str, str, i64)> = []
+    // Film, IMDb id, when it was last asked about, and its language.
+    let due: Vec<(str, str, i64, keeno.core.models.Language)> = []
     for profile in store.list_profiles()? {
         for entry in store.list_letterboxd_entries(profile.id)? {
             if !entry.in_watchlist || entry.watched || !seen.insert(entry.media_id.clone()) { continue }
@@ -304,7 +333,7 @@ priv fn check_watchlist_streams(mut store: keeno.store.Store) -> u64 needs { kee
             let .Some(film) = store.get_media(entry.media_id)? else { continue }
             let imdb_id = (film.imdb_id ?? "").clone()
             if film.kind != .Movie || !is_imdb_id(imdb_id) || keeno.brain.scanner.has_local_4k(mut store, folders, film)? { continue }
-            due.push((film.id.clone(), imdb_id, checked_at))
+            due.push((film.id.clone(), imdb_id, checked_at, original_language(film)))
         }
     }
     due.sort_by { a, b => a.2.cmp(b.2) }
@@ -312,7 +341,8 @@ priv fn check_watchlist_streams(mut store: keeno.store.Store) -> u64 needs { kee
     // The most capable client there is, so that no 4K stream is left out.
     let caps = keeno.core.models.ClientCaps.macbook_xdr()
     let results = std.tasks.for_n_bounded(due.len(), CHECKS_AT_ONCE, { i =>
-        keeno.net.racer.race_to_play(sources.addons, sources.torbox, [], .Movie, due[i].1, .None, .None, caps)
+        let in_language = keeno.core.models.ClientCaps { preferred_audio_lang: due[i].3, ..caps }
+        keeno.net.racer.race_to_play(sources.addons, sources.torbox, [], .Movie, due[i].1, .None, .None, in_language)
     })
     for i in 0..due.len() {
         let source = source_of_4k(sources, results[i])
@@ -341,6 +371,7 @@ priv fn playable_files(mut store: keeno.store.Store, body: ResolveRequest, wante
 
 priv fn local_stream(f: keeno.store.LocalFile) -> keeno.net.stremio.ResolvedStream {
     let name = file_name(f.path)
+    let voices = keeno.net.stremio.read_voices([name.clone()])
     keeno.net.stremio.ResolvedStream {
         candidate: keeno.core.models.StreamCandidate {
             id: f.id.clone()
@@ -359,7 +390,8 @@ priv fn local_stream(f: keeno.store.LocalFile) -> keeno.net.stremio.ResolvedStre
             seeders: 0
             has_embedded_subs: false
             is_direct_play: true
-            is_foreign_dub: keeno.net.stremio.is_foreign_dub(name)
+            languages: voices.languages
+            multi_audio: voices.multi_audio
         }
         url: std.Redacted.new("")
         info_hash: .None
@@ -406,6 +438,8 @@ priv fn stream_view(config: Config, title: TitleRef, s: keeno.net.stremio.Resolv
         hdr_format: hdr_format_name(c.hdr_format)
         audio_codec: audio_codec_name(c.audio_codec)
         audio_channels: c.audio_channels
+        languages: c.languages.clone()
+        multi_audio: c.multi_audio
         quality: quality_name(c.quality_tag)
         seeders: c.seeders
         has_embedded_subs: c.has_embedded_subs
