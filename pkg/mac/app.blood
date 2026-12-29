@@ -1,0 +1,289 @@
+/// The running app: one window that browses and plays, and the workers that fetch for it. The
+/// window's loop sleeps until input, an answer it is waiting for, or the next minute; with a film
+/// up and its controls hidden, it does not wake at all.
+namespace keeno.mac
+
+/// How often to look for answers while some are due.
+const ANSWER_POLL_MS: i64 = 40
+/// How often to look at the clock while "ENDS" labels are on screen.
+const CLOCK_POLL_S: i64 = 15
+/// Textures to keep. A Retina hero takes about 8 MB, a shelf still under 1 MB.
+const MAX_WIDE: u64 = 10
+const MAX_CARDS: u64 = 160
+
+/// Browsing, and the film on top of it if one plays.
+pub struct App {
+    pub state: AppState
+    pub film: Option<Screen> = .None
+    pub playing: Option<Playable> = .None
+    event_fd: Option<i32> = .None
+    /// Answers due.
+    due: u64 = 0
+}
+
+pub fn draw_app(a: App, mut v: ui.View<AppMsg>) {
+    let .Some(film) = a.film else { draw_browse(a.state, mut v); return }
+    if !film.mini {
+        v.scope("film", { move msg: Msg => AppMsg.Player { msg } }) { mut v => draw_player(film, mut v) }
+        return
+    }
+    draw_shell(a.state, true, mut v)
+    // Setup and search take typing, so the film's own keys wait.
+    if a.state.search.is_none() && a.state.setup.is_none() {
+        v.scope("film", { move msg: Msg => AppMsg.Player { msg } }) { mut v => draw_mini_over(film, mut v) }
+    }
+}
+
+pub fn App.update(mut a: App, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) -> () needs { keeno.player.Mpv, std.sys.Clock } {
+    match move msg {
+        .Player { msg: heard } => {
+            let .Some(film) = a.film.clone() else { return }
+            film.on(heard)
+            // With its controls gone the film takes the keyboard, so that any key brings them back.
+            if heard is .HideOsd { c.focus(ui.key("film").child("player")) }
+            a.film = .Some(film)
+        }
+        .Clock => {
+            let (now_min, now_sec) = local_minute()
+            if now_min != a.state.now_min { update(mut a.state, .Minute { now_min, now_sec }, mut c) }
+        }
+        other => update(mut a.state, move other, mut c)
+    }
+}
+
+/// Minutes since local midnight, and Unix seconds.
+fn local_minute() -> (u32, i64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let secs = now.ns / 1_000_000_000
+    let .Ok(dt) = (try std.time.local(now)) else { return ((std.num.max(secs, 0) / 60 % 1440).to_u32(), secs) }
+    let text = std.time.format_civil(dt, "%H:%M")
+    let hour = (try std.text.parse_u64(text[..2])).ok() ?? 0
+    let minute = (try std.text.parse_u64(text[3..])).ok() ?? 0
+    ((hour * 60 + minute).to_u32(), secs)
+}
+
+/// The window, and the timers this state needs.
+pub fn App.shell(a: App, mut sh: ui.app.Shell<ui.app.Main, AppMsg>) {
+    sh.window(ui.app.MAIN, keeno.core.brand(), 1280.0, 800.0)
+    if a.due > 0 { sh.every("answers", std.time.millis(ANSWER_POLL_MS), .Poll) }
+    let browsing = if a.film is .Some(f) { f.mini } else { true }
+    if browsing && !(a.state.brain is .Sample) { sh.every("minute", std.time.seconds(CLOCK_POLL_S), .Clock) }
+    if a.film is .Some(f) { f.wake_ups(mut sh, a.event_fd, { m => AppMsg.Player { msg: m } }) }
+}
+
+// ---------------------------------------------------------------- previews
+
+/// Shows one state of the sample library until the window closes, with pictures from `art_dir`.
+pub fn show_sample(move s: AppState, art_dir: Option<str>) -> u8 needs { ui.WindowHost, keeno.player.Mpv, std.sys.Clock, std.sys.Fs } {
+    let r = ui.app.Runner.open<ui.app.Main, AppMsg>()
+    defer r.close()
+    let a = App { state: move s }
+    while r.next(mut a, { a, mut sh => a.shell(mut sh) }, { _id, a, mut v => draw_app(a, mut v) }, { mut a, move m, mut c => a.update(move m, mut c) }) {
+        a.state.outbox = []
+        let .Some(dir) = art_dir else { continue }
+        let fresh = false
+        for want in wanted_art(a.state) {
+            let found = art_from_dir(dir, want)
+            // A film without a picture is not asked for again.
+            hang(mut a.state, mut r, want, found)
+            if found.is_some() { fresh = true }
+        }
+        if fresh { r.invalidate(ui.app.MAIN) }
+    }
+    0
+}
+
+/// Uploads a picture and remembers it. The oldest go once there are too many.
+fn hang(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, AppMsg>, want: ArtWant, found: Option<Pixels>) -> () needs { ui.WindowHost } {
+    let id: Option<ui.ImageId> = .None
+    if found is .Some(p) {
+        let up = ui.ImageId.none()
+        let _ = r.with_window(ui.app.MAIN, |mut w| { up = w.upload_image(p.rgba, p.w, p.h) })
+        if !up.is_none() { id = .Some(up) }
+    }
+    let known = false
+    for i in 0..s.art.len() {
+        if s.art[i].id != want.id { continue }
+        known = true
+        if want.wide { s.art[i].art.wide = id; s.art[i].art.asked_wide = true } else { s.art[i].art.card = id; s.art[i].art.asked_card = true }
+    }
+    if !known {
+        let art = if want.wide { Artwork { wide: id, asked_wide: true } } else { Artwork { card: id, asked_card: true } }
+        s.art.push(ArtEntry { id: want.id.clone(), art })
+    }
+    for old in s.shed_art() { let _ = r.with_window(ui.app.MAIN) { mut w => w.release_image(old) } }
+}
+
+/// Forgets the oldest pictures over the limits and returns them, to release.
+fn AppState.shed_art(mut s: AppState) -> Vec<ui.ImageId> {
+    let out: Vec<ui.ImageId> = []
+    let wide: u64 = 0
+    let cards: u64 = 0
+    let featured = if s.featured() is .Some(f) { f.id } else { "" }
+    let open = if s.dossier is .Some(d) { d.film.id.clone() } else { "" }
+    let n = s.art.len()
+    for k in 0..n {
+        // Newest first.
+        let i = n - 1 - k
+        if s.art[i].art.wide is .Some(id) {
+            wide += 1
+            if wide > MAX_WIDE && s.art[i].id != featured && s.art[i].id != open { out.push(id); s.art[i].art.wide = .None; s.art[i].art.asked_wide = false }
+        }
+        if s.art[i].art.card is .Some(id) {
+            cards += 1
+            if cards > MAX_CARDS { out.push(id); s.art[i].art.card = .None }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- live
+
+/// Work for the background, and what comes back.
+enum Job { Ask { base: str, ask: BrainAsk }, Art { base: str, dir: Option<str>, want: ArtWant } }
+enum Done { Reply { reply: BrainReply }, Art { want: ArtWant, found: Option<Pixels> } }
+
+fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) -> () needs { keeno.net.HttpsClient, std.sys.Fs, std.sys.Random } {
+    loop {
+        let .Ok(job) = (try jobs.recv()) else { return }
+        let result = match job {
+            .Ask { base, ask } => Done.Reply { reply: ask_brain(base, ask) }
+            .Art { base, dir, want } => {
+                let found: Option<Pixels> = .None
+                if dir is .Some(d) { found = art_from_dir(d, want) }
+                if found.is_none() { found = art_from_brain(base, want) }
+                Done.Art { want: want.clone(), found }
+            }
+        }
+        if done.send(move result).is_err() { return }
+    }
+}
+
+/// Runs the app until its window closes. Returns the exit code.
+pub fn run_app(brain_url: str, art_dir: Option<str>) -> u8 needs {
+    ui.WindowHost, keeno.net.HttpsClient, keeno.player.Mpv, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks
+} {
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let done = std.sync.Channel.unbounded<Done>()
+    let code: u8 = 0
+    // Three at once, so that a slow source doesn't hold up Home.
+    scope {
+        let a = fork { work(jobs, done) }
+        let b = fork { work(jobs, done) }
+        let c = fork { work(jobs, done) }
+        code = browse(brain_url, art_dir, jobs, done)
+        // Nobody waits for the rest: requests under way stop with the window.
+        std.sync.Channel.close(jobs)
+        std.tasks.CancelToken.cancel(std.tasks.scope_token())
+        let _ = (move a).join()
+        let _ = (move b).join()
+        let _ = (move c).join()
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+    code
+}
+
+priv fn browse(brain_url: str, art_dir: Option<str>, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) -> u8 needs {
+    ui.WindowHost, keeno.net.HttpsClient, keeno.player.Mpv, std.sys.Clock, std.sys.Random
+} {
+    let r = ui.app.Runner.open<ui.app.Main, AppMsg>()
+    defer r.close()
+    let state = AppState.opening(brain_url)
+    let (now_min, now_sec) = local_minute()
+    state.now_min = now_min
+    state.now_sec = now_sec
+    let a = App { state }
+    let was_fading = false
+    let opened = false
+    defer { if a.film is .Some(f) && f.player is .Some(p) { p.close() } }
+    while r.next(mut a, { a, mut sh => a.shell(mut sh) }, { _id, a, mut v => draw_app(a, mut v) }, { mut a, move m, mut c => a.update(move m, mut c) }) {
+        opened = true
+        loop {
+            let .Ok(result) = done.try_recv() else { break }
+            a.due -= 1
+            match move result {
+                .Reply { reply } => { let _ = r.send(mut a, ui.app.MAIN, AppMsg.Brain { reply }, { mut a, move m, mut c => a.update(move m, mut c) }) }
+                .Art { want, found } => hang(mut a.state, mut r, want, found)
+            }
+            r.invalidate(ui.app.MAIN)
+        }
+        if a.film is .Some(f) {
+            if f.left || (f.play.ended && a.playing is .Some(p) && !p.channel.is_empty()) {
+                let on = a.playing.clone()
+                let ended = !f.left
+                let mini = f.mini
+                a.stop()
+                if ended && on is .Some(p) { let _ = r.send(mut a, ui.app.MAIN, AppMsg.ChannelGoesOn { id: p.channel.clone(), mini }, { mut a, move m, mut c => a.update(move m, mut c) }) }
+                r.invalidate(ui.app.MAIN)
+            }
+        }
+        let effects = std.mem.take(mut a.state.outbox)
+        for effect in effects {
+            match effect {
+                .Ask { ask } => a.queue(jobs, .Ask { base: a.state.brain_url.clone(), ask: ask.clone() })
+                .Play { film } => { a.play(film); was_fading = false; r.invalidate(ui.app.MAIN) }
+            }
+        }
+        if a.state.brain is .Online || (a.state.brain is .Offline && art_dir.is_some()) {
+            for want in wanted_art(a.state) {
+                a.state.mark_asked(want)
+                a.queue(jobs, .Art { base: a.state.brain_url.clone(), dir: art_dir.clone(), want: want.clone() })
+            }
+        }
+        if a.film.clone() is .Some(f) {
+            let next = f.clone()
+            next.tend(mut r, mut was_fading)
+            a.film = .Some(next)
+        }
+    }
+    // The workers are about to stop, so the place in the film is reported from here.
+    if a.progress() is .Some(report) { let _ = ask_brain(a.state.brain_url, report) }
+    if opened { 0 } else { 2 }
+}
+
+fn App.queue(mut a: App, jobs: std.sync.Channel<Job>, move job: Job) {
+    if jobs.send(move job).is_ok() { a.due += 1 }
+}
+
+/// Where the film stands, for the brain to remember.
+fn App.progress(a: App) -> Option<BrainAsk> {
+    let .Some(on) = a.playing else { return .None }
+    let .Some(f) = a.film else { return .None }
+    let length = f.play.duration ?? return .None
+    let who = a.state.people[a.state.profile.index()].id.clone()
+    if who.is_empty() || !(length >= 1.0 && length < 1e6) { return .None }
+    let place = if f.play.ended { length } else { std.num.clamp(f.play.time_pos ?? 0.0, 0.0, length) }
+    if place < 30.0 { return .None }
+    .Some(.Progress { profile_id: who, media_id: on.media_id.clone(), episode_id: on.episode_id.clone(), position_sec: place.to_i64(), duration_sec: length.to_i64() })
+}
+
+/// Closes the film and tells the brain how far it got.
+fn App.stop(mut a: App) -> () needs { keeno.player.Mpv } {
+    if a.progress() is .Some(report) { a.state.outbox.push(.Ask { ask: report }) }
+    if a.film is .Some(f) && f.player is .Some(p) { p.close() }
+    a.film = .None
+    a.playing = .None
+    a.event_fd = .None
+}
+
+fn App.play(mut a: App, film: Playable) -> () needs { keeno.player.Mpv } {
+    a.stop()
+    match try start(film.path) {
+        .Ok((p, fd)) => {
+            let s = Screen.new(film.title)
+            s.original_title = film.original.clone()
+            s.player = .Some(p)
+            s.embedded = true
+            s.mini = film.mini
+            s.resume_at = if film.resume_at < 0.98 { film.resume_at } else { 0.0 }
+            // Without its filter the film still plays, and the controls show the sound as it is.
+            s.audio = if (try p.set_audio_preset(film.audio)).is_ok() { film.audio } else { .Flat }
+            a.event_fd = .Some(fd)
+            a.film = .Some(s)
+            a.playing = .Some(film.clone())
+            a.state.dossier = .None
+        }
+        .Err(e) => { a.state.notice = "${film.title} can’t be played: ${e.message()}"; a.state.notice_seq += 1 }
+    }
+}

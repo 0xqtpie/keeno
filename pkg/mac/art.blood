@@ -1,0 +1,93 @@
+/// Pictures: from files named for their film in `--art-dir`, or from the brain. Each is cut to its
+/// film's own shape here, so a frame on screen shows exactly what it frames.
+namespace keeno.mac
+
+/// A picture to fetch.
+pub struct ArtWant { pub id: str, pub key: str, pub aspect: f64, pub wide: bool }
+
+/// Straight RGBA, ready to upload.
+pub struct Pixels { pub w: u64, pub h: u64, pub rgba: Vec<u8> }
+
+/// Largest picture file to read.
+priv const MAX_FILE: u64 = 33_554_432
+
+/// Height of a shelf still's texture: sharp on a Retina display at any size a small still is drawn.
+priv const CARD_LINES: u32 = 320
+
+/// The pictures this state shows and does not have yet, most prominent first.
+pub fn wanted_art(s: AppState) -> Vec<ArtWant> {
+    let want: Vec<ArtWant> = []
+    let home = s.homes[s.profile.index()].clone()
+    if s.dossier is .Some(d) { want_one(s, mut want, d.film, true) }
+    if s.featured() is .Some(f) { want_one(s, mut want, f, true) }
+    if s.tab is .Channels && s.channels.get_cloned(s.channel) is .Some(ch) {
+        if ch.on_air is .Some(a) && s.find(a.series_id) is .Some(f) { want_one(s, mut want, f, true) }
+    }
+    for shelf in home.shelves { for f in shelf.items { want_one(s, mut want, f, false) } }
+    // The full list only once something shows it.
+    if s.tab is .Library || s.tab is .Match || s.search.is_some() { for f in home.library { want_one(s, mut want, f, false) } }
+    want
+}
+
+priv fn want_one(s: AppState, mut want: Vec<ArtWant>, f: FilmCard, wide: bool) {
+    let have = s.artwork(f.id)
+    if (if wide { have.asked_wide } else { have.asked_card }) { return }
+    if want.any({ w => w.id == f.id && w.wide == wide }) { return }
+    want.push(ArtWant { id: f.id.clone(), key: if f.art_key.is_empty() { f.id.clone() } else { f.art_key.clone() }, aspect: usable_aspect(f.aspect), wide })
+}
+
+/// Notes that a picture is on its way.
+fn AppState.mark_asked(mut s: AppState, want: ArtWant) {
+    for i in 0..s.art.len() {
+        if s.art[i].id != want.id { continue }
+        if want.wide { s.art[i].art.asked_wide = true } else { s.art[i].art.asked_card = true }
+        return
+    }
+    s.art.push(ArtEntry { id: want.id.clone(), art: Artwork { asked_wide: want.wide, asked_card: !want.wide } })
+}
+
+/// Whether `key` is a plain file name. It can come from the brain, and must not lead elsewhere.
+fn is_plain_name(key: str) -> bool { !key.is_empty() && !key.starts_with(".") && !key.contains("/") && !key.contains("\0") }
+
+/// Reads a film's picture from `dir`: `KEY_bg.jpg` first, then `KEY.jpg` and the same as PNG.
+pub fn art_from_dir(dir: str, want: ArtWant) -> Option<Pixels> needs { std.sys.Fs } {
+    if !is_plain_name(want.key) { return .None }
+    for name in ["${want.key}_bg.jpg", "${want.key}.jpg", "${want.key}_bg.png", "${want.key}.png"] {
+        if (try std.sys.Fs.read_regular_bounded("$dir/$name", MAX_FILE)) is .Ok(bytes) { return framed(bytes.view_of(), want) }
+    }
+    .None
+}
+
+/// Asks the brain for a film's picture.
+pub fn art_from_brain(base: str, want: ArtWant) -> Option<Pixels> needs { keeno.net.HttpsClient } {
+    let req = keeno.net.Request.get(art_url(base, want.id, want.wide))
+    req.max_bytes = MAX_FILE
+    let .Ok(res) = (try keeno.net.HttpsClient.send(req)) else { return .None }
+    if res.status == 200 { framed(res.body.view_of(), want) } else { .None }
+}
+
+/// Decodes a JPEG or PNG and cuts its middle out in the film's shape. A damaged file is no picture.
+pub fn framed(bytes: [u8], want: ArtWant) -> Option<Pixels> {
+    let .Ok(whole) = (try image.decode(bytes, image.Caps.default())) else { return .None }
+    let cut = cut_to(whole.pixels.view_of(), whole.w.to_u64(), whole.h.to_u64(), want.aspect) ?? return .None
+    if want.wide || cut.h <= CARD_LINES.to_u64() { return .Some(cut) }
+    let small_w = std.num.max(std.f64.round(CARD_LINES.to_f64() * want.aspect).to_u32(), 1)
+    let source = image.Image { w: cut.w.to_u32(), h: cut.h.to_u32(), pixels: cut.rgba }
+    let .Ok(small) = (try image.resample(source, small_w, CARD_LINES, .Lanczos)) else { return .None }
+    .Some(Pixels { w: small.w.to_u64(), h: small.h.to_u64(), rgba: small.pixels })
+}
+
+/// The largest centred part of an RGBA picture with this shape.
+pub fn cut_to(rgba: [u8], w: u64, h: u64, aspect: f64) -> Option<Pixels> {
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 { return .None }
+    let shape = usable_aspect(aspect)
+    let to_w = w
+    let to_h = h
+    if w.to_f64() / h.to_f64() > shape { to_w = std.num.clamp(std.f64.round(h.to_f64() * shape).to_u64(), 1, w) }
+    else { to_h = std.num.clamp(std.f64.round(w.to_f64() / shape).to_u64(), 1, h) }
+    let left = (w - to_w) / 2
+    let top = (h - to_h) / 2
+    let out = Vec.zeroed_u8(to_w * to_h * 4)
+    for y in 0..to_h { out.copy_from_slice(y * to_w * 4, rgba, ((top + y) * w + left) * 4, to_w * 4) }
+    .Some(Pixels { w: to_w, h: to_h, rgba: out })
+}

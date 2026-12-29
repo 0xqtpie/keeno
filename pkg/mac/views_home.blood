@@ -1,0 +1,574 @@
+/// The shell around every screen (top rail, keys, notices) and Home: one film as a monumental hero
+/// in its own shape, then shelves on the same Swiss grid.
+namespace keeno.mac
+
+/// Everything but the player.
+pub fn draw_browse(s: AppState, mut v: ui.View<AppMsg>) { draw_shell(s, false, mut v) }
+
+/// `playing`: a film runs in the Mini-Player, which then owns Space and P.
+fn draw_shell(s: AppState, playing: bool, mut v: ui.View<AppMsg>) {
+    let t = Theme.from_world(s.world())
+    // The room changes color on a spring when the film changes.
+    let room = v.style(ui.Style { bg: .Some(t.ground), animate: true })
+    v.stack("app", ui.Box.fill().with_style(room)) { mut v =>
+        app_keys(s, playing, mut v)
+        v.col("page", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: RAIL_HEIGHT, right: 0.0, bottom: 0.0 } }) { mut v =>
+            match s.tab {
+                .Home => draw_home(s, t, mut v)
+                .Channels => draw_channels(s, t, mut v)
+                .Library => draw_library(s, t, mut v)
+                .Match => draw_match(s, t, mut v)
+            }
+        }
+        draw_rail(s, t, mut v)
+        if s.dossier is .Some(d) { draw_dossier(s, d, t, mut v) }
+        if s.setup is .Some(f) { draw_setup(f, t, mut v) }
+        if s.search is .Some(o) { draw_search(s, o, t, mut v) }
+        if !s.notice.is_empty() { draw_notice(s, t, mut v) }
+    }
+}
+
+/// The keys that work everywhere. A layer over the whole window keeps keys from what is under it,
+/// so each one declares these again.
+fn layer_keys(mut v: ui.View<AppMsg>) {
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char { ch: 'k' }, cmd, .OpenSearch)
+    v.key(.Char { ch: ',' }, cmd, .OpenSetup)
+    v.key(.Char { ch: '1' }, cmd, .Go { tab: .Home })
+    v.key(.Char { ch: '2' }, cmd, .Go { tab: .Channels })
+    v.key(.Char { ch: '3' }, cmd, .Go { tab: .Library })
+    v.key(.Char { ch: '4' }, cmd, .Go { tab: .Match })
+    v.key(.Escape, ui.Mods {}, .Back)
+}
+
+/// Every screen by keyboard. A focused text field takes plain letters first.
+priv fn app_keys(s: AppState, playing: bool, mut v: ui.View<AppMsg>) {
+    layer_keys(mut v)
+    v.key(.Char { ch: '1' }, ui.Mods {}, .SwitchProfile { to: .You })
+    v.key(.Char { ch: '2' }, ui.Mods {}, .SwitchProfile { to: .Partner })
+    v.key(.Char { ch: '3' }, ui.Mods {}, .SwitchProfile { to: .Together })
+    match s.tab {
+        .Home => {
+            if !playing { v.key(.Space, ui.Mods {}, .PlayHero) }
+            v.key(.Char { ch: 'd' }, ui.Mods {}, .OpenHero)
+            v.key(.Char { ch: 'n' }, ui.Mods {}, .NextHero)
+        }
+        .Channels => {
+            if !playing { v.key(.Space, ui.Mods {}, .PlayOnAir { mini: false }); v.key(.Char { ch: 'p' }, ui.Mods {}, .PlayOnAir { mini: true }) }
+            v.key(.Char { ch: 'n' }, ui.Mods {}, .ShuffleNext)
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------- building blocks
+
+/// Puts `body` at `r` in the stack around it.
+fn at(mut v: ui.View<AppMsg>, key: str, r: ui.Rect, body: |mut ui.View<AppMsg>| -> ()) {
+    let outer = ui.Box { w: .Fixed { pt: r.x + r.w }, h: .Fixed { pt: r.y + r.h }, pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 } }
+    v.col(key, outer) { mut v => v.col("in", ui.Box.fixed(r.w, r.h)) { mut v => body(mut v) } }
+}
+
+/// A hairline across its column.
+fn rule(mut v: ui.View<AppMsg>, key: str, t: Theme) {
+    let line = v.style(ui.Style { bg: .Some(t.hairline), animate: true })
+    v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style: line })
+}
+
+/// `text`, shortened with an ellipsis to fit `w` points.
+fn fitted(mut v: ui.View<AppMsg>, text: str, font: ui.Font, w: f32) -> str {
+    if v.measure_text(text, font) <= w { return text.clone() }
+    let end = text.len()
+    while end > 0 {
+        end = text.floor_char_boundary(end - 1)
+        let cut = "${std.text.trim_end(text[..end])}…"
+        if v.measure_text(cut, font) <= w { return cut }
+    }
+    "…"
+}
+
+/// One line of text no wider than `w`.
+fn line_of(mut v: ui.View<AppMsg>, key: str, text: str, color: ui.Color, pt: f32, face: u8, w: f32) {
+    let style = type_in(mut v, color, pt, face)
+    let shown = fitted(mut v, text, ui.Font.sized(pt, face), w)
+    v.text(key, shown, style)
+}
+
+@derive(Copy)
+enum Look { Solid, Outline, Quiet }
+
+/// A command with its key, as `▶ PLAY  SPACE`.
+fn command(mut v: ui.View<AppMsg>, t: Theme, key: str, symbol: str, label: str, hint: str, look: Look, move msg: AppMsg) {
+    let (bg, hot, ink) = match look {
+        .Solid => (t.accent, t.ink, t.ground)
+        .Outline => (t.ground.with_alpha(0.55), t.surface, t.ink)
+        .Quiet => (ui.Color.clear(), t.surface, t.ink)
+    }
+    let edge = match look { .Solid => t.accent, .Outline => t.muted.with_alpha(0.55), .Quiet => ui.Color.clear() }
+    let box = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(hot), pressed_bg: .Some(hot), border: .Some(edge), border_w: 1.0, radius: 2.0, animate: true })
+    let text = type_in(mut v, ink, 11.0, ui.FACE_MONO)
+    let quiet = type_in(mut v, if look is .Solid { t.ground } else { t.muted }, 10.0, ui.FACE_MONO)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 34.0 }, align: .Center, gap: 9.0, pad: ui.Insets.xy(14.0, 0.0), style: box }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        if !symbol.is_empty() { v.icon_styled("icon", symbol, ui.Size { w: 13.0, h: 13.0 }, ui.IconSpec { pt_size: 11.0 }, text) }
+        v.text("label", label, text)
+        if !hint.is_empty() { v.text("hint", hint, quiet) }
+    }
+}
+
+/// A choice in a row of choices.
+fn chip(mut v: ui.View<AppMsg>, t: Theme, key: str, label: str, chosen: bool, move msg: AppMsg) {
+    let box = v.style(ui.Style {
+        bg: .Some(if chosen { t.accent } else { ui.Color.clear() }), hover_bg: .Some(if chosen { t.accent } else { t.surface })
+        pressed_bg: .Some(if chosen { t.accent } else { t.surface }), border: .Some(if chosen { t.accent } else { t.hairline }), border_w: 1.0, radius: 2.0
+    })
+    let text = type_in(mut v, if chosen { t.ground } else { t.muted }, 10.5, ui.FACE_MONO)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: box }) { mut v =>
+        v.on_click(move msg)
+        v.describe_radio(chosen)
+        v.describe_label(label)
+        v.text("label", label, text)
+    }
+}
+
+/// A film's picture in its own shape. Without artwork it is a projection still to come: the film's
+/// tint as light on a dark screen, with the marks a projectionist frames by.
+fn still(mut v: ui.View<AppMsg>, key: str, s: AppState, f: FilmCard, w: f32, h: f32) {
+    let t = Theme.from_world(f.world)
+    let art = s.artwork(f.id)
+    // The sharper picture for a large frame, and either one over none.
+    let wide_first = w > 420.0
+    let picture = if (wide_first && art.wide.is_some()) || art.card.is_none() { art.wide } else { art.card }
+    let frame = v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.hairline), border_w: 1.0, clip_children: true, snap_children: true })
+    v.stack(key, ui.Box.fixed(w, h).with_style(frame)) { mut v =>
+        if picture is .Some(id) { v.image("picture", ui.Size { w, h }, id); return }
+        let lit = ui.Color.mix_srgb(t.ground, t.accent, 0.34)
+        let beam = v.style(ui.Style { gradient: .Some(ui.Gradient { r#from: lit, to: t.ground, vertical: true, rim_alpha: 0.0 }) })
+        let floor = v.style(ui.Style { gradient: .Some(ui.Gradient { r#from: t.ground.with_alpha(0.0), to: ui.Color.mix_srgb(t.ground, t.accent, 0.16), vertical: true, rim_alpha: 0.0 }) })
+        v.rect("beam", ui.Box.fill().with_style(beam))
+        at(mut v, "floor", ui.Rect.new(0.0, h * 0.62, w, h * 0.38)) { mut v => v.rect("light", ui.Box.fill().with_style(floor)) }
+        crop_marks(mut v, t, w, h)
+        // A thumbnail has no room for words.
+        if h < 60.0 { return }
+        let big = w > 420.0
+        let label = mono_in(mut v, t.muted)
+        let inset: f32 = if big { 34.0 } else { 16.0 }
+        // In the hero, a title crosses the lower left corner.
+        let x = if big { w - inset - 48.0 } else { inset }
+        at(mut v, "shape", ui.Rect.new(x, h - inset - 14.0, w - x, 14.0)) { mut v => v.text("aspect", if f.aspect > 0.0 { aspect_label(f.aspect) } else { "" }, label) }
+    }
+}
+
+priv fn crop_marks(mut v: ui.View<AppMsg>, t: Theme, w: f32, h: f32) {
+    let mark = v.style(ui.Style { bg: .Some(t.muted.with_alpha(0.7)) })
+    let big = w > 420.0
+    let inset: f32 = if big { 18.0 } else if h < 60.0 { 5.0 } else { 8.0 }
+    let arm: f32 = if big { 26.0 } else if h < 60.0 { 5.0 } else { 10.0 }
+    for (i, right, low) in [(0u64, false, false), (1, true, false), (2, false, true), (3, true, true)] {
+        let x = if right { w - inset - arm } else { inset }
+        let y = if low { h - inset - 1.0 } else { inset }
+        let post_x = if right { w - inset - 1.0 } else { inset }
+        let post_y = if low { h - inset - arm } else { inset }
+        at(mut v, "arm-$i", ui.Rect.new(x, y, arm, 1.0)) { mut v => v.rect("ink", ui.Box.fill().with_style(mark)) }
+        at(mut v, "post-$i", ui.Rect.new(post_x, post_y, 1.0, arm)) { mut v => v.rect("ink", ui.Box.fill().with_style(mark)) }
+    }
+}
+
+// ---------------------------------------------------------------- top rail
+
+priv fn draw_rail(s: AppState, t: Theme, mut v: ui.View<AppMsg>) {
+    let strip = v.style(ui.Style { bg: .Some(t.ground), animate: true })
+    let mark = type_in(mut v, t.ink, 18.0, ui.FACE_SEMIBOLD)
+    let quiet = mono_in(mut v, t.muted)
+    v.col("rail", ui.Box { h: .Fixed { pt: RAIL_HEIGHT } }) { mut v =>
+        // The window's own buttons sit at the left end.
+        v.row("strip", ui.Box { h: .Fixed { pt: RAIL_HEIGHT - 1.0 }, align: .Center, pad: ui.Insets { left: 92.0, top: 0.0, right: MARGIN, bottom: 0.0 }, style: strip }) { mut v =>
+            v.row("mark", ui.Box { w: .Fixed { pt: COLUMN - 92.0 } }) { mut v => v.text("name", keeno.core.brand(), mark) }
+            v.row("people", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                for who in [ProfileTab.You, .Partner, .Together] {
+                    let chosen = s.profile == who
+                    let pill = v.style(ui.Style {
+                        bg: .Some(if chosen { t.surface } else { ui.Color.clear() }), hover_bg: .Some(t.surface), pressed_bg: .Some(t.surface)
+                        border: .Some(if chosen { t.accent } else { ui.Color.clear() }), border_w: 1.0, corners: .Capsule, animate: true
+                    })
+                    let name = type_in(mut v, if chosen { t.ink } else { t.muted }, 12.5, ui.FACE_MEDIUM)
+                    let label = fitted(mut v, s.people[who.index()].name, ui.Font.sized(12.5, ui.FACE_MEDIUM), 110.0)
+                    v.row_ix(who.index(), ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(13.0, 0.0), style: pill }) { mut v =>
+                        v.on_click(.SwitchProfile { to: who })
+                        v.describe_radio(chosen)
+                        v.describe_label(label)
+                        v.text("name", label, name)
+                    }
+                }
+            }
+            v.space()
+            v.row("tabs", ui.Box { w: .Hug, h: .Fill, gap: 26.0 }) { mut v =>
+                for tab in [Tab.Home, .Channels, .Library, .Match] { rail_tab(s, t, tab, mut v) }
+            }
+            v.space()
+            v.row("tools", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                if s.brain is .Offline { v.text("link", "OFFLINE", quiet) }
+                if s.brain is .Connecting { v.text("link", "CONNECTING", quiet) }
+                rail_tool(mut v, t, "search", "SEARCH", "⌘K", .OpenSearch)
+                rail_tool(mut v, t, "setup", "SETUP", "", .OpenSetup)
+            }
+        }
+        rule(mut v, "edge", t)
+    }
+}
+
+priv fn rail_tab(s: AppState, t: Theme, tab: Tab, mut v: ui.View<AppMsg>) {
+    let chosen = s.tab == tab
+    let label = tab.label()
+    let w = v.measure_text(label, ui.Font.sized(11.0, ui.FACE_MONO))
+    let box = v.style(ui.Style { hover_color: .Some(t.ink), color: .Some(if chosen { t.ink } else { t.muted }) })
+    let text = v.style(ui.Style { color: .Some(if chosen { t.ink } else { t.muted }), hover_color: .Some(t.ink), inherit_hover: true, font: ui.Font.sized(11.0, ui.FACE_MONO) })
+    let under = v.style(ui.Style { bg: .Some(if chosen { t.accent } else { ui.Color.clear() }), animate: true })
+    v.col(label, ui.Box { w: .Fixed { pt: w + 2.0 }, h: .Fixed { pt: RAIL_HEIGHT - 1.0 }, justify: .SpaceBetween, style: box }) { mut v =>
+        v.on_click(.Go { tab })
+        v.describe_radio(chosen)
+        v.describe_label(label)
+        v.spacer("top", .Fill, .Fixed { pt: 2.0 })
+        v.text("label", label, text)
+        v.rect("under", ui.Box { h: .Fixed { pt: 2.0 }, style: under })
+    }
+}
+
+priv fn rail_tool(mut v: ui.View<AppMsg>, t: Theme, key: str, label: str, hint: str, move msg: AppMsg) {
+    let box = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.surface), pressed_bg: .Some(t.surface), radius: 2.0 })
+    let text = type_in(mut v, t.muted, 11.0, ui.FACE_MONO)
+    let ink = type_in(mut v, t.ink, 11.0, ui.FACE_MONO)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(9.0, 0.0), style: box }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        if !hint.is_empty() { v.text("hint", hint, ink) }
+        v.text("label", label, text)
+    }
+}
+
+/// One line along the bottom, over everything, that goes away by itself.
+priv fn draw_notice(s: AppState, t: Theme, mut v: ui.View<AppMsg>) {
+    let card = v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.accent), border_w: 1.0, radius: 2.0, overlay: true, blocks_input: false, fade_enter: true, fade_exit: true })
+    let text = type_in(mut v, t.ink, 13.0, ui.FACE_REGULAR)
+    v.col("notice", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: COLUMN, top: 0.0, right: MARGIN, bottom: 28.0 } }) { mut v =>
+        v.row("card", ui.Box { w: .Hug, align: .Center, pad: ui.Insets.xy(16.0, 12.0), style: card }) { mut v =>
+            v.describe_live_polite()
+            v.text("text", s.notice, text)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Home
+
+/// Splits a title into the one or two lines it is set in, as even as its words allow.
+pub fn title_lines(title: str) -> Vec<str> {
+    let words = title.split(" ")
+    if title.len() <= 13 || words.len() < 2 { return [title.clone()] }
+    let best = 1u64
+    let widest = u64.MAX
+    for cut in 1..words.len() {
+        let first = std.text.join(words[..cut].to_vec(), " ").len()
+        let second = std.text.join(words[cut..].to_vec(), " ").len()
+        // On a tie the longer line goes first.
+        if std.num.max(first, second) < widest || (std.num.max(first, second) == widest && first > second) { widest = std.num.max(first, second); best = cut }
+    }
+    [std.text.join(words[..best].to_vec(), " "), std.text.join(words[best..].to_vec(), " ")]
+}
+
+/// The largest size, from 40 to `most`, at which every line fits `room`.
+fn display_size(mut v: ui.View<AppMsg>, lines: Vec<str>, room: f32, most: f32) -> f32 {
+    let widest: f32 = 1.0
+    for l in lines { widest = std.num.max(widest, v.measure_text(l, ui.Font.sized(100.0, ui.FACE_SEMIBOLD))) }
+    std.num.clamp(std.f32.floor(room / widest * 100.0), 40.0, std.num.max(most, 40.0))
+}
+
+/// The size of a title beside a frame, and its baseline. Titles are set at `usual`, and a short one
+/// grows until it runs `reach` points and crosses the frame's edge. The frame's `floor` goes
+/// through the middle of the last line's capitals.
+fn title_setting(mut v: ui.View<AppMsg>, lines: Vec<str>, room: f32, usual: f32, reach: f32, floor: f32) -> (f32, f32) {
+    let plain = display_size(mut v, lines, room, usual)
+    let base = floor + plain * 0.36
+    if lines.len() != 1 { return (plain, std.f32.round(base)) }
+    let run = std.num.max(v.measure_text(lines[0], ui.Font.sized(100.0, ui.FACE_SEMIBOLD)), 1.0)
+    let pt = std.num.max(plain, display_size(mut v, lines, room, std.num.min(std.f32.ceil(reach / run * 100.0), usual * 1.4)))
+    // Longer descenders still clear the buttons below.
+    (pt, std.f32.round(base - (pt - plain) * 0.24))
+}
+
+/// Display type with the baseline of its last line at `baseline`. Lines sit closer than text ever
+/// would, as on a poster.
+fn monument(mut v: ui.View<AppMsg>, key: str, lines: Vec<str>, x: f32, baseline: f32, pt: f32, color: ui.Color) {
+    let style = type_in(mut v, color, pt, ui.FACE_SEMIBOLD)
+    let n = lines.len()
+    v.stack(key, ui.Box.fill()) { mut v =>
+        for i in 0..n {
+            let base = baseline - (n - 1 - i).to_f32() * std.f32.round(pt * 0.94)
+            let w = v.measure_text(lines[i], ui.Font.sized(pt, ui.FACE_SEMIBOLD)) + 4.0
+            // San Francisco sets its baseline 0.95 of the size below the top of the line. Large
+            // letters carry space on their left, which would show as a ragged margin.
+            at(mut v, "line-$i", ui.Rect.new(x - pt * 0.045, base - pt * 0.952, w, pt * 1.2)) { mut v => v.text("text", lines[i], style) }
+        }
+    }
+}
+
+/// Whether `s` is written in Chinese characters, kana or hangul, which can run downwards.
+fn is_cjk(s: str) -> bool {
+    for ch in s.chars() { if ch >= 0x2e80 && ch < 0xfb00 { return true } }
+    false
+}
+
+/// A title in its original script. East Asian ones run down the margin, as on their posters.
+fn original_title(mut v: ui.View<AppMsg>, name: str, t: Theme, x: f32, y: f32, tall: f32, room: f32) {
+    if !is_cjk(name) {
+        at(mut v, "original", ui.Rect.new(x, y, room, 28.0)) { mut v => line_of(mut v, "name", name, t.accent, 18.0, ui.FACE_LIGHT, room) }
+        return
+    }
+    let letters = scalars(name)
+    let pitch = std.num.min(tall / std.num.max(letters.len(), 1).to_f32(), 40.0)
+    let pt = pitch * 0.84
+    let style = v.style(ui.Style { color: .Some(t.accent), font: ui.Font.sized(pt, ui.FACE_REGULAR), text_align: .Some(ui.TextAlign.Center) })
+    v.col("original", ui.Box { w: .Fixed { pt: x + pitch }, h: .Hug, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.describe_label(name)
+        for i in 0..letters.len() {
+            // The long-vowel mark follows the line, so it stands up in a vertical title.
+            let glyph = if letters[i] == 0x30fc { "︱" } else { std.text.from_scalar(letters[i]) }
+            v.row_ix(i, ui.Box { w: .Fixed { pt: pitch }, h: .Fixed { pt: pitch }, align: .Center, justify: .Center }) { mut v => v.text("glyph", glyph, style) }
+        }
+    }
+}
+
+priv fn draw_home(s: AppState, t: Theme, mut v: ui.View<AppMsg>) {
+    let vp = v.vp()
+    let home = s.homes[s.profile.index()].clone()
+    let featured = s.featured()
+    v.scroll("home", ui.Box { h: .Fill }) { mut v =>
+        if featured is .Some(f) { draw_hero(s, f, t, vp, mut v) } else { draw_empty_home(s, home.loaded, t, vp, mut v) }
+        for i in 0..home.shelves.len() {
+            let shelf = home.shelves[i].clone()
+            // A shelf with nothing on it isn't there.
+            if shelf.kind is .Comfort { if !s.channels.is_empty() { draw_comfort(s, t, vp, mut v) } }
+            else if !shelf.items.is_empty() { draw_shelf(s, i, shelf, t, vp, mut v) }
+        }
+        v.spacer("foot", .Fill, .Fixed { pt: 40.0 })
+    }
+}
+
+priv fn draw_empty_home(s: AppState, loaded: bool, t: Theme, vp: ui.Size, mut v: ui.View<AppMsg>) {
+    let lines: Vec<str> = if loaded { ["Nothing to", "screen yet"] } else { ["Opening the", "screening room"] }
+    let body = type_in(mut v, t.muted, 14.0, ui.FACE_REGULAR)
+    v.stack("empty", ui.Box { h: .Fixed { pt: vp.h * 0.7 } }) { mut v =>
+        monument(mut v, "words", lines, MARGIN, 260.0, 96.0, t.ink)
+        if loaded {
+            at(mut v, "next", ui.Rect.new(MARGIN, 300.0, 560.0, 90.0)) { mut v =>
+                v.col("steps", ui.Box { gap: 18.0 }) { mut v =>
+                    v.text_box("text", "Connect a folder of films, an addon or TorBox, and keeno-brain fills this room for ${s.people[s.profile.index()].name}.", .Fixed { pt: 560.0 }, .Hug, body)
+                    command(mut v, t, "setup", "", "OPEN SETUP", "⌘,", .Solid, .OpenSetup)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_hero(s: AppState, f: FilmCard, t: Theme, vp: ui.Size, mut v: ui.View<AppMsg>) {
+    let whole = hero_frame_rect(vp.w.to_f64(), vp.h.to_f64(), if f.aspect > 0.0 { f.aspect } else { 16.0 / 9.0 })
+    // The page starts under the rail.
+    let frame = ui.Rect.new(whole.x, whole.y - RAIL_HEIGHT, whole.w, whole.h)
+    let floor = frame.y + frame.h
+    let lines = title_lines(f.title)
+    let usual = std.num.clamp(vp.w * 0.0845, 64.0, 148.0)
+    let (pt, baseline) = title_setting(mut v, lines, vp.w - 2.0 * MARGIN, usual, frame.x - MARGIN + usual * 0.4, floor)
+    let actions = baseline + 28.0
+    let heroes = s.homes[s.profile.index()].heroes.len()
+    let quiet = mono_in(mut v, t.muted)
+    v.stack("hero", ui.Box { h: .Fixed { pt: actions + 34.0 + 22.0 } }) { mut v =>
+        v.stack("film-${f.id}", ui.Box { h: .Fill, style: v.style(ui.Style { fade_enter: true, group_opacity: true }) }) { mut v =>
+            at(mut v, "frame", frame) { mut v =>
+                v.stack("screen", ui.Box.fixed(frame.w, frame.h)) { mut v =>
+                    v.on_click(.OpenHero)
+                    v.describe_label("${f.title}, open the dossier")
+                    still(mut v, "still", s, f, frame.w, frame.h)
+                    scrims(mut v, t, frame)
+                }
+            }
+            credits(mut v, f, t, frame, baseline - pt * (if lines.len() > 1 { 1.75 } else { 0.8 }))
+            monument(mut v, "title", lines, MARGIN, baseline, pt, t.ink)
+            at(mut v, "facts", ui.Rect.new(MARGIN, actions, vp.w - 2.0 * MARGIN, 34.0)) { mut v =>
+                v.row("row", ui.Box { h: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.row("actions", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                        command(mut v, t, "play", "play.fill", if f.progress > 0.0 { "RESUME" } else { "PLAY" }, "SPACE", .Solid, .PlayHero)
+                        command(mut v, t, "dossier", "", "DOSSIER", "D", .Outline, .OpenHero)
+                        if heroes > 1 { command(mut v, t, "next", "", "NEXT", "N", .Outline, .NextHero) }
+                    }
+                    v.row("telemetry", ui.Box { w: .Hug, align: .Center, gap: 20.0 }) { mut v =>
+                        v.text("line", f.telemetry(s.now_min), type_in(mut v, t.ink, 11.5, ui.FACE_MONO))
+                        if heroes > 1 { v.text("count", "${s.hero % heroes + 1}/$heroes", quiet) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Night falling over the edges of the still that the title crosses, in the film's own ground.
+priv fn scrims(mut v: ui.View<AppMsg>, t: Theme, frame: ui.Rect) {
+    let left = v.style(ui.Style { gradient: .Some(ui.Gradient { r#from: t.ground.with_alpha(0.86), to: t.ground.with_alpha(0.0), vertical: false, rim_alpha: 0.0 }) })
+    let low = v.style(ui.Style { gradient: .Some(ui.Gradient { r#from: t.ground.with_alpha(0.0), to: t.ground.with_alpha(0.9), vertical: true, rim_alpha: 0.0 }) })
+    at(mut v, "left", ui.Rect.new(0.0, 0.0, frame.w * 0.5, frame.h)) { mut v => v.rect("shade", ui.Box.fill().with_style(left)) }
+    at(mut v, "low", ui.Rect.new(0.0, frame.h * 0.5, frame.w, frame.h * 0.5)) { mut v => v.rect("shade", ui.Box.fill().with_style(low)) }
+}
+
+/// The label column beside the still: the original title, who made it, and why tonight.
+priv fn credits(mut v: ui.View<AppMsg>, f: FilmCard, t: Theme, frame: ui.Rect, bottom: f32) {
+    let top = frame.y
+    let x = MARGIN
+    let original = f.pairing()
+    if original is .Some(name) {
+        let room = frame.x - MARGIN - 24.0
+        original_title(mut v, name, t, x, top, bottom - top - 16.0, room)
+        if is_cjk(name) { x += 64.0 } else { top += 44.0 }
+    }
+    let w = std.num.min(frame.x - x - 24.0, 250.0)
+    if w < 100.0 { return }
+    let facts: Vec<(str, str)> = [("DIRECTED BY", f.director.clone()), ("PHOTOGRAPHED BY", f.cinematographer.clone()), ("TONIGHT BECAUSE", f.reason.clone())]
+    let label = type_in(mut v, t.muted, 9.5, ui.FACE_MONO)
+    let value = type_in(mut v, t.ink, 13.5, ui.FACE_MEDIUM)
+    v.col("credits", ui.Box { w: .Fixed { pt: x + w }, h: .Hug, gap: 14.0, pad: ui.Insets { left: x, top: top + 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let y = top
+        for i in 0..facts.len() {
+            let fact = facts[i].clone()
+            // Never into the title below.
+            if fact.1.is_empty() || y + 48.0 > bottom { continue }
+            y += 52.0
+            v.col_ix(i, ui.Box { gap: 4.0 }) { mut v =>
+                v.text("label", fact.0, label)
+                v.text_box("value", fact.1, .Fixed { pt: w }, .Hug, value)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- shelves
+
+fn still_width(f: FilmCard) -> f32 { std.f32.round(STILL_HEIGHT * usable_aspect(f.aspect).to_f32()) }
+
+/// The narrowest a shelf's column gets, so that captions stay readable under a square film.
+priv const CAPTION_MIN: f32 = 150.0
+priv const SHELF_GAP: f32 = 18.0
+
+/// Splits a shelf into pages of whole stills that fit `room`, as start and end indexes.
+pub fn shelf_pages(items: Vec<FilmCard>, room: f32) -> Vec<(u64, u64)> {
+    let pages: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let used: f32 = 0.0
+    for i in 0..items.len() {
+        let w = std.num.max(still_width(items[i]), CAPTION_MIN)
+        let with_gap = if i == start { w } else { used + SHELF_GAP + w }
+        if i > start && with_gap > room { pages.push((start, i)); start = i; used = w } else { used = with_gap }
+    }
+    if start < items.len() { pages.push((start, items.len())) }
+    pages
+}
+
+/// A shelf's frame: a hairline, its name in the label column, its content in the other.
+priv fn shelf_row(mut v: ui.View<AppMsg>, key: str, t: Theme, title: str, side: |mut ui.View<AppMsg>| -> (), body: |mut ui.View<AppMsg>| -> ()) {
+    let name = type_in(mut v, t.ink, 14.0, ui.FACE_SEMIBOLD)
+    v.col(key, ui.Box { gap: 14.0, pad: ui.Insets { left: MARGIN, top: 0.0, right: MARGIN, bottom: 26.0 } }) { mut v =>
+        rule(mut v, "line", t)
+        v.row("row", ui.Box { h: .Hug }) { mut v =>
+            v.col("side", ui.Box { w: .Fixed { pt: COLUMN - MARGIN }, gap: 8.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 24.0, bottom: 0.0 } }) { mut v =>
+                v.text_box("title", title, .Fixed { pt: COLUMN - MARGIN - 24.0 }, .Hug, name)
+                side(mut v)
+            }
+            v.row("items", ui.Box { h: .Hug, gap: SHELF_GAP }) { mut v => body(mut v) }
+        }
+    }
+}
+
+priv fn draw_shelf(s: AppState, ix: u64, shelf: Shelf, t: Theme, vp: ui.Size, mut v: ui.View<AppMsg>) {
+    let pages = shelf_pages(shelf.items, vp.w - COLUMN - MARGIN)
+    let page = std.num.min(shelf.page, pages.len() - 1)
+    let (start, end) = pages[page]
+    let quiet = mono_in(mut v, t.muted)
+    shelf_row(mut v, "shelf-$ix", t, shelf.title, { mut v =>
+        if pages.len() > 1 {
+            v.row("pager", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                if page > 0 { arrow(mut v, t, "back", "chevron.left", "Previous titles", .PageShelf { shelf: ix, page: page - 1 }) }
+                v.text("at", "${page + 1}/${pages.len()}", quiet)
+                if page + 1 < pages.len() { arrow(mut v, t, "on", "chevron.right", "More titles", .PageShelf { shelf: ix, page: page + 1 }) }
+            }
+        } else { v.text("count", if shelf.items.len() == 1 { "1 TITLE" } else { "${shelf.items.len()} TITLES" }, quiet) }
+    }, { mut v =>
+        for i in start..end { shelf_card(s, shelf.kind, shelf.items[i], t, mut v) }
+    })
+}
+
+fn arrow(mut v: ui.View<AppMsg>, t: Theme, key: str, symbol: str, label: str, move msg: AppMsg) {
+    let box = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.surface), pressed_bg: .Some(t.surface), border: .Some(t.hairline), border_w: 1.0, radius: 2.0 })
+    let ink = v.style(ui.Style { color: .Some(t.ink) })
+    v.row(key, ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: box }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        v.icon_styled("icon", symbol, ui.Size { w: 12.0, h: 12.0 }, ui.IconSpec { pt_size: 10.0 }, ink)
+    }
+}
+
+/// The two lines under a still.
+fn captions(f: FilmCard, kind: ShelfKind, now_min: u32) -> (str, str) {
+    if kind is .ContinueWatching && f.left_min > 0 {
+        return (if f.episode.is_empty() { "${f.left_min} min left" } else { f.episode.clone() }, "${if f.episode.is_empty() { "" } else { "${f.left_min} MIN · " }}${ends_at_label(now_min, f.left_min)}")
+    }
+    (if f.director.is_empty() { f.reason.clone() } else { f.director.clone() }, dotted([if f.year > 0 { "${f.year}" } else { "" }, if f.runtime_min > 0 { "${f.runtime_min} MIN" } else { "" }, f.quality.clone()]))
+}
+
+priv fn shelf_card(s: AppState, kind: ShelfKind, f: FilmCard, t: Theme, mut v: ui.View<AppMsg>) {
+    let w = still_width(f)
+    let room = std.num.max(w, CAPTION_MIN)
+    let (first, second) = captions(f, kind, s.now_min)
+    let track = v.style(ui.Style { bg: .Some(t.hairline) })
+    let done = v.style(ui.Style { bg: .Some(t.accent) })
+    let edge = v.style(ui.Style { border: .Some(ui.Color.clear()), hover_border: .Some(t.accent), pressed_border: .Some(t.accent), border_w: 1.0, inherit_hover: true })
+    v.col(f.id, ui.Box { w: .Fixed { pt: room }, gap: 3.0 }) { mut v =>
+        v.on_click(.OpenFilm { id: f.id.clone() })
+        v.describe_label("${f.title}, $first")
+        v.stack("picture", ui.Box.fixed(w, STILL_HEIGHT)) { mut v =>
+            still(mut v, "still", s, f, w, STILL_HEIGHT)
+            v.rect("edge", ui.Box.fill().with_style(edge))
+        }
+        if kind is .ContinueWatching {
+            v.row("progress", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 2.0 } }) { mut v =>
+                let seen = std.f32.round(w * ui.clamp01(f.progress))
+                v.rect("seen", ui.Box.fixed(seen, 2.0).with_style(done))
+                v.rect("left", ui.Box.fixed(w - seen, 2.0).with_style(track))
+            }
+        }
+        v.spacer("air", .Fill, .Fixed { pt: 3.0 })
+        line_of(mut v, "title", f.title, t.ink, 13.0, ui.FACE_MEDIUM, room)
+        line_of(mut v, "first", first, t.muted, 11.5, ui.FACE_REGULAR, room)
+        line_of(mut v, "second", second, t.muted, 9.5, ui.FACE_MONO, room)
+    }
+}
+
+/// Channels as a tuner: one tap and something good is on.
+priv fn draw_comfort(s: AppState, t: Theme, vp: ui.Size, mut v: ui.View<AppMsg>) {
+    let shown = std.num.min(s.channels.len(), 3)
+    let w = (vp.w - COLUMN - MARGIN - SHELF_GAP * (shown - 1).to_f32()) / shown.to_f32()
+    let quiet = mono_in(mut v, t.muted)
+    shelf_row(mut v, "comfort", t, "Comfort Channels", { mut v => v.text("hint", "ONE TAP", quiet) }, { mut v =>
+        for i in 0..shown {
+            let ch = s.channels[i].clone()
+            let cell = v.style(ui.Style { bg: .Some(t.surface), hover_bg: .Some(t.hairline), pressed_bg: .Some(t.hairline), border: .Some(t.hairline), hover_border: .Some(t.accent), border_w: 1.0, radius: 2.0, animate: true })
+            let ink = v.style(ui.Style { color: .Some(t.accent) })
+            v.row_ix(i, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 76.0 }, align: .Center, gap: 16.0, pad: ui.Insets.xy(18.0, 0.0), style: cell }) { mut v =>
+                v.on_click(.TuneIn { ix: i })
+                v.describe_label("Play ${ch.name}")
+                v.icon_styled("icon", "play.fill", ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { pt_size: 14.0 }, ink)
+                v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+                    line_of(mut v, "name", ch.name, t.ink, 16.0, ui.FACE_SEMIBOLD, w - 68.0)
+                    let on = if ch.on_air is .Some(a) { "${a.code} ${a.title}" } else { "Shuffles when you tune in" }
+                    line_of(mut v, "on", on, t.muted, 12.0, ui.FACE_REGULAR, w - 68.0)
+                }
+            }
+        }
+    })
+}

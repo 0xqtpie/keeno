@@ -31,6 +31,8 @@ pub enum Msg {
     CycleAudio
     CycleSubtitles
     ToggleMini
+    /// Closes the film and goes back to browsing.
+    Leave
 }
 
 pub struct Screen {
@@ -62,6 +64,11 @@ pub struct Screen {
     /// Draws a stand-in picture, for previews without a player.
     pub still: bool = false
     pub player: Option<keeno.player.Player> = .None
+    /// The film plays inside the browsing app: Esc leaves it, and the Mini-Player floats over Home.
+    pub embedded: bool = false
+    pub left: bool = false
+    /// The part of the film to skip once its length is known, 0 to 1.
+    pub resume_at: f64 = 0.0
     priv tracks_rev: u64 = 0
     priv placed: Option<keeno.player.VideoFrame> = .None
     priv frosted: Option<keeno.player.VideoFrame> = .None
@@ -91,11 +98,16 @@ pub fn Screen.ticking(s: Screen) -> bool { s.osd && !s.mini && !s.play.paused &&
 /// Declares the window and the timers this state needs: none without controls on screen.
 pub fn Screen.shell(s: Screen, mut sh: ui.app.Shell<ui.app.Main, Msg>, event_fd: Option<i32>) {
     sh.window(ui.app.MAIN, keeno.core.brand(), 1280.0, 800.0)
-    if event_fd is .Some(fd) { sh.fd(fd, .News) }
-    if s.ticking() { sh.every("clock", std.time.millis(250), .Tick) }
+    s.wake_ups(mut sh, event_fd, { m => m })
+}
+
+/// The timers of `shell`, for a window whose messages wrap the player's.
+fn Screen.wake_ups<M>(s: Screen, mut sh: ui.app.Shell<ui.app.Main, M>, event_fd: Option<i32>, wrap: |Msg| -> M) {
+    if event_fd is .Some(fd) { sh.fd(fd, wrap(.News)) }
+    if s.ticking() { sh.every("clock", std.time.millis(250), wrap(.Tick)) }
     // Until `stirred` is taken, `hide_at_ns` is from an earlier appearance.
-    if s.osd && !s.mini && !s.stirred && s.drag.is_none() { sh.at("hide", s.hide_at_ns, .HideOsd) }
-    if s.fading { sh.at("sweep", s.hide_at_ns + OSD_SWEEP_NS, .Sweep) }
+    if s.osd && !s.mini && !s.stirred && s.drag.is_none() { sh.at("hide", s.hide_at_ns, wrap(.HideOsd)) }
+    if s.fading { sh.at("sweep", s.hide_at_ns + OSD_SWEEP_NS, wrap(.Sweep)) }
 }
 
 /// Brings the controls up, or keeps them up.
@@ -112,6 +124,7 @@ pub fn Screen.on(mut s: Screen, msg: Msg) -> () needs { keeno.player.Mpv, std.sy
         .News => { s.read_events(); return }
         .HideOsd => { s.osd = false; s.fading = true; return }
         .Sweep => { s.fading = false; return }
+        .Leave => { s.left = true; return }
         _ => {}
     }
     // Nothing reads the player while the controls are hidden, so what the screen knows is old.
@@ -210,6 +223,11 @@ priv fn Screen.read_events(mut s: Screen) -> () needs { keeno.player.Mpv, std.sy
         }
     }
     s.refresh()
+    if s.resume_at > 0.0 && s.play.duration is .Some(length) && length > 0.0 {
+        let to = s.resume_at * length
+        s.resume_at = 0.0
+        s.seek_to(to)
+    }
     if show || (s.play.ended && !had_ended) { s.stir() }
 }
 
@@ -277,22 +295,27 @@ pub fn play_film(film: str) -> u8 needs { ui.WindowHost, keeno.player.Mpv, std.s
                 .Err(e) => { std.sys.Stdio.eprintln("keeno-mac: ${e.message()}"); return 1 }
             }
         }
-        if was_fading && !s.fading { r.invalidate(ui.app.MAIN) }
-        was_fading = s.fading
-        if r.window(ui.app.MAIN) is .Some(w) && (w.w != s.window.w || w.h != s.window.h) {
-            s.window = ui.Size { w: w.w, h: w.h }
-            r.invalidate(ui.app.MAIN)
-        }
-        if s.stirred {
-            s.stirred = false
-            s.hide_at_ns = r.now_ns() + OSD_LINGER_NS
-        }
-        s.arrange()
+        s.tend(mut r, mut was_fading)
     }
     if s.player.is_none() { 2 } else { 0 }
 }
 
-priv fn start(film: str) -> (keeno.player.Player, i32) needs { keeno.player.Mpv } fails { keeno.player.Error } {
+/// What the player needs after every turn of the window's loop: its size, its timers, its place.
+fn Screen.tend<M>(mut s: Screen, mut r: ui.app.Runner<ui.app.Main, M>, mut was_fading: bool) -> () needs { ui.WindowHost, keeno.player.Mpv } {
+    if was_fading && !s.fading { r.invalidate(ui.app.MAIN) }
+    was_fading = s.fading
+    if r.window(ui.app.MAIN) is .Some(w) && (w.w != s.window.w || w.h != s.window.h) {
+        s.window = ui.Size { w: w.w, h: w.h }
+        r.invalidate(ui.app.MAIN)
+    }
+    if s.stirred {
+        s.stirred = false
+        s.hide_at_ns = r.now_ns() + OSD_LINGER_NS
+    }
+    s.arrange()
+}
+
+fn start(film: str) -> (keeno.player.Player, i32) needs { keeno.player.Mpv } fails { keeno.player.Error } {
     let p = keeno.player.Player.attach(.On)?
     (p, load(p, film)?)
 }

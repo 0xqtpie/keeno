@@ -268,3 +268,729 @@ test "any key brings hidden controls back" {
         }
     }
 }
+
+// ---------------------------------------------------------------- browsing
+
+/// Applies messages the way the app does.
+priv fn send(mut s: AppState, msgs: Vec<AppMsg>) {
+    let c = ui.Cmds.new<AppMsg>()
+    for m in msgs { update(mut s, m.clone(), mut c) }
+}
+
+/// Draws the browsing screens and types `inputs` into them, as a window would.
+priv fn type_into(mut s: AppState, inputs: Vec<ui.Input>) {
+    let w = ui.Scene.open<AppMsg>(2048, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_browse)
+    let now: u64 = 0
+    for each in inputs {
+        // A field that fades in takes the keyboard from its second frame on.
+        now += 500_000_000
+        for input in [each.clone(), .Tick { now_ns: now }] {
+            w.input_with(mut s, input, draw_browse, { mut s, move m, move c => update(mut s, move m, mut c); c })
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_browse)
+        }
+    }
+}
+
+priv fn char_key(ch: u32) -> ui.Input { .Key { key: .Char { ch } } }
+priv fn cmd_key(ch: u32) -> ui.Input { .Key { key: .Char { ch }, mods: ui.Mods { cmd: true } } }
+
+priv fn ids(films: Vec<FilmCard>) -> Vec<str> { [f.id.clone() for f in films] }
+
+test "switching the profile changes the hero, the shelves and the watchlist at once" {
+    let s = AppState.sample()
+    let seen: Vec<Vec<str>> = []
+    for who in [ProfileTab.You, .Partner, .Together] {
+        send(mut s, [.NextHero, .OpenHero, .SwitchProfile { to: who }])
+        assert s.profile == who
+        if who != .Together { assert s.hero == 0 && s.dossier.is_none() }
+        let shelves: Vec<str> = []
+        for shelf in s.home().shelves { shelves.push(shelf.title.clone()); shelves.append_move(ids(shelf.items)) }
+        assert !seen.contains(shelves)
+        seen.push(shelves)
+    }
+    // Only the couple has an overlap, and it holds nothing just one of them wants.
+    for who in [ProfileTab.You, .Partner, .Together] {
+        let overlap = [x.clone() for x in s.homes[who.index()].shelves if x.kind is .WatchlistOverlap]
+        assert overlap.len() == (if who is .Together { 1 } else { 0 })
+        for shelf in overlap { assert !shelf.items.is_empty() && shelf.items.all({ f => f.on_yours && f.on_theirs }) }
+    }
+    // Choosing who is already chosen loses nobody's place.
+    send(mut s, [.SwitchProfile { to: .You }, .NextHero, .SwitchProfile { to: .You }])
+    assert s.hero == 1
+}
+
+test "tabs open their screens, and Esc closes one layer at a time" {
+    let s = AppState.sample()
+    for tab in [Tab.Channels, .Library, .Match, .Home] {
+        send(mut s, [.Go { tab }])
+        assert s.tab == tab
+    }
+    send(mut s, [.Go { tab: .Library }, .OpenFilm { id: "arrival" }, .OpenSearch])
+    send(mut s, [.Back])
+    assert s.search.is_none() && s.dossier.is_some()
+    send(mut s, [.Back])
+    assert s.dossier.is_none() && s.tab is .Library
+    send(mut s, [.Back])
+    assert s.tab is .Home
+}
+
+test "the hero goes round, and the room takes each film's colors" {
+    let s = AppState.sample()
+    let first = s.featured() ?? fail std.NotFound {}
+    let n = s.home().heroes.len()
+    let grounds: Vec<keeno.core.color_world.ColorWorld> = []
+    for _i in 0..n {
+        let f = s.featured() ?? fail std.NotFound {}
+        assert s.world() == f.world && !grounds.contains(f.world)
+        grounds.push(f.world)
+        send(mut s, [.NextHero])
+    }
+    assert (s.featured() ?? fail std.NotFound {}).id == first.id
+    // A dossier and a channel bring their own.
+    send(mut s, [.OpenFilm { id: "sicario" }])
+    assert s.world() == (s.find("sicario") ?? fail std.NotFound {}).world
+    send(mut s, [.Back, .Go { tab: .Channels }, .PickChannel { ix: 1 }])
+    assert s.world() == (s.find("tng") ?? fail std.NotFound {}).world
+    // An empty Home has no hero to go to, and still has colors.
+    s.homes[s.profile.index()] = HomeData {}
+    send(mut s, [.Go { tab: .Home }, .NextHero, .PlayHero, .OpenHero])
+    assert s.featured().is_none() && s.dossier.is_none() && s.world() == keeno.core.color_world.default_world()
+}
+
+priv fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let (x, y) = (luminance(a), luminance(b))
+    (std.num.max(x, y) + 0.05) / (std.num.min(x, y) + 0.05)
+}
+
+test "every film's colors stay dark, and its text passes WCAG AA" {
+    let worlds = [f.world for f in sample_films()]
+    worlds.push(keeno.core.color_world.default_world())
+    // A white film and an acid one are still a dark room.
+    for hex in [0xffffffu32, 0xc6ff00] {
+        let rgb = keeno.core.color_world.Rgb8 { r: (hex >> 16 & 255).to_u8(), g: (hex >> 8 & 255).to_u8(), b: (hex & 255).to_u8() }
+        worlds.push(keeno.core.color_world.derive_color_world([keeno.core.color_world.WeightedSwatch { rgb, weight: 1.0 }]))
+    }
+    for world in worlds {
+        let t = Theme.from_world(world)
+        assert luminance(t.ground) < 0.02 && luminance(t.surface) < 0.04
+        for under in [t.ground, t.surface] { for ink in [t.accent, t.ink, t.muted] { assert contrast(ink, under) >= 4.5 } }
+        // A chosen button is the accent with the ground for ink. Chrome stays within SDR white.
+        for c in [t.ground, t.surface, t.hairline, t.accent, t.ink, t.muted, t.badge_bg] { assert c.r <= 1.0 && c.g <= 1.0 && c.b <= 1.0 }
+    }
+}
+
+test "the hero's frame has the film's shape and stays on the page" {
+    for (w, h) in [(1280.0f64, 800.0f64), (1920.0, 1080.0), (2560.0, 1440.0), (900.0, 600.0)] {
+        for aspect in [1.37f64, 1.66, 1.85, 2.20, 2.39] {
+            let f = hero_frame_rect(w, h, aspect)
+            let off = f.w.to_f64() / aspect - f.h.to_f64()
+            assert off <= 0.51 && off >= -0.51
+            // Flush with the right margin, clear of the label column and the rail.
+            assert f.x + f.w == w.to_f32() - MARGIN && f.x >= COLUMN && f.y >= RAIL_HEIGHT
+            assert (f.y + f.h).to_f64() <= h * 0.65
+        }
+    }
+    // Wider films get wider frames of the same height, until the label column stops them.
+    let square = hero_frame_rect(1280.0, 800.0, 1.37)
+    let scope = hero_frame_rect(1280.0, 800.0, 2.39)
+    assert square.h == scope.h && square.w < scope.w
+    let zero: f64 = 0.0
+    for odd in [zero / zero, zero, -1.0, 90.0] { assert hero_frame_rect(1280.0, 800.0, odd) == hero_frame_rect(1280.0, 800.0, 16.0 / 9.0) }
+}
+
+test "the original title shows only when it says something else" {
+    let f = sample_films()[0].clone()
+    assert f.pairing() == .Some("花樣年華")
+    for same in ["In the Mood for Love", "in the mood for love", ""] {
+        f.original_title = .Some(same.clone())
+        assert f.pairing().is_none()
+    }
+    f.title = "Le Samourai"
+    f.original_title = .Some("Le Samouraï")
+    assert f.pairing().is_none()
+}
+
+test "times, shapes and telemetry read as they should" {
+    assert ends_at_label(1300, 98) == "ENDS 23:18" && ends_at_label(1430, 20) == "ENDS 00:10" && ends_at_label(0, 0) == "ENDS 00:00"
+    assert aspect_label(2.39) == "2.39:1" && aspect_label(0.0) == "1.78:1"
+    let films = sample_films()
+    assert films[0].telemetry(1300) == "1.66:1 · 2000 · 98 MIN · ENDS 23:18 · 4K HDR · TORBOX CACHED"
+    // Continue Watching counts what is left, not the whole film.
+    assert films[1].remaining() == 104 && films[1].telemetry(1300).contains("104 MIN LEFT · ENDS 23:24")
+    assert captions(films[1], .ContinueWatching, 1300) == ("104 min left", "ENDS 23:24")
+    assert FilmCard { id: "x", title: "X", world: keeno.core.color_world.default_world() }.telemetry(0) == ""
+    assert stars(9) == "★★★★½" && stars(10) == "★★★★★" && stars(1) == "½" && stars(255) == "★★★★★"
+}
+
+test "titles break evenly, and shelves break between stills" {
+    assert title_lines("In the Mood for Love") == ["In the Mood", "for Love"]
+    assert title_lines("Drive My Car") == ["Drive My Car"] && title_lines("Koyaanisqatsi-Powaqqatsi") == ["Koyaanisqatsi-Powaqqatsi"]
+    assert title_lines("") == [""]
+    let films = sample_films()
+    for room in [10.0f32, 400.0, 1000.0, 5000.0] {
+        let next: u64 = 0
+        for (start, end) in shelf_pages(films, room) {
+            assert start == next && end > start
+            next = end
+        }
+        assert next == films.len()
+    }
+    assert shelf_pages([], 1000.0).is_empty()
+}
+
+test "a dossier starts on the best version, and takes another version and sound" {
+    let s = AppState.sample()
+    send(mut s, [.OpenFilm { id: "itmfl" }])
+    let d = s.dossier.clone() ?? fail std.NotFound {}
+    assert d.film.id == "itmfl" && d.selected == 0 && d.audio is .Flat && d.streams.len() > 2
+    assert d.streams[0].label() == "4K DV · TorBox · Instant"
+    send(mut s, [.PickStream { ix: 2 }, .SetAudio { to: .NightMode }, .PickStream { ix: 99 }])
+    let d2 = s.dossier.clone() ?? fail std.NotFound {}
+    assert d2.selected == 2 && d2.audio is .NightMode
+    // Samples can't play, and say so instead of doing nothing.
+    send(mut s, [.PlaySelected])
+    assert !s.notice.is_empty() && s.outbox.is_empty()
+    send(mut s, [.ClearNotice { seq: s.notice_seq - 1 }])
+    assert !s.notice.is_empty()
+    send(mut s, [.ClearNotice { seq: s.notice_seq }])
+    assert s.notice.is_empty()
+    send(mut s, [.OpenFilm { id: "nowhere" }])
+    assert (s.dossier.clone() ?? fail std.NotFound {}).film.id == "itmfl"
+}
+
+test "shuffle puts the next episode on air, repeats nothing soon, and keeps to the chosen seasons" {
+    let s = AppState.sample()
+    send(mut s, [.Go { tab: .Channels }, .PickChannel { ix: 1 }])
+    let last = s.channels[1].on_air.clone() ?? fail std.NotFound {}
+    for _i in 0..12 {
+        let coming = s.channels[1].up_next.clone()
+        assert coming.len() == LINED_UP
+        send(mut s, [.ShuffleNext])
+        let now = s.channels[1].on_air.clone() ?? fail std.NotFound {}
+        assert now.episode_id == coming[0].episode_id && now.episode_id != last.episode_id && !now.buffered
+        // This channel leaves out TNG's first two seasons and its last.
+        if now.series_id == "tng" { for bad in ["S01", "S02", "S07"] { assert !now.code.starts_with(bad) } }
+        last = now
+    }
+    send(mut s, [.PickChannel { ix: 99 }])
+    assert s.channel == 1
+}
+
+test "a channel's mix can be edited, renamed, made and deleted" {
+    let s = AppState.sample()
+    send(mut s, [.Go { tab: .Channels }, .PickChannel { ix: 1 }])
+    assert s.channels[1].share(0) == 75 && s.channels[1].share(1) == 25 && s.channels[1].share(9) == 0
+    send(mut s, [.Reweigh { show: 1, by: 2 }])
+    assert s.channels[1].share(0) == 50
+    for _i in 0..20 { send(mut s, [.Reweigh { show: 1, by: -1 }]) }
+    assert s.channels[1].shows[1].weight == 1
+    // From all seasons, one tap keeps just that one. Taking it out again means all.
+    send(mut s, [.ToggleSeason { show: 1, season: 6 }])
+    assert s.channels[1].shows[1].allowed == [6]
+    send(mut s, [.ToggleSeason { show: 1, season: 6 }])
+    assert s.channels[1].shows[1].allowed.is_empty()
+    send(mut s, [.AddShow { id: "rome" }, .AddShow { id: "rome" }, .AddShow { id: "arrival" }])
+    assert s.channels[1].shows.len() == 3
+    send(mut s, [.RemoveShow { show: 0 }, .RemoveShow { show: 0 }, .RemoveShow { show: 0 }, .RemoveShow { show: 9 }])
+    assert s.channels[1].shows.len() == 1 && s.channels[1].shows[0].series_id == "rome"
+    assert s.channels[1].up_next.all({ a => a.series_id == "rome" })
+    send(mut s, [.RenameChannel { name: "Forum" }, .NewChannel])
+    assert s.channels[1].name == "Forum" && s.channels.len() == 4 && s.channel == 3
+    for _i in 0..6 { send(mut s, [.DeleteChannel]) }
+    assert s.channels.is_empty()
+    send(mut s, [.ShuffleNext, .PlayOnAir { mini: true }, .RenameChannel { name: "x" }, .Reweigh { show: 0, by: 1 }])
+    type_into(mut s, [.Key { key: .Space }, char_key('n')])
+}
+
+test "any series becomes a channel in one tap, once" {
+    let s = AppState.sample()
+    send(mut s, [.OpenFilm { id: "rome" }, .SetAudio { to: .DialogueBoost }, .PlaySelected])
+    assert s.tab is .Channels && s.dossier.is_none() && s.channels.len() == 4 && s.channel == 3
+    assert s.channels[3].name == "Rome" && s.channels[3].on_air.is_some() && s.channels[3].audio is .DialogueBoost
+    send(mut s, [.PickChannel { ix: 0 }, .ShuffleSeries { id: "rome" }])
+    assert s.channels.len() == 4 && s.channel == 3
+    send(mut s, [.ShuffleSeries { id: "arrival" }])
+    assert s.channels.len() == 4
+}
+
+/// What a search lists, by id or name.
+priv fn found(s: AppState, q: str) -> Vec<str> {
+    [match h { .Film { film } => film.id.clone(), .Channel { name, .. } => name.clone(), .Screen { tab } => tab.label() } for h in s.hits(q)]
+}
+
+test "search finds films by name, person and year, channels and screens, as it is typed" {
+    let s = AppState.sample()
+    assert found(s, "mood") == ["itmfl"] && found(s, "  MOOD   love ") == ["itmfl"]
+    assert found(s, "deakins") == ["br2049", "sicario"] && found(s, "villeneuve 2016") == ["arrival"]
+    assert found(s, "samourai") == ["le-samourai"] && found(s, "花樣") == ["itmfl"]
+    assert found(s, "trek") == ["tng", "Bedtime Trek"] && found(s, "libr") == ["LIBRARY"]
+    assert found(s, "").is_empty() && found(s, "   ").is_empty() && found(s, "zzz").is_empty()
+    assert s.hits("a").len() == MAX_HITS
+    send(mut s, [.OpenSearch, .SearchType { text: "deakins" }, .SearchMove { by: -1 }])
+    assert (s.search.clone() ?? fail std.NotFound {}).selected == 1
+    send(mut s, [.SearchMove { by: 1 }, .SearchEnter])
+    assert s.search.is_none() && (s.dossier.clone() ?? fail std.NotFound {}).film.id == "br2049"
+    send(mut s, [.OpenSearch, .SearchType { text: "zzz" }, .SearchMove { by: 1 }, .SearchEnter, .SearchGo { ix: 4 }])
+    assert s.search.is_some()
+    send(mut s, [.SearchType { text: "noir" }, .SearchEnter])
+    assert s.tab is .Channels && s.channel == 2
+}
+
+test "library filters split what each profile has by list and by source" {
+    let s = AppState.sample()
+    let all = s.filtered(.All).len()
+    assert all == sample_films().len()
+    assert s.filtered(.LocalSsd).len() + s.filtered(.TorBox).len() + s.filtered(.Live).len() == all
+    assert s.filtered(.Overlap).all({ f => f.on_yours && f.on_theirs })
+    send(mut s, [.SwitchProfile { to: .You }])
+    assert s.filtered(.Watchlist).all({ f => f.on_yours })
+    send(mut s, [.SwitchProfile { to: .Partner }, .Filter { to: .Watchlist }])
+    assert s.filter is .Watchlist && s.filtered(.Watchlist).all({ f => f.on_theirs })
+}
+
+test "Match Night deals by its rules and opens a room" {
+    let s = AppState.sample()
+    let both = s.deck()
+    assert !both.is_empty() && both.all({ f => f.on_yours && f.on_theirs && !f.series })
+    send(mut s, [.ToggleMatch { rule: .UnderTwoHours }, .ToggleMatch { rule: .Cached4k }])
+    let short = s.deck()
+    assert !short.is_empty() && short.all({ f => f.runtime_min < 120 && f.quality.starts_with("4K") })
+    send(mut s, [.StartMatch])
+    assert s.match_night.room.len() == 4
+    assert room_code(1) != room_code(2)
+    s.match_night.room = ""
+    s.homes[s.profile.index()].library = []
+    send(mut s, [.StartMatch])
+    assert s.match_night.room.is_empty() && !s.notice.is_empty()
+}
+
+// ---------------------------------------------------------------- setup
+
+test "a credential shows as dots and survives editing around them" {
+    assert masked("abc") == "•••" && masked("") == "" && masked("é花") == "••"
+    assert typed_secret("", "key") == "key"
+    assert typed_secret("abc", "•••d") == "abcd" && typed_secret("abc", "z•••") == "zabc"
+    assert typed_secret("abc", "•x••") == "axbc"
+    // Dots can't say which letters went, so a deletion starts over.
+    assert typed_secret("abc", "••") == "" && typed_secret("abc", "") == "" && typed_secret("abc", "•••") == "abc"
+    // Pasted over everything.
+    assert typed_secret("abc", "new") == "new" && typed_secret("abc", "••new") == "new"
+}
+
+priv fn filled_form() -> SetupState {
+    SetupState {
+        brain_url: DEFAULT_BRAIN, your_name: "Ada", their_name: "Bo"
+        addon: std.Redacted.new("https://addon.example/abc/manifest.json"), torbox: std.Redacted.new("not-a-real-key")
+    }
+}
+
+test "Setup refuses what can't work, above all keys in the clear" {
+    assert filled_form().fault() == ""
+    let f = filled_form()
+    for url in ["http://192.168.1.20:7878", "http://127.0.0.1.evil.example", "http://127.0.0.1@evil.example", "http://localhost.evil.example/"] {
+        f.brain_url = url.clone()
+        assert !is_loopback(url) && f.fault().contains("plain http")
+    }
+    for url in ["https://brain.example", "http://localhost:7878/", "http://127.0.0.1"] { f.brain_url = url.clone(); assert f.fault() == "" }
+    for url in ["", "127.0.0.1", "ftp://x"] { f.brain_url = url.clone(); assert !f.fault().is_empty() }
+    f = filled_form()
+    f.their_name = "  "
+    assert f.fault().contains("name")
+    f = filled_form()
+    f.addon = std.Redacted.new("http://addon.example/abc")
+    assert !f.fault().is_empty() && !f.fault().contains("abc")
+    f = filled_form()
+    f.ssd_path = "Films"
+    assert !f.fault().is_empty()
+    assert clean_base(" http://a/// ") == "http://a"
+}
+
+test "Setup keeps typed credentials out of what it shows, and sends the form once" {
+    let s = AppState.sample()
+    send(mut s, [.OpenSetup])
+    for (field, text) in [(SetupField.Addon, "https://addon.example/secret/manifest.json"), (.TorBox, "secret-key")] { send(mut s, [.SetupType { field, text: text.clone() }]) }
+    let f = s.setup.clone() ?? fail std.NotFound {}
+    assert "${f.addon} ${f.torbox}" == "<REDACTED> <REDACTED>" && f.torbox.expose() == "secret-key"
+    send(mut s, [.SaveSetup, .SaveSetup])
+    assert s.outbox.len() == 1 && s.brain is .Connecting && (s.setup.clone() ?? fail std.NotFound {}).saving
+    // It can't be closed while the answer is out, and a failure brings it back to edit.
+    send(mut s, [.Back, .Brain { reply: .Failed { topic: .Setup, reason: "No." } }])
+    let again = s.setup.clone() ?? fail std.NotFound {}
+    assert !again.saving && again.problem == "No." && again.torbox.expose() == "secret-key"
+}
+
+// ---------------------------------------------------------------- the brain
+
+priv const BRAIN: str = "http://127.0.0.1:7878"
+
+priv fn canned(path: str, status: u16, body: str) -> keeno.net.Canned {
+    keeno.net.Canned { url: "$BRAIN/api/v1/$path", response: keeno.net.Response { status, body: std.bytes.of_str(body) } }
+}
+
+const HOUSEHOLD: str = """
+{"profiles":[
+ {"id":"p2","name":"Couch","kind":"together","letterboxd_handle":null,"avatar_color":"#fff","member_ids":["p0","p1"]},
+ {"id":"p0","name":"Ada","kind":"solo","letterboxd_handle":"ada","avatar_color":"#fff","member_ids":[]},
+ {"id":"p1","name":"Bo","kind":"solo","letterboxd_handle":null,"avatar_color":"#fff","member_ids":[]},
+ {"id":"p3","name":"Guest","kind":"solo","letterboxd_handle":null,"avatar_color":"#fff","member_ids":[]}]}
+"""
+
+priv fn card_json(id: str, more: str) -> str {
+    let palette = std.json.encode(keeno.core.color_world.default_world())
+    "{\"id\":\"$id\",\"kind\":\"movie\",\"title\":\"Film $id\",\"palette\":$palette$more}"
+}
+
+test "the brain's household and Home are read from its JSON" {
+    let under_way = card_json("a b", ",\"year\":1962,\"runtime_min\":133,\"aspect_ratio\":2.39,\"director\":\"D\",\"reason\":\"R\",\"progress\":{\"position_sec\":3600,\"duration_sec\":7980,\"completed\":false}")
+    let odd = card_json("odd", ",\"year\":-4,\"runtime_min\":99999999999,\"aspect_ratio\":77.0")
+    let home = "{\"profile_id\":\"p2\",\"hero\":[$under_way],\"shelves\":[{\"kind\":\"continue_watching\",\"title\":\"Continue Watching\",\"items\":[]},{\"kind\":\"watchlist_overlap\",\"title\":\"Overlap\",\"items\":[$under_way,$odd]},{\"kind\":\"from_the_future\",\"title\":\"New\",\"items\":[$odd]}]}"
+    provide { std.sys.Host, keeno.net.FakeHttps([canned("profiles", 200, HOUSEHOLD), canned("home?profile_id=p2", 200, home)]) } {
+        let s = AppState.sample()
+        s.brain = .Connecting
+        send(mut s, [.Brain { reply: ask_brain(BRAIN, .Profiles) }])
+        assert s.brain is .Online && [p.name.clone() for p in s.people] == ["Ada", "Bo", "Couch"] && s.people[0].handle == "ada"
+        // Nothing of the sample library stays, and Home was asked for.
+        assert s.home().library.is_empty() && s.channels.is_empty() && s.setup.is_none() && s.outbox.len() == 2
+        send(mut s, [.Brain { reply: ask_brain(BRAIN, .Home { profile_id: "p2" }) }])
+        let h = s.home().clone()
+        assert h.loaded && ids(h.heroes) == ["a b"] && h.shelves.len() == 3 && h.shelves[2].kind is .Other
+        let f = h.heroes[0].clone()
+        assert f.year == 1962 && f.aspect == 2.39 && f.left_min == 73 && f.progress > 0.45 && f.progress < 0.46
+        // Absurd numbers are unknown ones, and the library lists every title once.
+        assert h.shelves[1].items[1].year == 0 && h.shelves[1].items[1].runtime_min == 0 && h.shelves[1].items[1].aspect == 0.0
+        assert ids(h.library) == ["a b", "odd"] && h.library.all({ f => f.on_yours && f.on_theirs })
+    }
+}
+
+test "a dossier from the brain names whose rating is whose, and starts on a version that plays" {
+    let media = card_json("m", "")
+    let dossier = "{\"media\":$media,\"cinematographer\":\"C\",\"overview\":\"O\",\"episodes\":[],\"local_files\":[{\"path\":\"/films/m.mkv\"}],\"letterboxd\":[{\"profile_id\":\"p1\",\"in_watchlist\":true,\"watched\":true,\"rating_half_stars\":7},{\"profile_id\":\"p0\",\"in_watchlist\":false,\"watched\":true,\"rating_half_stars\":99}]}"
+    let versions = "{\"streams\":[{\"token\":\"t1\",\"source\":\"torbox\",\"local_path\":null,\"title\":\"Remux\",\"playable\":true,\"instant\":true,\"height\":1600,\"width\":3840,\"bitrate_kbps\":78000,\"size_bytes\":61200000000,\"hdr_format\":\"dv8\"},{\"token\":\"t2\",\"source\":\"local\",\"local_path\":\"/films/m.mkv\",\"title\":\"m.mkv\",\"playable\":true,\"instant\":true,\"height\":800,\"width\":1920,\"bitrate_kbps\":-1,\"size_bytes\":-1,\"hdr_format\":\"sdr\"}]}"
+    let replies = [canned("profiles", 200, HOUSEHOLD)].to_vec()
+    for who in ["p0", "p1", "p2"] { replies.push(canned("media/m?profile_id=$who", 200, dossier)) }
+    replies.push(canned("streams/resolve", 200, versions))
+    provide { std.sys.Host, keeno.net.FakeHttps(replies) } {
+        for (to, who) in [(ProfileTab.You, "p0"), (.Partner, "p1"), (.Together, "p2")] {
+            let s = AppState.sample()
+            send(mut s, [.Brain { reply: ask_brain(BRAIN, .Profiles) }, .SwitchProfile { to }])
+            let film = FilmCard { id: "m", title: "Film m", world: keeno.core.color_world.default_world(), reason: "R" }
+            s.homes[to.index()].library = [film]
+            send(mut s, [.OpenFilm { id: "m" }])
+            assert (s.dossier.clone() ?? fail std.NotFound {}).seeking_streams
+            send(mut s, [.Brain { reply: ask_brain(BRAIN, .Media { media_id: "m", profile_id: who.clone() }) }])
+            send(mut s, [.Brain { reply: ask_brain(BRAIN, .Streams { media_id: "m", episode_id: .None, quick: false }) }])
+            let d = s.dossier.clone() ?? fail std.NotFound {}
+            assert d.film.your_stars == 10 && !d.film.on_yours && d.film.their_stars == 7 && d.film.on_theirs
+            assert d.film.reason == "R" && d.film.overview == "O" && d.film.place is .Ssd
+            assert d.streams[0].label() == "4K DV · TorBox · Instant" && d.streams[0].size_label() == "61.2 GB · 78 Mb/s"
+            assert d.streams[1].label() == "1080P · This Mac · Instant" && d.streams[1].size_label() == ""
+            assert d.selected == 1 && !d.seeking_streams
+            s.outbox = []
+            send(mut s, [.SetAudio { to: .NightMode }, .PlaySelected])
+            let .Some(Effect.Play { film: on }) = s.outbox.get_cloned(0) else { fail std.NotFound {} }
+            assert on.path == "/films/m.mkv" && on.media_id == "m" && on.audio is .NightMode
+            // The version from TorBox has no address yet: that is said, not tried.
+            s.outbox = []
+            send(mut s, [.PickStream { ix: 0 }, .PlaySelected])
+            assert s.outbox.is_empty() && s.notice.contains("TorBox")
+        }
+    }
+}
+
+test "a channel from the brain goes on air and names its shows" {
+    let channels = "{\"channels\":[{\"id\":\"c/1\",\"profile_id\":\"p2\",\"name\":\"Trek\",\"shows\":[{\"series_id\":\"s1\",\"weight\":0,\"allowed_seasons\":[3],\"blocked_seasons\":[]}],\"audio_preset\":\"night_mode\",\"sleep_min\":45}]}"
+    let pick: fn(i64) -> str = { n => "{\"media_id\":\"s1\",\"series_title\":\"Show\",\"episode\":{\"id\":\"e$n\",\"season\":3,\"episode\":$n,\"title\":\"T$n\",\"runtime_min\":45}}" }
+    let next = "{\"channel_id\":\"c/1\",\"next\":${pick(1)},\"upcoming\":[${pick(2)},${pick(3)}]}"
+    let on_disk = "{\"streams\":[{\"token\":\"t\",\"source\":\"local\",\"local_path\":\"/tv/e1.mkv\",\"title\":\"e1\",\"playable\":true,\"instant\":true,\"height\":1080,\"width\":1440,\"bitrate_kbps\":1,\"size_bytes\":1,\"hdr_format\":\"sdr\"}]}"
+    let replies = [canned("profiles", 200, HOUSEHOLD), canned("channels?profile_id=p2", 200, channels), canned("channels/c%2F1/next", 200, next), canned("streams/resolve", 200, on_disk)].to_vec()
+    provide { std.sys.Host, keeno.net.FakeHttps(replies) } {
+        let s = AppState.sample()
+        send(mut s, [.Brain { reply: ask_brain(BRAIN, .Profiles) }, .Brain { reply: ask_brain(BRAIN, .Channels { profile_id: "p2" }) }])
+        let ch = s.channels[0].clone()
+        assert ch.name == "Trek" && ch.audio is .NightMode && ch.sleep_min == 45 && ch.shows[0].weight == 1 && ch.shows[0].allowed == [3]
+        // One tap: ask for an episode, find its file, play it.
+        send(mut s, [.TuneIn { ix: 0 }, .Brain { reply: ask_brain(BRAIN, .Next { channel_id: "c/1" }) }])
+        assert (s.channels[0].on_air.clone() ?? fail std.NotFound {}).code == "S03E01" && s.channels[0].up_next.len() == 2
+        s.outbox = []
+        send(mut s, [.Brain { reply: ask_brain(BRAIN, .Streams { media_id: "s1", episode_id: .Some("e1"), quick: true }) }])
+        let .Some(Effect.Play { film }) = s.outbox.get_cloned(0) else { fail std.NotFound {} }
+        assert film.path == "/tv/e1.mkv" && film.channel == "c/1" && film.episode_id == .Some("e1") && film.audio is .NightMode
+        send(mut s, [.Brain { reply: .Media { film: FilmCard { id: "s1", title: "Show", series: true, world: keeno.core.color_world.default_world() }, seasons: [1, 3], ratings: [] } }])
+        assert s.channels[0].shows[0].title == "Show" && s.channels[0].shows[0].seasons == [1, 3]
+    }
+}
+
+/// The channels the app is asking the brain to store, and a clean outbox.
+priv fn saves(mut s: AppState) -> Vec<ChannelItem> {
+    let out: Vec<ChannelItem> = []
+    for e in std.mem.take(mut s.outbox) { if e is .Ask { ask } && ask is .SaveChannel { channel, .. } { out.push(channel.clone()) } }
+    out
+}
+
+test "channel edits reach the brain one at a time, and the last one wins" {
+    let s = AppState.sample()
+    let people = [Person { id: "p0", name: "Ada" }, Person { id: "p1", name: "Bo" }, Person { id: "p2", name: "Couch" }].to_vec()
+    send(mut s, [.Brain { reply: .Profiles { people } }, .Brain { reply: .Home { profile_id: "p2", data: sample_home(.Together) } }])
+    s.outbox = []
+    // A new channel, renamed letter by letter before the brain has given it an id.
+    send(mut s, [.ShuffleSeries { id: "rome" }, .RenameChannel { name: "F" }, .RenameChannel { name: "Fo" }])
+    assert s.outbox.any({ e => e is .Ask { ask } && ask is .Media { media_id, .. } && media_id == "rome" })
+    let first = saves(mut s)
+    assert first.len() == 1 && first[0].name == "Rome" && first[0].id.is_empty()
+    let stored = first[0].clone()
+    stored.id = "c9"
+    send(mut s, [.Brain { reply: .ChannelSaved { profile_id: "p2", channel: stored } }])
+    assert s.channels.len() == 1 && s.channels[0].id == "c9" && s.channels[0].name == "Fo"
+    let second = saves(mut s)
+    assert second.len() == 1 && second[0].id == "c9" && second[0].name == "Fo"
+    // Of the edits made while that one is out, only the last is sent, even if that one fails.
+    send(mut s, [.RenameChannel { name: "For" }, .RenameChannel { name: "Forum" }])
+    assert saves(mut s).is_empty()
+    send(mut s, [.Brain { reply: .Failed { topic: .SaveChannel, reason: "Busy." } }])
+    let third = saves(mut s)
+    assert third.len() == 1 && third[0].name == "Forum"
+    send(mut s, [.Brain { reply: .ChannelSaved { profile_id: "p2", channel: third[0].clone() } }])
+    assert saves(mut s).is_empty() && !s.saving
+}
+
+test "a late answer about another episode starts nothing" {
+    let s = AppState.sample()
+    s.brain = .Online
+    s.pending_play = .Some(Playable { path: "", media_id: "s1", episode_id: .Some("e2"), title: "T" })
+    let file = StreamOption { token: "t", source: "This Mac", path: .Some("/tv/e.mkv") }
+    send(mut s, [.Brain { reply: .Streams { media_id: "s1", episode_id: .Some("e1"), streams: [file.clone()], quick: true } }])
+    assert s.outbox.is_empty() && s.pending_play.is_some()
+    send(mut s, [.Brain { reply: .Streams { media_id: "s1", episode_id: .Some("e2"), streams: [file], quick: true } }])
+    assert s.outbox.len() == 1 && s.pending_play.is_none()
+}
+
+test "answers about somebody or something no longer shown are dropped" {
+    let s = AppState.sample()
+    let people = [Person { id: "p0", name: "Ada" }, Person { id: "p1", name: "Bo" }, Person { id: "p2", name: "Couch" }].to_vec()
+    send(mut s, [.Brain { reply: .Profiles { people } }, .SwitchProfile { to: .You }])
+    let film = FilmCard { id: "m", title: "M", world: keeno.core.color_world.default_world() }
+    send(mut s, [
+        .Brain { reply: .Channels { profile_id: "p2", channels: sample_channels() } }
+        .Brain { reply: .Home { profile_id: "gone", data: sample_home(.You) } }
+        .Brain { reply: .Media { film, seasons: [], ratings: [] } }
+        .Brain { reply: .Streams { media_id: "m", episode_id: .None, streams: [], quick: false } }
+        .Brain { reply: .Streams { media_id: "m", episode_id: .None, streams: [], quick: true } }
+        .Brain { reply: .OnAir { channel_id: "gone", on_air: Airing { episode_id: "e", series_id: "s", series: "S", code: "", title: "" }, up_next: [] } }
+    ])
+    assert s.channels.is_empty() && s.home().heroes.is_empty() && s.dossier.is_none() && s.notice.is_empty()
+    // Somebody else's Home goes to them.
+    send(mut s, [.Brain { reply: .Home { profile_id: "p1", data: sample_home(.Partner) } }])
+    assert s.home().heroes.is_empty() && !s.homes[1].heroes.is_empty()
+}
+
+test "a missing, refusing or confused brain is told apart, and never trusted" {
+    provide { std.sys.Host, keeno.net.FakeHttpsError(.TimedOut) } {
+        let .Failed { topic, reason } = ask_brain(BRAIN, .Profiles) else { fail std.NotFound {} }
+        assert topic is .Profiles && reason == BrainError.Away.message()
+    }
+    let long = std.text.repeat("x", 5000)
+    let deep = std.text.repeat("[", 5000)
+    for (status, body, want) in [
+        (200u16, "", BrainError.Garbled), (200, "<html>", .Garbled), (200, "{\"profiles\":3}", .Garbled), (200, deep, .Garbled)
+        (500, "oops", .Garbled), (500, "{\"error\":\"$long\"}", .Garbled)
+        (404, "{\"error\":\"no such\\nprofile\"}", .Refused { reason: "no such profile" })
+    ] {
+        provide { std.sys.Host, keeno.net.FakeHttps([canned("profiles", status, body)]) } {
+            let .Failed { reason, .. } = ask_brain(BRAIN, .Profiles) else { fail std.NotFound {} }
+            assert reason == want.message()
+        }
+    }
+    // Without a brain the sample library is up, and every minute asks again.
+    let s = AppState.opening(" http://b:1/ ")
+    assert s.brain_url == "http://b:1" && s.home().heroes.is_empty() && s.channels.is_empty() && s.outbox.len() == 1
+    s.outbox = []
+    send(mut s, [.Brain { reply: .Failed { topic: .Profiles, reason: "" } }, .Minute { now_min: 7, now_sec: 0 }])
+    assert s.brain is .Offline && s.outbox.len() == 1 && !s.home().heroes.is_empty() && !s.channels.is_empty() && s.now_min == 7
+}
+
+test "Setup on a known household adds the sources and keeps the people" {
+    let replies = [canned("profiles", 200, HOUSEHOLD), canned("sources", 200, "{\"sources\":[{\"id\":\"s\",\"kind\":\"torbox\",\"name\":\"TorBox\"}]}")].to_vec()
+    provide { std.sys.Host, keeno.net.FakeHttps(replies) } {
+        let .SetUp { people } = ask_brain(BRAIN, .Setup { form: filled_form() }) else { fail std.NotFound {} }
+        assert people[0].id == "p0" && people[2].id == "p2"
+        let s = AppState.sample()
+        send(mut s, [.OpenSetup, .Brain { reply: .SetUp { people } }])
+        assert s.setup.is_none() && s.brain is .Online && !s.notice.is_empty()
+    }
+}
+
+/// A brain nobody lives with yet. It knows only what each request should hold, and refuses others.
+priv layer EmptyBrain(): keeno.net.HttpsClient {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        let url = req.url.expose()
+        let body = std.text.from_utf8_lossy(req.body.view_of())
+        // Credentials belong in the body of one kind of request.
+        assert !url.contains("not-a-real-key") && (!body.contains("not-a-real-key") || url.ends_with("/sources"))
+        let said = if req.method is .Get { if url.ends_with("/profiles") { "{\"profiles\":[]}" } else { "{\"sources\":[]}" } }
+            else if url.ends_with("/profiles") {
+                let id = if body.contains("\"Ada\"") { "p0" } else if body.contains("\"Bo\"") { "p1" } else { "p2" }
+                "{\"id\":\"$id\",\"name\":\"N\",\"kind\":\"solo\",\"letterboxd_handle\":null,\"member_ids\":[]}"
+            } else if url.ends_with("/profiles/p2/members") || url.ends_with("/sources") { "{}" } else { fail .Unreachable }
+        keeno.net.Response { status: 200, body: std.bytes.of_str(said) }
+    }
+}
+
+test "Setup makes a new household" {
+    provide { std.sys.Host, EmptyBrain() } { assert ask_brain(BRAIN, .Setup { form: filled_form() }) is .SetUp { .. } }
+    // A brain without anybody opens the form by itself.
+    let s = AppState.sample()
+    send(mut s, [.Brain { reply: .Profiles { people: [Person { name: "You" }, Person { name: "Partner" }, Person { name: "Together" }] } }])
+    assert s.setup.is_some() && s.home().loaded
+}
+
+// ---------------------------------------------------------------- drawing
+
+test "every screen draws at every size, with and without anything to show" {
+    for (w, h) in [(1280.0f32, 800.0f32), (2560.0, 1440.0), (700.0, 460.0)] {
+        for screen in ["home", "dossier", "channels", "library", "match", "search", "setup"] {
+            for bare in [false, true] {
+                let s = sample_screen(screen, "")
+                if bare {
+                    s.homes = [HomeData {}, HomeData { loaded: true }, HomeData { loaded: true }]
+                    s.channels = []
+                    s.notice = "A notice"
+                    if s.dossier is .Some(d) { s.dossier = .Some(DossierState { film: FilmCard { id: "x", title: "", world: d.film.world } }) }
+                }
+                let scene = ui.Scene.open<AppMsg>(2048, w, h)
+                let sh = ui.FakeShell {}
+                let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_browse)
+                assert scene.a11y_count() > 5
+            }
+        }
+    }
+}
+
+/// How much a tall window shows.
+priv fn shown(s: AppState) -> u64 {
+    let w = ui.Scene.open<AppMsg>(2048, 1280.0, 4000.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_browse)
+    w.a11y_count()
+}
+
+test "a shelf with nothing on it isn't there" {
+    let s = AppState.sample()
+    let who = s.profile.index()
+    let before = shown(s)
+    s.homes[who].shelves.push(Shelf { kind: .Other, title: "Now in 4K" })
+    assert shown(s) == before
+    s.homes[who].shelves[s.homes[who].shelves.len() - 1].items = [sample_films()[0].clone()]
+    assert shown(s) > before
+}
+
+test "every screen and choice is a key away" {
+    let s = AppState.sample()
+    // 1 to 4, with and without Command.
+    for (key, tab) in [(50u32, Tab.Channels), (51, .Library), (52, .Match), (49, .Home)] { type_into(mut s, [cmd_key(key)]); assert s.tab == tab }
+    for (key, who) in [(49u32, ProfileTab.You), (50, .Partner), (51, .Together)] { type_into(mut s, [char_key(key)]); assert s.profile == who }
+    type_into(mut s, [char_key('n')])
+    assert s.hero == 1
+    type_into(mut s, [char_key('d')])
+    assert (s.dossier.clone() ?? fail std.NotFound {}).film.id == "drive-my-car"
+    type_into(mut s, [.Key { key: .Space }])
+    assert !s.notice.is_empty()
+    type_into(mut s, [.Key { key: .Escape }])
+    assert s.dossier.is_none()
+    // Each layer over the window takes its own keys.
+    type_into(mut s, [char_key('d'), cmd_key('k')])
+    assert s.search.is_some() && s.dossier.is_some()
+    type_into(mut s, [.Key { key: .Escape }])
+    assert s.search.is_none() && s.dossier.is_some()
+    type_into(mut s, [cmd_key(',')])
+    assert s.setup.is_some()
+    type_into(mut s, [.Key { key: .Escape }])
+    assert s.setup.is_none()
+    type_into(mut s, [cmd_key('2')])
+    assert s.tab is .Channels && s.dossier.is_none()
+    let was = s.channels[0].on_air.clone()
+    type_into(mut s, [char_key('n')])
+    assert s.channels[0].on_air != was
+}
+
+test "typing goes to the search field, not to the shortcuts under it" {
+    let s = AppState.sample()
+    type_into(mut s, [cmd_key('k'), .Commit { text: "n" }, .Commit { text: "oir" }])
+    assert (s.search.clone() ?? fail std.NotFound {}).query == "noir" && s.hero == 0
+    s = AppState.sample()
+    type_into(mut s, [cmd_key('k'), .Commit { text: "deakins" }, .Key { key: .Down }, .Key { key: .Enter }])
+    assert s.search.is_none() && (s.dossier.clone() ?? fail std.NotFound {}).film.id == "sicario"
+}
+
+/// How many timers the app has running.
+priv fn timers(a: App) -> u64 {
+    let sh = ui.app.Shell.new<ui.app.Main, AppMsg>()
+    a.shell(mut sh)
+    sh.everies.len() + sh.ats.len()
+}
+
+@target(os: "macos")
+test "a film from the library leaves on Esc, and with its controls hidden nothing wakes the app" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let film = preview_screen(false)
+        film.embedded = true
+        let a = App { state: AppState.sample(), film: .Some(film) }
+        a.state.brain = .Online
+        assert timers(a) > 0
+        let c = ui.Cmds.new<AppMsg>()
+        a.update(.Player { msg: .HideOsd }, mut c)
+        a.update(.Player { msg: .Sweep }, mut c)
+        assert timers(a) == 0
+        a.update(.Player { msg: .Leave }, mut c)
+        assert (a.film.clone() ?? fail std.NotFound {}).left
+        // Browsing alone looks at the clock now and then, and a preview doesn't even do that.
+        a.film = .None
+        assert timers(a) == 1
+        a.state.brain = .Sample
+        assert timers(a) == 0
+    }
+}
+
+// ---------------------------------------------------------------- pictures and arguments
+
+test "pictures are cut to the film's shape, and only plain names are opened" {
+    // 4x2, one color per column.
+    let rgba: Vec<u8> = []
+    for _y in 0..2 { for x in [10u8, 20, 30, 40] { for _c in 0..4 { rgba.push(x) } } }
+    let cut = cut_to(rgba, 4, 2, 1.0) ?? fail std.NotFound {}
+    assert cut.w == 2 && cut.h == 2 && cut.rgba.len() == 16 && cut.rgba[0] == 20 && cut.rgba[4] == 30
+    let wide = cut_to(rgba, 4, 2, 2.9) ?? fail std.NotFound {}
+    assert wide.w == 4 && wide.h == 1
+    // Sizes that don't match the bytes are no picture.
+    assert cut_to(rgba, 4, 3, 1.0).is_none() && cut_to(rgba, 0, 0, 1.0).is_none()
+    assert framed(std.bytes.of_str("not a picture"), ArtWant { id: "x", key: "x", aspect: 1.85, wide: true }).is_none()
+    for bad in ["", "../x", "a/b", ".hidden", "a\0"] { assert !is_plain_name(bad) }
+    assert is_plain_name("drive_my_car")
+    provide { std.sys.Host, keeno.net.FakeHttps([canned("art/a%2Fb/still_md", 200, "damaged")]) } {
+        assert art_from_brain(BRAIN, ArtWant { id: "a/b", key: "x", aspect: 1.85, wide: false }).is_none()
+        assert art_from_brain(BRAIN, ArtWant { id: "none", key: "x", aspect: 1.85, wide: false }).is_none()
+    }
+}
+
+test "each picture is asked for once" {
+    let s = AppState.sample()
+    let first = wanted_art(s)
+    assert first[0].id == "itmfl" && first[0].wide
+    for w in first { s.mark_asked(w) }
+    assert wanted_art(s).is_empty()
+    send(mut s, [.Go { tab: .Library }])
+    assert !wanted_art(s).is_empty()
+}
+
+test "the command line picks a film, a preview, or the app" {
+    let start: fn(Vec<str>) -> Start = { args => read_args(args).0 }
+    assert start([]) == .Live { url: .None } && start(["--brain", "http://b:1"]) == .Live { url: .Some("http://b:1") }
+    assert start(["--play", "a.mkv"]) == .Play { film: "a.mkv" }
+    assert start(["--headless-render", "o.png", "--frames", "3"]) == .Sample { screen: "home", film: "" }
+    assert start(["--headless-render", "o.png", "--brain", "http://b:1"]) == .Live { url: .Some("http://b:1") }
+    assert start(["--film", "br2049", "--preview-dossier"]) == .Sample { screen: "dossier", film: "br2049" }
+    assert start(["--preview-osd", "--headless-render", "o.png"]) == .Osd { mini: false } && start(["--preview-miniplayer"]) == .Osd { mini: true }
+    for bad in [["--play"].to_vec(), ["--brain", "b:1"], ["--art-dir"]] { assert start(bad) == .Usage }
+    assert read_args(["--art-dir", "/art", "--preview-home"]).1 == .Some("/art")
+}
