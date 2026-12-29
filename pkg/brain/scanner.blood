@@ -18,6 +18,52 @@ pub enum Error {
     Store { error: keeno.store.Error }
 }
 
+// Media folders
+
+/// A folder that is switched on as a source.
+@derive(std.Eq, std.Show)
+pub struct MediaFolder {
+    pub source_id: str
+    /// As configured.
+    pub dir: str
+    /// Where `dir` really is, which is how scanned paths begin. Same as `dir` while it's unavailable.
+    priv root: str
+}
+
+/// The part of a source's configuration that says where its folder is.
+@derive(std.Json)
+priv struct FolderConfig { path: Option<str> }
+
+/// The media folders in use. Files elsewhere, such as those of a source that has since been switched
+/// off or pointed at another folder, keep their rows but are not to be offered. See [[is_offered]].
+pub fn active_folders(mut store: keeno.store.Store) -> Vec<MediaFolder> needs { std.sys.Fs } fails { keeno.store.Error } {
+    let folders: Vec<MediaFolder> = []
+    for source in store.list_sources()? {
+        if !source.enabled || source.kind != .Local { continue }
+        let config = std.json.decode<FolderConfig>(source.config_json.expose()) ?? FolderConfig { path: .None }
+        let dir = config.path ?? ""
+        if !dir.starts_with("/") { continue }
+        folders.push(MediaFolder { source_id: source.id.clone(), root: std.sys.Fs.resolve(dir) ?? dir.clone(), dir })
+    }
+    folders
+}
+
+/// Whether `file` belongs to one of `folders` and lies inside it.
+pub fn is_offered(folders: Vec<MediaFolder>, file: keeno.store.LocalFile) -> bool {
+    folders.any({ f => f.source_id == file.source_id && f.holds(file.path) })
+}
+
+/// Whether `path` lies inside the folder.
+pub fn MediaFolder.holds(folder: MediaFolder, path: str) -> bool { is_inside(folder.root, path) || is_inside(folder.dir, path) }
+
+priv fn is_inside(dir: str, path: str) -> bool {
+    let base = dir.strip_suffix("/") ?? dir.clone()
+    path.starts_with("$base/")
+}
+
+/// Whether a file is 4K. A 2160p film in 2.39:1 is only about 1600 lines tall, so either side counts.
+pub fn is_4k(file: keeno.store.LocalFile) -> bool { (file.width ?? 0) >= 3840 || (file.height ?? 0) >= 2160 }
+
 // File names
 
 /// Extensions Keeno plays, in lower case.
@@ -426,6 +472,12 @@ priv enum Outcome { Added, Updated, Skipped, Unreadable }
 /// Index every video under `root_dir` for the source `source_id`, which must already be stored.
 /// Scanning again changes only what differs. Files that have gone keep their rows.
 pub fn scan_directory(mut store: keeno.store.Store, source_id: str, root_dir: str, now_sec: i64) -> ScanSummary needs { std.sys.Fs } fails { Error } {
+    scan_directory_until(mut store, source_id, root_dir, now_sec, { => false })?
+}
+
+/// [[scan_directory]], but it stops between two files once `is_over` says so. A big network drive
+/// takes minutes, and the daemon must be able to quit.
+pub fn scan_directory_until(mut store: keeno.store.Store, source_id: str, root_dir: str, now_sec: i64, is_over: () -> bool) -> ScanSummary needs { std.sys.Fs } fails { Error } {
     let .Some(root) = available_folder(root_dir) else { fail .FolderUnavailable }
     let options = walk.Options.from_strs([root.clone()])
     // A stray `.gitignore` must not hide films.
@@ -434,6 +486,7 @@ pub fn scan_directory(mut store: keeno.store.Store, source_id: str, root_dir: st
     let shelf = Shelf { media_id: "", files: [], episodes: [] }
     let summary = ScanSummary {}
     while walker.next() is .Some(entry) {
+        if is_over() { break }
         if !(entry.kind is .File) { continue }
         let path = entry.path.to_str_lossy()
         if !is_video_path(path) { continue }
@@ -815,8 +868,9 @@ pub fn now_in_4k(mut store: keeno.store.Store, profile_id: str, streaming_4k: Ve
 
 priv fn radar(mut store: keeno.store.Store, profile_id: str, streaming_4k: Vec<str>) -> Vec<keeno.store.MediaItem> needs { std.sys.Fs } fails { keeno.store.Error } {
     let found: Vec<keeno.store.MediaItem> = []
+    let folders = active_folders(mut store)?
     for film in store.list_watchlist(profile_id)? {
-        if !streaming_4k.contains(film.id) && !has_local_4k(mut store, film)? { continue }
+        if !streaming_4k.contains(film.id) && !has_local_4k(mut store, folders, film)? { continue }
         if letterboxd_entry(mut store, profile_id, film.id)?.watched { continue }
         if store.get_watch_state(profile_id, film.id, .None)? is .Some(state) && state.completed { continue }
         found.push(film.clone())
@@ -824,12 +878,12 @@ priv fn radar(mut store: keeno.store.Store, profile_id: str, streaming_4k: Vec<s
     found
 }
 
-priv fn has_local_4k(mut store: keeno.store.Store, film: keeno.store.MediaItem) -> bool needs { std.sys.Fs } fails { keeno.store.Error } {
-    let year: Option<u32> = if film.year is .Some(y) { .Some(y.to_u32()) } else { .None }
+/// Whether a folder in use holds the film in 4K.
+pub fn has_local_4k(mut store: keeno.store.Store, folders: Vec<MediaFolder>, film: keeno.store.MediaItem) -> bool needs { std.sys.Fs } fails { keeno.store.Error } {
+    let year: Option<u32> = if film.year is .Some(y) && y >= 0 { .Some(y.to_u32()) } else { .None }
     // The row may have been stored under another id, before its year was known or from TMDb.
     for id in [film.id.clone(), media_id(film.kind, film.title, year)] {
-        // A 2160p film in 2.39:1 is only about 1600 lines tall.
-        if store.list_local_files_for_media(id)?.any({ f => (f.width ?? 0) >= 3840 || (f.height ?? 0) >= 2160 }) { return true }
+        if store.list_local_files_for_media(id)?.any({ f => is_4k(f) && is_offered(folders, f) }) { return true }
     }
     false
 }

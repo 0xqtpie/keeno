@@ -88,7 +88,7 @@ priv fn list_sources(mut store: keeno.store.Store) -> http.Response needs { std.
     http.Response.json(200, SourceList { sources: [source_view(s) for s in store.list_sources()?] })
 }
 
-priv fn save_source(mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Refusal, keeno.store.Error } {
+priv fn save_source(state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Refusal, keeno.store.Error } {
     let draft = read_json<SourceDraft>(req)?
     let source = match draft.id {
         .Some(id) => find_source(mut store, id)?
@@ -111,6 +111,11 @@ priv fn save_source(mut store: keeno.store.Store, req: http.Request) -> http.Res
         .None => if draft.id is .None { fail bad("a new source needs its `config`") }
     }
     store.upsert_source(source)?
+    if source.kind is .StremioAddon | .TorBox && (draft.id is .None || draft.enabled is .Some(_) || draft.config is .Some(_)) {
+        // What it offers may have changed, and it may have what nobody else did.
+        store.forget_stream_checks(source.id)?
+    }
+    let _ = state.source_changes.fetch_add(1, .AcqRel)
     http.Response.json(if draft.id is .None { 201 } else { 200 }, source_view(source))
 }
 
@@ -192,10 +197,20 @@ priv struct AccountSync {
 }
 
 @derive(std.Json)
-priv struct SyncReply { sources: Vec<FolderSync>, letterboxd: Vec<AccountSync> }
+priv struct SyncReply {
+    sources: Vec<FolderSync>
+    letterboxd: Vec<AccountSync>
+    /// Details and artwork from TMDb.
+    metadata: keeno.brain.enrich.Summary
+    /// Watchlisted films whose streams were looked for.
+    streams_checked: u64
+}
 
-/// Scans folders and Letterboxd, and answers when that is done. One sync runs at a time.
-priv fn sync_sources(mut store: keeno.store.Store, syncing: std.sync.Atomic<bool>, req: http.Request) -> http.Response needs { http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
+/// Scans folders and Letterboxd, looks up what is new, and answers when that is done. One sync runs
+/// at a time.
+priv fn sync_sources(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
+    http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+} fails { Refusal, keeno.store.Error } {
     let only: Option<str> = if req.body_bytes().is_empty() { .None } else { read_json<SyncRequest>(req)?.source_id }
     let folders: Vec<keeno.store.Source> = []
     match only {
@@ -206,10 +221,10 @@ priv fn sync_sources(mut store: keeno.store.Store, syncing: std.sync.Atomic<bool
         }
         .None => for s in store.list_sources()? { if s.enabled && s.kind == .Local { folders.push(s.clone()) } }
     }
-    if syncing.swap(true, .AcqRel) { fail Refusal { status: 409, message: "a sync is already running" } }
-    defer syncing.store(false, .Release)
+    if state.syncing.swap(true, .AcqRel) { fail Refusal { status: 409, message: "a sync is already running" } }
+    defer state.syncing.store(false, .Release)
 
-    let reply = SyncReply { sources: [], letterboxd: [] }
+    let reply = SyncReply { sources: [], letterboxd: [], metadata: keeno.brain.enrich.Summary { status: "not_configured" }, streams_checked: 0 }
     for source in folders { reply.sources.push(sync_folder(mut store, source)?) }
     if only is .None {
         let profiles = store.list_profiles()?
@@ -218,8 +233,25 @@ priv fn sync_sources(mut store: keeno.store.Store, syncing: std.sync.Atomic<bool
             reply.letterboxd.push(sync_account(mut store, profile.id, handle)?)
         }
     }
+    if config.tmdb is .Some(tmdb) {
+        reply.metadata = keeno.brain.enrich.enrich_library(mut store, config.data_dir, tmdb, now_ms())?
+    }
+    if only is .None {
+        // After TMDb, which is where most IMDb ids come from.
+        reply.streams_checked = check_watchlist_streams(mut store)?
+        let streaming = store.list_streaming_4k_media_ids()?
+        for account in mut reply.letterboxd {
+            let films = keeno.brain.scanner.now_in_4k(mut store, account.profile_id, streaming) catch {
+                keeno.brain.scanner.Error.Store { error } => fail error
+                keeno.brain.scanner.Error.FolderUnavailable | keeno.brain.scanner.Error.WatchFailed => continue
+            }
+            account.now_in_4k = films.len()
+        }
+    }
 
-    let done = keeno.brain.sse.SyncComplete { files_added: 0, files_updated: 0, letterboxd_stored: 0, failures: 0 }
+    let failures: u64 = 0
+    if reply.metadata.status != "ok" && reply.metadata.status != "not_configured" { failures += 1 }
+    let done = keeno.brain.sse.SyncComplete { files_added: 0, files_updated: 0, letterboxd_stored: 0, failures }
     for f in reply.sources {
         done.files_added += f.added
         done.files_updated += f.updated
@@ -261,21 +293,25 @@ priv fn sync_account(mut store: keeno.store.Store, profile_id: str, handle: str)
         keeno.brain.scanner.Error.FolderUnavailable | keeno.brain.scanner.Error.WatchFailed => return AccountSync { profile_id: profile_id.clone(), status: "unavailable", stored: 0, dropped: 0, now_in_4k: 0 }
     }
     AccountSync {
-        profile_id: profile_id.clone(), status, stored: result.stored, dropped: result.dropped, now_in_4k: result.now_in_4k.len()
+        profile_id: profile_id.clone(), status, stored: result.stored, dropped: result.dropped, now_in_4k: 0
     }
 }
 
 /// Fills `films` page by page, so that a failure keeps the pages before it.
 priv fn fetch_films(handle: str, mut films: keeno.brain.scanner.LetterboxdFilms) needs { keeno.net.HttpsClient } fails { keeno.net.letterboxd.Error } {
     films.logged = keeno.net.letterboxd.fetch_rss(handle)?
+    let all_certain = true
     for page in 1..=MAX_WATCHLIST_PAGES {
-        let items = keeno.net.letterboxd.fetch_watchlist_page(handle, page)?
-        if items.is_empty() {
-            // A first page without films may be a redesigned site, which must not empty the watchlist.
-            films.whole_watchlist = page > 1
+        let found = keeno.net.letterboxd.fetch_watchlist_page(handle, page)?
+        films.watchlist.append_cloned(found.items)
+        if found.total is .None { all_certain = false }
+        if found.next == .Last {
+            // Films that don't add up to Letterboxd's own count mean one was missed, as when the site
+            // has been redesigned. Taking films off the watchlist needs proof that they left it.
+            films.whole_watchlist = all_certain && films.watchlist.len() >= (found.total ?? std.u64.MAX)
             return
         }
-        films.watchlist.append_cloned(items)
+        if found.items.is_empty() { return }
     }
 }
 

@@ -1,0 +1,161 @@
+/// What a sync finds out: film details and artwork from TMDb, and where films stream in 4K.
+namespace keeno.brain.api
+
+priv const TMDB: str = "https://api.themoviedb.org/3"
+priv const DETAILS_QUERY: str = "append_to_response=credits,images,external_ids,recommendations"
+
+/// A dark red poster-shaped picture.
+priv fn red_png(w: u32, h: u32) -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    for i in 0..(w * h).to_u64() {
+        let c: [u8; 3] = if i % 7 < 3 { [214, 138, 48] } else { [92, 18, 22] }
+        pixels.append_cloned([c[0], c[1], c[2], 255])
+    }
+    image.png_encode(image.Image { w, h, pixels }) ?? []
+}
+
+priv fn tmdb_config() -> keeno.net.tmdb.TmdbConfig { keeno.net.tmdb.TmdbConfig { bearer_token: std.Redacted.new("t") } }
+
+test "a sync stores TMDb's details, artwork and palette once" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    let search = "{\"results\":[{\"id\":9,\"media_type\":\"movie\",\"title\":\"Heat Wave\",\"release_date\":\"1995-01-01\"},{\"id\":949,\"media_type\":\"movie\",\"title\":\"Heat\",\"release_date\":\"1995-12-15\"}]}"
+    let details = "{\"id\":949,\"title\":\"Heat\",\"original_title\":\"Heat\",\"release_date\":\"1995-12-15\",\"runtime\":170,\"overview\":\"A thief and a detective.\",\"genres\":[{\"name\":\"Crime\"}],\"poster_path\":\"/p.jpg\",\"backdrop_path\":\"/b.jpg\",\"external_ids\":{\"imdb_id\":\"tt0113277\"},\"credits\":{\"crew\":[{\"name\":\"Michael Mann\",\"job\":\"Director\"},{\"name\":\"Dante Spinotti\",\"job\":\"Director of Photography\"}]},\"images\":{\"backdrops\":[{\"aspect_ratio\":2.39,\"vote_average\":5,\"vote_count\":10}]}}"
+    let replies: Vec<Timed> = [
+        Timed { url: "$TMDB/search/multi?include_adult=false&query=Heat", body: std.bytes.of_str(search) },
+        Timed { url: "$TMDB/search/multi?include_adult=false&query=Home%20Video", body: std.bytes.of_str("{\"results\":[]}") },
+        Timed { url: "$TMDB/movie/949?$DETAILS_QUERY", body: std.bytes.of_str(details) },
+        Timed { url: "https://image.tmdb.org/t/p/w780/p.jpg", body: red_png(400, 600) },
+        Timed { url: "https://image.tmdb.org/t/p/w1280/b.jpg", body: red_png(640, 268) },
+    ]
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-sync")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let films = temp.join("films")?
+        std.sys.Fs.make_dir_all(films)?
+        std.sys.Fs.write(std.path.join(films, "Heat.1995.1080p.x264.mkv"), b"film")?
+        std.sys.Fs.write(std.path.join(films, "Home.Video.2011.1080p.x264.mkv"), b"film")?
+        provide { Api(Config { tmdb: .Some(tmdb_config()), ..config_for(temp.path()) }) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                assert post(server, "/api/v1/sources", "{\"kind\":\"local_dir\",\"name\":\"Films\",\"config\":{\"path\":\"$films\"}}").status == 201
+                let first = post(server, "/api/v1/sources/sync", "{}").json<SyncReply>()?.metadata
+                assert first.status == "ok" && first.enriched == 1 && first.not_found == 1
+
+                let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+                defer keeno.store.Store.close(move store)
+                let id = keeno.brain.scanner.media_id(.Movie, "Heat", .Some(1995))
+                let heat = store.get_media(id)? ?? fail std.NotFound {}
+                assert heat.tmdb_id == .Some(949) && heat.imdb_id == .Some("tt0113277") && heat.aspect_ratio == .Some(2.39)
+                assert heat.director == .Some("Michael Mann") && heat.cinematographer == .Some("Dante Spinotti")
+                assert heat.overview == .Some("A thief and a detective.") && heat.genres_json == "[\"Crime\"]" && heat.runtime_min == .Some(170)
+                for path in [(heat.poster_path ?? "").clone(), (heat.backdrop_path ?? "").clone()] {
+                    assert path.ends_with(".jpg") && std.sys.Fs.read(path)?.get_cloned(0) == .Some(0xff)
+                }
+                let world = std.json.decode<keeno.core.color_world.ColorWorld>(heat.palette_json ?? "")?
+                assert world != keeno.core.color_world.default_world()
+                assert server.get("/api/v1/art/film%3Aheat%3A1995/poster_sm").status == 200
+
+                // Neither title is looked up again.
+                let asked = sent.with { n => n.load(.Relaxed) }
+                let second = post(server, "/api/v1/sources/sync", "{}").json<SyncReply>()?.metadata
+                assert second.enriched == 0
+                assert store.get_media(id)? == .Some(heat)
+                assert sent.with { n => n.load(.Relaxed) } == asked
+            }
+        }
+    }
+}
+
+test "a watchlisted film that streams in 4K is on the Now in 4K shelf while its source is on" {
+    let replies: Vec<keeno.net.Canned> = [
+        page("https://addon.test/s3cret-config/stream/movie/tt0113277.json", "{\"streams\":[{\"name\":\"2160p REMUX x265\",\"infoHash\":\"$HASH\"}]}"),
+        page("https://api.torbox.app/v1/api/torrents/checkcached?hash=$HASH&format=list", "{\"success\":true,\"data\":[{\"hash\":\"$HASH\"}]}"),
+    ]
+    provide { Bench, keeno.net.FakeHttps(replies), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-sync")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let ada = new_profile(server, "{\"name\":\"Ada\"}")?
+                {
+                    let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+                    defer keeno.store.Store.close(move store)
+                    store.upsert_letterboxd_entry(keeno.store.LetterboxdEntry {
+                        profile_id: ada.clone(), media_id: "heat", in_watchlist: true, watched: false, rating_half_stars: .None, lists_json: "[]", synced_at: 1
+                    })?
+                }
+                assert post(server, "/api/v1/sources", "{\"kind\":\"stremio_addon\",\"name\":\"Addon\",\"config\":{\"manifest_url\":\"$ADDON_URL\"}}").status == 201
+                let torbox = post(server, "/api/v1/sources", "{\"kind\":\"torbox\",\"name\":\"TorBox\",\"config\":{\"api_key\":\"$TORBOX_KEY\"}}").json<SourceView>()?.id
+                assert sharp_shelf(server, ada)? == []
+
+                assert post(server, "/api/v1/sources/sync", "{}").json<SyncReply>()?.streams_checked == 1
+                assert sharp_shelf(server, ada)? == ["heat"]
+                // Asked about once a day at most.
+                assert post(server, "/api/v1/sources/sync", "{}").json<SyncReply>()?.streams_checked == 0
+
+                assert post(server, "/api/v1/sources", "{\"id\":\"$torbox\",\"enabled\":false}").status == 200
+                assert sharp_shelf(server, ada)? == []
+                assert post(server, "/api/v1/sources", "{\"id\":\"$torbox\",\"enabled\":true}").status == 200
+                assert sharp_shelf(server, ada)? == []
+                // Looking for something to play finds it as well.
+                assert post(server, "/api/v1/streams/resolve", "{\"media_id\":\"heat\"}").status == 200
+                assert sharp_shelf(server, ada)? == ["heat"]
+            }
+        }
+    }
+}
+
+priv fn sharp_shelf(server: http.TestServer, profile_id: str) -> Vec<str> needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    let home = server.get("/api/v1/home?profile_id=$profile_id").json<HomeView>()?
+    for shelf in home.shelves { if shelf.kind == "now_in_4k" { return [c.id.clone() for c in shelf.items] } }
+    []
+}
+
+test "a folder that is switched off offers no streams and no 4K" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-sync")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let films = temp.join("films")?
+        std.sys.Fs.make_dir_all(films)?
+        std.sys.Fs.write(std.path.join(films, "Heat.1995.2160p.x265.mkv"), b"film")?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let ada = new_profile(server, "{\"name\":\"Ada\"}")?
+                let disk = post(server, "/api/v1/sources", "{\"kind\":\"local_dir\",\"name\":\"Films\",\"config\":{\"path\":\"$films\"}}").json<SourceView>()?.id
+                assert post(server, "/api/v1/sources/sync", "{}").status == 200
+                let id = keeno.brain.scanner.media_id(.Movie, "Heat", .Some(1995))
+                let resolve = "{\"media_id\":\"$id\",\"client_caps\":{\"max_width\":3840}}"
+                assert post(server, "/api/v1/streams/resolve", resolve).json<ResolveReply>()?.streams.len() == 1
+                let toggle = "/api/v1/sources"
+                assert server.get("/api/v1/home?profile_id=$ada").body_text()?.contains(id)
+                assert post(server, toggle, "{\"id\":\"$disk\",\"enabled\":false}").status == 200
+                assert post(server, "/api/v1/streams/resolve", resolve).json<ResolveReply>()?.streams.is_empty()
+                assert !server.get("/api/v1/home?profile_id=$ada").body_text()?.contains(id)
+
+                // A film on the watchlist stays on Home without the folder, but not as 4K.
+                {
+                    let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+                    defer keeno.store.Store.close(move store)
+                    store.upsert_letterboxd_entry(keeno.store.LetterboxdEntry {
+                        profile_id: ada.clone(), media_id: id.clone(), in_watchlist: true, watched: false, rating_half_stars: .None, lists_json: "[]", synced_at: 1
+                    })?
+                }
+                assert server.get("/api/v1/home?profile_id=$ada").body_text()?.contains(id)
+                assert sharp_shelf(server, ada)? == []
+                assert post(server, toggle, "{\"id\":\"$disk\",\"enabled\":true}").status == 200
+                assert sharp_shelf(server, ada)? == [id.clone()]
+
+                // On again, but pointing somewhere else.
+                let other = temp.join("other")?
+                std.sys.Fs.make_dir_all(other)?
+                assert post(server, "/api/v1/sources", "{\"id\":\"$disk\",\"enabled\":true,\"config\":{\"path\":\"$other\"}}").status == 200
+                assert post(server, "/api/v1/streams/resolve", resolve).json<ResolveReply>()?.streams.is_empty()
+                assert sharp_shelf(server, ada)? == []
+            }
+        }
+    }
+}

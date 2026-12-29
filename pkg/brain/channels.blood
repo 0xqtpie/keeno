@@ -168,8 +168,9 @@ priv struct NextReply {
     sleep_min: Option<i64>
 }
 
-/// Picks the channel's next episode, logs it as played and tells every client.
-priv fn next_episode(mut store: keeno.store.Store, req: http.Request) -> http.Response needs { http.SseHub, std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
+/// Picks the channel's next episode, logs it as played and tells every client. Calls take turns: the
+/// second of two at once finds the first one's play in the log and picks something else.
+priv fn next_episode(state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { http.SseHub, std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
     let channel = store.get_channel(path_param(req, 0)?)? ?? fail missing("channel")
     let count = if req.body_bytes().is_empty() { 1 } else { read_json<NextRequest>(req)?.count }
     if count < 1 || count > MAX_LOOKAHEAD { fail bad("`count` runs from 1 to $MAX_LOOKAHEAD") }
@@ -181,6 +182,21 @@ priv fn next_episode(mut store: keeno.store.Store, req: http.Request) -> http.Re
     } for s in view.shows]
     let episodes: Vec<keeno.store.Episode> = []
     for show in view.shows { episodes.append_cloned(store.list_episodes(show.series_id)?) }
+
+    let picks = state.advancing.with { mut _turn => advance(mut store, channel.id, weights, episodes, count)? }
+    let next = picks.try_remove(0) ?? fail Refusal { status: 409, message: "the channel has no episodes to play" }
+    keeno.brain.sse.publish(.NowPlaying(keeno.brain.sse.NowPlaying {
+        profile_id: channel.profile_id.clone(), media_id: next.media_id.clone()
+        episode_id: .Some(next.episode.id.clone()), channel_id: .Some(channel.id.clone())
+    }))
+    http.Response.json(200, NextReply {
+        channel_id: channel.id.clone(), next, upcoming: picks, audio_preset: view.audio_preset.clone(), sleep_min: view.sleep_min
+    })
+}
+
+/// The channel's next `count` episodes, the first of them logged as played. Only one call may run at
+/// a time.
+priv fn advance(mut store: keeno.store.Store, channel_id: str, weights: Vec<keeno.core.shuffle.ShowWeight>, episodes: Vec<keeno.store.Episode>, count: u64) -> Vec<PickView> needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
     let at: Map<str, u64> = []
     for i in 0..episodes.len() { if episodes.get_view(i) is .Some(e) { at.insert(e.id.clone(), i) } }
     let entries = [keeno.core.shuffle.EpisodeEntry {
@@ -188,12 +204,12 @@ priv fn next_episode(mut store: keeno.store.Store, req: http.Request) -> http.Re
     } for e in episodes]
 
     let now = now_ms()
-    let history = play_records(store.list_channel_history(channel.id, PLAYS_REMEMBERED)?, episodes, at)
-    let played = store.count_channel_plays(channel.id)?
+    let history = play_records(store.list_channel_history(channel_id, PLAYS_REMEMBERED)?, episodes, at)
+    let played = store.count_channel_plays(channel_id)?
     let picks: Vec<PickView> = []
     for i in 0..count {
         // Seeding by the number of plays makes the lookahead agree with the calls that follow it.
-        let seed = pick_seed(channel.id, played, i)
+        let seed = pick_seed(channel_id, played, i)
         let .Some(pick) = keeno.core.shuffle.pick_next(weights, entries, history, keeno.core.shuffle.Config {}, now / 1_000, seed) else { break }
         history.push(keeno.core.shuffle.PlayRecord {
             episode_id: pick.episode.episode_id.clone(), series_id: pick.episode.series_id.clone(), played_at_sec: now / 1_000
@@ -204,15 +220,10 @@ priv fn next_episode(mut store: keeno.store.Store, req: http.Request) -> http.Re
             media_id: episode.series_id.clone(), series_title: title, episode: episode_view(episode, .None), repeated: pick.fallback_used
         })
     }
-    let next = picks.try_remove(0) ?? fail Refusal { status: 409, message: "the channel has no episodes to play" }
-    store.record_channel_play(keeno.store.ChannelPlay { channel_id: channel.id.clone(), episode_id: next.episode.id.clone(), played_at: now })?
-    keeno.brain.sse.publish(.NowPlaying(keeno.brain.sse.NowPlaying {
-        profile_id: channel.profile_id.clone(), media_id: next.media_id.clone()
-        episode_id: .Some(next.episode.id.clone()), channel_id: .Some(channel.id.clone())
-    }))
-    http.Response.json(200, NextReply {
-        channel_id: channel.id.clone(), next, upcoming: picks, audio_preset: view.audio_preset.clone(), sleep_min: view.sleep_min
-    })
+    if picks.get_view(0) is .Some(next) {
+        store.record_channel_play(keeno.store.ChannelPlay { channel_id: channel_id.clone(), episode_id: next.episode.id.clone(), played_at: now })?
+    }
+    picks
 }
 
 /// The play log, oldest first: the shuffle takes the later of two plays in one second to be the

@@ -14,6 +14,35 @@ pub struct Config {
     pub started_ns: u64
     /// Random for each run. Turns stream addresses into tokens that reveal nothing.
     pub token_key: [u8; 32]
+    /// `.None` without a TMDb token: titles then keep what their file names say.
+    pub tmdb: Option<keeno.net.tmdb.TmdbConfig>
+}
+
+/// What requests running at the same time share. Make one for the whole daemon. Not marked `linear`,
+/// though it has to be closed: Blood then wouldn't let workers share it.
+pub struct State {
+    /// True while a sync runs anywhere.
+    priv syncing: std.sync.Atomic<bool>
+    /// Held from reading a channel's history to logging its next play, so that two screens never get
+    /// the same episode.
+    priv advancing: std.sync.Mutex<()>
+    /// Requests for the same streams at the same time ask the addons once.
+    priv races: keeno.net.racer.SharedRaces
+    /// Counts edits to the sources, for [[keeno.brain.follower]].
+    pub source_changes: std.sync.Atomic<u64>
+}
+
+pub fn State.new() -> State {
+    State {
+        syncing: std.sync.Atomic.new<bool>(false), advancing: std.sync.Mutex.new(())
+        races: keeno.net.racer.SharedRaces.new(), source_changes: std.sync.Atomic.new<u64>(0)
+    }
+}
+
+pub fn State.close(move state: State) {
+    let State { syncing: _, advancing, races, source_changes: _ } = move state
+    std.sync.Mutex.into_inner(move advancing)
+    keeno.net.racer.SharedRaces.release(move races)
 }
 
 /// Everything a handler may reach.
@@ -70,11 +99,11 @@ pub fn routes() -> Vec<(http.Method, str, Route)> {
     ]
 }
 
-/// Answers one request. `syncing` is true while a sync runs anywhere in the daemon.
-pub fn respond(config: Config, syncing: std.sync.Atomic<bool>, route: Route, req: http.Request) -> http.Response needs { Services } {
+/// Answers one request.
+pub fn respond(config: Config, state: State, route: Route, req: http.Request) -> http.Response needs { Services } {
     // Artwork needs no database, and a page of posters asks for dozens at once.
     if route == .Art { return answer_art(config, req) }
-    match move (try answer(config, syncing, route, req)) {
+    match move (try answer(config, state, route, req)) {
         .Ok(reply) => reply
         .Err(error) => store_reply(error)
     }
@@ -84,7 +113,7 @@ priv fn answer_art(config: Config, req: http.Request) -> http.Response needs { s
     try { get_art(config, req)? } catch { Refusal { status, message } => error_reply(status, message) }
 }
 
-priv fn answer(config: Config, syncing: std.sync.Atomic<bool>, route: Route, req: http.Request) -> http.Response needs { Services } fails { keeno.store.Error } {
+priv fn answer(config: Config, state: State, route: Route, req: http.Request) -> http.Response needs { Services } fails { keeno.store.Error } {
     let store = keeno.store.Store.open(keeno.store.db_path(config.data_dir))?
     defer keeno.store.Store.close(move store)
     try {
@@ -96,14 +125,14 @@ priv fn answer(config: Config, syncing: std.sync.Atomic<bool>, route: Route, req
             .AddMember => add_member(mut store, req)?
             .Home => get_home(mut store, req)?
             .Media => get_media(mut store, req)?
-            .ResolveStreams => resolve_streams(config, mut store, req)?
+            .ResolveStreams => resolve_streams(config, state, mut store, req)?
             .WatchProgress => save_progress(mut store, req)?
             .ListChannels => list_channels(mut store, req)?
             .CreateChannel => save_channel(mut store, req)?
-            .NextEpisode => next_episode(mut store, req)?
+            .NextEpisode => next_episode(state, mut store, req)?
             .ListSources => list_sources(mut store)?
-            .SaveSource => save_source(mut store, req)?
-            .SyncSources => sync_sources(mut store, syncing, req)?
+            .SaveSource => save_source(state, mut store, req)?
+            .SyncSources => sync_sources(config, state, mut store, req)?
             .Art | .Events => error_reply(404, "not found")
         }
     } catch {
@@ -375,35 +404,24 @@ priv fn save_progress(mut store: keeno.store.Store, req: http.Request) -> http.R
     // The store keeps "" for "no episode", so it must not arrive as an episode's id.
     if report.episode_id is .Some(id) && id.is_empty() { fail bad("`episode_id` is empty") }
 
-    let before = store.get_watch_state(report.profile_id, report.media_id, report.episode_id)?
-    let (was_completed, plays) = match before {
-        .Some(w) => (w.completed, w.play_count)
-        .None => (false, 0i64)
-    }
     let reached_end = report.duration_sec > 0 && report.position_sec * 100 >= report.duration_sec * COMPLETED_PCT
-    let completed = report.completed ?? reached_end
-    if completed && !was_completed && plays < std.i64.MAX { plays += 1 }
-    let state = keeno.store.WatchState {
+    let recorded = store.record_progress(keeno.store.Progress {
         profile_id: report.profile_id.clone()
         media_id: report.media_id.clone()
         episode_id: report.episode_id.clone()
         position_sec: report.position_sec
         duration_sec: report.duration_sec
-        completed
-        play_count: plays
-        last_watched_at: at
-    }
-    store.upsert_watch_state(state)?
-    // The store ignores a late report, so what it holds now is the truth.
-    let stored = store.get_watch_state(report.profile_id, report.media_id, report.episode_id)? ?? state.clone()
-    let applied = stored == state
-    if applied {
+        completed: report.completed ?? reached_end
+        watched_at: at
+    })?
+    let now_stored = recorded.state
+    if recorded.applied {
         keeno.brain.sse.publish(.WatchProgress(keeno.brain.sse.WatchProgress {
-            profile_id: state.profile_id.clone(), media_id: state.media_id.clone(), episode_id: state.episode_id.clone()
-            position_sec: state.position_sec, duration_sec: state.duration_sec, completed, watched_at: at
+            profile_id: now_stored.profile_id.clone(), media_id: now_stored.media_id.clone(), episode_id: now_stored.episode_id.clone()
+            position_sec: now_stored.position_sec, duration_sec: now_stored.duration_sec, completed: now_stored.completed, watched_at: at
         }))
     }
-    http.Response.json(200, ProgressReply { applied, progress: progress_view(stored) })
+    http.Response.json(200, ProgressReply { applied: recorded.applied, progress: progress_view(now_stored) })
 }
 
 // ---------------------------------------------------------------- artwork

@@ -49,6 +49,26 @@ pub struct WatchlistItem {
     pub link: Option<str> = .None
 }
 
+/// Whether more watchlist pages follow one.
+@derive(Copy, std.Eq, std.Show)
+pub enum NextPage {
+    More
+    /// The page says it is the last.
+    Last
+    /// The page doesn't say, or isn't a whole watchlist page.
+    Unknown
+}
+
+/// One page of a watchlist.
+@derive(std.Eq, std.Show)
+pub struct WatchlistPage {
+    pub items: Vec<WatchlistItem>
+    /// Films on the entire watchlist, by Letterboxd's own count. `None` unless this is certainly a
+    /// watchlist page that arrived whole.
+    pub total: Option<u64>
+    pub next: NextPage
+}
+
 priv const SITE: str = "https://letterboxd.com"
 priv const MAX_HANDLE_BYTES: u64 = 64
 
@@ -63,12 +83,15 @@ pub fn fetch_rss(handle: str) -> Vec<DiaryEntry> needs { keeno.net.HttpsClient }
     parse_rss(fetch("$SITE/$handle/rss/")?)?
 }
 
-/// One page of the member's watchlist, counting from 1. The page after the last one is empty.
-pub fn fetch_watchlist_page(handle: str, page: u32) -> Vec<WatchlistItem> needs { keeno.net.HttpsClient } fails { Error } {
+/// One page of the member's watchlist, counting from 1. A page with neither films nor Letterboxd's
+/// watchlist markup, such as a bot check that answers 200, fails `Malformed`.
+pub fn fetch_watchlist_page(handle: str, page: u32) -> WatchlistPage needs { keeno.net.HttpsClient } fails { Error } {
     if !is_valid_handle(handle) { fail .InvalidHandle }
     let number = std.num.max(page, 1)
     let html = fetch("$SITE/$handle/watchlist/page/$number/")?
-    parse_watchlist_html(std.text.from_utf8_lossy(html))
+    let found = parse_watchlist_page(std.text.from_utf8_lossy(html))
+    if found.items.is_empty() && found.total is .None { fail .Malformed }
+    found
 }
 
 priv fn fetch(url: str) -> Vec<u8> needs { keeno.net.HttpsClient } fails { Error } {
@@ -284,6 +307,32 @@ pub fn parse_watchlist_html(html: str) -> Vec<WatchlistItem> {
     }
     if untitled is .Some((slug, year)) { items.push(poster(slug, "", year)) }
     items
+}
+
+/// A watchlist page with what it says about the rest of the list. Letterboxd marks the list with
+/// `js-watchlist-content` and its length, and writes "Older" as a link while there are older films
+/// and as plain text on the last page. A list that fits one page has no such line at all.
+pub fn parse_watchlist_page(html: str) -> WatchlistPage {
+    let page = WatchlistPage { items: parse_watchlist_html(html), total: .None, next: .Unknown }
+    // A page cut short can hide films or the link to the next page.
+    if !std.text.ascii_lower_str(html).trim_end().ends_with("</html>") { return page }
+    let paginated = false
+    let at: u64 = 0
+    while next_tag(html, at) is .Some(tag) {
+        at = tag.end
+        if has_class(tag, "js-watchlist-content") && attribute(tag, ["data-num-entries"]) is .Some(count) {
+            page.total = .Some(std.num.parse_u64(count) catch { std.Malformed { .. } | std.Overflow { .. } => continue })
+        }
+        if has_class(tag, "pagination") { paginated = true }
+        if has_class(tag, "next") { page.next = if tag.name == "a" { .More } else { .Last } }
+    }
+    if page.total is .None { page.next = .Unknown } else if !paginated && page.next == .Unknown { page.next = .Last }
+    page
+}
+
+priv fn has_class(tag: Tag, name: str) -> bool {
+    let .Some(classes) = attribute(tag, ["class"]) else { return false }
+    classes.split(" ").contains(name)
 }
 
 priv fn poster_slug(tag: Tag) -> Option<str> {

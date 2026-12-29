@@ -1,0 +1,226 @@
+/// `keeno.brain.enrich`: fills in what a file name or a watchlist leaves out. It finds each title on
+/// TMDb, stores its details, and caches its artwork with the palette derived from it.
+///
+/// Titles keep their id, name and any year they had: the scanner and Letterboxd recognise them by
+/// those. Everything TMDb answers is untrusted.
+namespace keeno.brain.enrich
+
+/// Titles looked up in one go. A new library is worked through over several syncs, so that none of
+/// them keeps its caller waiting for long.
+priv const MAX_TITLES: u64 = 200
+
+/// Titles looked up at the same time, well within what TMDb allows.
+priv const AT_ONCE: u64 = 6
+
+/// How long to leave a title that TMDb doesn't know: 30 days.
+priv const RETRY_AFTER_MS: i64 = 2_592_000_000
+
+/// Sizes to download, each the next one up from what [[keeno.brain.artwork]] stores.
+priv const POSTER_SIZE: str = "w780"
+priv const BACKDROP_SIZE: str = "w1280"
+
+/// What one run did.
+@derive(std.Eq, std.Json, std.Show)
+pub struct Summary {
+    /// `ok`, `not_configured`, or why TMDb stopped the run: `refused`, `rate_limited` or
+    /// `unreachable`. What came before is stored.
+    pub status: str
+    pub enriched: u64 = 0
+    /// Titles TMDb had nothing usable about.
+    pub not_found: u64 = 0
+    /// Titles to try again next time.
+    pub failed: u64 = 0
+    /// Titles this run didn't get to.
+    pub remaining: u64 = 0
+}
+
+/// What was found out about one title.
+priv enum Finding {
+    Found(Details)
+    /// TMDb doesn't know the title, or says something about it that can't be read.
+    Unknown
+    /// TMDb had a problem of its own.
+    Failed
+    /// TMDb won't answer for any title now. Holds the run's status.
+    Stopped(str)
+}
+
+priv struct Details {
+    media: keeno.net.tmdb.TmdbMedia
+    poster_path: Option<str>
+    backdrop_path: Option<str>
+    palette: Option<keeno.core.color_world.ColorWorld>
+    /// False when artwork that exists couldn't be fetched or stored.
+    has_all_art: bool
+}
+
+/// Looks up the titles that haven't been, and stores what TMDb knows. Titles already done are left
+/// alone, so running this again costs nothing.
+pub fn enrich_library(mut store: keeno.store.Store, cache_dir: str, config: keeno.net.tmdb.TmdbConfig, now_ms: i64) -> Summary needs {
+    keeno.net.HttpsClient, std.sys.Fs, std.tasks.Tasks
+} fails { keeno.store.Error } {
+    let due = store.list_unenriched_media(now_ms - RETRY_AFTER_MS)?
+    let summary = Summary { status: "ok" }
+    let limit = std.num.min(due.len(), MAX_TITLES)
+    let done: u64 = 0
+    // Stored batch by batch, so that an interrupted run keeps what it has.
+    while done < limit && summary.status == "ok" {
+        let batch = due.slice(done, std.num.min(done + AT_ONCE, limit))
+        let findings = std.tasks.for_n_bounded(batch.len(), AT_ONCE, { i => look_up(cache_dir, config, batch[i]) })
+        for i in 0..batch.len() {
+            match findings[i] {
+                .Found(details) => {
+                    store_details(mut store, batch[i].id, details, now_ms)?
+                    if details.has_all_art {
+                        store.record_enrichment(batch[i].id, true, now_ms)?
+                        summary.enriched += 1
+                    } else {
+                        summary.failed += 1
+                    }
+                }
+                .Unknown => {
+                    store.record_enrichment(batch[i].id, false, now_ms)?
+                    summary.not_found += 1
+                }
+                .Failed => summary.failed += 1
+                .Stopped(status) => {
+                    summary.status = status.clone()
+                    summary.failed += 1
+                }
+            }
+        }
+        done += batch.len()
+    }
+    summary.remaining = due.len() - done
+    summary
+}
+
+priv fn look_up(cache_dir: str, config: keeno.net.tmdb.TmdbConfig, item: keeno.store.MediaItem) -> Finding needs {
+    keeno.net.HttpsClient, std.sys.Fs, std.tasks.Tasks
+} {
+    let media = try {
+        let known: Option<u64> = if item.tmdb_id is .Some(id) && id > 0 { .Some(id.to_u64()) } else { find(config, item)? }
+        let .Some(id) = known else { return .Unknown }
+        match item.kind {
+            .Movie => keeno.net.tmdb.fetch_movie(config, id)?
+            .Series => keeno.net.tmdb.fetch_series(config, id)?
+        }
+    } catch {
+        keeno.net.tmdb.Error.NotFound => return .Unknown
+        keeno.net.tmdb.Error.Unauthorized => return .Stopped("refused")
+        keeno.net.tmdb.Error.RateLimited => return .Stopped("rate_limited")
+        keeno.net.tmdb.Error.Network { error } => return match error {
+            .Unreachable | .TimedOut => .Stopped("unreachable")
+            .InvalidHeader => .Stopped("refused")
+            // Asking again tomorrow won't change these.
+            .InvalidUrl | .BodyTooLarge => .Unknown
+        }
+        keeno.net.tmdb.Error.BadResponse => return .Unknown
+        keeno.net.tmdb.Error.Status { .. } => return .Failed
+    }
+    let details = Details { poster_path: .None, backdrop_path: .None, palette: .None, has_all_art: true, media }
+    if download(config, POSTER_SIZE, details.media.poster_path, mut details.has_all_art) is .Some(bytes) {
+        let _ = cache_art(cache_dir, item.id, .PosterSm, bytes, mut details)
+        details.poster_path = cache_art(cache_dir, item.id, .PosterMd, bytes, mut details)
+    }
+    if download(config, BACKDROP_SIZE, details.media.backdrop_path, mut details.has_all_art) is .Some(bytes) {
+        details.backdrop_path = cache_art(cache_dir, item.id, .BackdropHd, bytes, mut details)
+    }
+    .Found(details)
+}
+
+/// TMDb's id for a title known only by its name and year.
+priv fn find(config: keeno.net.tmdb.TmdbConfig, item: keeno.store.MediaItem) -> Option<u64> needs { keeno.net.HttpsClient } fails { keeno.net.tmdb.Error } {
+    best_match(item, keeno.net.tmdb.search_multi(config, item.title)?)
+}
+
+/// The hit that is certainly `item`, or `.None`: a wrong film's poster is worse than no poster.
+///
+/// Its title has to match, in English or the original, and its year to within one, because a
+/// festival premiere and a release often fall in different years. A file named `Amelie` is `Amélie`
+/// all the same if TMDb lists that first and the year is exact.
+priv fn best_match(item: keeno.store.MediaItem, hits: Vec<keeno.net.tmdb.SearchHit>) -> Option<u64> {
+    let near: Option<u64> = .None
+    let first: Option<u64> = .None
+    let is_first = true
+    for hit in hits {
+        if hit.kind != item.kind { continue }
+        let years_apart: Option<i64> = if item.year is .Some(a) && hit.year is .Some(b) { .Some(std.i64.abs(std.num.clamp(a, 0, 9_999) - b.to_i64())) } else { .None }
+        let is_exact = years_apart == Option.Some(0)
+        if is_first && is_exact { first = .Some(hit.tmdb_id) }
+        is_first = false
+        if !same_title(hit.title, item.title) && !same_title(hit.original_title ?? "", item.title) { continue }
+        if is_exact || item.year is .None { return .Some(hit.tmdb_id) }
+        if near is .None && years_apart == Option.Some(1) { near = .Some(hit.tmdb_id) }
+    }
+    if near is .Some(_) { near } else { first }
+}
+
+/// Whether two titles differ at most in case, spacing and punctuation.
+priv fn same_title(a: str, b: str) -> bool {
+    a != "" && keeno.brain.scanner.media_id(.Movie, a, .None) == keeno.brain.scanner.media_id(.Movie, b, .None)
+}
+
+/// One artwork file, or `.None`. Clears `has_all` if it should be there but didn't arrive.
+priv fn download(config: keeno.net.tmdb.TmdbConfig, size: str, path: Option<str>, mut has_all: bool) -> Option<Vec<u8>> needs { keeno.net.HttpsClient } {
+    let .Some(name) = path else { return .None }
+    if !is_image_path(name) { return .None }
+    let reply = keeno.net.HttpsClient.send(keeno.net.Request.get(config.image_url(size, name))) catch {
+        keeno.net.HttpsError.BodyTooLarge | keeno.net.HttpsError.InvalidUrl | keeno.net.HttpsError.InvalidHeader => return .None
+        keeno.net.HttpsError.Unreachable | keeno.net.HttpsError.TimedOut => { has_all = false; return .None }
+    }
+    match reply.status {
+        200 => .Some(reply.body)
+        404 | 410 => .None
+        _ => { has_all = false; .None }
+    }
+}
+
+/// `/` and a plain file name, so that a reply can't choose another address.
+priv fn is_image_path(path: str) -> bool {
+    let name = path.strip_prefix("/") ?? return false
+    !name.is_empty() && !name.contains("..") && std.bytes.of_str(name).all({ b => std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_' })
+}
+
+/// Stores one size, returning where. The first picture with a palette sets the film's: the poster's,
+/// if there is one.
+priv fn cache_art(cache_dir: str, media_id: str, variant: keeno.brain.artwork.ArtVariant, bytes: Vec<u8>, mut details: Details) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let art = keeno.brain.artwork.resize_and_cache_art(cache_dir, media_id, variant, bytes) catch {
+        // A full disk may have room next time. The same bytes will never turn into a picture.
+        keeno.brain.artwork.Error.Write { .. } => { details.has_all_art = false; return .None }
+        keeno.brain.artwork.Error.InvalidMediaId | keeno.brain.artwork.Error.Unreadable | keeno.brain.artwork.Error.TooLarge => return .None
+    }
+    if details.palette is .None { details.palette = art.color_world }
+    .Some(art.path)
+}
+
+priv fn store_details(mut store: keeno.store.Store, id: str, details: Details, now_ms: i64) needs { std.sys.Fs } fails { keeno.store.Error } {
+    // Read again, because the lookup took a while.
+    let .Some(row) = store.get_media(id)? else { return }
+    let found = details.media
+    let tmdb_id = found.tmdb_id.to_i64()
+    // A film can be here twice under two spellings. Only one row may carry the TMDb id.
+    let is_taken = if store.get_media_by_tmdb(row.kind, tmdb_id)? is .Some(other) { other.id != id } else { false }
+    store.upsert_media(keeno.store.MediaItem {
+        tmdb_id: if is_taken || tmdb_id <= 0 { row.tmdb_id } else { .Some(tmdb_id) }
+        imdb_id: either(found.imdb_id, row.imdb_id)
+        original_title: either(found.original_title, row.original_title)
+        year: either(row.year, whole(found.year))
+        runtime_min: either(whole(found.runtime_min), row.runtime_min)
+        aspect_ratio: either(found.aspect_ratio, row.aspect_ratio)
+        director: either(found.director, row.director)
+        cinematographer: either(found.cinematographer, row.cinematographer)
+        overview: if found.overview.is_empty() { row.overview } else { .Some(found.overview.clone()) }
+        genres_json: if found.genres.is_empty() { row.genres_json } else { std.json.encode(found.genres) }
+        poster_path: either(details.poster_path, row.poster_path)
+        backdrop_path: either(details.backdrop_path, row.backdrop_path)
+        palette_json: if details.palette is .Some(world) { .Some(std.json.encode(world)) } else { row.palette_json }
+        updated_at: now_ms
+        ..row
+    })?
+}
+
+/// `a` if it holds something, otherwise `b`.
+priv fn either<T: std.Clone>(a: Option<T>, b: Option<T>) -> Option<T> { if a is .Some(_) { a.clone() } else { b.clone() } }
+
+priv fn whole(n: Option<u32>) -> Option<i64> { if n is .Some(v) { .Some(v.to_i64()) } else { .None } }

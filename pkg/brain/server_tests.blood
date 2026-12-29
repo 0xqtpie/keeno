@@ -10,7 +10,7 @@ priv const HASH: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 priv const LISTENER: http.ConnId = http.ConnId { slot: 1, gen: 1 }
 
 priv fn config_for(dir: str) -> Config needs { std.sys.Clock } {
-    Config { data_dir: dir.clone(), started_ns: std.sys.Clock.now(), token_key: [7; 32] }
+    Config { data_dir: dir.clone(), started_ns: std.sys.Clock.now(), token_key: [7; 32], tmdb: .None }
 }
 
 priv fn hub_key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([9; 16]) }
@@ -65,13 +65,22 @@ priv fn events() -> Vec<str> needs { http.SseHub } {
 }
 
 /// The machine, without a network.
-priv bundle Bench = { std.sys.Host, std.tasks.PoolTasks }
+priv bundle Bench = { std.sys.Host, std.os.Libc, std.tasks.PoolTasks }
+
+/// The API's handlers with state of their own.
+priv layer Api(config: Config): http.WorkerHandler needs { Services } {
+    let state: State = State.new()
+    defer State.close(move state)
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(keeno.brain.server.reply_to(config, state, meta, req))
+    }
+}
 
 test "health reports the version and how long the daemon has run" {
     provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
         let temp = std.r#test.TempDir.with_prefix("keeno-api")?
         defer std.r#test.TempDir.close_quiet(move temp)
-        provide { keeno.brain.server.ApiWorker(config_for(temp.path())) } {
+        provide { Api(config_for(temp.path())) } {
             provide { keeno.brain.server.ApiExchange } {
                 let server = http.TestServer.new(keeno.brain.server.http_config())?
                 let res = server.get("/api/v1/health")
@@ -88,7 +97,7 @@ test "profiles are made, changed and joined, and Home shows what a couple agrees
         let temp = std.r#test.TempDir.with_prefix("keeno-api")?
         defer std.r#test.TempDir.close_quiet(move temp)
         seed(temp.path())?
-        provide { keeno.brain.server.ApiWorker(config_for(temp.path())) } {
+        provide { Api(config_for(temp.path())) } {
             provide { keeno.brain.server.ApiExchange } {
                 let server = http.TestServer.new(keeno.brain.server.http_config())?
                 let ada = new_profile(server, "{\"name\":\" Ada \",\"letterboxd_handle\":\"ada_l\"}")?
@@ -118,7 +127,7 @@ test "profiles are made, changed and joined, and Home shows what a couple agrees
                         })?
                     }
                     store.upsert_source(keeno.store.Source {
-                        id: "disk", kind: .Local, name: "Films", config_json: std.Redacted.new("{}"), enabled: true, priority: 0, created_at: 1
+                        id: "disk", kind: .Local, name: "Films", config_json: std.Redacted.new("{\"path\":\"/films\"}"), enabled: true, priority: 0, created_at: 1
                     })?
                     store.upsert_local_file(keeno.store.LocalFile {
                         id: "file", source_id: "disk", path: "/films/heat.mkv", size_bytes: 1, mtime: 1, media_id: .Some("heat")
@@ -152,7 +161,7 @@ test "progress reaches Continue Watching and other clients, and late or impossib
         let temp = std.r#test.TempDir.with_prefix("keeno-api")?
         defer std.r#test.TempDir.close_quiet(move temp)
         seed(temp.path())?
-        provide { keeno.brain.server.ApiWorker(config_for(temp.path())) } {
+        provide { Api(config_for(temp.path())) } {
             provide { keeno.brain.server.ApiExchange } {
                 let server = http.TestServer.new(keeno.brain.server.http_config())?
                 let ada = new_profile(server, "{\"name\":\"Ada\"}")?
@@ -199,7 +208,7 @@ test "a channel plays every episode once before any repeats, and its lookahead k
         let temp = std.r#test.TempDir.with_prefix("keeno-api")?
         defer std.r#test.TempDir.close_quiet(move temp)
         seed(temp.path())?
-        provide { keeno.brain.server.ApiWorker(config_for(temp.path())) } {
+        provide { Api(config_for(temp.path())) } {
             provide { keeno.brain.server.ApiExchange } {
                 let server = http.TestServer.new(keeno.brain.server.http_config())?
                 let ada = new_profile(server, "{\"name\":\"Ada\"}")?
@@ -235,7 +244,7 @@ test "sources and streams never reveal an addon's address or a key" {
         keeno.net.Canned {
             url: "https://addon.test/s3cret-config/stream/movie/tt0113277.json"
             response: keeno.net.Response { status: 200, body: std.bytes.of_str(
-                "{\"streams\":[{\"name\":\"[TB+] 1080p WEB-DL x264\",\"url\":\"https://cdn.test/s3cret-config/heat\"},{\"name\":\"2160p REMUX x265\",\"infoHash\":\"$HASH\"}]}"
+                "{\"streams\":[{\"name\":\"[TB+] 1080p WEB-DL x264\",\"title\":\"Heat https://cdn.test/s3cret-config/title.mkv\",\"description\":\"https%3A%2F%2Fcdn.test%2Fs3cret-config%2Fheat.mkv\",\"url\":\"https://cdn.test/s3cret-config/heat\"},{\"name\":\"2160p REMUX x265\",\"infoHash\":\"$HASH\"}]}"
             ) }
         },
         keeno.net.Canned {
@@ -247,7 +256,7 @@ test "sources and streams never reveal an addon's address or a key" {
         let temp = std.r#test.TempDir.with_prefix("keeno-api")?
         defer std.r#test.TempDir.close_quiet(move temp)
         seed(temp.path())?
-        provide { keeno.brain.server.ApiWorker(config_for(temp.path())) } {
+        provide { Api(config_for(temp.path())) } {
             provide { keeno.brain.server.ApiExchange } {
                 let server = http.TestServer.new(keeno.brain.server.http_config())?
                 let films = temp.join("films")?
@@ -278,7 +287,7 @@ test "sources and streams never reveal an addon's address or a key" {
                 let local_id = keeno.brain.scanner.media_id(.Movie, "Heat", .Some(1995))
                 said.push(synced.body_text()?)
 
-                let res = post(server, "/api/v1/streams/resolve", "{\"media_id\":\"$local_id\",\"imdb_id\":\"tt0113277\",\"kind\":\"movie\",\"client_caps\":{\"max_width\":3840}}")
+                let res = post(server, "/api/v1/streams/resolve", "{\"media_id\":\"$local_id\",\"imdb_id\":\"tt0113277\",\"kind\":\"movie\",\"client_caps\":{\"max_width\":3840},\"fast\":false}")
                 assert res.status == 200
                 let found = res.json<ResolveReply>()?
                 assert found.streams.len() == 3
@@ -309,21 +318,29 @@ test "a Letterboxd sync drops films only when it has read the whole watchlist" {
     let site = "https://letterboxd.com"
     let empty_feed = "<rss><channel></channel></rss>"
     let one_film = "<div class=\"react-component\" data-item-name=\"Heat (1995)\" data-item-slug=\"heat-1995\"></div>"
-    let replies: Vec<keeno.net.Canned> = [page("$site/ada/rss/", empty_feed), page("$site/ada/watchlist/page/1/", one_film), page("$site/ada/watchlist/page/2/", "<html></html>"), page("$site/bob/rss/", empty_feed), page("$site/bob/watchlist/page/1/", "<html>A new design</html>")]
+    let more = "<a class=\"next\" href=\"/watchlist/page/2/\">Older</a>"
+    let last = "<span class=\"next\">Older</span>"
+    let challenge = "<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>Verify you are human</body></html>"
+    let replies: Vec<keeno.net.Canned> = [page("$site/ada/rss/", empty_feed), page("$site/ada/watchlist/page/1/", watchlist_page(1, one_film, last)), page("$site/bob/rss/", empty_feed), page("$site/bob/watchlist/page/1/", "<html>A new design</html>"),
+        page("$site/dee/rss/", empty_feed), page("$site/dee/watchlist/page/1/", watchlist_page(2, one_film, more)), page("$site/dee/watchlist/page/2/", challenge),
+        page("$site/eve/rss/", empty_feed), page("$site/eve/watchlist/page/1/", watchlist_page(2, one_film, last)),
+        page("$site/fay/rss/", empty_feed), page("$site/fay/watchlist/page/1/", watchlist_page(0, "", ""))]
     provide { Bench, keeno.net.FakeHttps(replies), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
         let temp = std.r#test.TempDir.with_prefix("keeno-api")?
         defer std.r#test.TempDir.close_quiet(move temp)
         seed(temp.path())?
-        provide { keeno.brain.server.ApiWorker(config_for(temp.path())) } {
+        provide { Api(config_for(temp.path())) } {
             provide { keeno.brain.server.ApiExchange } {
                 let server = http.TestServer.new(keeno.brain.server.http_config())?
                 let ada = new_profile(server, "{\"name\":\"Ada\",\"letterboxd_handle\":\"ada\"}")?
                 let bob = new_profile(server, "{\"name\":\"Bob\",\"letterboxd_handle\":\"bob\"}")?
                 let cy = new_profile(server, "{\"name\":\"Cy\",\"letterboxd_handle\":\"cy\"}")?
+                let dee = new_profile(server, "{\"name\":\"Dee\",\"letterboxd_handle\":\"dee\"}")?
+                let eve = new_profile(server, "{\"name\":\"Eve\",\"letterboxd_handle\":\"eve\"}")?
                 {
                     let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
                     defer keeno.store.Store.close(move store)
-                    for who in [ada, bob, cy] {
+                    for who in [ada.clone(), bob.clone(), cy.clone(), dee.clone(), eve.clone()] {
                         store.upsert_letterboxd_entry(keeno.store.LetterboxdEntry {
                             profile_id: who.clone(), media_id: "mood", in_watchlist: true, watched: false
                             rating_half_stars: .None, lists_json: "[]", synced_at: 1
@@ -331,10 +348,29 @@ test "a Letterboxd sync drops films only when it has read the whole watchlist" {
                     }
                 }
                 let accounts = post(server, "/api/v1/sources/sync", "{}").json<SyncReply>()?.letterboxd
-                assert [(a.status.clone(), a.stored, a.dropped) for a in accounts] == [("ok", 1u64, 1u64), ("ok", 0, 0), ("unreachable", 0, 0)]
+                let outcome: Map<str, (str, u64)> = []
+                for a in accounts { outcome.insert(a.profile_id.clone(), (a.status.clone(), a.dropped)) }
+                assert outcome.get_cloned(ada) == .Some(("ok", 1))
+                assert outcome.get_cloned(bob) == .Some(("unexpected_answer", 0))
+                assert outcome.get_cloned(cy) == .Some(("unreachable", 0))
+                // The second page was a challenge that answered 200.
+                assert outcome.get_cloned(dee) == .Some(("unexpected_answer", 0))
+                // The site counts two films and shows one, so one was missed.
+                assert outcome.get_cloned(eve) == .Some(("ok", 0))
+
+                let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+                defer keeno.store.Store.close(move store)
+                for (who, wanted) in [(ada, false), (bob, true), (cy, true), (dee, true), (eve, true)] {
+                    let listed = [e.media_id.clone() for e in store.list_letterboxd_entries(who)? if e.in_watchlist]
+                    assert listed.contains("mood") == wanted
+                }
             }
         }
     }
+}
+
+priv fn watchlist_page(total: u64, posters: str, pagination: str) -> str {
+    "<html><body class=\"screen-member-child-page watchlist wide\"><div class=\"js-watchlist-content\" data-num-entries=\"$total\">$posters<div class=\"pagination\">$pagination</div></div></body></html>"
 }
 
 priv fn page(url: str, body: str) -> keeno.net.Canned {
@@ -347,16 +383,21 @@ test "artwork is served from its folder and nowhere else" {
         defer std.r#test.TempDir.close_quiet(move temp)
         std.sys.Fs.make_dir_all(temp.join("art/heat")?)?
         std.sys.Fs.write(temp.join("art/heat/poster_sm.jpg")?, b"jpeg")?
-        provide { keeno.brain.server.ApiWorker(config_for(temp.path())) } {
+        // What `film:amélie:2001` is called on disk.
+        std.sys.Fs.make_dir_all(temp.join("art/film%3aam%c3%a9lie%3a2001")?)?
+        std.sys.Fs.write(temp.join("art/film%3aam%c3%a9lie%3a2001/poster_sm.jpg")?, b"amelie")?
+        provide { Api(config_for(temp.path())) } {
             provide { keeno.brain.server.ApiExchange } {
                 let server = http.TestServer.new(keeno.brain.server.http_config())?
                 let art = server.get("/api/v1/art/heat/poster_sm")
                 assert art.status == 200 && art.body_text()? == "jpeg"
                 assert art.header("Content-Type") == .Some("image/jpeg")
                 assert art.header("Cache-Control") == .Some("public, max-age=86400")
+                let accented = server.get("/api/v1/art/film%3Aam%C3%A9lie%3A2001/poster_sm")
+                assert accented.status == 200 && accented.body_text()? == "amelie"
                 assert is_error(server.get("/api/v1/art/heat/backdrop_hd"), 404)
                 let let_through: Vec<str> = []
-                for bad_path in ["../etc/passwd/poster_sm", "../poster_sm", "%2e%2e/poster_sm", "..%2fetc/poster_sm", "heat/passwd", "heat/poster_sm.jpg", "a%00b/poster_sm"] {
+                for bad_path in ["../etc/passwd/poster_sm", "../poster_sm", "../etc/passwd", "%2e%2e", "%2e%2e/poster_sm", "..%2fetc/poster_sm", "heat/passwd", "heat/poster_sm.jpg", "a%00b/poster_sm"] {
                     let res = server.get("/api/v1/art/$bad_path")
                     if res.status != 400 { let_through.push("$bad_path: ${res.status}") }
                 }
@@ -370,7 +411,7 @@ test "malformed requests get an answer in JSON" {
     provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
         let temp = std.r#test.TempDir.with_prefix("keeno-api")?
         defer std.r#test.TempDir.close_quiet(move temp)
-        provide { keeno.brain.server.ApiWorker(config_for(temp.path())) } {
+        provide { Api(config_for(temp.path())) } {
             provide { keeno.brain.server.ApiExchange } {
                 let server = http.TestServer.new(keeno.brain.server.http_config())?
                 let posts = ["/api/v1/profiles", "/api/v1/streams/resolve", "/api/v1/watch/progress", "/api/v1/channels", "/api/v1/sources", "/api/v1/sources/sync"]

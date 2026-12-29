@@ -30,6 +30,9 @@ priv struct ResolveRequest {
     season: Option<u32>
     episode: Option<u32>
     client_caps: CapsBody = CapsBody {}
+    /// Answer as soon as one stream can start at once in the client's full resolution, for pressing
+    /// Play. Send false to hear from every source, for a list to choose from.
+    fast: bool = true
 }
 
 @derive(std.Json)
@@ -76,29 +79,45 @@ priv struct Wanted {
     episode: Option<u32>
 }
 
-priv fn resolve_streams(config: Config, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { keeno.net.HttpsClient, std.sys.Fs, std.tasks.Tasks } fails { Refusal, keeno.store.Error } {
-    let body = read_json<ResolveRequest>(req)?
-    let wanted = what_to_find(mut store, body)?
-    let files = playable_files(mut store, body, wanted)?
-    let problems: Vec<SourceProblem> = []
-    let addons: Vec<keeno.net.stremio.AddonConfig> = []
-    let torbox: Option<keeno.net.torbox.TorBoxConfig> = .None
+/// The sources that are asked for streams.
+priv struct StreamSources {
+    addons: Vec<keeno.net.stremio.AddonConfig>
+    torbox: Option<keeno.net.torbox.TorBoxConfig>
+    torbox_id: str
+    /// Sources switched on without the setting they need.
+    problems: Vec<SourceProblem>
+}
+
+priv fn stream_sources(mut store: keeno.store.Store) -> StreamSources needs { std.sys.Fs } fails { keeno.store.Error } {
+    let found = StreamSources { addons: [], torbox: .None, torbox_id: "", problems: [] }
     for source in store.list_sources()? {
         if !source.enabled || !(source.kind is .StremioAddon | .TorBox) { continue }
         let .Some(secret) = stored_setting(source) else {
-            problems.push(SourceProblem { source_id: source.id.clone(), reason: "not_configured" })
+            found.problems.push(SourceProblem { source_id: source.id.clone(), reason: "not_configured" })
             continue
         }
         if source.kind == .TorBox {
-            if torbox is .None { torbox = .Some(keeno.net.torbox.TorBoxConfig { api_key: std.Redacted.new(secret) }) }
-        } else if !wanted.imdb_id.is_empty() {
-            addons.push(keeno.net.stremio.AddonConfig {
+            if found.torbox is .None {
+                found.torbox = .Some(keeno.net.torbox.TorBoxConfig { api_key: std.Redacted.new(secret) })
+                found.torbox_id = source.id.clone()
+            }
+        } else {
+            found.addons.push(keeno.net.stremio.AddonConfig {
                 id: source.id.clone(), name: source.name.clone(), manifest_url: std.Redacted.new(secret)
                 // Sources count up from the most important, addons down to the least.
                 priority: (0 - std.num.clamp(source.priority, -1_000_000, 1_000_000)).to_i32()
             })
         }
     }
+    found
+}
+
+priv fn resolve_streams(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Refusal, keeno.store.Error } {
+    let body = read_json<ResolveRequest>(req)?
+    let wanted = what_to_find(mut store, body)?
+    let files = playable_files(mut store, body, wanted)?
+    let sources = stream_sources(mut store)?
+    if wanted.imdb_id.is_empty() { sources.addons.clear() }
     let c = body.client_caps
     let caps = keeno.core.models.ClientCaps {
         max_width: c.max_width, max_height: c.max_height, supports_hdr10: c.supports_hdr10, supports_dv: c.supports_dv
@@ -106,7 +125,19 @@ priv fn resolve_streams(config: Config, mut store: keeno.store.Store, req: http.
         max_audio_channels: c.max_audio_channels, max_bitrate_kbps: c.max_bitrate_kbps
     }
     let local = [local_stream(f) for f in files]
-    let result = keeno.net.racer.race_sources(addons, torbox, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps)
+    let result = if body.fast {
+        state.races.race_to_play(sources.addons, sources.torbox, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps)
+    } else {
+        state.races.race_sources(sources.addons, sources.torbox, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps)
+    }
+    // One episode in 4K says little about a whole series.
+    if wanted.kind == .Movie && !sources.addons.is_empty() {
+        // The streams matter more than the note, so a busy library only costs the note.
+        note_streaming_4k(mut store, sources, body.media_id, result) catch {
+            _ => std.sys.Stdio.eprintln("keeno-brain: couldn't note where a film streams in 4K")
+        }
+    }
+    let problems = sources.problems.clone()
     for e in result.source_errors {
         problems.push(SourceProblem { source_id: e.addon_id.clone(), reason: source_failure(e.failure) })
     }
@@ -149,9 +180,80 @@ priv fn is_imdb_id(id: str) -> bool {
     digits.len() >= 5 && digits.len() <= 12 && std.bytes.of_str(digits).all({ b => b >= '0' && b <= '9' })
 }
 
+// ---------------------------------------------------------------- where films stream in 4K
+
+/// Films one sync looks for. The rest get their turn in the next ones.
+priv const MAX_FILMS_CHECKED: u64 = 40
+
+/// Films looked for at the same time.
+priv const CHECKS_AT_ONCE: u64 = 4
+
+/// How long an answer holds: 12 hours.
+priv const CHECK_LASTS_MS: i64 = 43_200_000
+
+/// The source that can play a film in 4K at once, if `result` has one.
+priv fn source_of_4k(sources: StreamSources, result: keeno.net.racer.RaceResult) -> Option<str> {
+    for s in result.streams {
+        let c = s.candidate
+        // Files on disk are looked up when they are needed.
+        if !(c.source_kind is .StremioAddon | .TorBox) || !c.is_instant() || c.quality_tag == .Cam { continue }
+        if c.width >= 3840 || c.height >= 2160 { return .Some(if c.source_kind == .TorBox { sources.torbox_id.clone() } else { s.addon_id.clone() }) }
+    }
+    .None
+}
+
+/// Remembers whether a film streams in 4K, for the "Now in 4K" shelf. Sources that didn't answer may
+/// still have it, so finding nothing then changes nothing.
+priv fn note_streaming_4k(mut store: keeno.store.Store, sources: StreamSources, media_id: str, result: keeno.net.racer.RaceResult) needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+    if store.get_media(media_id)? is .None { return }
+    let source = source_of_4k(sources, result)
+    if source is .None && (!result.source_errors.is_empty() || !sources.problems.is_empty()) { return }
+    store.record_stream_check(media_id, source, now_ms())?
+}
+
+/// Asks the addons about films on anybody's watchlist that aren't here in 4K, those asked about
+/// longest ago first. Returns how many.
+priv fn check_watchlist_streams(mut store: keeno.store.Store) -> u64 needs { keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { keeno.store.Error } {
+    let sources = stream_sources(mut store)?
+    if sources.addons.is_empty() { return 0 }
+    let now = now_ms()
+    let checks: Map<str, keeno.store.StreamCheck> = []
+    for check in store.list_stream_checks()? { checks.insert(check.media_id.clone(), check.clone()) }
+    let folders = keeno.brain.scanner.active_folders(mut store)?
+    let seen: Set<str> = []
+    // Film, IMDb id, and when it was last asked about.
+    let due: Vec<(str, str, i64)> = []
+    for profile in store.list_profiles()? {
+        for entry in store.list_letterboxd_entries(profile.id)? {
+            if !entry.in_watchlist || entry.watched || !seen.insert(entry.media_id.clone()) { continue }
+            let checked_at = if checks.get_view(entry.media_id) is .Some(check) { check.checked_at } else { 0 }
+            if checked_at > now - CHECK_LASTS_MS { continue }
+            let .Some(film) = store.get_media(entry.media_id)? else { continue }
+            let imdb_id = (film.imdb_id ?? "").clone()
+            if film.kind != .Movie || !is_imdb_id(imdb_id) || keeno.brain.scanner.has_local_4k(mut store, folders, film)? { continue }
+            due.push((film.id.clone(), imdb_id, checked_at))
+        }
+    }
+    due.sort_by { a, b => a.2.cmp(b.2) }
+    due.truncate(MAX_FILMS_CHECKED)
+    // The most capable client there is, so that no 4K stream is left out.
+    let caps = keeno.core.models.ClientCaps.macbook_xdr()
+    let results = std.tasks.for_n_bounded(due.len(), CHECKS_AT_ONCE, { i =>
+        keeno.net.racer.race_to_play(sources.addons, sources.torbox, [], .Movie, due[i].1, .None, .None, caps)
+    })
+    for i in 0..due.len() {
+        let source = source_of_4k(sources, results[i])
+        if source is .None && !results[i].source_errors.is_empty() && checks.get_view(due[i].0) is .Some(before) { source = before.source_id.clone() }
+        // Noted even if a source failed, or a broken one would keep the same films first forever.
+        store.record_stream_check(due[i].0, source, now)?
+    }
+    due.len()
+}
+
 // ---------------------------------------------------------------- local files
 
-/// Files of the film or episode that are there right now: rows outlive an unplugged drive.
+/// Files of the film or episode that are there right now, in folders still in use: rows outlive both
+/// an unplugged drive and a source that was switched off.
 priv fn playable_files(mut store: keeno.store.Store, body: ResolveRequest, wanted: Wanted) -> Vec<keeno.store.LocalFile> needs { std.sys.Fs } fails { keeno.store.Error } {
     let episode_id = body.episode_id.clone()
     if wanted.kind == .Series && episode_id is .None {
@@ -160,9 +262,11 @@ priv fn playable_files(mut store: keeno.store.Store, body: ResolveRequest, wante
         }
         if episode_id is .None { return [] }
     }
+    let folders = keeno.brain.scanner.active_folders(mut store)?
     let files: Vec<keeno.store.LocalFile> = []
     for f in store.list_local_files_for_media(body.media_id)? {
         if wanted.kind == .Series && f.episode_id != episode_id { continue }
+        if !keeno.brain.scanner.is_offered(folders, f) { continue }
         if std.sys.Fs.exists(f.path) ?? false { files.push(f.clone()) }
     }
     files

@@ -1,0 +1,102 @@
+/// `keeno.brain.follower`: keeps the library in step with the media folders while the daemon runs, so
+/// that a film copied to the drive shows up without anybody asking for a sync.
+namespace keeno.brain.follower
+
+/// How often to look for changes, which is also how soon the daemon can quit: 250 ms.
+priv const POLL_NS: u64 = 250_000_000
+
+/// How long to wait after something went wrong: 5 seconds.
+priv const RETRY_NS: u64 = 5_000_000_000
+
+/// Follows every media folder in use until `stop` is set. `changes` counts edits to the sources:
+/// when it moves, the folders are read again.
+pub fn run(data_dir: str, changes: std.sync.Atomic<u64>, stop: std.sync.WaitFlag) needs {
+    http.SseHub, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio
+} {
+    while !stop.is_set() {
+        // Starting over scans every folder, so nothing that a failure interrupted is lost.
+        follow(data_dir, changes, stop) catch {
+            e => {
+                // Holds no path and no setting.
+                std.sys.Stdio.eprintln("keeno-brain: can't follow the media folders, trying again: ${reason_of(e)}")
+                let _ = stop.wait_timeout(RETRY_NS)
+            }
+        }
+    }
+}
+
+priv fn reason_of(error: keeno.brain.scanner.Error) -> str {
+    match error {
+        .FolderUnavailable => "a folder is unavailable"
+        .WatchFailed => "macOS doesn't report changes"
+        .Store { error: cause } => "the library failed: $cause"
+    }
+}
+
+/// Follows the folders in use now. Returns once they are different ones, or `stop` is set.
+priv fn follow(data_dir: str, changes: std.sync.Atomic<u64>, stop: std.sync.WaitFlag) needs {
+    http.SseHub, std.os.Libc, std.sys.Clock, std.sys.Fs
+} fails { keeno.brain.scanner.Error } {
+    let store = keeno.store.Store.open(keeno.store.db_path(data_dir)) catch { error => fail .Store { error } }
+    defer keeno.store.Store.close(move store)
+    // Read before the folders, so that an edit in between is noticed.
+    let seen = changes.load(.Acquire)
+    let folders = active(mut store)?
+    let watcher = keeno.brain.scanner.DirectoryWatcher.open([f.dir.clone() for f in folders])?
+    defer keeno.brain.scanner.DirectoryWatcher.close(move watcher)
+
+    while !stop.is_set() {
+        let now = changes.load(.Acquire)
+        if now != seen {
+            seen = now
+            if !same_folders(folders, active(mut store)?) { return }
+        }
+        let (added, updated) = (0u64, 0u64)
+        let events = watcher.poll()?
+        let now_sec = std.sys.Clock.wall().ns / 1_000_000_000
+        for dir in watcher.take_unscanned() {
+            for folder in folders {
+                if folder.dir != dir || stop.is_set() { continue }
+                let found = keeno.brain.scanner.scan_directory_until(mut store, folder.source_id, dir, now_sec, { => stop.is_set() }) catch {
+                    // The watcher asks for a scan again once the drive is back.
+                    keeno.brain.scanner.Error.FolderUnavailable => continue
+                    _ => ?
+                }
+                added += found.added
+                updated += found.updated
+            }
+        }
+        if !events.is_empty() {
+            // Where a folder really is can change while it is watched, as when its drive is mounted.
+            for folder in active(mut store)? {
+                for event in events {
+                    if !folder.holds(path_of(event)) { continue }
+                    let is_change = keeno.brain.scanner.apply_watch_event(mut store, folder.source_id, folder.dir, event, now_sec) catch {
+                        keeno.brain.scanner.Error.FolderUnavailable => continue
+                        _ => ?
+                    }
+                    if is_change { if event is .Added { .. } { added += 1 } else { updated += 1 } }
+                }
+            }
+        }
+        if added + updated > 0 {
+            keeno.brain.sse.publish(.SyncComplete(keeno.brain.sse.SyncComplete {
+                files_added: added, files_updated: updated, letterboxd_stored: 0, failures: 0
+            }))
+        }
+        let _ = stop.wait_timeout(POLL_NS)
+    }
+}
+
+priv fn active(mut store: keeno.store.Store) -> Vec<keeno.brain.scanner.MediaFolder> needs { std.sys.Fs } fails { keeno.brain.scanner.Error } {
+    keeno.brain.scanner.active_folders(mut store) catch { error => fail .Store { error } }
+}
+
+/// Whether two lists name the same folders, wherever those turn out to be.
+priv fn same_folders(a: Vec<keeno.brain.scanner.MediaFolder>, b: Vec<keeno.brain.scanner.MediaFolder>) -> bool {
+    [(f.source_id.clone(), f.dir.clone()) for f in a] == [(f.source_id.clone(), f.dir.clone()) for f in b]
+}
+
+priv fn path_of(event: keeno.brain.scanner.WatchEvent) -> str {
+    match event { .Added { path } | .Modified { path } | .Removed { path } => path.clone() }
+}
