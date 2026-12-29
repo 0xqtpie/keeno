@@ -1,0 +1,253 @@
+/// Per-Film Color Worlds: turns weighted artwork swatches into six UI colors that keep the film's
+/// hue, stay dark-room safe, and always meet the WCAG contrast floors after `u8` rounding.
+///
+/// `ground`, `surface`, and `hairline` share one shadow hue on an OKLCH lightness ladder;
+/// `ink_accent` carries the film's signature hue. Every input is accepted: unusable weights are
+/// ignored, and artwork without color gets neutral charcoal with a warm ivory accent.
+namespace keeno.core.color_world
+
+/// An opaque, gamma-encoded sRGB color.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct Rgb8 { pub r: u8, pub g: u8, pub b: u8 }
+
+/// One artwork color and its share of the image. Weights are relative and need not sum to 1;
+/// a weight that is not finite and positive makes the swatch count for nothing.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct WeightedSwatch { pub rgb: Rgb8, pub weight: f64 }
+
+/// The palette derived for one film.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct ColorWorld {
+    /// Nocturnal canvas, OKLCH lightness 0.14 to 0.19: dark-room safe, yet light enough to show a tint.
+    pub ground: Rgb8
+    /// Card and rail fill, one step above `ground`.
+    pub surface: Rgb8
+    /// Structural divider, about 0.10 OKLCH lightness above `ground`.
+    pub hairline: Rgb8
+    /// Editorial accent in the film's signature hue.
+    pub ink_accent: Rgb8
+    /// Main text: archival paper, faintly tinted by the accent.
+    pub ink_primary: Rgb8
+    /// Secondary metadata text.
+    pub ink_muted: Rgb8
+}
+
+/// Lowercase `#rrggbb`.
+pub fn Rgb8.to_hex(c: Rgb8) -> str {
+    let out = "#"
+    for channel in [c.r, c.g, c.b] {
+        let v = channel.to_u64()
+        out.push_byte(std.enc.hex_digit_lower(v >> 4) & 127)
+        out.push_byte(std.enc.hex_digit_lower(v & 15) & 127)
+    }
+    out
+}
+
+/// WCAG 2.1 relative luminance in `[0.0, 1.0]`.
+pub fn relative_luminance(c: Rgb8) -> f64 { linear(c).relative_luminance() }
+
+/// WCAG 2.1 contrast ratio in `[1.0, 21.0]`, in either argument order.
+pub fn wcag_contrast(a: Rgb8, b: Rgb8) -> f64 {
+    std.f64.clamp(color.contrast_ratio(linear(a), linear(b)), 1.0, 21.0)
+}
+
+/// Perceptual OKLCH lightness in `[0.0, 1.0]`.
+pub fn oklch_lightness(c: Rgb8) -> f64 { std.f64.clamp(oklab(c).l, 0.0, 1.0) }
+
+/// The Editorial Nocturne palette for titles without artwork, on the obsidian canvas `#0b0a0c`.
+pub fn default_world() -> ColorWorld { build(OBSIDIAN, oklab(OBSIDIAN), IVORY) }
+
+/// Derives a film's palette. Deterministic and total: any swatch list, including an empty one,
+/// yields a palette that meets the contrast floors.
+pub fn derive_color_world(swatches: Vec<WeightedSwatch>) -> ColorWorld {
+    // Relative to the heaviest swatch, so sums stay finite even for weights near `f64.MAX`.
+    let heaviest = 0.0
+    for s in swatches { heaviest = std.f64.max(heaviest, usable_weight(s.weight)) }
+    if heaviest <= 0.0 { return default_world() }
+
+    let total = 0.0
+    let shadow = Lab { l: 0.0, a: 0.0, b: 0.0 }
+    let accent = IVORY
+    let best_score = 0.0
+    for s in swatches {
+        let share = usable_weight(s.weight) / heaviest
+        let lab = oklab(s.rgb)
+
+        // Darker swatches dominate the shadow hue; opposing hues cancel towards neutral.
+        let darkness = 1.0 - std.f64.clamp(lab.l, 0.0, 1.0)
+        let pull = share * darkness * darkness
+        total += pull
+        shadow = Lab { l: shadow.l + pull * lab.l, a: shadow.a + pull * lab.a, b: shadow.b + pull * lab.b }
+
+        // The square root lets a small vivid detail (HAL's eye) beat a large dull field. Dark
+        // swatches count for less, because lifting them to a legible lightness alters them most.
+        let score = chroma_of(lab) * std.f64.sqrt(share) * std.f64.min(lab.l / MIN_ACCENT_LIGHTNESS, 1.0)
+        if chroma_of(lab) >= MIN_ACCENT_CHROMA && score > best_score {
+            best_score = score
+            accent = lab
+        }
+    }
+    // Only pure white has no darkness at all. It carries no shadow hue.
+    if total <= 1e-9 { return compose(Lab { l: 0.5, a: 0.0, b: 0.0 }, accent) }
+    compose(Lab { l: shadow.l / total, a: shadow.a / total, b: shadow.b / total }, accent)
+}
+
+// ---- Palette construction ----
+
+/// Below this chroma a swatch reads as gray, and its hue is mostly rounding noise.
+priv const MIN_ACCENT_CHROMA: f64 = 0.03
+/// Darkest accent worth trying; anything lower fails the contrast target on `surface`.
+priv const MIN_ACCENT_LIGHTNESS: f64 = 0.55
+/// Accent contrast target, above the WCAG AA floor of 4.5.
+priv const ACCENT_CONTRAST: f64 = 4.6
+/// Accent for artwork without color.
+priv const IVORY: Lab = Lab { l: 0.84, a: 0.004, b: 0.045 }
+/// Canvas for titles without artwork.
+priv const OBSIDIAN: Rgb8 = Rgb8 { r: 11, g: 10, b: 12 }
+
+/// The OKLCH limits a dark token must meet after `u8` rounding, and a gray that meets them.
+@derive(Copy)
+priv struct Band { priv lo: f64, priv hi: f64, priv max_chroma: f64, priv gray: Rgb8 }
+
+priv const GROUND: Band = Band { lo: 0.14, hi: 0.19, max_chroma: 0.028, gray: Rgb8 { r: 14, g: 14, b: 14 } }
+priv const SURFACE: Band = Band { lo: 0.19, hi: 0.24, max_chroma: 0.028, gray: Rgb8 { r: 24, g: 24, b: 24 } }
+priv const HAIRLINE: Band = Band { lo: 0.24, hi: 0.30, max_chroma: 0.028, gray: Rgb8 { r: 38, g: 38, b: 38 } }
+
+priv fn compose(shadow: Lab, accent: Lab) -> ColorWorld {
+    // Pitch-black films sit at the bottom of the ground band, brighter ones at the top.
+    let ground_l = 0.145 + 0.04 * std.f64.clamp(shadow.l / 0.5, 0.0, 1.0)
+    let tint = shadow.with_chroma(std.f64.min(0.4 * chroma_of(shadow), 0.025))
+    build(GROUND.nearest(tint.with_lightness(ground_l)), tint, accent)
+}
+
+/// Derives the other five colors from `ground`. `tint` gives the fills their hue and chroma.
+priv fn build(ground: Rgb8, tint: Lab, accent: Lab) -> ColorWorld {
+    let ground_l = oklab(ground).l
+    let surface = SURFACE.nearest(tint.with_lightness(ground_l + 0.05))
+    let hairline = HAIRLINE.nearest(tint.with_lightness(ground_l + 0.10))
+    let ink_accent = legible_accent(accent, ground, surface)
+
+    let ink = oklab(ink_accent)
+    let paper = Lab { l: 0.93, a: 0.001 + 0.05 * ink.a, b: 0.014 + 0.05 * ink.b }
+    ColorWorld {
+        ground, surface, hairline, ink_accent
+        ink_primary: quantize(paper)
+        ink_muted: quantize(paper.with_lightness(0.68))
+    }
+}
+
+/// Raises `accent` in lightness, keeping its hue, until it is legible on both fills.
+priv fn legible_accent(accent: Lab, ground: Rgb8, surface: Rgb8) -> Rgb8 {
+    let start = std.f64.clamp(accent.l, MIN_ACCENT_LIGHTNESS, 0.88)
+    for step in 0..40 {
+        let l = start + 0.01 * step.to_f64()
+        // Chroma scales with lightness, so a dark oxblood stays as saturated once lifted.
+        let chroma = std.f64.clamp(chroma_of(accent) * l / std.f64.max(accent.l, 0.01), 0.045, 0.20)
+        let ink = quantize(accent.with_chroma(chroma).with_lightness(l))
+        if wcag_contrast(ink, ground) >= ACCENT_CONTRAST && wcag_contrast(ink, surface) >= ACCENT_CONTRAST {
+            return ink
+        }
+    }
+    quantize(IVORY)
+}
+
+/// The `u8` color closest to `target` that meets the band. In fills this dark one `u8` step is a
+/// visible share of the tint, and plain rounding can leave the band; this checks the neighbors too.
+/// Tint errors count four times lightness errors: a stray cast shows more than a slightly
+/// lighter black, and a gray target must stay gray.
+priv fn Band.nearest(band: Band, target: Lab) -> Rgb8 {
+    let center = quantize(target)
+    let best = band.gray
+    let best_mismatch = oklab(best).mismatch(target)
+    for r in neighbors(center.r) {
+        for g in neighbors(center.g) {
+            for b in neighbors(center.b) {
+                let candidate = Rgb8 { r, g, b }
+                let lab = oklab(candidate)
+                let fits = lab.l >= band.lo && lab.l <= band.hi && chroma_of(lab) <= band.max_chroma
+                if fits && lab.mismatch(target) < best_mismatch {
+                    best = candidate
+                    best_mismatch = lab.mismatch(target)
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn neighbors(v: u8) -> [u8; 3] {
+    [if v > 0 { v - 1 } else { v }, v, if v < 255 { v + 1 } else { v }]
+}
+
+priv fn usable_weight(w: f64) -> f64 { if std.f64.is_finite(w) && w > 0.0 { w } else { 0.0 } }
+
+// ---- OKLab ----
+// `pkg/color` decodes, encodes, and measures sRGB, but in 0.0.26 its OKLab transform is private.
+// These are the same published matrices (Ottosson, 2021).
+
+@derive(Copy)
+priv struct Lab { priv l: f64, priv a: f64, priv b: f64 }
+
+priv fn linear(c: Rgb8) -> color.Rgb { color.Rgb.from_srgb_u8(c.r, c.g, c.b) }
+
+priv fn oklab(c: Rgb8) -> Lab {
+    let rgb = linear(c)
+    let r = rgb.r.to_f64()
+    let g = rgb.g.to_f64()
+    let b = rgb.b.to_f64()
+    let l = std.f64.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    let m = std.f64.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    let s = std.f64.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    Lab {
+        l: 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s
+        a: 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
+        b: 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+    }
+}
+
+priv fn chroma_of(c: Lab) -> f64 { std.f64.hypot(c.a, c.b) }
+
+priv fn Lab.with_lightness(c: Lab, l: f64) -> Lab { Lab { l, a: c.a, b: c.b } }
+
+/// Same hue at `chroma`. A gray has no hue and stays gray.
+priv fn Lab.with_chroma(c: Lab, chroma: f64) -> Lab {
+    let now = chroma_of(c)
+    if now < 1e-4 { return Lab { l: c.l, a: 0.0, b: 0.0 } }
+    Lab { l: c.l, a: c.a * chroma / now, b: c.b * chroma / now }
+}
+
+priv fn Lab.mismatch(c: Lab, to: Lab) -> f64 { std.f64.hypot(c.l - to.l, 4.0 * std.f64.hypot(c.a - to.a, c.b - to.b)) }
+
+priv fn Lab.to_linear(c: Lab) -> (f64, f64, f64) {
+    let x = c.l + 0.3963377774 * c.a + 0.2158037573 * c.b
+    let y = c.l - 0.1055613458 * c.a - 0.0638541728 * c.b
+    let z = c.l - 0.0894841775 * c.a - 1.2914855480 * c.b
+    let l = x * x * x
+    let m = y * y * y
+    let s = z * z * z
+    (4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+     -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+     -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s)
+}
+
+priv fn Lab.in_gamut(c: Lab) -> bool {
+    let (r, g, b) = c.to_linear()
+    std.f64.min(r, std.f64.min(g, b)) >= -1e-6 && std.f64.max(r, std.f64.max(g, b)) <= 1.000001
+}
+
+/// Rounds to sRGB. Out-of-gamut colors first lose chroma, not hue or lightness.
+priv fn quantize(c: Lab) -> Rgb8 {
+    let mapped = c
+    if !c.in_gamut() {
+        let chroma = chroma_of(c)
+        let lo = 0.0
+        let hi = 1.0
+        for _ in 0..20 {
+            let mid = 0.5 * (lo + hi)
+            if c.with_chroma(chroma * mid).in_gamut() { lo = mid } else { hi = mid }
+        }
+        mapped = c.with_chroma(chroma * lo)
+    }
+    let (r, g, b) = mapped.to_linear()
+    Rgb8 { r: color.to_srgb_u8_f64(r), g: color.to_srgb_u8_f64(g), b: color.to_srgb_u8_f64(b) }
+}

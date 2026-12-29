@@ -1,0 +1,210 @@
+namespace keeno.core.color_world
+
+priv fn hex(bits: u32) -> Rgb8 {
+    Rgb8 { r: ((bits >> 16) & 255).to_u8(), g: ((bits >> 8) & 255).to_u8(), b: (bits & 255).to_u8() }
+}
+
+priv fn swatch(bits: u32, weight: f64) -> WeightedSwatch { WeightedSwatch { rgb: hex(bits), weight } }
+
+priv fn near(a: f64, b: f64, tolerance: f64) -> bool { (a - b).abs() <= tolerance }
+
+/// OKLCH hue in degrees, `[0, 360)`.
+priv fn hue(c: Rgb8) -> f64 {
+    let lab = oklab(c)
+    std.f64.rem_euclid(std.f64.atan2(lab.b, lab.a) * 360.0 / std.f64.TAU, 360.0)
+}
+
+/// Shortest distance between two hues, in degrees.
+priv fn hue_gap(a: Rgb8, b: Rgb8) -> f64 {
+    let d = (hue(a) - hue(b)).abs()
+    std.f64.min(d, 360.0 - d)
+}
+
+/// The first promise `w` breaks, or `""`.
+priv fn broken_promise(w: ColorWorld) -> str {
+    let ground = oklab(w.ground)
+    let surface = oklab(w.surface)
+    let hairline = oklab(w.hairline)
+    if ground.l < 0.14 || ground.l > 0.19 { return "ground lightness" }
+    if chroma_of(ground) > 0.028 { return "ground chroma" }
+    if relative_luminance(w.ground) > 0.015 { return "ground luminance" }
+    if surface.l < 0.19 || surface.l > 0.24 { return "surface lightness" }
+    if chroma_of(surface) > 0.028 { return "surface chroma" }
+    if !near(surface.l - ground.l, 0.05, 0.01) { return "surface step" }
+    if hairline.l < 0.24 || hairline.l > 0.30 { return "hairline lightness" }
+    if !near(hairline.l - ground.l, 0.10, 0.01) { return "hairline step" }
+    if wcag_contrast(w.ink_accent, w.ground) < 4.5 { return "accent on ground" }
+    if wcag_contrast(w.ink_accent, w.surface) < 4.5 { return "accent on surface" }
+    if wcag_contrast(w.ink_primary, w.ground) < 10.0 { return "primary on ground" }
+    if wcag_contrast(w.ink_muted, w.ground) < 4.5 { return "muted on ground" }
+    if wcag_contrast(w.ink_muted, w.surface) < 4.5 { return "muted on surface" }
+    ""
+}
+
+priv fn is_hex_color(s: str) -> bool {
+    if s.len() != 7 || !s.starts_with("#") { return false }
+    for i in 1..7 {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn draw_rgb(mut t: std.Tape) -> Rgb8 {
+    Rgb8 { r: t.pick(256).to_u8(), g: t.pick(256).to_u8(), b: t.pick(256).to_u8() }
+}
+
+priv fn draw_weight(mut t: std.Tape) -> f64 {
+    match t.pick(10) {
+        0 => 0.0
+        1 => -1.0
+        2 => std.f64.NAN
+        3 => std.f64.INFINITY
+        4 => std.f64.NEG_INFINITY
+        5 => std.f64.MAX
+        6 => std.f64.MIN_POSITIVE
+        _ => t.pick(1001).to_f64() / 1000.0
+    }
+}
+
+test "to_hex pads and lowercases" {
+    assert hex(0x0b0a0c).to_hex() == "#0b0a0c"
+    assert hex(0xFFFFFF).to_hex() == "#ffffff"
+    assert hex(0).to_hex() == "#000000"
+}
+
+test "luminance, contrast, and lightness match reference values" {
+    let white = hex(0xffffff)
+    let black = hex(0)
+    assert near(relative_luminance(white), 1.0, 1e-6)
+    assert relative_luminance(black) == 0.0
+    assert near(relative_luminance(hex(0xff0000)), 0.2126, 1e-6)
+    assert near(wcag_contrast(white, black), 21.0, 1e-6)
+    assert wcag_contrast(white, black) == wcag_contrast(black, white)
+    assert wcag_contrast(white, white) == 1.0
+    // WebAIM's canonical AA boundary gray.
+    assert near(wcag_contrast(hex(0x767676), white), 4.54, 0.005)
+    assert near(oklch_lightness(white), 1.0, 1e-6)
+    assert oklch_lightness(black) == 0.0
+    // CSS Color 4: red is oklch(0.628 0.2577 29.23), blue is oklch(0.452 0.3132 264.05).
+    assert near(oklch_lightness(hex(0xff0000)), 0.628, 0.001)
+    assert near(hue(hex(0xff0000)), 29.23, 0.05)
+    assert near(oklch_lightness(hex(0x0000ff)), 0.452, 0.001)
+}
+
+test "OKLab rounding agrees with pkg/color's OKLCH parser" {
+    assert quantize(oklab(hex(0xb3261e))) == hex(0xb3261e)
+    let angle = 150.0 * std.f64.TAU / 360.0
+    let green = quantize(Lab { l: 0.6, a: 0.1 * std.f64.cos(angle), b: 0.1 * std.f64.sin(angle) })
+    let want = color.parse_oklch("oklch(0.6 0.1 150)")
+    assert want == .Some((green.r.to_u32() << 24) | (green.g.to_u32() << 16) | (green.b.to_u32() << 8) | 255)
+}
+
+test "In the Mood for Love pairs an oxblood ground with an amber accent" {
+    let w = derive_color_world([swatch(0x2a0a0c, 0.45), swatch(0x6b1a1e, 0.30), swatch(0xc8842a, 0.20), swatch(0x1f3a2e, 0.05)])
+    assert broken_promise(w) == ""
+    assert hue_gap(w.ink_accent, hex(0xc8842a)) < 6.0
+    assert w.ground.r > w.ground.g && w.ground.r > w.ground.b
+}
+
+test "2001 is near black with a HAL-red accent" {
+    let w = derive_color_world([swatch(0x020203, 0.90), swatch(0xd8dce0, 0.08), swatch(0xd4140c, 0.02)])
+    assert broken_promise(w) == ""
+    assert hue_gap(w.ink_accent, hex(0xd4140c)) < 6.0
+    assert oklch_lightness(w.ground) < 0.16
+}
+
+test "Drive My Car takes Saab red over its larger dull fields" {
+    let w = derive_color_world([swatch(0x2b2d30, 0.50), swatch(0xa89f91, 0.38), swatch(0xb3261e, 0.12)])
+    assert broken_promise(w) == ""
+    assert hue_gap(w.ink_accent, hex(0xb3261e)) < 6.0
+}
+
+test "a lone extreme color still gives a legible dark world" {
+    for bits in [0xffffffu32, 0x000000, 0x0000ff, 0xff0000, 0x00ff00, 0xffff00, 0x00ffff, 0xff00ff, 0x808080, 0x010000] {
+        assert broken_promise(derive_color_world([swatch(bits, 1.0)])) == ""
+    }
+}
+
+test "saturated blue keeps a blue accent and a blue-tinted ground" {
+    let w = derive_color_world([swatch(0x0000ff, 1.0)])
+    assert hue_gap(w.ink_accent, hex(0x0000ff)) < 6.0
+    assert w.ground.b > w.ground.r && w.ground.b > w.ground.g
+}
+
+test "grayscale artwork gets neutral fills and an ivory accent" {
+    let w = derive_color_world([swatch(0x101010, 0.6), swatch(0x808080, 0.3), swatch(0xf0f0f0, 0.1)])
+    assert broken_promise(w) == ""
+    for c in [w.ground, w.surface, w.hairline] { assert c.r == c.g && c.g == c.b }
+    assert w.ink_accent == default_world().ink_accent
+    assert w.ink_accent.r > w.ink_accent.g && w.ink_accent.g > w.ink_accent.b
+}
+
+test "every gray gets untinted fills" {
+    for v in 0..256 {
+        let w = derive_color_world([WeightedSwatch { rgb: Rgb8 { r: v.to_u8(), g: v.to_u8(), b: v.to_u8() }, weight: 1.0 }])
+        for c in [w.ground, w.surface, w.hairline] { assert c.r == c.g && c.g == c.b }
+        assert broken_promise(w) == ""
+    }
+}
+
+test "without a usable swatch the default world is used" {
+    assert broken_promise(default_world()) == ""
+    assert default_world().ground.to_hex() == "#0b0a0c"
+    assert derive_color_world([]) == default_world()
+    let unusable: Vec<WeightedSwatch> = [
+        swatch(0xff0000, std.f64.NAN), swatch(0xff0000, -1.0), swatch(0xff0000, 0.0),
+        swatch(0xff0000, std.f64.INFINITY), swatch(0xff0000, std.f64.NEG_INFINITY),
+    ]
+    assert derive_color_world(unusable) == default_world()
+}
+
+test "unusable weights do not affect the others" {
+    let clean = derive_color_world([swatch(0x14202b, 0.7), swatch(0x2f6f9f, 0.3)])
+    let noisy = derive_color_world([
+        swatch(0xff0000, std.f64.NAN), swatch(0x14202b, 0.7), swatch(0x00ff00, -5.0), swatch(0x2f6f9f, 0.3),
+    ])
+    assert noisy == clean
+}
+
+test "only relative weights matter" {
+    let small = derive_color_world([swatch(0x14202b, 0.5), swatch(0x2f6f9f, 0.25)])
+    let huge = derive_color_world([swatch(0x14202b, std.f64.MAX), swatch(0x2f6f9f, std.f64.MAX / 2.0)])
+    assert small == huge
+}
+
+test "a world survives a JSON round trip" {
+    let w = derive_color_world([swatch(0x2a0a0c, 0.6), swatch(0xc8842a, 0.4)])
+    assert std.json.decode<ColorWorld>(std.json.encode(w))? == w
+}
+
+test "every swatch list yields a dark, legible world" {
+    verify.property(name: "color world promises", seed: 69, trials: 2000) { mut t =>
+        let swatches: Vec<WeightedSwatch> = []
+        for _ in 0..t.pick(9) { swatches.push(WeightedSwatch { rgb: draw_rgb(mut t), weight: draw_weight(mut t) }) }
+        let w = derive_color_world(swatches)
+        t.show("world", w)
+        t.show("broken", broken_promise(w))
+        broken_promise(w) == ""
+    }
+}
+
+test "every single color yields a dark, legible world in its own hue" {
+    verify.property(name: "single color world", seed: 70, trials: 2000) { mut t =>
+        let c = draw_rgb(mut t)
+        let w = derive_color_world([WeightedSwatch { rgb: c, weight: 1.0 }])
+        t.show("world", w)
+        let keeps_hue = chroma_of(oklab(c)) < MIN_ACCENT_CHROMA || hue_gap(c, w.ink_accent) < 6.0
+        broken_promise(w) == "" && keeps_hue
+    }
+}
+
+test "contrast is symmetric and bounded, and hex is always #rrggbb" {
+    verify.property(name: "contrast and hex", seed: 71, trials: 1000) { mut t =>
+        let a = draw_rgb(mut t)
+        let b = draw_rgb(mut t)
+        let ratio = wcag_contrast(a, b)
+        let l = oklch_lightness(a)
+        ratio == wcag_contrast(b, a) && ratio >= 1.0 && ratio <= 21.0 && l >= 0.0 && l <= 1.0 && is_hex_color(a.to_hex())
+    }
+}

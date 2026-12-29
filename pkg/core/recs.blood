@@ -1,0 +1,461 @@
+/// `keeno.core.recs`: watch-history recommendations. It learns a profile's taste from what was
+/// finished, rewatched, and rated, scores the catalog against it in integer arithmetic, and lays
+/// the result out as editorial shelves. The same inputs always give the same shelves.
+namespace keeno.core.recs
+
+pub struct CatalogTitle {
+    pub media_id: str
+    pub title: str
+    pub kind: keeno.core.MediaKind
+    /// Zero when unknown, as is `runtime_min`.
+    pub year: u32
+    pub runtime_min: u32
+    pub genres: Vec<str>
+    pub directors: Vec<str>
+    pub keywords: Vec<str>
+    pub similar_ids: Vec<str>
+    pub vote_avg_x10: u32
+    pub cached_4k: bool
+}
+
+pub struct WatchSignal {
+    pub media_id: str
+    pub completed: bool
+    pub play_count: u32
+    /// Zero is unrated; 1 to 10 are half a star to five stars.
+    pub rating_half_stars: u8
+    pub in_watchlist: bool
+    pub last_watched_sec: i64
+}
+
+pub struct ScoredTitle {
+    pub media_id: str
+    pub score: i64
+    /// Why the title is here, ready to show, such as `Directed by Michael Mann`.
+    pub primary_reason: str
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ShelfKind {
+    BecauseYouWatched
+    WatchlistOverlap
+    AcclaimedByTaste
+    Under100Minutes
+    NowIn4K
+    LateNightComfort
+}
+
+pub struct RecShelf {
+    pub kind: ShelfKind
+    pub title: str
+    /// The watched title behind a `BecauseYouWatched` shelf.
+    pub seed_media_id: Option<str>
+    pub items: Vec<ScoredTitle>
+}
+
+/// How far each kind of match moves a score.
+const SIMILAR_WEIGHT: i64 = 5
+const DIRECTOR_WEIGHT: i64 = 4
+const GENRE_WEIGHT: i64 = 3
+const KEYWORD_WEIGHT: i64 = 3
+const DECADE_WEIGHT: i64 = 1
+const WATCHLIST_BONUS: i64 = 150
+
+/// A seed shelf ranks by its tie to the seed first; these outweigh ordinary taste scores.
+const SEED_SIMILAR: i64 = 100_000
+const SEED_DIRECTOR: i64 = 50_000
+const SEED_SHARED: i64 = 10_000
+
+const MAX_SEED_SHELVES: u64 = 3
+const ACCLAIMED_VOTE_X10: u32 = 75
+/// Three stars: below it a title was disliked, above it liked.
+const NEUTRAL_HALF_STARS: u8 = 6
+
+/// Running total of the signals that touched one genre, director, keyword, decade, or title.
+@derive(Copy, std.Default)
+priv struct Affinity {
+    sum: i64 = 0
+    count: i64 = 0
+}
+
+/// Mean signal in hundredths, pulled toward zero until several signals agree.
+priv fn strength(a: Affinity) -> i64 { a.sum * 100 / (a.count + 2) }
+
+priv struct Taste {
+    genres: Map<str, Affinity>
+    directors: Map<str, Affinity>
+    keywords: Map<str, Affinity>
+    decades: Map<u32, Affinity>
+    /// By the media id each watched title calls similar.
+    similar: Map<str, Affinity>
+}
+
+/// The profile's standing with one title.
+@derive(Copy)
+priv struct Standing {
+    opinion: i64
+    completed: bool
+    disliked: bool
+    in_watchlist: bool
+    comfort: bool
+}
+
+/// A catalog title with its score. `taste` is the part learned from watch history.
+priv struct Candidate {
+    at: u64
+    taste: i64
+    scored: ScoredTitle
+    comfort: bool
+}
+
+/// The strongest reason found so far.
+priv struct Reason {
+    points: i64
+    text: str
+}
+
+priv fn Reason.offer(mut r: Reason, points: i64, text: str) {
+    if points > r.points {
+        r.points = points
+        r.text = text.clone()
+    }
+}
+
+/// What one signal says about the profile's taste, from -10 to 14. A rating speaks for itself; an
+/// unrated title counts for being finished. Rewatching something not disliked adds to it.
+priv fn opinion_of(s: WatchSignal) -> i64 {
+    let rating = std.num.min(s.rating_half_stars, 10)
+    let base: i64 = if rating > 0 {
+        (rating.to_i64() - NEUTRAL_HALF_STARS.to_i64()) * 2
+    } else if s.completed {
+        3
+    } else if s.in_watchlist {
+        1
+    } else {
+        0
+    }
+    if base < 0 || !s.completed || s.play_count < 2 { return base }
+    base + std.num.min(s.play_count - 1, 3).to_i64() * 2
+}
+
+/// Each title's standing. If an id has several signals the first sets the opinion, but any of them
+/// can mark the title completed.
+priv fn standings(signals: Vec<WatchSignal>) -> Map<str, Standing> {
+    let out: Map<str, Standing> = []
+    for s in signals {
+        let opinion = opinion_of(s)
+        let disliked = s.rating_half_stars > 0 && opinion < 0
+        let fresh = Standing {
+            opinion
+            completed: s.completed
+            disliked
+            in_watchlist: s.in_watchlist
+            comfort: s.completed && s.play_count >= 2 && !disliked
+        }
+        let next = match out.get_cloned(s.media_id) {
+            .Some(old) => Standing {
+                completed: old.completed || fresh.completed
+                disliked: old.disliked || fresh.disliked
+                in_watchlist: old.in_watchlist || fresh.in_watchlist
+                comfort: (old.comfort || fresh.comfort) && !old.disliked && !fresh.disliked
+                ..old
+            }
+            .None => fresh
+        }
+        out.insert(s.media_id.clone(), next)
+    }
+    out
+}
+
+priv fn standing_of(standing: Map<str, Standing>, media_id: str) -> Standing {
+    standing.get_cloned(media_id) ?? Standing {
+        opinion: 0
+        completed: false
+        disliked: false
+        in_watchlist: false
+        comfort: false
+    }
+}
+
+/// Seen already, or rated poorly without being finished: never a discovery.
+priv fn is_spent(s: Standing) -> bool { s.completed || s.disliked }
+
+priv fn note<K: std.Eq + std.Hash>(mut into: Map<K, Affinity>, move key: K, opinion: i64) {
+    let old = into.get_cloned(key) ?? Affinity {}
+    into.insert(key, Affinity { sum: old.sum + opinion, count: old.count + 1 })
+}
+
+priv fn decade_of(year: u32) -> u32 { year / 10 * 10 }
+
+/// Catalog positions with repeated ids dropped, first entry first.
+priv fn distinct_titles(catalog: Vec<CatalogTitle>) -> Vec<u64> {
+    let seen: Set<str> = []
+    let out: Vec<u64> = []
+    for i in 0..catalog.len() {
+        let .Some(t) = catalog.get_view(i) else { continue }
+        if seen.insert(t.media_id.clone()) { out.push(i) }
+    }
+    out
+}
+
+priv fn learn(catalog: Vec<CatalogTitle>, standing: Map<str, Standing>) -> Taste {
+    let taste = Taste { genres: [], directors: [], keywords: [], decades: [], similar: [] }
+    for i in distinct_titles(catalog) {
+        let .Some(t) = catalog.get_view(i) else { continue }
+        let opinion = standing_of(standing, t.media_id).opinion
+        if opinion == 0 { continue }
+        for g in t.genres { note(mut taste.genres, g.clone(), opinion) }
+        for d in t.directors { note(mut taste.directors, d.clone(), opinion) }
+        for k in t.keywords { note(mut taste.keywords, k.clone(), opinion) }
+        for id in t.similar_ids { note(mut taste.similar, id.clone(), opinion) }
+        if t.year > 0 { note(mut taste.decades, decade_of(t.year), opinion) }
+    }
+    taste
+}
+
+/// How well a title's names match what the profile likes, and the best-liked of them. The total is
+/// averaged over the names, or over `least` if there are fewer, so a long tag list earns nothing.
+priv fn match_names(names: Vec<str>, liked: Map<str, Affinity>, least: u64) -> (i64, str) {
+    let total: i64 = 0
+    let best: i64 = 0
+    let best_name = ""
+    for name in names {
+        let s = strength(liked.get_cloned(name) ?? Affinity {})
+        total += s
+        if s > best {
+            best = s
+            best_name = name.clone()
+        }
+    }
+    (total / std.num.max(names.len(), least).to_i64(), best_name)
+}
+
+/// Affinity through `similar_ids`, whichever of the two titles lists the other.
+priv fn similar_strength(t: CatalogTitle, taste: Taste, standing: Map<str, Standing>) -> i64 {
+    let a = taste.similar.get_cloned(t.media_id) ?? Affinity {}
+    for id in t.similar_ids {
+        let opinion = standing_of(standing, id).opinion
+        if opinion != 0 { a = Affinity { sum: a.sum + opinion, count: a.count + 1 } }
+    }
+    strength(a)
+}
+
+priv fn stars_text(vote_x10: u32) -> str { "${vote_x10 / 10}.${vote_x10 % 10}" }
+
+priv fn score_title(at: u64, t: CatalogTitle, taste: Taste, standing: Map<str, Standing>) -> Candidate {
+    let own = standing_of(standing, t.media_id)
+    let reason = Reason { points: 0, text: "" }
+
+    let similar = similar_strength(t, taste, standing) * SIMILAR_WEIGHT
+    reason.offer(similar, "Similar to titles you love")
+    let (director_fit, director) = match_names(t.directors, taste.directors, 1)
+    reason.offer(director_fit * DIRECTOR_WEIGHT, "Directed by $director")
+    let (genre_fit, genre) = match_names(t.genres, taste.genres, 1)
+    reason.offer(genre_fit * GENRE_WEIGHT, "Because you like $genre")
+    let (keyword_fit, keyword) = match_names(t.keywords, taste.keywords, 3)
+    reason.offer(keyword_fit * KEYWORD_WEIGHT, "More $keyword")
+    let decade = decade_of(t.year)
+    let decade_fit = strength(taste.decades.get_cloned(decade) ?? Affinity {})
+    reason.offer(decade_fit * DECADE_WEIGHT, "From the ${decade}s")
+
+    let learned = similar + director_fit * DIRECTOR_WEIGHT + genre_fit * GENRE_WEIGHT
+        + keyword_fit * KEYWORD_WEIGHT + decade_fit * DECADE_WEIGHT
+    let wanted = if own.in_watchlist { WATCHLIST_BONUS } else { 0 }
+    let vote = std.num.min(t.vote_avg_x10, 100)
+
+    let text = if own.comfort {
+        "A favorite to rewatch"
+    } else if reason.points > 0 && reason.points >= wanted {
+        reason.text.clone()
+    } else if own.in_watchlist {
+        "On your watchlist"
+    } else if vote >= ACCLAIMED_VOTE_X10 {
+        "Rated ${stars_text(vote)}"
+    } else {
+        "New to you"
+    }
+    Candidate {
+        at
+        taste: learned
+        scored: ScoredTitle {
+            media_id: t.media_id.clone()
+            score: learned + wanted + vote.to_i64()
+            primary_reason: text
+        }
+        comfort: own.comfort
+    }
+}
+
+/// Best score first; equal scores order by media id.
+priv fn rank(a: ScoredTitle, b: ScoredTitle) -> Ordering {
+    if a.score != b.score { return b.score.cmp(a.score) }
+    std.text.cmp(a.media_id, b.media_id)
+}
+
+/// Every title worth offering, best first: discoveries plus comfort rewatches.
+priv fn candidates(catalog: Vec<CatalogTitle>, standing: Map<str, Standing>) -> Vec<Candidate> {
+    let taste = learn(catalog, standing)
+    let out: Vec<Candidate> = []
+    for i in distinct_titles(catalog) {
+        let .Some(t) = catalog.get_view(i) else { continue }
+        let own = standing_of(standing, t.media_id)
+        if is_spent(own) && !own.comfort { continue }
+        out.push(score_title(i, t, taste, standing))
+    }
+    out.sort_by { a, b => rank(a.scored, b.scored) }
+    out
+}
+
+/// Ids on both watchlists, once each, in `watchlist_a`'s order.
+pub fn watchlist_overlap(watchlist_a: Vec<str>, watchlist_b: Vec<str>) -> Vec<str> {
+    let theirs: Set<str> = []
+    for id in watchlist_b { let _ = theirs.insert(id.clone()) }
+    let out: Vec<str> = []
+    // Removing each match keeps a repeated id from matching twice.
+    for id in watchlist_a { if theirs.remove(id) { out.push(id.clone()) } }
+    out
+}
+
+/// Scores the catalog against the profile's taste, best first. Completed and disliked titles are
+/// left out, except comfort titles: completed at least twice and not disliked.
+pub fn score_catalog(catalog: Vec<CatalogTitle>, signals: Vec<WatchSignal>) -> Vec<ScoredTitle> {
+    [c.scored.clone() for c in candidates(catalog, standings(signals))]
+}
+
+/// The liked, completed titles to build "Because You Watched" shelves from, latest watch first.
+priv fn seed_titles(
+    catalog: Vec<CatalogTitle>,
+    signals: Vec<WatchSignal>,
+    standing: Map<str, Standing>,
+) -> Vec<u64> {
+    let watched_at: Map<str, i64> = []
+    for s in signals {
+        let latest = std.num.max(watched_at.get_cloned(s.media_id) ?? std.i64.MIN, s.last_watched_sec)
+        watched_at.insert(s.media_id.clone(), latest)
+    }
+    let seeds: Vec<(u64, ScoredTitle)> = []
+    for i in distinct_titles(catalog) {
+        let .Some(t) = catalog.get_view(i) else { continue }
+        let own = standing_of(standing, t.media_id)
+        if !own.completed || own.disliked || own.opinion <= 0 { continue }
+        let at = watched_at.get_cloned(t.media_id) ?? std.i64.MIN
+        seeds.push((i, ScoredTitle { media_id: t.media_id.clone(), score: at, primary_reason: "" }))
+    }
+    seeds.sort_by { a, b => rank(a.1, b.1) }
+    [s.0 for s in seeds]
+}
+
+priv fn shared(a: Vec<str>, b: Vec<str>) -> Vec<str> { watchlist_overlap(a, b) }
+
+/// `c` as an item on `seed`'s shelf, or `.None` when nothing real ties the two together: a
+/// similar-title link, a director, or two genres or keywords in common.
+priv fn tie_to_seed(seed: CatalogTitle, t: CatalogTitle, c: Candidate) -> Option<ScoredTitle> {
+    let linked = seed.similar_ids.contains(t.media_id) || t.similar_ids.contains(seed.media_id)
+    let directors = shared(seed.directors, t.directors)
+    let genres = shared(seed.genres, t.genres).len()
+    let keywords = shared(seed.keywords, t.keywords).len()
+    if !linked && directors.is_empty() && genres + keywords < 2 { return .None }
+
+    let tie = std.num.min(genres + keywords, 4).to_i64() * SEED_SHARED
+    if linked { tie += SEED_SIMILAR }
+    if !directors.is_empty() { tie += SEED_DIRECTOR }
+    let reason = if directors.get_view(0) is .Some(name) {
+        "Also directed by $name"
+    } else if linked {
+        "Similar to ${seed.title}"
+    } else {
+        "In the spirit of ${seed.title}"
+    }
+    .Some(ScoredTitle { media_id: t.media_id.clone(), score: tie + c.scored.score, primary_reason: reason })
+}
+
+/// `item` with a reason that fits its shelf.
+priv fn with_reason(item: ScoredTitle, reason: str) -> ScoredTitle {
+    ScoredTitle { media_id: item.media_id.clone(), score: item.score, primary_reason: reason.clone() }
+}
+
+priv fn push_shelf(
+    mut shelves: Vec<RecShelf>,
+    kind: ShelfKind,
+    title: str,
+    seed: Option<str>,
+    items: Vec<ScoredTitle>,
+    limit: u64,
+) {
+    let kept = items.clone()
+    kept.truncate(limit)
+    if kept.is_empty() { return }
+    shelves.push(RecShelf { kind, title: title.clone(), seed_media_id: seed.clone(), items: kept })
+}
+
+/// Lays out a profile's shelves, best title first on each, with empty shelves left out: up to three
+/// "Because You Watched" rows, which share no titles, then "Watchlist Overlap" with
+/// `partner_watchlist`, "Now in 4K" (titles on either watchlist), "Under 100 Minutes" (films only),
+/// "Acclaimed by Your Taste", and "Late Night Comfort". Only that last shelf holds titles the profile
+/// has completed.
+pub fn build_shelves(
+    catalog: Vec<CatalogTitle>,
+    signals: Vec<WatchSignal>,
+    partner_watchlist: Vec<str>,
+    max_per_shelf: u64,
+) -> Vec<RecShelf> {
+    let shelves: Vec<RecShelf> = []
+    if max_per_shelf == 0 { return shelves }
+    let standing = standings(signals)
+    let ranked = candidates(catalog, standing)
+
+    let used: Set<str> = []
+    for at in seed_titles(catalog, signals, standing) {
+        if shelves.len() >= MAX_SEED_SHELVES { break }
+        let .Some(seed) = catalog.get_view(at) else { continue }
+        let items: Vec<ScoredTitle> = []
+        for c in ranked {
+            if c.comfort || used.contains(c.scored.media_id) { continue }
+            let .Some(t) = catalog.get_view(c.at) else { continue }
+            if tie_to_seed(seed, t, c) is .Some(item) { items.push(item.clone()) }
+        }
+        items.sort_by { a, b => rank(a, b) }
+        items.truncate(max_per_shelf)
+        for item in items { let _ = used.insert(item.media_id.clone()) }
+        push_shelf(
+            mut shelves,
+            .BecauseYouWatched,
+            "Because You Watched ${seed.title}",
+            .Some(seed.media_id.clone()),
+            items,
+            max_per_shelf,
+        )
+    }
+
+    let own_list = [s.media_id.clone() for s in signals if s.in_watchlist]
+    let shared_ids: Set<str> = []
+    for id in watchlist_overlap(own_list, partner_watchlist) { let _ = shared_ids.insert(id.clone()) }
+    let wished: Set<str> = []
+    for id in own_list { let _ = wished.insert(id.clone()) }
+    for id in partner_watchlist { let _ = wished.insert(id.clone()) }
+
+    let overlap: Vec<ScoredTitle> = []
+    let in_4k: Vec<ScoredTitle> = []
+    let short: Vec<ScoredTitle> = []
+    let acclaimed: Vec<ScoredTitle> = []
+    let comfort: Vec<ScoredTitle> = []
+    for c in ranked {
+        if c.comfort {
+            comfort.push(c.scored.clone())
+            continue
+        }
+        let .Some(t) = catalog.get_view(c.at) else { continue }
+        if shared_ids.contains(t.media_id) { overlap.push(with_reason(c.scored, "On both your watchlists")) }
+        if t.cached_4k && wished.contains(t.media_id) { in_4k.push(c.scored.clone()) }
+        if t.kind == .Movie && t.runtime_min > 0 && t.runtime_min < 100 {
+            short.push(with_reason(c.scored, "${t.runtime_min} minutes"))
+        }
+        if t.vote_avg_x10 >= ACCLAIMED_VOTE_X10 && c.taste > 0 { acclaimed.push(c.scored.clone()) }
+    }
+    push_shelf(mut shelves, .WatchlistOverlap, "Watchlist Overlap", .None, overlap, max_per_shelf)
+    push_shelf(mut shelves, .NowIn4K, "Now in 4K", .None, in_4k, max_per_shelf)
+    push_shelf(mut shelves, .Under100Minutes, "Under 100 Minutes", .None, short, max_per_shelf)
+    push_shelf(mut shelves, .AcclaimedByTaste, "Acclaimed by Your Taste", .None, acclaimed, max_per_shelf)
+    push_shelf(mut shelves, .LateNightComfort, "Late Night Comfort", .None, comfort, max_per_shelf)
+    shelves
+}

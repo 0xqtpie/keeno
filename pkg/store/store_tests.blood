@@ -1,6 +1,707 @@
 namespace keeno.store
 
+// Fixtures. Ids are short on purpose: `you` and `partner` are solo, `us` is their Together profile.
+
+priv fn a_profile(id: str, kind: keeno.core.models.ProfileKind, created_at: i64) -> Profile {
+    Profile { id: id.clone(), name: "Name of $id", kind, letterboxd_handle: .None, avatar_color: "#c8a45c", created_at }
+}
+
+priv fn a_film(id: str, title: str, tmdb_id: i64) -> MediaItem {
+    MediaItem {
+        id: id.clone(), kind: .Movie, tmdb_id: .Some(tmdb_id), imdb_id: .None, title: title.clone(),
+        original_title: .None, year: .None, runtime_min: .None, aspect_ratio: .None, director: .None,
+        cinematographer: .None, overview: .None, genres_json: "[]", poster_path: .None,
+        backdrop_path: .None, palette_json: .None, updated_at: 1,
+    }
+}
+
+priv fn a_series(id: str, title: str, tmdb_id: i64) -> MediaItem { MediaItem { kind: .Series, ..a_film(id, title, tmdb_id) } }
+
+priv fn an_episode(id: str, series_id: str, season: i64, episode: i64) -> Episode {
+    Episode {
+        id: id.clone(), series_id: series_id.clone(), season, episode, title: "Episode $id",
+        overview: .None, runtime_min: .None, still_path: .None, air_date: .None,
+    }
+}
+
+priv fn a_watch(media_id: str, position_sec: i64, completed: bool, last_watched_at: i64) -> WatchState {
+    WatchState {
+        profile_id: "you", media_id: media_id.clone(), episode_id: .None, position_sec,
+        duration_sec: 7200, completed, play_count: 1, last_watched_at,
+    }
+}
+
+priv fn a_wish(profile_id: str, media_id: str) -> LetterboxdEntry {
+    LetterboxdEntry {
+        profile_id: profile_id.clone(), media_id: media_id.clone(), in_watchlist: true, watched: false,
+        rating_half_stars: .None, lists_json: "[]", synced_at: 1,
+    }
+}
+
+priv fn a_cached(id: str, size_bytes: i64, pinned: bool, last_accessed_at: i64) -> CacheEntry {
+    CacheEntry {
+        id: id.clone(), stream_key: "stream-$id", media_id: .None, episode_id: .None,
+        file_path: "/cache/$id.mkv", size_bytes, pinned, last_accessed_at,
+    }
+}
+
+/// `you`, `partner` and `us`; films `rome` and `heat`; series `tng` with two episodes.
+priv fn seed(mut s: Store) needs { std.sys.Fs } fails { Error } {
+    s.upsert_profile(a_profile("you", .Solo, 1))?
+    s.upsert_profile(a_profile("partner", .Solo, 2))?
+    s.upsert_profile(a_profile("us", .Together, 3))?
+    s.upsert_media(a_film("rome", "Rome, Open City", 307))?
+    s.upsert_media(a_film("heat", "Heat", 949))?
+    s.upsert_media(a_series("tng", "The Next Generation", 655))?
+    s.upsert_episode(an_episode("tng-1-1", "tng", 1, 1))?
+    s.upsert_episode(an_episode("tng-1-2", "tng", 1, 2))?
+}
+
+priv fn number(mut s: Store, sql: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let found = fetch(mut s.db, sql, [])?
+    let .Some(row) = found.get(0) else { fail .BadRow { column: 0 } }
+    int_at(row, 0)?
+}
+
+priv fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.mode.to_u32() & 0o777
+}
+
+/// Give everyone read access to `path`.
+priv fn loosen(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o644)?
+}
+
+/// How opening `path` within `timeout_ms` fails, and how many milliseconds that took.
+priv fn refused_open(path: str, timeout_ms: i64) -> (Option<Error>, u64) needs { std.sys.Clock, std.sys.Fs } {
+    let started = std.perf.now_ns()
+    let error: Option<Error> = match move (try Store.open_with_timeout_ms(path, timeout_ms)) {
+        .Ok(s) => { Store.close(move s); .None },
+        .Err(e) => .Some(e),
+    }
+    (error, (std.perf.now_ns() - started) / 1_000_000)
+}
+
+priv fn breaks(kind: bsqlite.ConstraintKind) -> Result<(), Error> { .Err(.Constraint { kind }) }
+
 test "the database sits inside the data directory" {
     assert db_path("/data") == "/data/keeno.db"
     assert db_path("/data/") == "/data/keeno.db"
+}
+
+test "every schema version has a script" {
+    assert migrations().len() == SCHEMA_VERSION
+}
+
+test "a fresh open creates every table, and opening again keeps the data" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.join("new/data")?)
+        let applied_at: i64 = 0
+        {
+            let s = Store.open(path)?
+            defer Store.close(move s)
+            assert s.schema_version()? == 1
+            assert number(mut s, "SELECT count(*) FROM sqlite_schema WHERE type = 'table'")? == 12
+            s.upsert_profile(a_profile("you", .Solo, 1))?
+            applied_at = number(mut s, "SELECT applied_at FROM schema_migrations")?
+            assert applied_at > 1_700_000_000_000
+        }
+        for _ in 0..2 {
+            let s = Store.open(path)?
+            defer Store.close(move s)
+            assert s.schema_version()? == 1
+            assert s.get_profile("you")? == .Some(a_profile("you", .Solo, 1))
+            assert number(mut s, "SELECT count(*) FROM schema_migrations")? == 1
+            assert number(mut s, "SELECT applied_at FROM schema_migrations")? == applied_at
+        }
+    }
+}
+
+test "a database from a newer build is refused and left alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.path())
+        {
+            let s = Store.open(path)?
+            defer Store.close(move s)
+            run_script(mut s.db, "INSERT INTO schema_migrations VALUES (99, 1)")?
+        }
+        let refused = match move (try Store.open(path)) {
+            .Ok(s) => { Store.close(move s); false },
+            .Err(e) => e == .NewerSchema { found: 99 },
+        }
+        assert refused
+    }
+}
+
+test "a newer schema found under the write lock is rolled back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let newer = SCHEMA_VERSION + 1
+        run_script(mut s.db, "INSERT INTO schema_migrations VALUES ($newer, 1)")?
+        // Skips the check made before the lock, as if the upgrade landed right after it.
+        assert (try apply_pending(mut s.db, 2)) == .Err(.NewerSchema { found: newer })
+        assert !s.db.is_in_transaction()
+        assert number(mut s, "SELECT count(*) FROM schema_migrations")? == 2
+    }
+}
+
+test "every open turns on WAL, foreign keys and the busy timeout" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for _ in 0..2 {
+            let s = Store.open(db_path(tmp.path()))?
+            defer Store.close(move s)
+            let mode = fetch(mut s.db, "PRAGMA journal_mode", [])?
+            assert text_at(mode.rows[0], 0)? == "wal"
+            assert number(mut s, "PRAGMA foreign_keys")? == 1
+            assert number(mut s, "PRAGMA busy_timeout")? == BUSY_TIMEOUT_MS
+        }
+    }
+}
+
+test "only the owner can read the database and its WAL" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.path())
+        let s = Store.open(path)?
+        defer Store.close(move s)
+        assert mode_of(path)? == 0o600
+        assert mode_of("$path-wal")? == 0o600
+    }
+}
+
+test "opening tightens files that already existed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.path())
+        std.sys.Fs.close_quiet(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o644)?)
+        assert mode_of(path)? == 0o644
+        let s = Store.open(path)?
+        defer Store.close(move s)
+        s.upsert_source(Source {
+            id: "s", kind: .TorBox, name: "TorBox", config_json: std.Redacted.new("{}"), enabled: true, priority: 1, created_at: 1,
+        })?
+        let files = [path.clone(), "$path-wal", "$path-shm"]
+        for file in files { assert mode_of(file)? == 0o600 }
+        // `s` keeps the sidecars alive, so the next open meets all three with a loose mode.
+        for file in files { loosen(file)? }
+        let again = Store.open(path)?
+        defer Store.close(move again)
+        for file in files { assert mode_of(file)? == 0o600 }
+        assert again.list_sources()?.len() == 1
+        s.upsert_profile(a_profile("you", .Solo, 1))?
+        assert again.list_profiles()?.len() == 1
+    }
+}
+
+test "a path that names a directory keeps its mode" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let before = mode_of(tmp.path())?
+        let refused = match move (try Store.open(tmp.path())) {
+            .Ok(s) => { Store.close(move s); false },
+            .Err(e) => e == .File,
+        }
+        assert refused
+        assert mode_of(tmp.path())? == before
+    }
+}
+
+test "a path that cannot be created fails instead of trapping" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for path in ["", tmp.path(), "/dev/null/keeno.db"] {
+            let refused = match move (try Store.open(path)) {
+                .Ok(s) => { Store.close(move s); false },
+                .Err(_) => true,
+            }
+            assert refused
+        }
+    }
+}
+
+test "orphans and broken rules are refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        assert (try s.upsert_episode(an_episode("x", "no-series", 1, 1))) == breaks(.ForeignKey)
+        assert (try s.upsert_episode(an_episode("x", "tng", 1, 1))) == breaks(.Unique)
+        assert (try s.upsert_media(a_film("copy", "Heat again", 949))) == breaks(.Unique)
+        assert (try s.upsert_watch_state(a_watch("no-film", 1, false, 1))) == breaks(.ForeignKey)
+        assert (try s.upsert_letterboxd_entry(LetterboxdEntry { rating_half_stars: .Some(11), ..a_wish("you", "heat") })) == breaks(.Check)
+        assert (try s.record_channel_play(ChannelPlay { channel_id: "none", episode_id: "tng-1-1", played_at: 1 })) == breaks(.ForeignKey)
+        assert s.list_together_members("us")?.is_empty()
+        assert s.list_episodes("tng")?.len() == 2
+    }
+}
+
+test "profiles round-trip and link into Together" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        let you = Profile { name: "Ben'); DROP TABLE profiles;--", letterboxd_handle: .Some("花樣年華"), ..a_profile("you", .Solo, 1) }
+        s.upsert_profile(Profile { created_at: 999, ..you.clone() })?
+        assert s.get_profile("you")? == .Some(you.clone())
+        assert s.get_profile("nobody")? == .None
+        assert s.list_profiles()? == [you.clone(), a_profile("partner", .Solo, 2), a_profile("us", .Together, 3)]
+        s.add_together_member("us", "partner")?
+        s.add_together_member("us", "you")?
+        s.add_together_member("us", "you")?
+        assert s.list_together_members("us")? == [you.clone(), a_profile("partner", .Solo, 2)]
+    }
+}
+
+test "only a solo profile joins, and only a Together profile" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        s.upsert_profile(a_profile("them", .Together, 4))?
+        for (together_id, member_id) in [
+            ("you", "partner"), ("us", "them"), ("us", "us"), ("you", "you"), ("you", "us"),
+            ("us", "nobody"), ("nobody", "you"), ("", ""),
+        ] {
+            assert (try s.add_together_member(together_id, member_id)) == .Err(.InvalidMember)
+        }
+        assert number(mut s, "SELECT count(*) FROM profile_members")? == 0
+        s.add_together_member("us", "you")?
+        assert (try s.add_together_member("you", "partner")) == .Err(.InvalidMember)
+        assert number(mut s, "SELECT count(*) FROM profile_members")? == 1
+    }
+}
+
+test "updating a parent row keeps the rows that refer to it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        s.upsert_watch_state(a_watch("heat", 60, false, 1))?
+        s.upsert_profile(a_profile("you", .Solo, 1))?
+        s.upsert_media(a_film("heat", "Heat (1995)", 949))?
+        s.upsert_media(a_series("tng", "TNG", 655))?
+        assert s.get_watch_state("you", "heat", .None)? is .Some
+        assert s.list_episodes("tng")?.len() == 2
+    }
+}
+
+test "sources round-trip in priority order without printing their config" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let kinds: Vec<keeno.core.models.SourceKind> = [.StremioAddon, .TorBox, .Local, .Live]
+        for i in 0..kinds.len() {
+            s.upsert_source(Source {
+                id: "s$i", kind: kinds[i], name: "Source $i", config_json: std.Redacted.new("{\"n\":$i}"),
+                enabled: true, priority: 10 - i.to_i64(), created_at: 5,
+            })?
+        }
+        let listed = s.list_sources()?
+        assert [x.id.clone() for x in listed] == ["s3", "s2", "s1", "s0"]
+        let expected: Vec<keeno.core.models.SourceKind> = [.Live, .Local, .TorBox, .StremioAddon]
+        assert [x.kind for x in listed] == expected
+        assert listed[0].config_json.expose() == "{\"n\":3}"
+        assert listed[0].name == "Source 3" && listed[0].enabled && listed[0].priority == 7 && listed[0].created_at == 5
+        assert !"${listed[0]}".contains("\"n\"")
+        assert s.set_source_enabled("s3", false)?
+        assert !s.set_source_enabled("nothing", false)?
+        assert !s.list_sources()?[0].enabled
+    }
+}
+
+test "media round-trips, and TMDb ids are looked up per kind" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let mood = MediaItem {
+            id: "mood", kind: .Movie, tmdb_id: .Some(843), imdb_id: .Some("tt0118694"),
+            title: "In the Mood for Love", original_title: .Some("花樣年華"), year: .Some(2000),
+            runtime_min: .Some(99), aspect_ratio: .Some(1.66), director: .Some("Wong Kar-wai"),
+            cinematographer: .Some("Christopher Doyle"), overview: .Some("Two neighbours."),
+            genres_json: "[\"Drama\"]", poster_path: .Some("/p.jpg"), backdrop_path: .Some("/b.jpg"),
+            palette_json: .Some("{}"), updated_at: 42,
+        }
+        s.upsert_media(mood)?
+        s.upsert_media(a_series("other", "Same number", 843))?
+        s.upsert_media(MediaItem { tmdb_id: .None, ..a_film("home", "Home video", 0) })?
+        s.upsert_media(MediaItem { tmdb_id: .None, ..a_film("home2", "Home video 2", 0) })?
+        assert s.get_media("mood")? == .Some(mood.clone())
+        assert s.get_media("nothing")? == .None
+        assert s.get_media_by_tmdb(.Movie, 843)? == .Some(mood.clone())
+        assert s.get_media_by_tmdb(.Series, 843)? == .Some(a_series("other", "Same number", 843))
+        assert s.get_media_by_tmdb(.Movie, 1)? == .None
+    }
+}
+
+test "episodes round-trip in broadcast order" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        s.upsert_media(a_series("tng", "The Next Generation", 655))?
+        let full = Episode {
+            id: "b", series_id: "tng", season: 2, episode: 1, title: "The Child", overview: .Some("Troi."),
+            runtime_min: .Some(46), still_path: .Some("/s.jpg"), air_date: .Some("1988-11-21"),
+        }
+        s.upsert_episode(full)?
+        s.upsert_episode(an_episode("a", "tng", 1, 10))?
+        s.upsert_episode(an_episode("c", "tng", 1, 9))?
+        assert s.list_episodes("tng")? == [an_episode("c", "tng", 1, 9), an_episode("a", "tng", 1, 10), full.clone()]
+        assert s.list_episodes("nothing")?.is_empty()
+    }
+}
+
+test "local files round-trip and survive losing their title" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        s.upsert_source(Source {
+            id: "ssd", kind: .Local, name: "SSD", config_json: std.Redacted.new("{}"),
+            enabled: true, priority: 0, created_at: 1,
+        })?
+        let file = LocalFile {
+            id: "f1", source_id: "ssd", path: "/films/heat.mkv", size_bytes: 80_000_000_000, mtime: 7,
+            media_id: .Some("heat"), episode_id: .None, video_codec: .Some("hevc"), hdr_format: .Some("dv"),
+            audio_codec: .Some("truehd"), width: .Some(3840), height: .Some(2160),
+        }
+        s.upsert_local_file(file)?
+        let episode_file = LocalFile { id: "f2", path: "/tv/tng.mkv", media_id: .Some("tng"), episode_id: .Some("tng-1-1"), ..file.clone() }
+        s.upsert_local_file(episode_file)?
+        assert s.list_local_files_for_media("heat")? == [file.clone()]
+        assert s.list_local_files_for_media("tng")? == [episode_file.clone()]
+        run_script(mut s.db, "DELETE FROM media_items WHERE id = 'heat'")?
+        assert number(mut s, "SELECT count(*) FROM local_files WHERE id = 'f1' AND media_id IS NULL")? == 1
+    }
+}
+
+test "watch state is one row per film and per episode" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        s.upsert_watch_state(a_watch("heat", 60, false, 1))?
+        s.upsert_watch_state(a_watch("heat", 90, false, 2))?
+        let first = WatchState { episode_id: .Some("tng-1-1"), ..a_watch("tng", 10, false, 3) }
+        let second = WatchState { episode_id: .Some("tng-1-2"), play_count: 4, ..a_watch("tng", 20, true, 4) }
+        s.upsert_watch_state(first)?
+        s.upsert_watch_state(second)?
+        assert s.get_watch_state("you", "heat", .None)? == .Some(a_watch("heat", 90, false, 2))
+        assert s.get_watch_state("you", "tng", .Some("tng-1-1"))? == .Some(first.clone())
+        assert s.get_watch_state("you", "tng", .Some("tng-1-2"))? == .Some(second.clone())
+        assert s.get_watch_state("you", "tng", .None)? == .None
+        assert s.get_watch_state("partner", "heat", .None)? == .None
+        assert number(mut s, "SELECT count(*) FROM watch_state")? == 3
+    }
+}
+
+test "a late heartbeat never overwrites newer progress" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        let finished = a_watch("heat", 7200, true, 100)
+        s.upsert_watch_state(finished)?
+        s.upsert_watch_state(a_watch("heat", 120, false, 90))?
+        assert s.get_watch_state("you", "heat", .None)? == .Some(finished.clone())
+        let episode = WatchState { episode_id: .Some("tng-1-1"), ..a_watch("tng", 2700, true, 100) }
+        s.upsert_watch_state(episode)?
+        s.upsert_watch_state(WatchState { position_sec: 120, completed: false, last_watched_at: 90, ..episode.clone() })?
+        assert s.get_watch_state("you", "tng", .Some("tng-1-1"))? == .Some(episode.clone())
+        // The same moment and anything later still win.
+        s.upsert_watch_state(a_watch("heat", 10, false, 100))?
+        assert s.get_watch_state("you", "heat", .None)? == .Some(a_watch("heat", 10, false, 100))
+        s.upsert_watch_state(a_watch("heat", 20, false, 101))?
+        assert s.get_watch_state("you", "heat", .None)? == .Some(a_watch("heat", 20, false, 101))
+    }
+}
+
+test "watch state refuses an episode that is not part of the series" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        s.upsert_media(a_series("ds9", "Deep Space Nine", 580))?
+        s.upsert_episode(an_episode("ds9-1-1", "ds9", 1, 1))?
+        // The schema allows an episode under a film, but nobody can watch one.
+        s.upsert_episode(an_episode("heat-1-1", "heat", 1, 1))?
+        for (media_id, episode_id) in [
+            ("tng", "nothing"), ("tng", "ds9-1-1"), ("heat", "tng-1-1"), ("heat", "heat-1-1"), ("nothing", "tng-1-1"),
+        ] {
+            let bad = WatchState { episode_id: .Some(episode_id.clone()), ..a_watch(media_id, 60, false, 1) }
+            assert (try s.upsert_watch_state(bad)) == .Err(.UnknownEpisode)
+        }
+        assert number(mut s, "SELECT count(*) FROM watch_state")? == 0
+        s.upsert_watch_state(a_watch("heat", 60, false, 1))?
+        s.upsert_watch_state(WatchState { episode_id: .Some("ds9-1-1"), ..a_watch("ds9", 60, false, 1) })?
+        assert number(mut s, "SELECT count(*) FROM watch_state")? == 2
+    }
+}
+
+test "continue watching lists unfinished titles, latest first" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        s.upsert_media(a_film("done", "Finished", 1))?
+        s.upsert_media(a_film("unplayed", "Opened, never played", 2))?
+        s.upsert_watch_state(a_watch("rome", 60, false, 10))?
+        s.upsert_watch_state(a_watch("heat", 60, false, 30))?
+        s.upsert_watch_state(a_watch("done", 7200, true, 40))?
+        s.upsert_watch_state(a_watch("unplayed", 0, false, 50))?
+        s.upsert_watch_state(WatchState { profile_id: "partner", ..a_watch("rome", 60, false, 99) })?
+        assert [w.media_id.clone() for w in s.list_continue_watching("you", 10)?] == ["heat", "rome"]
+        assert [w.media_id.clone() for w in s.list_continue_watching("you", 1)?] == ["heat"]
+        assert s.list_continue_watching("you", 0)?.is_empty()
+        assert s.list_continue_watching("you", std.u64.MAX)?.len() == 2
+        assert [w.media_id.clone() for w in s.list_watch_history("you", 3)?] == ["unplayed", "done", "heat"]
+    }
+}
+
+test "letterboxd entries round-trip" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        let rated = LetterboxdEntry { in_watchlist: false, watched: true, rating_half_stars: .Some(9), lists_json: "[\"noir\"]", ..a_wish("you", "heat") }
+        s.upsert_letterboxd_entry(a_wish("you", "heat"))?
+        assert [m.id.clone() for m in s.list_watchlist("you")?] == ["heat"]
+        s.upsert_letterboxd_entry(rated)?
+        assert s.get_letterboxd_entry("you", "heat")? == .Some(rated.clone())
+        assert s.get_letterboxd_entry("partner", "heat")? == .None
+        assert s.list_watchlist("you")?.is_empty()
+    }
+}
+
+test "watchlist overlap holds only films every linked profile wants" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        s.upsert_media(a_film("alien", "Alien", 348))?
+        s.upsert_media(a_film("seen", "Seen by one", 5))?
+        s.upsert_letterboxd_entry(a_wish("you", "rome"))?
+        s.upsert_letterboxd_entry(a_wish("you", "alien"))?
+        s.upsert_letterboxd_entry(a_wish("you", "seen"))?
+        s.upsert_letterboxd_entry(a_wish("partner", "rome"))?
+        s.upsert_letterboxd_entry(a_wish("partner", "alien"))?
+        s.upsert_letterboxd_entry(a_wish("partner", "heat"))?
+        s.upsert_letterboxd_entry(LetterboxdEntry { in_watchlist: false, watched: true, ..a_wish("partner", "seen") })?
+        assert s.list_watchlist_overlap("us")?.is_empty()
+        s.add_together_member("us", "you")?
+        s.add_together_member("us", "partner")?
+        assert [m.id.clone() for m in s.list_watchlist_overlap("us")?] == ["alien", "rome"]
+        s.upsert_profile(a_profile("guest", .Solo, 4))?
+        s.add_together_member("us", "guest")?
+        s.upsert_letterboxd_entry(a_wish("guest", "rome"))?
+        assert [m.id.clone() for m in s.list_watchlist_overlap("us")?] == ["rome"]
+    }
+}
+
+test "watchlist overlap needs a Together profile with two solo members" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        s.upsert_letterboxd_entry(a_wish("you", "rome"))?
+        s.upsert_letterboxd_entry(a_wish("you", "heat"))?
+        s.upsert_letterboxd_entry(a_wish("partner", "rome"))?
+        s.add_together_member("us", "you")?
+        assert s.list_watchlist_overlap("us")?.is_empty()
+        s.add_together_member("us", "partner")?
+        assert [m.id.clone() for m in s.list_watchlist_overlap("us")?] == ["rome"]
+        assert s.list_watchlist_overlap("you")?.is_empty()
+        assert s.list_watchlist_overlap("nobody")?.is_empty()
+        // Changing a linked profile's kind drops it from the count.
+        s.upsert_profile(a_profile("partner", .Together, 2))?
+        assert s.list_watchlist_overlap("us")?.is_empty()
+        s.upsert_profile(a_profile("partner", .Solo, 2))?
+        s.upsert_profile(a_profile("us", .Solo, 3))?
+        assert s.list_watchlist_overlap("us")?.is_empty()
+    }
+}
+
+test "enums keep the text already stored in SQLite" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        let sources: Vec<(keeno.core.models.SourceKind, str)> = [(.StremioAddon, "stremio_addon"), (.TorBox, "torbox"), (.Local, "local_dir"), (.Live, "m3u")]
+        for (kind, stored) in sources {
+            s.upsert_source(Source {
+                id: "s", kind, name: "Source", config_json: std.Redacted.new("{}"), enabled: true, priority: 1, created_at: 1,
+            })?
+            assert number(mut s, "SELECT count(*) FROM sources WHERE kind = '$stored'")? == 1
+            assert [x.kind for x in s.list_sources()?] == [kind]
+        }
+        let presets: Vec<(keeno.core.models.AudioPreset, str)> = [(.Flat, "flat"), (.DialogueBoost, "dialogue_boost"), (.NightMode, "night_mode")]
+        for (audio_preset, stored) in presets {
+            s.upsert_channel(Channel {
+                id: "c", profile_id: "you", name: "C", shows_json: "[]", season_filters_json: "{}", audio_preset,
+                sleep_min: .None, created_at: 1,
+            })?
+            assert number(mut s, "SELECT count(*) FROM channels WHERE audio_preset = '$stored'")? == 1
+            assert [c.audio_preset for c in s.list_channels("you")?] == [audio_preset]
+        }
+        assert number(mut s, "SELECT count(*) FROM profiles WHERE kind = 'solo'")? == 2
+        assert number(mut s, "SELECT count(*) FROM profiles WHERE kind = 'together'")? == 1
+    }
+}
+
+test "a cache stream cannot be stored as a source" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let refused = try s.upsert_source(Source {
+            id: "s", kind: .CachedLocal, name: "Cache", config_json: std.Redacted.new("{}"), enabled: true, priority: 1, created_at: 1,
+        })
+        assert refused == .Err(.UnsupportedSource)
+        assert s.list_sources()?.is_empty()
+    }
+}
+
+test "an unknown audio preset is a bad row" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        run_script(mut s.db, "INSERT INTO channels VALUES ('c', 'you', 'C', '[]', '{}', 'loud', NULL, 1)")?
+        assert (try s.list_channels("you")) is .Err(.BadRow { column: 5 })
+    }
+}
+
+test "channels round-trip with their play log" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        let trek = Channel {
+            id: "trek", profile_id: "you", name: "Bedtime Trek", shows_json: "[\"tng\"]",
+            season_filters_json: "{}", audio_preset: .NightMode, sleep_min: .Some(30), created_at: 2,
+        }
+        let endless = Channel { id: "endless", sleep_min: .None, created_at: 1, ..trek.clone() }
+        s.upsert_channel(trek)?
+        s.upsert_channel(endless)?
+        assert s.list_channels("you")? == [endless.clone(), trek.clone()]
+        assert s.list_channels("partner")?.is_empty()
+        let earlier = ChannelPlay { channel_id: "trek", episode_id: "tng-1-1", played_at: 10 }
+        let later = ChannelPlay { channel_id: "trek", episode_id: "tng-1-2", played_at: 20 }
+        let tied = ChannelPlay { channel_id: "trek", episode_id: "tng-1-1", played_at: 20 }
+        s.record_channel_play(later)?
+        s.record_channel_play(earlier)?
+        s.record_channel_play(tied)?
+        assert s.list_channel_history("trek", 10)? == [tied.clone(), later.clone(), earlier.clone()]
+        assert s.list_channel_history("trek", 1)? == [tied.clone()]
+        assert s.list_channel_history("endless", 10)?.is_empty()
+    }
+}
+
+test "eviction takes the oldest unpinned files first" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        assert s.total_cache_bytes()? == 0
+        let old = CacheEntry { media_id: .Some("tng"), episode_id: .Some("tng-1-1"), ..a_cached("old", 100, false, 10) }
+        s.upsert_cache_entry(a_cached("new", 1000, false, 30))?
+        s.upsert_cache_entry(a_cached("mid", 10, false, 20))?
+        s.upsert_cache_entry(old)?
+        s.upsert_cache_entry(a_cached("pinned", 1, true, 1))?
+        assert s.get_cache_entry("stream-old")? == .Some(old.clone())
+        assert s.get_cache_entry("stream-pinned")? == .Some(a_cached("pinned", 1, true, 1))
+        assert s.get_cache_entry("nothing")? == .None
+        assert s.total_cache_bytes()? == 1111
+        assert [c.id.clone() for c in s.list_lru_eviction_candidates(10)?] == ["old", "mid", "new"]
+        assert s.touch_cache_entry("old", 40)?
+        assert [c.id.clone() for c in s.list_lru_eviction_candidates(2)?] == ["mid", "new"]
+        assert s.delete_cache_entry("mid")?
+        assert !s.delete_cache_entry("mid")? && !s.touch_cache_entry("mid", 50)?
+        assert s.total_cache_bytes()? == 1101
+        // Losing its title must not hide a file that still takes up disk space.
+        run_script(mut s.db, "DELETE FROM media_items WHERE id = 'tng'")?
+        assert [c.id.clone() for c in s.list_lru_eviction_candidates(10)?] == ["new", "old"]
+    }
+}
+
+test "a second connection sees each commit, and never an open transaction" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.path())
+        let writer = Store.open(path)?
+        defer Store.close(move writer)
+        let reader = Store.open(path)?
+        defer Store.close(move reader)
+        seed(mut writer)?
+        assert reader.list_profiles()?.len() == 3
+        run_script(mut writer.db, "BEGIN IMMEDIATE")?
+        writer.upsert_watch_state(a_watch("heat", 60, false, 1))?
+        assert reader.get_watch_state("you", "heat", .None)? == .None
+        run_script(mut writer.db, "COMMIT")?
+        assert reader.get_watch_state("you", "heat", .None)? is .Some
+        // Either connection can write.
+        reader.upsert_watch_state(a_watch("heat", 90, false, 2))?
+        assert writer.get_watch_state("you", "heat", .None)? == .Some(a_watch("heat", 90, false, 2))
+    }
+}
+
+/// A clock whose first `sleep` makes `peer` give up its exclusive lock, so waiting pays off.
+priv layer Clock.PeerYields(peer: std.sync.Shared<std.sync.Mutex<Store>>): std.sys.Clock needs { std.sys.Clock, std.sys.Fs } {
+    fn sleep(d: std.time.Duration) {
+        let _ = d
+        peer.with_mutex { s => { let _ = try s.db.exec("PRAGMA locking_mode = NORMAL; SELECT count(*) FROM profiles") } }
+    }
+    ..
+}
+
+test "opening waits for a busy database, then gives up" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.path())
+        let peer = std.sync.Shared.new_mutex(Store.open(path)?)
+        defer std.sync.Shared.release_mutex_with(move peer) { move s => Store.close(move s) }
+        peer.with_mutex { s => s.db.exec("PRAGMA locking_mode = EXCLUSIVE; SELECT count(*) FROM profiles")? }
+        let (error, _) = refused_open(path, 50)
+        assert error == .Some(.Busy)
+        provide { Clock.PeerYields(peer) } {
+            let s = Store.open(path)?
+            defer Store.close(move s)
+            assert s.schema_version()? == 1
+        }
+    }
+}
+
+test "a held write lock stops a migration once, not once per retry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.path())
+        let holder = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move holder)
+        run_script(mut holder, "PRAGMA journal_mode = WAL; CREATE TABLE other (x INTEGER); BEGIN IMMEDIATE")?
+        let (error, took_ms) = refused_open(path, 200)
+        assert error == .Some(.Busy)
+        // One limit covers every statement and retry. The slack is for a loaded machine.
+        assert took_ms >= 200 && took_ms < 2000
+        let (at_once, _) = refused_open(path, -1)
+        assert at_once == .Some(.Busy)
+        run_script(mut holder, "ROLLBACK")?
+        let s = Store.open_with_timeout_ms(path, 200)?
+        defer Store.close(move s)
+        assert s.schema_version()? == SCHEMA_VERSION
+        assert number(mut s, "PRAGMA busy_timeout")? == BUSY_TIMEOUT_MS
+    }
 }

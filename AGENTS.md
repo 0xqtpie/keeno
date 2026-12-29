@@ -93,7 +93,7 @@ Every PR touching UI, color worlds, typography, or playback MUST include concret
 ## 5. Design & Performance Invariants (Do Not Regress)
 
 1. **Editorial Nocturne only:** Swiss hairline grid (`02 HU`) + nocturnal dark-room cinema (`04 KEENO`). No generic rounded-card streaming templates, no bright white/cream glare slabs.
-2. **Per-Film Color World WCAG guarantee:** Derived `ground` stays dark-room safe (`L* 6%–10%`); derived `ink_accent` passes WCAG AA (`>= 4.5:1`) against `ground`.
+2. **Per-Film Color World WCAG guarantee:** Derived `ground` stays dark-room safe (`OKLCH L 0.14–0.19`, `#0b0a0c`–`#19161b`); derived `ink_accent` passes WCAG AA (`>= 4.5:1`) against both `ground` and `surface`.
 3. **True aspect-ratio framing:** Hero frames conform to the film's real aspect ratio (`1.37:1`, `1.85:1`, `2.39:1`, etc.) with original-language title pairing when distinct.
 4. **SDR Chrome / XDR Film contrast:** UI chrome stays strictly in reference SDR; only video/film imagery unlocks Apple XDR EDR headroom.
 5. **Zero idle wakeups during playback:** Once player OSD fades out (2s), `pkg/ui`'s `CADisplayLink` pauses completely while `libmpv` paces video uninterrupted.

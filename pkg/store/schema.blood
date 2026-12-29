@@ -1,0 +1,198 @@
+namespace keeno.store
+
+/// Newest schema this build understands, and the number of entries in [[migrations]].
+pub const SCHEMA_VERSION: u64 = 1
+
+/// One script per schema version, oldest first. Append only: a released script never changes.
+priv fn migrations() -> Vec<str> { [V1] }
+
+// Conventions: ids are caller-chosen TEXT, `*_at` columns are Unix milliseconds, and flags are 0/1.
+// `watch_state.episode_id` is '' for a movie, because SQLite treats NULLs in a key as distinct. That
+// sentinel is also why the column has no foreign key.
+// `ssd_cache` rows outlive their media: the file still uses disk space until it is evicted.
+priv const V1: str = """
+CREATE TABLE profiles (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('solo', 'together')),
+    letterboxd_handle TEXT,
+    avatar_color TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE profile_members (
+    together_profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    member_profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    PRIMARY KEY (together_profile_id, member_profile_id),
+    CHECK (together_profile_id <> member_profile_id)
+) STRICT;
+CREATE INDEX profile_members_by_member ON profile_members(member_profile_id);
+
+CREATE TABLE sources (
+    id TEXT PRIMARY KEY NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('stremio_addon', 'torbox', 'local_dir', 'm3u')),
+    name TEXT NOT NULL,
+    config_json TEXT NOT NULL,
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    priority INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE media_items (
+    id TEXT PRIMARY KEY NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('movie', 'series')),
+    tmdb_id INTEGER,
+    imdb_id TEXT,
+    title TEXT NOT NULL,
+    original_title TEXT,
+    year INTEGER,
+    runtime_min INTEGER,
+    aspect_ratio REAL,
+    director TEXT,
+    cinematographer TEXT,
+    overview TEXT,
+    genres_json TEXT NOT NULL,
+    poster_path TEXT,
+    backdrop_path TEXT,
+    palette_json TEXT,
+    updated_at INTEGER NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX media_items_by_tmdb ON media_items(kind, tmdb_id);
+CREATE INDEX media_items_by_imdb ON media_items(imdb_id);
+
+CREATE TABLE episodes (
+    id TEXT PRIMARY KEY NOT NULL,
+    series_id TEXT NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+    season INTEGER NOT NULL,
+    episode INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    overview TEXT,
+    runtime_min INTEGER,
+    still_path TEXT,
+    air_date TEXT,
+    UNIQUE (series_id, season, episode)
+) STRICT;
+
+CREATE TABLE local_files (
+    id TEXT PRIMARY KEY NOT NULL,
+    source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+    mtime INTEGER NOT NULL,
+    media_id TEXT REFERENCES media_items(id) ON DELETE SET NULL,
+    episode_id TEXT REFERENCES episodes(id) ON DELETE SET NULL,
+    video_codec TEXT,
+    hdr_format TEXT,
+    audio_codec TEXT,
+    width INTEGER,
+    height INTEGER,
+    UNIQUE (source_id, path)
+) STRICT;
+CREATE INDEX local_files_by_media ON local_files(media_id);
+CREATE INDEX local_files_by_episode ON local_files(episode_id);
+
+CREATE TABLE watch_state (
+    profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    media_id TEXT NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+    episode_id TEXT NOT NULL DEFAULT '',
+    position_sec INTEGER NOT NULL CHECK (position_sec >= 0),
+    duration_sec INTEGER NOT NULL CHECK (duration_sec >= 0),
+    completed INTEGER NOT NULL CHECK (completed IN (0, 1)),
+    play_count INTEGER NOT NULL CHECK (play_count >= 0),
+    last_watched_at INTEGER NOT NULL,
+    PRIMARY KEY (profile_id, media_id, episode_id)
+) STRICT;
+CREATE INDEX watch_state_by_recency ON watch_state(profile_id, last_watched_at);
+CREATE INDEX watch_state_by_media ON watch_state(media_id);
+
+CREATE TABLE letterboxd_entries (
+    profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    media_id TEXT NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+    in_watchlist INTEGER NOT NULL CHECK (in_watchlist IN (0, 1)),
+    watched INTEGER NOT NULL CHECK (watched IN (0, 1)),
+    rating_half_stars INTEGER CHECK (rating_half_stars BETWEEN 1 AND 10),
+    lists_json TEXT NOT NULL,
+    synced_at INTEGER NOT NULL,
+    PRIMARY KEY (profile_id, media_id)
+) STRICT;
+CREATE INDEX letterboxd_entries_by_media ON letterboxd_entries(media_id);
+
+CREATE TABLE channels (
+    id TEXT PRIMARY KEY NOT NULL,
+    profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    shows_json TEXT NOT NULL,
+    season_filters_json TEXT NOT NULL,
+    audio_preset TEXT NOT NULL,
+    sleep_min INTEGER CHECK (sleep_min > 0),
+    created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX channels_by_profile ON channels(profile_id);
+
+CREATE TABLE channel_history (
+    channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    episode_id TEXT NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+    played_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX channel_history_by_recency ON channel_history(channel_id, played_at);
+CREATE INDEX channel_history_by_episode ON channel_history(episode_id);
+
+CREATE TABLE ssd_cache (
+    id TEXT PRIMARY KEY NOT NULL,
+    stream_key TEXT NOT NULL UNIQUE,
+    media_id TEXT REFERENCES media_items(id) ON DELETE SET NULL,
+    episode_id TEXT REFERENCES episodes(id) ON DELETE SET NULL,
+    file_path TEXT NOT NULL UNIQUE,
+    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+    pinned INTEGER NOT NULL CHECK (pinned IN (0, 1)),
+    last_accessed_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX ssd_cache_by_eviction ON ssd_cache(pinned, last_accessed_at);
+CREATE INDEX ssd_cache_by_media ON ssd_cache(media_id);
+CREATE INDEX ssd_cache_by_episode ON ssd_cache(episode_id);
+"""
+
+/// Newest applied version, or 0 for a database with no migrations yet.
+priv fn applied_version(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { Error } {
+    let found = fetch(mut db, "SELECT coalesce(max(version), 0) FROM schema_migrations", [])?
+    let .Some(row) = found.get(0) else { fail .BadRow { column: 0 } }
+    std.num.max(int_at(row, 0)?, 0).to_u64()
+}
+
+/// Bring `db` up to [[SCHEMA_VERSION]], waiting for other connections only until `deadline`. All
+/// pending scripts commit together or not at all.
+priv fn migrate(mut db: bsqlite.Database, now_ms: i64, deadline: u64) needs { std.sys.Fs } fails { Error } {
+    wait_until(mut db, deadline)
+    run_script(mut db, "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)")?
+    wait_until(mut db, deadline)
+    if known_version(mut db)? == SCHEMA_VERSION { return }
+    wait_until(mut db, deadline)
+    apply_pending(mut db, now_ms)?
+}
+
+/// [[applied_version]], failing `NewerSchema` if a newer build has migrated `db`.
+priv fn known_version(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { Error } {
+    let applied = applied_version(mut db)?
+    if applied > SCHEMA_VERSION { fail .NewerSchema { found: applied } }
+    applied
+}
+
+/// Run the pending scripts under the write lock.
+priv fn apply_pending(mut db: bsqlite.Database, now_ms: i64) needs { std.sys.Fs } fails { Error } {
+    run_script(mut db, "BEGIN IMMEDIATE")?
+    errdefer roll_back(mut db)
+    // Another process, even a newer build, may have migrated while this one waited for the lock.
+    let applied = known_version(mut db)?
+    let scripts = migrations()
+    for i in applied..scripts.len() {
+        run_script(mut db, scripts[i])?
+        let version = (i + 1).to_i64()
+        let _ = run(mut db, "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)", [.Int(version), .Int(now_ms)])?
+    }
+    run_script(mut db, "COMMIT")?
+}
+
+priv fn roll_back(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    // The original failure matters more, and closing the connection rolls back anyway.
+    let _ = try db.exec("ROLLBACK")
+}

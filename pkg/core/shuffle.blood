@@ -1,0 +1,244 @@
+/// `keeno.core.shuffle`: the Comfort Channel shuffle engine. Every pick is a pure function of the
+/// channel, its play history, the caller's clock reading, and the caller's seed.
+namespace keeno.core.shuffle
+
+const SECONDS_PER_DAY: i64 = 86_400
+
+/// One show in a channel. A zero `weight` switches the show off. An empty `allowed_seasons`
+/// allows every season; `blocked_seasons` always wins over it.
+pub struct ShowWeight {
+    pub series_id: str
+    pub weight: u32
+    pub allowed_seasons: Vec<u32>
+    pub blocked_seasons: Vec<u32>
+}
+
+pub struct EpisodeEntry {
+    pub episode_id: str
+    pub series_id: str
+    pub season: u32
+    pub episode: u32
+}
+
+pub struct PlayRecord {
+    pub episode_id: str
+    pub series_id: str
+    pub played_at_sec: i64
+}
+
+/// The anti-repeat rules. An episode is held back if either window covers it; zero turns a window
+/// off, and a `repeat_window_pct` above 100 counts as 100.
+@derive(Copy, std.Eq, std.Show)
+pub struct Config {
+    pub repeat_window_pct: u8 = 60
+    pub repeat_window_days: u32 = 30
+    pub avoid_back_to_back_show: bool = true
+}
+
+/// `fallback_used` says every eligible episode was inside the anti-repeat window. Pass `next_seed`
+/// to the following pick.
+pub struct Pick {
+    pub episode: EpisodeEntry
+    pub fallback_used: bool
+    pub next_seed: u64
+}
+
+/// An eligible episode: its index in `episodes`, its show's index in `shows`, and its place in the
+/// play history.
+@derive(Copy)
+priv struct Slot {
+    episode: u64
+    show: u64
+    last_play: Option<LastPlay>
+}
+
+/// `rank` counts the eligible episodes played more recently than this one.
+@derive(Copy)
+priv struct LastPlay {
+    rank: u64
+    at_sec: i64
+}
+
+/// Whether `show` is on and its season lists admit `season`.
+priv fn admits(show: ShowWeight, season: u32) -> bool {
+    show.weight > 0
+        && (show.allowed_seasons.is_empty() || show.allowed_seasons.contains(season))
+        && !show.blocked_seasons.contains(season)
+}
+
+/// The channel's eligible episodes in catalog order. The first entry wins when a show or an
+/// episode id is listed twice.
+priv fn eligible_slots(shows: Vec<ShowWeight>, episodes: Vec<EpisodeEntry>) -> Vec<Slot> {
+    let show_at: Map<str, u64> = []
+    for i in 0..shows.len() {
+        if shows.get_view(i) is .Some(show) { let _ = show_at.ensure(show.series_id.clone(), i) }
+    }
+    let seen: Set<str> = []
+    let slots: Vec<Slot> = []
+    for i in 0..episodes.len() {
+        let .Some(entry) = episodes.get_view(i) else { continue }
+        let .Some(at) = show_at.get_cloned(entry.series_id) else { continue }
+        let .Some(show) = shows.get_view(at) else { continue }
+        if admits(show, entry.season) && seen.insert(entry.episode_id.clone()) {
+            slots.push(Slot { episode: i, show: at, last_play: .None })
+        }
+    }
+    slots
+}
+
+/// History indices, most recent play first. Equal times put the later record first.
+priv fn recent_first(history: Vec<PlayRecord>) -> Vec<u64> {
+    let keys: Vec<(i64, u64)> = []
+    for i in 0..history.len() {
+        if history.get_view(i) is .Some(play) { keys.push((play.played_at_sec, i)) }
+    }
+    keys.sort()
+    keys.reverse()
+    [key.1 for key in keys]
+}
+
+/// Fills each slot's `last_play` from the history.
+priv fn mark_plays(
+    mut slots: Vec<Slot>,
+    episodes: Vec<EpisodeEntry>,
+    history: Vec<PlayRecord>,
+    order: Vec<u64>,
+) {
+    let unmatched: Set<str> = []
+    for slot in slots {
+        if episodes.get_view(slot.episode) is .Some(entry) { let _ = unmatched.insert(entry.episode_id.clone()) }
+    }
+    let plays: Map<str, LastPlay> = []
+    for at in order {
+        let .Some(play) = history.get_view(at) else { continue }
+        // Removing the id leaves only an episode's most recent play counted.
+        if unmatched.remove(play.episode_id) {
+            plays.insert(play.episode_id.clone(), LastPlay { rank: plays.len(), at_sec: play.played_at_sec })
+        }
+    }
+    for slot in mut slots {
+        if episodes.get_view(slot.episode) is .Some(entry) { slot.last_play = plays.get_cloned(entry.episode_id) }
+    }
+}
+
+/// Whether an episode sits inside either anti-repeat window. A play dated after `now_sec` (a
+/// clock that moved back) counts as just played.
+priv fn is_held_back(slot: Slot, recent: u64, config: Config, now_sec: i64) -> bool {
+    let .Some(play) = slot.last_play else { return false }
+    if play.rank < recent { return true }
+    let window = config.repeat_window_days.to_i64() * SECONDS_PER_DAY
+    window > 0 && now_sec.saturating_sub(play.at_sec) <= window
+}
+
+/// Draws a show by weight among those with a slot in `pool`, then one of its slots uniformly.
+priv fn draw_slot(mut rng: std.rand.Rng, shows: Vec<ShowWeight>, pool: Vec<Slot>) -> Option<Slot> {
+    let present: Set<u64> = []
+    for slot in pool { let _ = present.insert(slot.show) }
+    let total: u64 = 0
+    for i in 0..shows.len() {
+        if present.contains(i) && shows.get_view(i) is .Some(show) { total += show.weight.to_u64() }
+    }
+    if total == 0 { return .None }
+    let ticket = rng.below(total)
+    for i in 0..shows.len() {
+        if !present.contains(i) { continue }
+        let .Some(show) = shows.get_view(i) else { continue }
+        let weight = show.weight.to_u64()
+        if ticket < weight {
+            let own = [slot for slot in pool if slot.show == i]
+            if own.is_empty() { return .None }
+            return own.get_cloned(rng.below(own.len()))
+        }
+        ticket -= weight
+    }
+    .None
+}
+
+/// The least recently played slot.
+priv fn stalest(pool: Vec<Slot>) -> Option<Slot> {
+    let best: Option<Slot> = .None
+    let best_rank: u64 = 0
+    for slot in pool {
+        let .Some(play) = slot.last_play else { continue }
+        if best.is_none() || play.rank > best_rank {
+            best = .Some(slot)
+            best_rank = play.rank
+        }
+    }
+    best
+}
+
+/// Picks the channel's next episode, or `.None` when no episode is eligible.
+///
+/// An episode is held back if it is among the most recent `repeat_window_pct` percent of eligible
+/// episodes played, or was played in the last `repeat_window_days`. History for other shows or
+/// filtered-out seasons does not use up the percentage window. `avoid_back_to_back_show` then
+/// passes over the last played show while another show still has an episode to offer; not
+/// repeating an episode comes first, so a show whose episodes are all held back does not count.
+/// If every eligible episode is held back, the least recently played one is picked instead.
+pub fn pick_next(
+    shows: Vec<ShowWeight>,
+    episodes: Vec<EpisodeEntry>,
+    history: Vec<PlayRecord>,
+    config: Config,
+    now_sec: i64,
+    seed: u64,
+) -> Option<Pick> {
+    let slots = eligible_slots(shows, episodes)
+    let order = recent_first(history)
+    mark_plays(mut slots, episodes, history, order)
+
+    let pct = std.num.min(config.repeat_window_pct.to_u64(), 100)
+    let recent = slots.len() * pct / 100
+    let pool = [slot for slot in slots if !is_held_back(slot, recent, config, now_sec)]
+    let fallback_used = pool.is_empty()
+    if fallback_used { pool = move slots }
+
+    if config.avoid_back_to_back_show && order.get_cloned(0) is .Some(latest) {
+        if history.get_view(latest) is .Some(play) {
+            let others: Vec<Slot> = []
+            for slot in pool {
+                let .Some(show) = shows.get_view(slot.show) else { continue }
+                if show.series_id != play.series_id { others.push(slot) }
+            }
+            if !others.is_empty() { pool = move others }
+        }
+    }
+
+    let rng = std.rand.seeded(seed)
+    let picked = if fallback_used { stalest(pool) } else { draw_slot(mut rng, shows, pool) }
+    let .Some(slot) = picked else { return .None }
+    let .Some(episode) = episodes.get_cloned(slot.episode) else { return .None }
+    .Some(Pick { episode, fallback_used, next_seed: rng.next() })
+}
+
+/// The next `count` picks in play order, each treated as played before the next is chosen. The
+/// result is shorter than `count` only when no episode is eligible, so bound a `count` that comes
+/// from a request.
+pub fn pick_sequence(
+    shows: Vec<ShowWeight>,
+    episodes: Vec<EpisodeEntry>,
+    history: Vec<PlayRecord>,
+    config: Config,
+    now_sec: i64,
+    seed: u64,
+    count: u64,
+) -> Vec<Pick> {
+    let plays = history.clone()
+    // Queued picks must sort after every real play, even one dated in the future.
+    let queued_at = now_sec
+    for play in history { queued_at = std.num.max(queued_at, play.played_at_sec) }
+    let picks: Vec<Pick> = []
+    let state = seed
+    for _ in 0..count {
+        let .Some(pick) = pick_next(shows, episodes, plays, config, now_sec, state) else { break }
+        plays.push(PlayRecord {
+            episode_id: pick.episode.episode_id.clone()
+            series_id: pick.episode.series_id.clone()
+            played_at_sec: queued_at
+        })
+        state = pick.next_seed
+        picks.push(pick.clone())
+    }
+    picks
+}

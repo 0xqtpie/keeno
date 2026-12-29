@@ -46,9 +46,9 @@ Synthesizes the blind-vote winners (**02 HU** + **04 KEENO**) with three signatu
 
 1. **Per-Film Color World (No Static Glare, No Generic Accent)**
    - When `keeno-brain` ingests a film/show's widescreen still and poster, it runs native Blood `pkg/image` + `pkg/color` + `pkg/kmeans` extraction in OKLCH space to derive a deterministic 4-token palette stored alongside metadata:
-     - `ground`: deep nocturnal dark-room canvas (`L* 6%–10%`, subtle chroma `C <= 0.025` derived from the film's shadows).
-     - `surface`: subtle architectural card/rail fill (`L* 11%–15%`).
-     - `hairline`: crisp 1px structural divider (`ground` + 10% lightness).
+     - `ground`: deep nocturnal dark-room canvas (`OKLCH L 0.14–0.19`, subtle chroma `C <= 0.028` derived from the film's shadows, roughly `#0b0a0c`–`#19161b`).
+     - `surface`: subtle architectural card/rail fill (`OKLCH L 0.19–0.24`).
+     - `hairline`: crisp 1px structural divider (`OKLCH L 0.24–0.30`).
      - `ink_accent`: high-contrast editorial accent pulled from the film's signature hue (clamped to WCAG AA ≥ 4.5:1 against `ground`, e.g., *In the Mood for Love* oxblood/amber, *2001* pitch-black/HAL-red, *Drive My Car* Saab red/charcoal).
    - Transitions between films interpolate smoothly in sRGB/OKLCH (`pkg/motion` springs) when switching hero slides or opening a film dossier.
 
