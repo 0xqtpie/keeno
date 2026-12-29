@@ -54,6 +54,20 @@ test "malformed track lists fail instead of trapping" {
     }
 }
 
+test "nothing loaded means normal speed and subtitles on, and each raw flag has its own field" {
+    let none = Playback.nothing()
+    assert none.idle && none.sub_visible && none.speed == 1.0 && !none.on_screen && !none.muted
+    let raw = Playback.from_raw(RawSnapshot { flags: 128, speed: 2.0 })
+    assert raw.sub_visible && raw.speed == 2.0 && !raw.idle && !raw.paused && !raw.on_screen
+    assert !Playback.from_raw(RawSnapshot { flags: 127 }).sub_visible
+}
+
+test "leaving Picture in Picture by its buttons is an event" {
+    assert Event.from_raw(RawEvent { kind: 7 }) == .Some(Event.PipReturned)
+    assert Event.from_raw(RawEvent { kind: 8 }) == .Some(Event.PipClosed)
+    assert Event.from_raw(RawEvent { kind: 9 }).is_none()
+}
+
 @target(os: "macos")
 test "libmpv loads and reports client API 2.6 or later" {
     provide { Mpv } {
@@ -75,6 +89,11 @@ test "requests on a player that never opened or was closed fail as Closed" {
             assert (try p.seek_abs(1.0)) == Result.Err(Error.Closed)
             assert (try p.set_audio_preset(.NightMode)) == Result.Err(Error.Closed)
             assert (try p.set_sub_scale(1.0)) == Result.Err(Error.Closed)
+            assert (try p.set_speed(1.0)) == Result.Err(Error.Closed)
+            assert (try p.set_sub_visibility(true)) == Result.Err(Error.Closed)
+            assert (try p.set_audio_language("eng")) == Result.Err(Error.Closed)
+            assert (try p.set_pip(true)) == Result.Err(Error.Closed) && (try p.set_pip(false)) == Result.Err(Error.Closed)
+            assert (try p.toggle_fullscreen()) == Result.Err(Error.Closed)
             assert (try p.playback()).is_err() && (try p.next_event()).is_err() && (try p.hwdec_current()).is_err()
         }
     }
@@ -100,6 +119,9 @@ test "attaching without an app window, or moving a headless player, is refused" 
         let p = Player.headless()?
         defer p.close()
         assert (try p.set_frame(VideoFrame.fill(), true)) == Result.Err(Error.NoWindow)
+        assert (try p.set_pip(true)) == Result.Err(Error.NoWindow) && (try p.set_pip(false)) == Result.Err(Error.NoWindow)
+        p.toggle_fullscreen()?
+        assert !p.playback()?.on_screen
     }
 }
 
@@ -115,6 +137,11 @@ test "values libmpv cannot take are typed errors" {
         assert (try p.load_url("")) == Result.Err(Error.BadArgument)
         assert (try p.load_url("/a\0b.mkv")) == Result.Err(Error.BadArgument)
         assert (try p.set_audio_track(-1)) == Result.Err(Error.BadArgument)
+        for rate in [zero / zero, 1.0 / zero, -1.0 / zero, 0.0, 0.2499, 4.0001, -2.0] {
+            assert (try p.set_speed(rate)) == Result.Err(Error.BadArgument)
+        }
+        assert (try p.set_audio_language("eng\0")) == Result.Err(Error.BadArgument)
+        assert (try p.set_sub_language("eng\0")) == Result.Err(Error.BadArgument)
         let refused = (try p.seek_abs(1.0)).err() ?? Error.Closed
         assert refused is .Mpv { .. }
         assert !refused.message().is_empty() && Error.NoWindow.message() == "no app window to play in"
@@ -340,6 +367,82 @@ test "subtitles and audio tracks switch, resize and shift while keeping ASS styl
         let last = p.list_tracks()?.get_cloned(4) ?? Track { id: 0, kind: .Video, lang: .None, title: .None, codec: .None, selected: false, external: false }
         assert last.id == 2 && last.kind is .Subtitle && last.external && last.selected
         assert (try p.add_external_subtitle(dir.join("missing.ass")?)).is_err()
+    }
+}
+
+@target(os: "macos")
+test "speed changes and subtitles hide while playing, without a pause, a seek or losing the track" {
+    provide { std.sys.Host, Mpv } {
+        let dir = std.r#test.TempDir.with_prefix("keeno-player")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        make_film(dir.path())?
+        let p = Player.headless()?
+        defer p.close()
+        assert p.playback()?.sub_visible && p.playback()?.speed == 1.0
+        p.load_url(dir.join("film.mkv")?)?
+        assert sees(p) { e => e is .PlaybackRestart }?
+        p.set_subtitle_track(1)?
+        assert settles(p) { s => s.sub_track == 1 && (s.time_pos ?? 0.0) > 0.2 }?
+        while p.next_event()? is .Some(_) {}
+
+        p.set_sub_visibility(false)?
+        assert settles(p) { s => !s.sub_visible }?
+        assert p.playback()?.sub_track == 1 && plays_on(p, 0.3)?
+        p.set_sub_visibility(true)?
+        assert settles(p) { s => s.sub_visible }?
+        assert p.playback()?.sub_track == 1 && plays_on(p, 0.3)?
+
+        p.set_speed(2.0)?
+        assert settles(p) { s => s.speed == 2.0 }?
+        let media_start = p.playback()?.time_pos ?? 0.0
+        let clock_start = std.sys.Clock.now()
+        assert plays_on(p, 2.0)?
+        let wall = (std.sys.Clock.now() - clock_start).to_f64() / 1.0e9
+        assert near(p.playback()?.time_pos, media_start + 2.0 * wall, 0.4)
+        assert (try p.set_speed(5.0)) == Result.Err(Error.BadArgument)
+        assert p.playback()?.speed == 2.0
+        p.set_speed(1.0)?
+        assert settles(p) { s => s.speed == 1.0 }? && plays_on(p, 0.2)?
+        while p.next_event()? is .Some(e) { assert e is .PropertyChanged }
+        for edge in [0.25f64, 4.0] {
+            p.set_speed(edge)?
+            assert settles(p) { s => s.speed == edge }?
+        }
+    }
+}
+
+@target(os: "macos")
+test "language preferences pick the tracks of the next film, until cleared" {
+    provide { std.sys.Host, Mpv } {
+        let dir = std.r#test.TempDir.with_prefix("keeno-player")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        make_film(dir.path())?
+        let film = dir.join("film.mkv")?
+        let p = Player.headless()?
+        defer p.close()
+        // Its first audio track is English, the second Japanese, and its only subtitles are English.
+        for (langs, track) in [("jpn,ja,eng,en", 2i64), ("eng,en", 1), ("fre,ja", 2), ("", 1)] {
+            p.set_audio_language(langs)?
+            p.load_url(film)?
+            assert sees(p) { e => e is .PlaybackRestart }?
+            assert settles(p) { s => s.audio_track == track }?
+        }
+        p.set_sub_language("eng,en")?
+        p.load_url(film)?
+        assert sees(p) { e => e is .PlaybackRestart }?
+        assert settles(p) { s => s.sub_track == 1 }?
+        p.set_sub_language("")?
+
+        // Tracks picked by hand are for that film only.
+        p.set_audio_track(2)?
+        p.set_subtitle_track(0)?
+        assert settles(p) { s => s.audio_track == 2 && s.sub_track == 0 }?
+        p.set_audio_language("eng")?
+        p.set_sub_language("eng")?
+        assert p.playback()?.audio_track == 2
+        p.load_url(film)?
+        assert sees(p) { e => e is .PlaybackRestart }?
+        assert settles(p) { s => s.audio_track == 1 && s.sub_track == 1 }?
     }
 }
 
