@@ -663,7 +663,7 @@ test "the brain's household and Home are read from its JSON" {
         send(mut s, [.Brain { reply: ask_brain(BRAIN, .Profiles) }])
         assert s.brain is .Online && [p.name.clone() for p in s.people] == ["Ada", "Bo", "Couch"] && s.people[0].handle == "ada"
         // Nothing of the sample library stays, and Home was asked for.
-        assert s.home().library.is_empty() && s.channels.is_empty() && s.setup.is_none() && s.outbox.len() == 2
+        assert s.home().library.is_empty() && s.channels.is_empty() && s.setup.is_none() && s.outbox.len() == 3
         send(mut s, [.Brain { reply: ask_brain(BRAIN, .Home { profile_id: "p2" }) }])
         let h = s.home().clone()
         assert h.loaded && ids(h.heroes) == ["a b"] && h.shelves.len() == 3 && h.shelves[2].kind is .Other
@@ -697,15 +697,15 @@ test "a dossier from the brain names whose rating is whose, and starts on a vers
             assert d.film.reason == "R" && d.film.overview == "O" && d.film.place is .Ssd
             assert d.streams[0].label() == "4K DV · TorBox · Instant" && d.streams[0].size_label() == "61.2 GB · 78 Mb/s"
             assert d.streams[1].label() == "1080P · This Mac · Instant" && d.streams[1].size_label() == ""
-            assert d.selected == 1 && !d.seeking_streams
+            assert d.selected == 0 && !d.seeking_streams
             s.outbox = []
-            send(mut s, [.SetAudio { to: .NightMode }, .PlaySelected])
+            send(mut s, [.PickStream { ix: 1 }, .SetAudio { to: .NightMode }, .PlaySelected])
             let .Some(Effect.Play { film: on }) = s.outbox.get_cloned(0) else { fail std.NotFound {} }
             assert on.path == "/films/m.mkv" && on.media_id == "m" && on.audio is .NightMode
-            // The version from TorBox has no address yet: that is said, not tried.
+            // The version at TorBox plays through the brain, which alone knows its address.
             s.outbox = []
             send(mut s, [.PickStream { ix: 0 }, .PlaySelected])
-            assert s.outbox.is_empty() && s.notice.contains("TorBox")
+            assert playing(s) == ["$BRAIN/api/v1/streams/play/t1"] && s.notice.is_empty()
         }
     }
 }
@@ -1277,7 +1277,7 @@ test "Setup is followed by a sync, and the sync by a new Home" {
         let _ = s.keep_art(ArtWant { id: "m", key: "m", aspect: 1.85, wide: false }, .None)
         for ask in after { if ask is .Sync { send(mut s, [.Brain { reply: ask_brain(BRAIN, ask) }]) } }
         let last = asked(mut s)
-        assert last.len() == 1 && last[0] is .Home { .. }
+        assert last.len() == 2 && last[0] is .Home { .. } && last[1] is .Library { .. }
         // A picture the brain didn't have before is worth asking for again.
         assert !s.artwork("m").asked_card
         let sent: Vec<str> = []
@@ -1287,7 +1287,7 @@ test "Setup is followed by a sync, and the sync by a new Home" {
     // One that fails says so, and still shows what came in.
     let s = at_home([])
     send(mut s, [.Brain { reply: .Failed { topic: .Sync, reason: "Busy.", gen: 0 } }])
-    assert s.notice.contains("Busy.") && asked(mut s).len() == 1
+    assert s.notice.contains("Busy.") && asked(mut s).len() == 2
 }
 
 @target(os: "macos")
@@ -1456,4 +1456,516 @@ test "absurd progress from the brain is no progress, and never a trap" {
             assert film.progress == 0.0
         }
     }
+}
+
+// ---------------------------------------------------------------- streams, the brain's lists, phones
+
+/// A version that isn't on this Mac.
+priv fn afar(token: str) -> StreamOption { StreamOption { token: token.clone(), source: "TorBox", instant: true } }
+
+/// The titles the app asks the brain to have ready.
+priv fn warming(mut s: AppState) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in std.mem.take(mut s.outbox) { if e is .Prewarm { want } { out.push(want.media_id.clone()) } }
+    out
+}
+
+/// What went over the wire since the last look.
+priv fn wire(log: std.sync.Channel<str>) -> Vec<str> {
+    let sent: Vec<str> = []
+    let _ = log.drain(mut sent)
+    sent
+}
+
+test "a stream that isn't on this Mac plays through the brain, by whatever name its token comes" {
+    let rest = "\"title\":\"R\",\"playable\":true,\"instant\":true,\"height\":2160,\"width\":3840,\"bitrate_kbps\":1,\"size_bytes\":1,\"hdr_format\":\"sdr\""
+    let url = "$BRAIN/api/v1/streams/play/"
+    for (version, want) in [
+        ("{\"token\":\"t1\",\"source\":\"torbox\",\"local_path\":null,$rest}", ["${url}t1"].to_vec())
+        ("{\"token\":\"id\",\"stream_token\":\"t/2 x\",\"source\":\"stremio_addon\",$rest}", ["${url}t%2F2%20x"])
+        ("{\"play_path\":\"/api/v1/streams/play/t3?x=1\",\"source\":\"cached_local\",$rest}", ["${url}t3"])
+        ("{\"token\":\"t4\",\"source\":\"local\",\"local_path\":\"/films/m.mkv\",$rest}", ["/films/m.mkv"])
+        // Only a full path is a file. The player would open other things too.
+        ("{\"token\":\"t5\",\"source\":\"local\",\"local_path\":\"av://lavfi:x\",$rest}", ["${url}t5"])
+        ("{\"source\":\"torbox\",$rest}", [])
+        ("{\"play_path\":\"/elsewhere/t6\",\"source\":\"torbox\",$rest}", [])
+    ] {
+        provide { std.sys.Host, keeno.net.FakeHttps([canned("streams/resolve", 200, "{\"streams\":[$version]}")]) } {
+            // From Home in one tap, and from the dossier.
+            for quick in [true, false] {
+                let s = at_home([card("m")])
+                if quick { send(mut s, [.PlayFilm { id: "m" }]) } else { send(mut s, [.OpenFilm { id: "m" }]) }
+                let gen = if quick { s.play_gen } else { s.dossier_gen }
+                s.outbox = []
+                send(mut s, [.Brain { reply: ask_brain(BRAIN, .Streams { media_id: "m", episode_id: .None, quick, gen }) }])
+                if !quick { send(mut s, [.PlaySelected]) }
+                assert playing(s) == want
+                // One that can't play says so.
+                assert s.notice.is_empty() == !want.is_empty()
+            }
+        }
+    }
+}
+
+test "Play takes the best version that can play, and a file the brain has elsewhere is streamed" {
+    let s = at_home([card("m")])
+    let no = StreamOption { playable: false, ..afar("t0") }
+    send(mut s, [.OpenFilm { id: "m" }, .Brain { reply: .Streams { media_id: "m", episode_id: .None, streams: [no.clone(), afar("t1"), on_disk("m")], quick: false, gen: 1 } }])
+    assert (s.dossier.clone() ?? fail std.NotFound {}).selected == 1
+    send(mut s, [.PickStream { ix: 0 }, .PlaySelected])
+    assert playing(s).is_empty() && !s.notice.is_empty()
+    send(mut s, [.PlayFilm { id: "m" }, .Brain { reply: .Streams { media_id: "m", episode_id: .None, streams: [no, afar("t1"), on_disk("m")], quick: true, gen: s.play_gen + 1 } }])
+    assert playing(s) == ["$BRAIN/api/v1/streams/play/t1"]
+    provide { std.sys.Host } {
+        let here = Playable { path: "/", fallback: "http://b/x", media_id: "m", title: "M" }
+        assert here.source() == "/"
+        assert Playable { path: "/no such/film.mkv", ..here.clone() }.source() == "http://b/x"
+        assert Playable { path: "/no such/film.mkv", fallback: "", ..here }.source() == "/no such/film.mkv"
+    }
+}
+
+test "a film that comes into focus is warmed, once in a while" {
+    let films = [FilmCard { imdb_id: "tt1", ..card("a") }, card("b"), show("c")].to_vec()
+    let s = at_home(films)
+    s.now_sec = 1000
+    send(mut s, [.NextHero])
+    assert warming(mut s) == ["b"]
+    send(mut s, [.OpenHero, .Back, .OpenFilm { id: "b" }])
+    assert warming(mut s).is_empty()
+    send(mut s, [.NextHero, .NextHero, .OpenFilm { id: "a" }, .NextHero])
+    assert warming(mut s) == ["c", "a"]
+    // Later it may have cooled, and a clock set back doesn't keep it warm for ever.
+    s.now_sec = 1000 + WARM_S
+    send(mut s, [.OpenFilm { id: "b" }])
+    assert warming(mut s) == ["b"]
+    s.now_sec = 5
+    send(mut s, [.OpenFilm { id: "b" }])
+    assert warming(mut s) == ["b"] && s.warmed.len() == 1
+    // The sample library has nothing to warm.
+    s = AppState.sample()
+    send(mut s, [.NextHero, .OpenHero])
+    assert s.outbox.is_empty()
+
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    provide { std.sys.Host, Recorder(log, []) } {
+        // An older brain refuses, and nobody notices.
+        prewarm(BRAIN, Prewarm { media_id: "a", series: false, imdb_id: "tt1" })
+        prewarm(BRAIN, Prewarm { media_id: "c", series: true, imdb_id: "" })
+        let sent = wire(log)
+        assert sent[0].starts_with("POST /api/v1/streams/prewarm {\"media_id\":\"a\",\"kind\":\"movie\",\"imdb_id\":\"tt1\",\"client_caps\":{\"max_width\":3840,")
+        assert sent[1].starts_with("POST /api/v1/streams/prewarm {\"media_id\":\"c\",\"kind\":\"series\",\"client_caps\":")
+    }
+}
+
+@target(os: "macos")
+test "the newest title is warmed first, and none is lost" {
+    let log = std.sync.Channel.unbounded<str>()
+    let wants = std.sync.Channel.unbounded<Warming>()
+    provide { std.sys.Host, Recorder(log, []) } {
+        for id in ["a", "b", "c"] { let _ = wants.send(Warming { base: BRAIN, want: Prewarm { media_id: id.clone(), series: false, imdb_id: "" } }) }
+        std.sync.Channel.close(wants)
+        warm_up(wants)
+        let sent = wire(log)
+        assert sent.len() == 3 && sent[0].contains("\"c\"") == !sent[0].contains("\"a\"")
+        for id in ["a", "b", "c"] { assert sent.any({ x => x.contains("\"media_id\":\"$id\"") }) }
+    }
+    std.sync.Channel.release(move wants)
+    std.sync.Channel.release(move log)
+}
+
+test "CACHE TO SSD keeps the picked version, and says how it went" {
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let step: fn(AppState) -> Option<CacheStep> = { s => if s.dossier is .Some(d) { .Some(d.cache) } else { .None } }
+    for (status, body, want, told) in [
+        (200u16, "{\"id\":\"x\",\"size_bytes\":1,\"pinned\":true,\"state\":\"cached\"}", CacheStep.Saved, ""), (200, "{}", .Saved, ""), (204, "", .Saved, "")
+        (202, "{\"id\":\"x\",\"size_bytes\":1,\"pinned\":true,\"state\":\"copying\"}", .Copying, ""), (200, "{\"state\":\"failed\"}", .No, "couldn’t save")
+        (507, "{\"error\":\"The SSD is full.\"}", .No, "The SSD is full."), (200, "<html>", .No, BrainError.Garbled.message())
+    ] {
+        provide { std.sys.Host, Recorder(log, [canned("cache", status, body)]) } {
+            let s = at_home([card("m")])
+            send(mut s, [.OpenFilm { id: "m" }, .CacheToSsd])
+            // Nothing to keep yet.
+            assert !s.notice.is_empty() && step(s) == .Some(CacheStep.No)
+            s.notice = ""
+            send(mut s, [.Brain { reply: .Streams { media_id: "m", episode_id: .None, streams: [afar("t1"), afar("t2")], quick: false, gen: 1 } }, .PickStream { ix: 1 }])
+            s.outbox = []
+            send(mut s, [.CacheToSsd, .CacheToSsd])
+            let asks = asked(mut s)
+            assert asks.len() == 1 && step(s) == .Some(CacheStep.Saving)
+            send(mut s, [.Brain { reply: ask_brain(BRAIN, asks[0]) }])
+            assert step(s) == .Some(want) && s.notice.contains(told) && s.notice.is_empty() == told.is_empty()
+            assert wire(log) == ["POST /api/v1/cache {\"stream_token\":\"t2\",\"media_id\":\"m\",\"pinned\":true}"]
+            // A dossier opened since is about another film.
+            send(mut s, [.OpenFilm { id: "m" }, .Brain { reply: .Cached { media_id: "m", copy: .UnderWay, gen: 1 } }])
+            assert step(s) == .Some(if want is .Saved { CacheStep.Saved } else { .No })
+        }
+    }
+    assert [c.label() for c in [CacheStep.No, .Saving, .Copying, .Saved]] == ["CACHE TO SSD", "CACHING TO SSD", "CACHING TO SSD", "CACHED TO SSD"]
+    // A file here needs no copy, and a sample can't have one.
+    let s = at_home([card("m")])
+    send(mut s, [.OpenFilm { id: "m" }, .Brain { reply: .Streams { media_id: "m", episode_id: .None, streams: [on_disk("m")], quick: false, gen: 1 } }])
+    s.outbox = []
+    send(mut s, [.CacheToSsd])
+    assert s.outbox.is_empty() && s.notice.contains("already")
+    s = AppState.sample()
+    send(mut s, [.OpenFilm { id: "itmfl" }, .CacheToSsd])
+    assert s.outbox.is_empty() && !s.notice.is_empty() && step(s) == .Some(CacheStep.No)
+}
+
+test "a copy that takes minutes is looked at every minute until it is there" {
+    for (body, want) in [
+        ("{\"quota_bytes\":1,\"used_bytes\":1,\"entries\":[],\"copying\":[{\"id\":\"x\",\"media_id\":\"m\",\"copied_bytes\":1}]}", CacheStep.Copying)
+        ("{\"entries\":[{\"id\":\"x\",\"media_id\":\"m\"}],\"copying\":[{\"media_id\":null}]}", .Saved)
+        ("{\"entries\":[{\"media_id\":\"other\"}],\"copying\":[]}", .No), ("[]", .Copying)
+    ] {
+        provide { std.sys.Host, keeno.net.FakeHttps([canned("cache", 200, body)]) } {
+            let s = at_home([card("m")])
+            send(mut s, [.OpenFilm { id: "m" }, .Minute { now_min: 1, now_sec: 60 }])
+            assert !asked(mut s).any({ a => a is .CheckCache { .. } })
+            send(mut s, [.Brain { reply: .Cached { media_id: "m", copy: .UnderWay, gen: 1 } }, .Minute { now_min: 2, now_sec: 120 }])
+            let asks = asked(mut s)
+            assert asks.len() == 1 && asks[0] is .CheckCache { .. }
+            send(mut s, [.Brain { reply: ask_brain(BRAIN, asks[0]) }])
+            assert (s.dossier.clone() ?? fail std.NotFound {}).cache == want
+            // The Library knows it too, and so does the next dossier, whatever is in the folders.
+            send(mut s, [.OpenFilm { id: "m" }, .Brain { reply: .Media { film: card("m"), seasons: [], ratings: [], gen: 2 } }])
+            assert (s.count(.LocalSsd) == 1) == (want is .Saved) && ((s.dossier.clone() ?? fail std.NotFound {}).cache is .Saved) == (want is .Saved)
+        }
+    }
+}
+
+/// The channels the app asks the brain to delete, and a clean outbox.
+priv fn deletes(mut s: AppState) -> Vec<str> {
+    let out: Vec<str> = []
+    for ask in asked(mut s) { if ask is .DeleteChannel { channel_id } { out.push(channel_id.clone()) } }
+    out
+}
+
+test "a deleted channel goes once the brain says so, and no edit brings it back" {
+    let ch: fn(str) -> ChannelItem = { id => ChannelItem { id: id.clone(), name: "N$id", shows: [ShowMix { series_id: "s1", title: "Show", seasons: [1] }] } }
+    let names: fn(AppState) -> Vec<str> = { s => [c.id.clone() for c in s.channels] }
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    provide { std.sys.Host, Recorder(log, [canned("channels/c%2F1/delete", 200, "{}"), canned("channels/c2/delete", 404, "{\"error\":\"No such channel.\"}")]) } {
+        let s = at_home([show("s1")])
+        s.channels = [ch("c/1"), ch("c2"), ch("c3")]
+        send(mut s, [.PickChannel { ix: 0 }, .DeleteChannel, .DeleteChannel, .RenameChannel { name: "Back" }])
+        let asks = asked(mut s)
+        assert asks.len() == 1 && names(s).len() == 3
+        send(mut s, [.PickChannel { ix: 2 }, .Brain { reply: ask_brain(BRAIN, asks[0]) }])
+        assert wire(log) == ["POST /api/v1/channels/c%2F1/delete {}"]
+        // The open channel stays open.
+        assert names(s) == ["c2", "c3"] && s.channel == 1 && saves(mut s).is_empty() && !s.saving
+        // A refusal keeps it, and it can be edited again.
+        send(mut s, [.PickChannel { ix: 0 }, .DeleteChannel])
+        let again = asked(mut s)
+        send(mut s, [.Brain { reply: ask_brain(BRAIN, again[0]) }])
+        assert names(s) == ["c2", "c3"] && s.notice == "No such channel." && s.leaving.is_empty()
+        send(mut s, [.RenameChannel { name: "Kept" }])
+        assert saves(mut s).len() == 1
+    }
+    // An edit under way finishes first. Those behind it are dropped, and so is the wait to play it.
+    let s = at_home([show("s1")])
+    s.channels = [ch("c1"), ch("c2")]
+    send(mut s, [.RenameChannel { name: "A" }, .RenameChannel { name: "AB" }, .PlayOnAir { mini: false }, .DeleteChannel])
+    assert s.pending_play.is_some() && deletes(mut s).is_empty()
+    send(mut s, [.Brain { reply: .ChannelSaved { profile_id: "p2", channel: ch("c1") } }])
+    assert deletes(mut s) == ["c1"]
+    // A channel made meanwhile is stored afterwards.
+    send(mut s, [.NewChannel, .Brain { reply: .ChannelGone { channel_id: "c1" } }])
+    assert names(s) == ["c2", ""] && s.pending_play.is_none() && s.channel == 1 && saves(mut s).len() == 1
+    // Until it has an id there is nothing to delete by.
+    send(mut s, [.DeleteChannel])
+    assert s.channels.len() == 2 && !s.notice.is_empty()
+}
+
+test "the Library is the brain's list, or with an older brain what Home mentions" {
+    let home = "{\"profile_id\":\"p2\",\"hero\":[${card_json("h", "")}],\"shelves\":[{\"kind\":\"watchlist_overlap\",\"title\":\"O\",\"items\":[${card_json("a", "")}]}]}"
+    let item: fn(str, str) -> str = { id, more => "{\"media_id\":\"$id\",\"title\":\"Film $id\",\"original_title\":null,\"kind\":\"movie\",\"runtime_min\":null,\"palette\":${std.json.encode(keeno.core.color_world.default_world())}$more}" }
+    let list = "{\"items\":[${item("a", ",\"year\":1962,\"has_local\":true,\"in_watchlist\":true,\"in_overlap\":false,\"cached_4k\":false,\"cached_ssd\":false")},${item("b", ",\"has_local\":false,\"in_watchlist\":true,\"in_overlap\":false,\"cached_4k\":true,\"cached_ssd\":false")}]}"
+    let ask: fn(BrainAsk) -> bool = { a => a is .Library { .. } }
+    for (status, body, want) in [
+        (200u16, list, ["a", "b", "h"].to_vec()), (404, "{\"error\":\"no such route\"}", ["h", "a"]), (200, "{\"items\":7}", ["h", "a"])
+        (200, "[]", ["h", "a"]), (404, "Not Found", ["h", "a"]), (200, "{\"items\":[]}", ["h", "a"])
+    ] {
+        provide { std.sys.Host, keeno.net.FakeHttps([canned("home?profile_id=p2", 200, home), canned("library?profile_id=p2", status, body)]) } {
+            for list_first in [false, true] {
+                let s = at_home([])
+                let asks = [BrainAsk.Home { profile_id: "p2" }, .Library { profile_id: "p2" }].to_vec()
+                if list_first { asks = [.Library { profile_id: "p2" }, .Home { profile_id: "p2" }] }
+                for a in asks { send(mut s, [.Brain { reply: ask_brain(BRAIN, a) }]) }
+                assert ids(s.home().library) == want && s.notice.is_empty()
+                let a = s.find("a") ?? fail std.NotFound {}
+                assert a.on_yours && a.on_theirs
+                if want.len() == 3 {
+                    let b = s.find("b") ?? fail std.NotFound {}
+                    assert a.year == 1962 && a.place is .Ssd && b.quality == "4K" && b.place is .TorBox && !b.on_yours && !b.on_theirs
+                    assert ids(s.filtered(.Watchlist)) == ["a", "b"] && ids(s.filtered(.Overlap)) == ["a"] && ids(s.filtered(.LocalSsd)) == ["a"] && s.count(.TorBox) == 1
+                }
+            }
+        }
+    }
+    let s = at_home([])
+    send(mut s, [.SwitchProfile { to: .You }])
+    assert asked(mut s).any({ a => ask(a) })
+}
+
+test "a library of thousands shows a page at a time" {
+    let s = at_home([card("x$n") for n in 0..1000u64])
+    send(mut s, [.Go { tab: .Library }])
+    assert s.listed().len() == LIBRARY_PAGE && s.count(.All) == 1000 && wanted_art(s).len() == LIBRARY_PAGE + 1
+    let w = ui.Scene.open<AppMsg>(2048, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_browse)
+    assert w.a11y_count() > 200
+    send(mut s, [.MoreRows])
+    assert s.listed().len() == 2 * LIBRARY_PAGE
+    send(mut s, [.MoreRows, .MoreRows, .MoreRows, .MoreRows])
+    assert s.listed().len() == 1000 && s.rows == 1000
+    send(mut s, [.Filter { to: .All }])
+    assert s.listed().len() == LIBRARY_PAGE
+    // Search asks for the pictures of what it found, not of everything.
+    send(mut s, [.Go { tab: .Home }, .OpenSearch, .SearchType { text: "x99" }])
+    assert wanted_art(s).len() == MAX_HITS + 1
+}
+
+test "Match Night opens a real room, by the rules, for both phones" {
+    let room = "{\"room_id\":\"KX4M7P\",\"join_path\":\"/remote/match?room=KX4M7P\",\"deck_source\":\"overlap\",\"candidates\":[{\"media_id\":\"m9\",\"title\":\"Dealt\",\"original_title\":null,\"year\":1999,\"runtime_min\":100,\"aspect_ratio\":1.85,\"genres\":[],\"palette\":null,\"in_4k\":true}]}"
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    provide { std.sys.Host, Recorder(log, [canned("match/rooms", 201, room)]) } {
+        // Nothing here passes the rules. The brain knows more films than this Mac.
+        let s = at_home([card("m")])
+        send(mut s, [.Go { tab: .Match }, .ToggleMatch { rule: .UnderTwoHours }, .StartMatch, .StartMatch])
+        let asks = asked(mut s)
+        assert asks.len() == 1 && s.match_night.opening && s.match_night.room.is_empty()
+        send(mut s, [.Brain { reply: ask_brain(BRAIN, asks[0]) }])
+        assert wire(log) == ["POST /api/v1/match/rooms {\"profile_id\":\"p2\",\"together_overlap\":true,\"max_runtime_min\":120,\"cached_4k_only\":false}"]
+        assert s.match_night.room == "KX4M7P" && s.match_night.join == "$BRAIN/remote/match?room=KX4M7P" && !s.match_night.opening
+        assert ids(s.on_table()) == ["m9"]
+        // Other rules need another room, and a late answer doesn't bring back the old one.
+        send(mut s, [.ToggleMatch { rule: .Cached4k }, .Brain { reply: ask_brain(BRAIN, asks[0]) }])
+        assert s.match_night.room.is_empty() && s.match_night.join.is_empty() && s.match_night.under_two_hours && s.match_night.cached_4k
+    }
+    for (status, body, told) in [(422u16, "{\"error\":\"No film fits.\"}", "No film fits."), (201, "{\"room_id\":\"\"}", BrainError.Garbled.message()), (201, "[", BrainError.Garbled.message())] {
+        provide { std.sys.Host, keeno.net.FakeHttps([canned("match/rooms", status, body)]) } {
+            let s = at_home([])
+            send(mut s, [.StartMatch])
+            let asks = asked(mut s)
+            send(mut s, [.Brain { reply: ask_brain(BRAIN, asks[0]) }])
+            assert s.notice == told && !s.match_night.opening && s.match_night.room.is_empty()
+        }
+    }
+}
+
+test "what a phone asks is read from the feed, and nonsense is nothing" {
+    let order: fn(str) -> Option<FeedEvent> = { data => feed_event("remote_command", data) }
+    for (data, want) in [
+        ("{\"command\":\"play\"}", FeedEvent.Play), ("{\"action\":\"pause\",\"target\":\"mac\"}", .Pause), ("{\"action\":\"toggle_pause\"}", .TogglePause)
+        ("{\"command\":\"seek\",\"seek_by_sec\":-30}", .SeekBy { seconds: -30.0 }), ("{\"command\":\"seek\",\"seek_to_sec\":90.5}", .SeekTo { seconds: 90.5 })
+        ("{\"action\":\"seek\",\"value\":10}", .SeekBy { seconds: 10.0 })
+        ("{\"command\":\"audio_preset\",\"audio_preset\":\"night_mode\"}", .Audio { to: .NightMode })
+        ("{\"action\":\"audio_preset\",\"value\":\"DialogueBoost\"}", .Audio { to: .DialogueBoost }), ("{\"command\":\"next\"}", .Next)
+        ("{\"command\":\"throw\",\"profile_id\":\"p0\",\"target\":\"mac\",\"url\":\"https://a.test/f.mkv\",\"media_id\":null,\"title\":\"T\"}", .ThrowUrl { url: "https://a.test/f.mkv", title: "T" })
+        // A title that is an address could show an account.
+        ("{\"command\":\"throw\",\"url\":\"HTTP://a.test/f\",\"title\":\"http://a.test/key/f\"}", .ThrowUrl { url: "HTTP://a.test/f", title: "" })
+        ("{\"command\":\"throw\",\"media_id\":\"m\",\"episode_id\":\"e\",\"profile_id\":\"p0\"}", .ThrowTitle { media_id: "m", episode_id: .Some("e"), title: "", profile_id: "p0" })
+        ("{\"command\":\"throw\",\"channel_id\":\"news\",\"title\":\"News\"}", .ThrowChannel { title: "News" })
+    ] { assert order(data) == .Some(want.clone()) }
+    assert feed_event("match_found", "{\"room_id\":\"R\",\"media_id\":\"m\",\"title\":\"T\"}") == .Some(.Matched { room_id: "R", media_id: "m", title: "T" })
+
+    let deep = std.text.repeat("[", 5000)
+    let long = std.text.repeat("x", 9000)
+    for bad in [
+        "", "null", "[]", "{", deep, "{\"command\":7}", "{}", "{\"command\":\"explode\"}", "{\"command\":\"play\",\"target\":\"iphone\"}", "\u{0}"
+        "{\"command\":\"seek\"}", "{\"command\":\"seek\",\"seek_by_sec\":\"x\"}", "{\"command\":\"seek\",\"seek_by_sec\":1e300}", "{\"command\":\"seek\",\"seek_by_sec\":1e999}", "{\"command\":\"seek\",\"seek_to_sec\":-1}"
+        "{\"command\":\"audio_preset\",\"audio_preset\":\"loud\"}", "{\"command\":\"audio_preset\"}", "{\"command\":\"throw\"}", "{\"command\":\"throw\",\"media_id\":\"\"}"
+        "{\"command\":\"throw\",\"url\":\"file:///etc/passwd\"}", "{\"command\":\"throw\",\"url\":\"/etc/passwd\"}", "{\"command\":\"throw\",\"url\":\"http://\"}", "{\"command\":\"throw\",\"url\":\"http:é\"}"
+        "{\"command\":\"throw\",\"url\":\"http://a b\"}", "{\"command\":\"throw\",\"url\":\"http://a\\nb\"}", "{\"command\":\"throw\",\"url\":\"http://$long\"}", "{\"command\":\"throw\",\"media_id\":\"$long\"}"
+    ] { assert order(bad).is_none(); assert feed_event("match_found", bad).is_none() }
+    assert feed_event("progress", "{\"command\":\"play\"}").is_none() && feed_event("", "").is_none()
+}
+
+test "a feed cut anywhere reads the same, and a damaged line costs one event" {
+    let feed = std.bytes.of_str(": hi\n\nevent: remote_command\ndata: {\"command\":\"pause\"}\n\nevent: progress\ndata: {}\n\nevent: remote_command\ndata: {oops\n\nevent: match_found\r\ndata: {\"room_id\":\"R\",\"media_id\":\"é\"}\r\n\r\n")
+    let want = [FeedEvent.Pause, .Matched { room_id: "R", media_id: "é", title: "" }].to_vec()
+    for size in 1..feed.len() + 1 {
+        let parser = http.SseParser.new()
+        let out: Vec<FeedEvent> = []
+        let at: u64 = 0
+        while at < feed.len() {
+            let end = std.num.min(at + size, feed.len())
+            out.append_move(feed_events(mut parser, feed[at..end]))
+            at = end
+        }
+        assert out == want
+    }
+    let parser = http.SseParser.new()
+    let bad = std.bytes.of_str("event: remote_command\ndata: ")
+    bad.push(0xff)
+    bad.append_move(std.bytes.of_str("\n\nevent: remote_command\ndata: {\"command\":\"play\"}\n\n"))
+    assert feed_events(mut parser, bad.view_of()).contains(.Play)
+}
+
+test "a phone throws an address or a title, and a match is one tap from playing" {
+    let s = at_home([FilmCard { progress: 0.5, ..card("m") }, show("s1")])
+    send(mut s, [.PlayFilm { id: "m" }, .Feed { event: .ThrowUrl { url: "https://a.test/key/f.mkv", title: "" } }])
+    let .Some(Effect.Play { film: thrown }) = s.outbox.get_cloned(s.outbox.len() - 1) else { fail std.NotFound {} }
+    // It takes the place of what Play waited for, shows no address, and is nobody's progress.
+    assert thrown.path == "https://a.test/key/f.mkv" && thrown.title == keeno.core.brand() && thrown.profile_id.is_empty() && s.pending_play.is_none()
+    s.outbox = []
+    send(mut s, [.Feed { event: .ThrowTitle { media_id: "m", episode_id: .None, title: "", profile_id: "p0" } }])
+    let wait = s.pending_play.clone() ?? fail std.NotFound {}
+    assert wait.title == "Film m" && wait.profile_id == "p0" && wait.resume_at == 0.5
+    send(mut s, [.Brain { reply: .Streams { media_id: "m", episode_id: .None, streams: [afar("t")], quick: true, gen: s.play_gen } }])
+    assert playing(s) == ["$BRAIN/api/v1/streams/play/t"]
+    // A title this Mac hasn't heard of, for somebody it doesn't know.
+    send(mut s, [.Feed { event: .ThrowTitle { media_id: "new", episode_id: .Some("e"), title: "New", profile_id: "zz" } }])
+    let other = s.pending_play.clone() ?? fail std.NotFound {}
+    assert other.title == "New" && other.profile_id == "p2" && other.episode_id == .Some("e")
+    // A series without an episode is for the shuffle.
+    send(mut s, [.Feed { event: .ThrowTitle { media_id: "s1", episode_id: .None, title: "", profile_id: "p0" } }])
+    assert s.tab is .Channels && s.channels.len() == 1
+    send(mut s, [.Feed { event: .ThrowChannel { title: "News" } }])
+    assert s.notice.starts_with("News")
+
+    let found = FeedEvent.Matched { room_id: "kx", media_id: "m", title: "Film m" }
+    s = at_home([card("m")])
+    send(mut s, [.Feed { event: found.clone() }])
+    assert s.match_night.found.is_none() && s.notice.is_empty()
+    send(mut s, [.Go { tab: .Match }, .Feed { event: found.clone() }])
+    assert s.notice.contains("Film m") && s.outbox.is_empty()
+    type_into(mut s, [.Key { key: .Space }])
+    assert (s.pending_play.clone() ?? fail std.NotFound {}).media_id == "m"
+    send(mut s, [.CloseRoom])
+    assert s.match_night.found.is_none()
+    // With a room of its own, only that room counts, however its code is written.
+    s.match_night.room = "KX"
+    send(mut s, [.Feed { event: .Matched { room_id: "other", media_id: "m", title: "" } }])
+    assert s.match_night.found.is_none()
+    send(mut s, [.Feed { event: found }])
+    assert s.match_night.found.is_some()
+    let w = ui.Scene.open<AppMsg>(2048, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_browse)
+}
+
+@target(os: "macos")
+test "a phone pauses, seeks and changes the sound of the film that plays" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let p = keeno.player.Player.headless()?
+        defer p.close()
+        p.pause()?
+        let _ = load(p, tone(60))?
+        assert rests_at(p, 0.0)?
+        let film = Screen.new("Film m")
+        film.player = .Some(p)
+        film.osd = false
+        film.stirred = false
+        let a = App { state: at_home([]), film: .Some(film), playing: .Some(Playable { path: "x", media_id: "m", title: "Film m", channel: "c1" }) }
+        a.state.channels = [ChannelItem { id: "c1", name: "C" }]
+        assert timers(a) == 0
+        let c = ui.Cmds.new<AppMsg>()
+        a.update(.Feed { event: .SeekTo { seconds: 40.0 } }, mut c)
+        assert rests_at(p, 40.0)?
+        a.update(.Feed { event: .SeekBy { seconds: -10.0 } }, mut c)
+        assert rests_at(p, 30.0)?
+        a.update(.Feed { event: .Audio { to: .NightMode } }, mut c)
+        // The controls come up to show what changed.
+        let now = a.film.clone() ?? fail std.NotFound {}
+        assert now.audio is .NightMode && now.osd
+        a.update(.Feed { event: .Pause }, mut c)
+        assert pauses(p, true)?
+        a.update(.Feed { event: .Play }, mut c)
+        a.update(.Feed { event: .Play }, mut c)
+        assert pauses(p, false)?
+        a.update(.Feed { event: .TogglePause }, mut c)
+        assert pauses(p, true)?
+        a.update(.Feed { event: .Next }, mut c)
+        assert nexts(asked(mut a.state)) == 1
+        // Without a film there is nothing to do any of it to.
+        a.film = .None
+        a.playing = .None
+        for event in [FeedEvent.Play, .Pause, .TogglePause, .SeekBy { seconds: 9.0 }, .SeekTo { seconds: 9.0 }, .Audio { to: .Flat }, .Next] { a.update(.Feed { event: event.clone() }, mut c) }
+        assert a.film.is_none() && a.state.outbox.is_empty() && a.state.notice.is_empty()
+    }
+}
+
+/// Waits up to 5s for `p` to pause, or to go on.
+priv fn pauses(p: keeno.player.Player, want: bool) -> bool needs { keeno.player.Mpv, std.sys.Clock } fails { keeno.player.Error } {
+    for _i in 0..500 {
+        if p.playback()?.paused == want { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// Answers one request on `listener` with a feed: a heartbeat, `first`, and after `go` says so, `then`.
+priv fn serve_feed(listener: std.os.Fd, first: str, then: str, go: std.sync.Channel<bool>) needs { std.sys.Net } {
+    let .Ok(conn) = (try std.sys.Net.accept(listener)) else { return }
+    defer std.sys.Net.close_quiet(move conn)
+    let heard = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(heard.view_of()).contains("\r\n\r\n") { if (std.sys.Net.recv_upto(conn, mut heard, 4096) ?? 0) == 0 { return } }
+    let _ = try std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: hi\n\n$first"))
+    let _ = try go.recv()
+    let _ = try std.sys.Net.send(conn, std.bytes.of_str(then))
+    let _ = try go.recv()
+}
+
+/// Whether the bell rings within `ms`.
+priv fn rings(bell: std.os.Fd, ms: u64) -> bool needs { std.sys.Clock, std.sys.Net } {
+    let into = std.bytes.Bytes.new()
+    for _i in 0..ms / 5 {
+        if (std.sys.Net.recv_upto(bell, mut into, 64) ?? 0) > 0 { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+@target(os: "macos")
+test "the feed rings only for what matters, and ends with the app" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let bell = open_bell()?
+        defer std.sys.Net.close_quiet(move bell)
+        let brains = std.sync.Channel.unbounded<str>()
+        let orders = std.sync.Channel.unbounded<FeedEvent>()
+        let go = std.sync.Channel.unbounded<bool>()
+        let quiet = false
+        let rang = false
+        let got: Vec<FeedEvent> = []
+        let took: i64 = 0
+        scope {
+            let server = fork { serve_feed(listener, "event: progress\ndata: {}\n\n", "event: remote_command\ndata: {\"command\":\"pause\"}\n\n", go) }
+            let quit = std.tasks.scope_token()
+            let reader = fork { follow(brains, orders, bell, quit) }
+            let _ = brains.send("http://127.0.0.1:$port")
+            quiet = !rings(bell, 300)
+            let _ = go.send(true)
+            rang = rings(bell, 3000)
+            let _ = orders.drain(mut got)
+            // The window closes while the feed is open and silent.
+            let began = std.sys.Clock.now()
+            std.sync.Channel.close(brains)
+            std.tasks.CancelToken.cancel(quit)
+            let _ = (move reader).join()
+            took = (std.sys.Clock.now() - began).to_i64()
+            std.sync.Channel.close(go)
+            let _ = (move server).join()
+        }
+        assert quiet && rang && got == [FeedEvent.Pause]
+        assert took < 2_000_000_000
+        // Rung many times and hushed once, it is quiet.
+        for _i in 0..5000 { ring(bell) }
+        hush(bell)
+        assert !rings(bell, 20)
+        std.sync.Channel.release(move brains)
+        std.sync.Channel.release(move orders)
+        std.sync.Channel.release(move go)
+    }
+    assert feed_of("http://b:1") == "http://b:1" && feed_of("https://b") == ""
 }
