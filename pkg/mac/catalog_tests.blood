@@ -1,0 +1,302 @@
+namespace keeno.mac
+
+// The online catalog on the Mac: ⌘K beyond the library, titles nobody added yet, and episodes.
+
+priv const HOST: str = "http://127.0.0.1:7878"
+
+/// Applies `msgs` and returns the timers they set.
+priv fn act(mut s: AppState, msgs: Vec<AppMsg>) -> Vec<AppMsg> {
+    let c = ui.Cmds.new<AppMsg>()
+    for m in msgs { update(mut s, m.clone(), mut c) }
+    let later: Vec<AppMsg> = []
+    c.drain { move e => if e is .After { msg, .. } { later.push(msg.clone()) } }
+    later
+}
+
+priv fn title(id: str, name: str) -> FilmCard { FilmCard { id: id.clone(), title: name.clone(), world: keeno.core.color_world.default_world() } }
+/// A title only the catalog has.
+priv fn far(id: str, name: str) -> FilmCard { FilmCard { in_library: false, imdb_id: std.text.replace(id, "imdb:", ""), ..title(id, name) } }
+
+/// The household at Home, with `films` in its library.
+priv fn household(films: Vec<FilmCard>) -> AppState {
+    let s = AppState.sample()
+    let people = [Person { id: "p0", name: "Ada" }, Person { id: "p1", name: "Bo" }, Person { id: "p2", name: "Couch" }].to_vec()
+    let _ = act(mut s, [.Brain { reply: .Profiles { people } }, .Brain { reply: .Home { profile_id: "p2", data: HomeData { heroes: films.clone(), library: films.clone(), loaded: true } } }])
+    s.outbox = []
+    s
+}
+
+/// What the brain was asked since the last look.
+priv fn questions(mut s: AppState) -> Vec<BrainAsk> {
+    let out: Vec<BrainAsk> = []
+    for e in std.mem.take(mut s.outbox) { if e is .Ask { ask } { out.push(ask.clone()) } }
+    out
+}
+
+priv fn queries(mut s: AppState) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in questions(mut s) { if a is .Search { query, .. } { out.push(query.clone()) } }
+    out
+}
+
+priv fn overlay(s: AppState) -> SearchOverlay fails { std.NotFound } { s.search.clone() ?? fail std.NotFound {} }
+priv fn sheet(s: AppState) -> DossierState fails { std.NotFound } { s.dossier.clone() ?? fail std.NotFound {} }
+priv fn listed(s: AppState) -> Vec<str> { [film.id.clone() for h in s.hits(if s.search is .Some(o) { o.query } else { "" }) if h is .Film { film }] }
+priv fn answer_to(films: Vec<FilmCard>, gen: u64) -> AppMsg { .Brain { reply: .Found { films: films.clone(), note: "", gen } } }
+
+/// How much a tall window shows.
+priv fn drawn(s: AppState, w: f32, h: f32) -> u64 {
+    let scene = ui.Scene.open<AppMsg>(4096, w, h)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_browse)
+    scene.a11y_count()
+}
+
+test "the catalog is asked once typing pauses, and only for what is typed last" {
+    let s = household([title("m1", "Heat")])
+    let later = act(mut s, [.OpenSearch, .SearchType { text: "h" }, .SearchType { text: "he" }, .SearchType { text: "heat" }])
+    // What is here shows at once, before anything is asked.
+    assert listed(s) == ["m1"] && overlay(s)?.searching && later.len() == 3
+    assert queries(mut s).is_empty()
+    let _ = act(mut s, later)
+    assert queries(mut s) == ["heat"]
+    // A space, and a timer that fires twice, ask nothing new.
+    let again = act(mut s, [.SearchType { text: "heat " }, .SearchCatalog { gen: s.search_gen }])
+    assert again.is_empty() && queries(mut s).is_empty()
+    // Nothing typed is nothing to look for.
+    assert act(mut s, [.SearchType { text: "  " }]).is_empty() && !overlay(s)?.searching && listed(s).is_empty()
+}
+
+test "an answer to an older query never shows" {
+    let s = household([])
+    let _ = act(mut s, act(mut s, [.OpenSearch, .SearchType { text: "heat" }]))
+    let old = s.search_gen
+    let _ = act(mut s, act(mut s, [.SearchType { text: "dune" }]))
+    let _ = act(mut s, [answer_to([far("imdb:tt0113277", "Heat")], old)])
+    assert listed(s).is_empty() && overlay(s)?.searching
+    let _ = act(mut s, [answer_to([far("imdb:tt1160419", "Dune")], s.search_gen), answer_to([far("imdb:tt0113277", "Heat")], old)])
+    assert listed(s) == ["imdb:tt1160419"] && !overlay(s)?.searching
+    // Its failure is late, too.
+    let _ = act(mut s, [.SearchType { text: "dune 2" }, .Brain { reply: .Failed { topic: .Search, reason: "Slow.", gen: old } }])
+    assert overlay(s)?.searching && overlay(s)?.note.is_empty()
+    // Closed and opened again, the search starts empty and stays so.
+    let last = s.search_gen
+    let _ = act(mut s, [.Back, answer_to([far("imdb:tt1160419", "Dune")], last)])
+    assert s.search.is_none()
+    let _ = act(mut s, [.OpenSearch, answer_to([far("imdb:tt1160419", "Dune")], last)])
+    assert overlay(s)?.found.is_empty()
+}
+
+test "the catalog's titles follow the library's, each title once" {
+    let s = household([FilmCard { imdb_id: "tt0113277", ..title("m1", "Heat") }, title("m2", "The Heat")])
+    let _ = act(mut s, act(mut s, [.OpenSearch, .SearchType { text: "heat" }, .SearchMove { by: 1 }]))
+    let found = [title("m2", "The Heat"), far("imdb:tt0113277", "Heat"), far("imdb:tt9", "Heat Wave"), far("imdb:tt9", "Heat Wave"), far("imdb:tt8", "Chaleur")].to_vec()
+    let _ = act(mut s, [answer_to(found, s.search_gen)])
+    assert listed(s) == ["m1", "m2", "imdb:tt9", "imdb:tt8"] && overlay(s)?.selected == 1
+    // The next letter keeps what still fits until its own answer is here.
+    let _ = act(mut s, [.SearchType { text: "heat w" }])
+    assert listed(s) == ["imdb:tt9"] && overlay(s)?.selected == 0
+    // Pictures are wanted for them as well.
+    assert wanted_art(s).any({ w => w.id == "imdb:tt9" && !w.wide })
+    let many = [far("imdb:tt$n", "Heat W $n") for n in 0..90u64]
+    let _ = act(mut s, [answer_to(many, s.search_gen)])
+    assert s.hits("heat w").len() == MAX_FOUND
+    // However many there are, any window draws, and the last one can be reached.
+    let _ = act(mut s, [.SearchMove { by: -1 }])
+    assert overlay(s)?.selected == MAX_FOUND - 1
+    for (w, h) in [(1280.0f32, 800.0f32), (700.0, 200.0), (2560.0, 1440.0)] { assert drawn(s, w, h) > 5 }
+}
+
+test "Enter asks at once when there is nothing to open, and opens what there is" {
+    let s = household([])
+    let later = act(mut s, [.OpenSearch, .SearchType { text: "heat" }, .SearchEnter])
+    assert queries(mut s) == ["heat"]
+    // Neither the pause nor a second Enter asks again meanwhile.
+    let _ = act(mut s, later)
+    let _ = act(mut s, [.SearchEnter])
+    assert queries(mut s).is_empty()
+    let _ = act(mut s, [.Brain { reply: .Failed { topic: .Search, reason: "", gen: s.search_gen } }])
+    assert !overlay(s)?.searching && !overlay(s)?.note.is_empty() && s.notice.is_empty() && drawn(s, 1280.0, 800.0) > 5
+    let _ = act(mut s, [.SearchEnter])
+    assert queries(mut s) == ["heat"] && overlay(s)?.note.is_empty()
+    let _ = act(mut s, [answer_to([far("imdb:tt0113277", "Heat")], s.search_gen), .SearchEnter])
+    assert s.search.is_none() && sheet(s)?.film.id == "imdb:tt0113277"
+    let asks = questions(mut s)
+    assert asks.any({ a => a is .Media { media_id, kind, gen, .. } && media_id == "imdb:tt0113277" && kind == "movie" && gen == s.dossier_gen })
+    assert asks.any({ a => a is .Streams { media_id, quick, .. } && media_id == "imdb:tt0113277" && !quick })
+}
+
+test "without a brain ⌘K keeps to what is here" {
+    let s = AppState.sample()
+    assert act(mut s, [.OpenSearch, .SearchType { text: "zzz" }, .SearchEnter]).is_empty()
+    assert s.outbox.is_empty() && !overlay(s)?.searching
+}
+
+test "a title from the catalog becomes the household's, by the id the library knows it by" {
+    let s = household([])
+    let hit = far("imdb:tt0113277", "Heat")
+    let _ = act(mut s, [.OpenSearch, .SearchType { text: "heat" }])
+    let _ = act(mut s, [answer_to([hit], s.search_gen), .SearchGo { ix: 0 }])
+    let gen = s.dossier_gen
+    s.outbox = []
+    let _ = act(mut s, [
+        .Brain { reply: .Media { film: FilmCard { director: "Michael Mann", ..title("tmdb:949", "Heat") }, seasons: [], ratings: [], gen } }
+        // Asked for by the first id.
+        .Brain { reply: .Streams { media_id: "imdb:tt0113277", episode_id: .None, streams: [StreamOption { token: "t", source: "Addon", instant: true }], quick: false, gen } }
+    ])
+    let d = sheet(s)?
+    assert d.film.id == "tmdb:949" && d.film.in_library && d.film.director == "Michael Mann" && d.streams.len() == 1
+    assert questions(mut s).any({ a => a is .Library { .. } })
+    let _ = act(mut s, [.PlaySelected])
+    let .Some(Effect.Play { film }) = s.outbox.get_cloned(0) else { fail std.NotFound {} }
+    assert film.media_id == "tmdb:949" && film.path == "$HOST/api/v1/streams/play/t"
+}
+
+test "popular titles are on Home, and not in the Library, a deck or a new channel" {
+    let card: fn(str, str, str) -> str = { id, kind, more => "{\"id\":\"$id\",\"kind\":\"$kind\",\"title\":\"T $id\",\"palette\":${std.json.encode(keeno.core.color_world.default_world())}$more}" }
+    let popular = card("imdb:tt1", "movie", ",\"in_library\":false,\"overview\":\"O\"")
+    let series = card("imdb:tt2", "series", ",\"in_library\":false")
+    let own = card("m1", "movie", ",\"in_library\":true")
+    let home = "{\"profile_id\":\"p2\",\"hero\":[$popular],\"shelves\":[{\"kind\":\"popular_movies\",\"title\":\"Popular Movies\",\"items\":[$popular,$own]},{\"kind\":\"popular_series\",\"title\":\"Popular Series\",\"items\":[$series]}]}"
+    let canned: fn(str, str) -> keeno.net.Canned = { path, body => keeno.net.Canned { url: "$HOST/api/v1/$path", response: keeno.net.Response { status: 200, body: std.bytes.of_str(body) } } }
+    let found = "{\"query\":\"a b\",\"results\":[$own,$popular],\"note\":null}"
+    provide { std.sys.Host, keeno.net.FakeHttps([canned("home?profile_id=p2", home), canned("search?q=a%20b%26c", found)]) } {
+        let s = household([])
+        let _ = act(mut s, [.Brain { reply: ask_brain(HOST, .Home { profile_id: "p2" }) }])
+        assert [f.id.clone() for f in s.home().library] == ["m1"] && s.home().heroes[0].overview == "O"
+        assert (s.find("imdb:tt1") ?? fail std.NotFound {}).in_library == false
+        // A shelf stays on its page when Home comes in again.
+        let _ = act(mut s, [.PageShelf { shelf: 1, page: 2 }, .Brain { reply: ask_brain(HOST, .Home { profile_id: "p2" }) }])
+        assert s.home().shelves[1].page == 2
+        let _ = act(mut s, [.NewChannel])
+        assert s.channels.is_empty()
+        // A series nobody added can't be shuffled yet: Play leads to its episodes.
+        s.outbox = []
+        let _ = act(mut s, [.PlayFilm { id: "imdb:tt2" }])
+        assert sheet(s)?.film.id == "imdb:tt2" && s.pending_play.is_none() && s.channels.is_empty()
+        assert questions(mut s).any({ a => a is .Media { kind, .. } && kind == "series" })
+        let _ = act(mut s, [.PlaySelected])
+        assert s.channels.is_empty() && !s.notice.is_empty()
+
+        let .Found { films, note, gen } = ask_brain(HOST, .Search { query: "a b&c", gen: 7 }) else { fail std.NotFound {} }
+        assert [f.in_library for f in films] == [true, false] && note.is_empty() && gen == 7
+        let .Failed { topic, gen: of, .. } = ask_brain(HOST, .Search { query: "other", gen: 8 }) else { fail std.NotFound {} }
+        assert topic is .Search && of == 8
+    }
+}
+
+/// Says no, and notes each request.
+priv layer Notes(log: std.sync.Channel<str>): keeno.net.HttpsClient {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        let url = req.url.expose()
+        let _ = log.send("${url[HOST.len()..]} ${req.timeout_ms} ${std.text.from_utf8_lossy(req.body.view_of())}")
+        fail .TimedOut
+    }
+}
+
+test "the brain gets a title's kind and the time to look it up only when it has to" {
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    provide { std.sys.Host, Notes(log) } {
+        for id in ["imdb:tt1", "m1"] {
+            let _ = ask_brain(HOST, .Media { media_id: id.clone(), profile_id: "p", gen: 1, kind: "series" })
+            let _ = ask_brain(HOST, .Streams { media_id: id.clone(), episode_id: .Some("e"), quick: true, gen: 1, kind: "series" })
+        }
+    }
+    let sent: Vec<str> = []
+    let _ = log.drain(mut sent)
+    assert sent[0].starts_with("/api/v1/media/imdb%3Att1?profile_id=p&kind=series ") && sent[0].contains("$SOURCES_MS")
+    assert sent[1].contains("\"kind\":\"series\"") && sent[1].contains("\"episode_id\":\"e\"")
+    assert sent[2].starts_with("/api/v1/media/m1?profile_id=p ") && sent[2].contains("$ANSWER_MS") && !sent[3].contains("kind")
+}
+
+priv fn part(season: u32, episode: u32) -> EpisodeItem { EpisodeItem { id: "s1:s${season}e$episode", season, episode, title: "T$episode", runtime_min: 22 } }
+
+/// A series' dossier with `episodes`, as the brain fills it.
+priv fn series_sheet(episodes: Vec<EpisodeItem>) -> AppState {
+    let s = household([FilmCard { series: true, ..title("s1", "Show") }])
+    let _ = act(mut s, [.OpenFilm { id: "s1" }])
+    let _ = act(mut s, [.Brain { reply: .Media { film: FilmCard { series: true, ..title("s1", "Show") }, seasons: [1, 2], ratings: [], gen: s.dossier_gen, episodes: episodes.clone() } }])
+    s.outbox = []
+    s
+}
+
+priv fn versions(id: str, tokens: Vec<str>, quick: bool, gen: u64) -> AppMsg {
+    .Brain { reply: .Streams { media_id: "s1", episode_id: .Some(id.clone()), streams: [StreamOption { token: t.clone(), source: "Addon", instant: true } for t in tokens], quick, gen } }
+}
+
+test "a series lists its seasons, and opens at the one under way" {
+    let s = series_sheet([part(0, 1), part(2, 1), part(1, 1), part(1, 2)])
+    let d = sheet(s)?
+    assert d.seasons() == [1, 2, 0] && d.season == 1 && d.episode.is_empty() && !d.seeking_streams
+    let _ = act(mut s, [.PickSeason { season: 0 }])
+    assert sheet(s)?.season == 0
+    let _ = act(mut s, [.PickSeason { season: 9 }])
+    assert sheet(s)?.season == 0
+    s = series_sheet([part(1, 1), EpisodeItem { progress: 0.5, left_min: 11, ..part(2, 1) }])
+    assert sheet(s)?.season == 2
+    // Specials alone are still something to watch.
+    assert sheet(series_sheet([part(0, 1)]))?.seasons() == [0]
+    // A daily show is listed in parts, and seasons counted in years or by the dozen have room.
+    let long = [part(1, n) for n in 1..400u32]
+    s = series_sheet(long)
+    let before = drawn(s, 1280.0, 8000.0)
+    let _ = act(mut s, [.MoreEpisodes])
+    assert sheet(s)?.rows == 2 * EPISODE_PAGE && drawn(s, 1280.0, 8000.0) > before
+    let years = [part(1960 + n, 1) for n in 0..70u32]
+    for w in [700.0f32, 1280.0] { assert drawn(series_sheet(years), w, 900.0) > 60 }
+}
+
+test "the chosen episode is the one that plays" {
+    let s = series_sheet([part(1, 1), EpisodeItem { progress: 0.5, left_min: 11, ..part(1, 2) }])
+    let _ = act(mut s, [.SetAudio { to: .DialogueBoost }, .PickEpisode { id: "s1:s1e1" }])
+    let first = s.dossier_gen
+    let _ = act(mut s, [.PickEpisode { id: "s1:s1e2" }, .PickEpisode { id: "s1:s1e2" }, .PickEpisode { id: "nothing" }])
+    let asks = questions(mut s)
+    assert asks.len() == 2 && asks[1] is .Streams { media_id, episode_id, quick, .. } && media_id == "s1" && episode_id == .Some("s1:s1e2") && !quick
+    // The first one's answers are late.
+    let _ = act(mut s, [versions("s1:s1e1", ["old"], false, first), .Brain { reply: .Failed { topic: .Streams, reason: "Slow.", gen: first } }])
+    assert sheet(s)?.streams.is_empty() && sheet(s)?.seeking_streams && sheet(s)?.problem.is_empty()
+    let _ = act(mut s, [versions("s1:s1e2", ["a", "b"], false, s.dossier_gen), .PickStream { ix: 1 }])
+    assert drawn(s, 1280.0, 2000.0) > drawn(series_sheet([part(1, 1), part(1, 2)]), 1280.0, 2000.0)
+    let _ = act(mut s, [.PlaySelected])
+    let .Some(Effect.Play { film }) = s.outbox.get_cloned(0) else { fail std.NotFound {} }
+    assert film.path == "$HOST/api/v1/streams/play/b" && film.media_id == "s1" && film.episode_id == .Some("s1:s1e2")
+    assert film.title == "Show S01E02" && film.audio is .DialogueBoost && film.resume_at == 0.5 && film.channel.is_empty() && film.gen == s.play_gen
+    assert s.channels.is_empty()
+}
+
+test "an episode's own button plays it without waiting for every source" {
+    let s = series_sheet([part(1, 1), part(1, 2)])
+    let _ = act(mut s, [.PlayEpisode { id: "s1:s1e2" }, .PlayEpisode { id: "nothing" }])
+    let asks = questions(mut s)
+    assert asks.len() == 1 && asks[0] is .Streams { episode_id, quick, .. } && episode_id == .Some("s1:s1e2") && quick
+    let _ = act(mut s, [versions("s1:s1e2", ["q"], true, s.play_gen)])
+    let .Some(Effect.Play { film }) = s.outbox.get_cloned(0) else { fail std.NotFound {} }
+    assert film.episode_id == .Some("s1:s1e2") && film.path.ends_with("/q")
+    // So does Space on one whose versions are still being looked up.
+    s.outbox = []
+    let _ = act(mut s, [.PickEpisode { id: "s1:s1e1" }, .PlaySelected])
+    assert questions(mut s).any({ a => a is .Streams { episode_id, quick, .. } && episode_id == .Some("s1:s1e1") && quick })
+    // Without a chosen episode the series is shuffled, as before.
+    s = series_sheet([part(1, 1)])
+    let _ = act(mut s, [.PlaySelected])
+    assert s.dossier.is_none() && s.tab is .Channels && s.channels.len() == 1
+}
+
+test "a series without episodes says why" {
+    let s = household([FilmCard { series: true, ..title("s1", "Show") }])
+    let _ = act(mut s, [.OpenFilm { id: "s1" }])
+    assert sheet(s)?.seeking_streams && drawn(s, 1280.0, 900.0) > 5
+    let _ = act(mut s, [.Brain { reply: .Failed { topic: .Media, reason: "No.", gen: s.dossier_gen } }])
+    assert !sheet(s)?.seeking_streams && sheet(s)?.problem == "No." && drawn(s, 1280.0, 900.0) > 5
+}
+
+test "the sample library's series have episodes to choose, too" {
+    let s = sample_screen("dossier", "the-office")
+    let d = sheet(s)?
+    let e = d.chosen() ?? fail std.NotFound {}
+    assert d.season == 2 && e.code() == "S02E12" && !d.streams.is_empty()
+    let _ = act(mut s, [.PlaySelected])
+    assert !s.notice.is_empty() && s.outbox.is_empty()
+}

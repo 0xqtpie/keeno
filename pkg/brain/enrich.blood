@@ -95,11 +95,78 @@ pub fn enrich_library(mut store: keeno.store.Store, cache_dir: str, config: keen
     summary
 }
 
+/// Fills in one title from TMDb, if `config` has a token for it, and from the pictures at
+/// `poster_url` and `backdrop_url` where TMDb has none. Whatever can't be had stays as it is.
+pub fn enrich_title(
+    mut store: keeno.store.Store, cache_dir: str, config: Option<keeno.net.tmdb.TmdbConfig>, id: str
+    poster_url: Option<str>, backdrop_url: Option<str>, now_ms: i64
+) needs { keeno.net.HttpsClient, std.sys.Fs, std.tasks.Tasks } fails { keeno.store.Error } {
+    let .Some(item) = store.get_media(id)? else { return }
+    if config is .Some(tmdb) {
+        match look_up(cache_dir, tmdb, item) {
+            .Found(details) => {
+                store_details(mut store, id, details, now_ms)?
+                if details.has_all_art { store.record_enrichment(id, true, now_ms)? }
+            }
+            .Unknown => store.record_enrichment(id, false, now_ms)?
+            .Failed | .Stopped(_) => {}
+        }
+    }
+    let row = store.get_media(id)? ?? return
+    let poster_from: Option<str> = if row.poster_path is .None { poster_url.clone() } else { .None }
+    let backdrop_from: Option<str> = if row.backdrop_path is .None { backdrop_url.clone() } else { .None }
+    let (poster, backdrop) = scope {
+        let coming = fork { fetch_image(poster_from) }
+        let backdrop = fetch_image(backdrop_from)
+        ((move coming).join_ok(), backdrop)
+    }
+    let world: Option<keeno.core.color_world.ColorWorld> = .None
+    let art: Vec<(keeno.brain.artwork.ArtVariant, str)> = []
+    for (variant, bytes) in [(keeno.brain.artwork.ArtVariant.PosterSm, poster.clone()), (.PosterMd, poster), (.BackdropHd, backdrop)] {
+        let .Some(image) = bytes else { continue }
+        let made = keeno.brain.artwork.resize_and_cache_art(cache_dir, id, variant, image) catch {
+            // A picture that can't be read or kept is one the title goes without.
+            keeno.brain.artwork.Error.InvalidMediaId | keeno.brain.artwork.Error.Unreadable | keeno.brain.artwork.Error.TooLarge | keeno.brain.artwork.Error.Write { .. } => continue
+        }
+        if world is .None { world = made.color_world }
+        art.push((variant, made.path.clone()))
+    }
+    if art.is_empty() { return }
+    // Read again, because the pictures took a while.
+    let now = store.get_media(id)? ?? return
+    for (variant, path) in art {
+        match variant {
+            .PosterMd => { now.poster_path = .Some(path.clone()) }
+            .BackdropHd => { now.backdrop_path = .Some(path.clone()) }
+            .PosterSm | .StillMd => {}
+        }
+    }
+    if now.palette_json is .None && world is .Some(w) { now.palette_json = .Some(std.json.encode(w)) }
+    now.updated_at = now_ms
+    store.upsert_media(now)?
+}
+
+/// The bytes at an address Cinemeta gave, or `.None`. Its smallest posters have a larger twin.
+pub fn fetch_image(url: Option<str>) -> Option<Vec<u8>> needs { keeno.net.HttpsClient } {
+    let .Some(given) = url else { return .None }
+    if !keeno.net.cinemeta.is_image_url(given) { return .None }
+    let small = "https://images.metahub.space/poster/small/"
+    let address = if given.starts_with(small) { "https://images.metahub.space/poster/medium/${given[small.len()..]}" } else { given.clone() }
+    let reply = keeno.net.HttpsClient.send(keeno.net.Request.get(address)) catch {
+        keeno.net.HttpsError.Unreachable | keeno.net.HttpsError.TimedOut | keeno.net.HttpsError.InvalidHeader | keeno.net.HttpsError.InvalidUrl | keeno.net.HttpsError.BodyTooLarge => return .None
+    }
+    if reply.status == 200 { .Some(reply.body) } else { .None }
+}
+
 priv fn look_up(cache_dir: str, config: keeno.net.tmdb.TmdbConfig, item: keeno.store.MediaItem) -> Finding needs {
     keeno.net.HttpsClient, std.sys.Fs, std.tasks.Tasks
 } {
     let media = try {
-        let known: Option<u64> = if item.tmdb_id is .Some(id) && id > 0 { .Some(id.to_u64()) } else { find(config, item)? }
+        // A title that is named by its IMDb id must never turn into another of the same name.
+        let imdb_id: Option<str> = if item.id.starts_with("imdb:") { item.imdb_id.clone() } else { .None }
+        let known: Option<u64> = if item.tmdb_id is .Some(id) && id > 0 { .Some(id.to_u64()) }
+            else if imdb_id is .Some(id) { keeno.net.tmdb.find_by_imdb(config, item.kind, id)? }
+            else { find(config, item)? }
         let .Some(id) = known else { return .Unknown }
         match item.kind {
             .Movie => keeno.net.tmdb.fetch_movie(config, id)?
@@ -166,7 +233,7 @@ priv const PLAIN_FORMS: [(str, str); 27] = [
 ]
 
 /// `title` in lower case and without accents, so that `Amélie` is `amelie`.
-priv fn plain(title: str) -> str {
+pub fn plain(title: str) -> str {
     let out = ""
     for c in std.text.lower(title).chars() {
         // Names from a Mac's disk may hold an accent as a character of its own, after its letter.
@@ -222,7 +289,7 @@ priv fn store_details(mut store: keeno.store.Store, id: str, details: Details, n
     let is_taken = if store.get_media_by_tmdb(row.kind, tmdb_id)? is .Some(other) { other.id != id } else { false }
     store.upsert_media(keeno.store.MediaItem {
         tmdb_id: if is_taken || tmdb_id <= 0 { row.tmdb_id } else { .Some(tmdb_id) }
-        imdb_id: either(found.imdb_id, row.imdb_id)
+        imdb_id: if row.id.starts_with("imdb:") { row.imdb_id } else { either(found.imdb_id, row.imdb_id) }
         original_title: either(found.original_title, row.original_title)
         year: either(row.year, whole(found.year))
         runtime_min: either(whole(found.runtime_min), row.runtime_min)

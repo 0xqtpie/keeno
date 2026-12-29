@@ -443,7 +443,9 @@ priv fn dossier_page(s: AppState, d: DossierState, f: FilmCard, t: Theme, w: f32
         at(mut v, "actions", ui.Rect.new(MARGIN, baseline + 28.0, w - 2.0 * MARGIN, 34.0)) { mut v =>
             v.row("row", ui.Box { h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
                 if f.series {
-                    command(mut v, t, "shuffle", "shuffle", "SHUFFLE THIS SERIES", "SPACE", .Solid, .ShuffleSeries { id: f.id.clone() })
+                    let next = d.chosen()
+                    if next is .Some(e) { command(mut v, t, "play", "play.fill", "${if e.progress > 0.0 { "RESUME" } else { "PLAY" }} ${e.code()}", "SPACE", .Solid, .PlaySelected) }
+                    command(mut v, t, "shuffle", "shuffle", "SHUFFLE THIS SERIES", if next.is_some() { "" } else { "SPACE" }, if next.is_some() { .Outline } else { .Solid }, .ShuffleSeries { id: f.id.clone() })
                 } else {
                     command(mut v, t, "play", "play.fill", if f.progress > 0.0 { "RESUME" } else { "PLAY" }, "SPACE", .Solid, .PlaySelected)
                     command(mut v, t, "cache", "arrow.down.to.line", d.cache.label(), "", .Outline, .CacheToSsd)
@@ -457,7 +459,12 @@ priv fn dossier_page(s: AppState, d: DossierState, f: FilmCard, t: Theme, w: f32
     let narrow: f32 = std.num.min(w * 0.31, 330.0)
     let wide = w - 2.0 * MARGIN - 40.0 - narrow
     v.row("below", ui.Box { h: .Hug, gap: 40.0, pad: ui.Insets { left: MARGIN, top: 0.0, right: MARGIN, bottom: 32.0 } }) { mut v =>
-        if f.series { series_note(f, t, wide, mut v) } else {
+        if f.series {
+            v.col("series", ui.Box { w: .Fixed { pt: wide }, gap: 20.0 }) { mut v =>
+                episode_picker(d, t, wide, mut v)
+                series_note(f, t, wide, mut v)
+            }
+        } else {
             v.col("film", ui.Box { w: .Fixed { pt: wide }, gap: 20.0 }) { mut v =>
                 stream_picker(d, t, wide, mut v)
                 if !f.overview.is_empty() { v.text_box("overview", f.overview, .Fixed { pt: std.num.min(wide, 560.0) }, .Hug, type_in(mut v, t.muted, 13.5, ui.FACE_REGULAR)) }
@@ -541,10 +548,89 @@ priv fn rating_row(mut v: ui.View<AppMsg>, t: Theme, key: str, name: str, half: 
 
 priv fn series_note(f: FilmCard, t: Theme, w: f32, mut v: ui.View<AppMsg>) {
     let body = type_in(mut v, t.muted, 14.0, ui.FACE_REGULAR)
-    v.col("series", ui.Box { w: .Fixed { pt: w }, gap: 12.0 }) { mut v =>
-        rule(mut v, "line", t)
+    v.col("note", ui.Box { w: .Fixed { pt: w }, gap: 12.0 }) { mut v =>
+        if !f.overview.is_empty() { v.text_box("overview", f.overview, .Fixed { pt: std.num.min(w, 560.0) }, .Hug, type_in(mut v, t.muted, 13.5, ui.FACE_REGULAR)) }
         heading(mut v, "head", t, "ONE TAP AND IT’S ON")
         v.text_box("text", "Shuffle makes ${f.title} its own channel. It never repeats what you saw lately, and Channels lets you keep to the seasons you like.", .Fixed { pt: w }, .Hug, body)
+    }
+}
+
+/// The width of a season's mark, for two digits or for the year some series count by, and the gap
+/// to the next.
+priv fn season_width(season: u32) -> f32 { if season < 100 { 34.0 } else { 48.0 } }
+priv const SEASON_GAP: f32 = 4.0
+
+/// A series' seasons, as many to a line as fit, and the episodes of the one on show.
+priv fn episode_picker(d: DossierState, t: Theme, w: f32, mut v: ui.View<AppMsg>) {
+    let of_season = [e.clone() for e in d.episodes if e.season == d.season]
+    v.col("episodes", ui.Box { w: .Fixed { pt: w } }) { mut v =>
+        rule(mut v, "line", t)
+        v.row("top", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+            heading(mut v, "head", t, "EPISODES")
+            if !of_season.is_empty() { heading(mut v, "count", t, "${if d.season == 0 { "SPECIALS" } else { "SEASON ${d.season}" }} · ${of_season.len()}") }
+        }
+        if d.episodes.is_empty() {
+            let say = if d.seeking_streams { "Getting the episodes." } else if d.problem.is_empty() { "No episodes are known. Shuffle still works for files on this Mac." } else { d.problem }
+            line_of(mut v, "say", say, t.muted, 13.5, ui.FACE_REGULAR, w)
+            return
+        }
+        let seasons = d.seasons()
+        let at: u64 = 0
+        let line: u64 = 0
+        while at < seasons.len() && seasons.len() > 1 {
+            let end = at
+            let used: f32 = 0.0
+            while end < seasons.len() && (end == at || used + season_width(seasons[end]) <= w) { used += season_width(seasons[end]) + SEASON_GAP; end += 1 }
+            v.row_ix(line, ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, gap: SEASON_GAP }) { mut v => for n in seasons[at..end] { season_mark(mut v, t, n, n == d.season) } }
+            at = end
+            line += 1
+        }
+        rule(mut v, "first", t)
+        for i in 0..std.num.min(of_season.len(), d.rows) { episode_row(d, of_season[i], t, w, mut v) }
+        if of_season.len() > d.rows {
+            v.row("more", ui.Box { h: .Fixed { pt: 58.0 }, align: .Center }) { mut v => command(mut v, t, "show", "", "SHOW MORE", "${of_season.len() - d.rows} LEFT", .Outline, .MoreEpisodes) }
+        }
+    }
+}
+
+/// A season to choose, underlined like the chosen screen in the rail when it is on show.
+priv fn season_mark(mut v: ui.View<AppMsg>, t: Theme, season: u32, chosen: bool) {
+    let box = v.style(ui.Style { bg: .Some(if chosen { t.surface } else { ui.Color.clear() }), hover_bg: .Some(t.hairline), pressed_bg: .Some(t.hairline), border: .Some(t.hairline), border_w: 1.0 })
+    let text = type_in(mut v, if chosen { t.ink } else { t.muted }, 10.5, ui.FACE_MONO)
+    let under = v.style(ui.Style { bg: .Some(if chosen { t.accent } else { ui.Color.clear() }), animate: true })
+    v.col_ix(season.to_u64(), ui.Box { w: .Fixed { pt: season_width(season) }, h: .Fixed { pt: 24.0 }, style: box }) { mut v =>
+        v.on_click(.PickSeason { season })
+        v.describe_radio(chosen)
+        v.describe_label(if season == 0 { "Specials" } else { "Season $season" })
+        v.row("n", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center }) { mut v => v.text("text", if season == 0 { "SP" } else { "$season" }, text) }
+        v.rect("under", ui.Box { h: .Fixed { pt: 2.0 }, style: under })
+    }
+}
+
+/// `S01E01  Pilot  22 MIN`, with a button that plays it. The chosen one opens to its versions.
+priv fn episode_row(d: DossierState, e: EpisodeItem, t: Theme, w: f32, mut v: ui.View<AppMsg>) {
+    let chosen = e.id == d.episode
+    let row = v.style(ui.Style { bg: .Some(if chosen { t.surface } else { ui.Color.clear() }), hover_bg: .Some(t.surface), pressed_bg: .Some(t.surface) })
+    let bar = v.style(ui.Style { bg: .Some(if chosen { t.accent } else { ui.Color.clear() }) })
+    let quiet = mono_in(mut v, if chosen { t.ink } else { t.muted })
+    let length = if e.progress > 0.0 { "${e.left_min} MIN LEFT" } else if e.runtime_min > 0 { "${e.runtime_min} MIN" } else { "" }
+    v.col(e.id, ui.Box { w: .Fixed { pt: w } }) { mut v =>
+        v.row("row", ui.Box { h: .Fixed { pt: 38.0 }, align: .Center }) { mut v =>
+            v.row("pick", ui.Box { w: .Fixed { pt: w - 34.0 }, h: .Fill, align: .Center, gap: 12.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 10.0, bottom: 0.0 }, style: row }) { mut v =>
+                v.on_click(.PickEpisode { id: e.id.clone() })
+                v.describe_radio(chosen)
+                v.describe_label("${e.code()} ${e.title}")
+                v.rect("bar", ui.Box.fixed(2.0, 16.0).with_style(bar))
+                v.row("code", ui.Box { w: .Fixed { pt: 54.0 } }) { mut v => v.text("text", e.code(), quiet) }
+                line_of(mut v, "title", if e.title.is_empty() { "Episode ${e.episode}" } else { e.title }, t.ink, 13.5, ui.FACE_MEDIUM, w - 230.0)
+                v.space()
+                v.text("length", length, mono_in(mut v, if e.progress > 0.0 { t.accent } else { t.muted }))
+            }
+            v.space()
+            arrow(mut v, t, "play", "play.fill", "Play ${e.code()}", .PlayEpisode { id: e.id.clone() })
+        }
+        if chosen { v.row("open", ui.Box { pad: ui.Insets { left: 26.0, top: 0.0, right: 0.0, bottom: 14.0 } }) { mut v => stream_picker(d, t, w - 26.0, mut v) } }
+        rule(mut v, "line", t)
     }
 }
 
@@ -557,7 +643,7 @@ priv fn stream_picker(d: DossierState, t: Theme, w: f32, mut v: ui.View<AppMsg>)
             let say = if d.seeking_streams { "Asking every source." } else if d.problem.is_empty() { "No versions found." } else { d.problem }
             line_of(mut v, "say", say, t.muted, 13.5, ui.FACE_REGULAR, w)
         }
-        for i in 0..std.num.min(d.streams.len(), 12) {
+        for i in 0..std.num.min(d.streams.len(), if d.film.series { 6 } else { 12 }) {
             let o = d.streams[i].clone()
             let chosen = i == d.selected
             let row = v.style(ui.Style { bg: .Some(if chosen { t.surface } else { ui.Color.clear() }), hover_bg: .Some(t.surface), pressed_bg: .Some(t.surface) })
@@ -594,18 +680,34 @@ fn draw_search(s: AppState, o: SearchOverlay, t: Theme, mut v: ui.View<AppMsg>) 
     v.col("search", ui.Box { h: .Fill, pad: ui.Insets { left, top: 96.0, right: 0.0, bottom: 0.0 }, style: dim }) { mut v =>
         layer_keys(mut v)
         v.col("panel", ui.Box { w: .Fixed { pt: w + 40.0 }, gap: 0.0, pad: ui.Insets.xy(20.0, 14.0), style: panel }) { mut v =>
-            v.field("query", "Film, person, year or channel", o.query, ui.FieldSpec { h: .Fixed { pt: 56.0 }, style: query }) { move text => AppMsg.SearchType { text } }
+            v.field("query", "Any film or series, person, or channel", o.query, ui.FieldSpec { h: .Fixed { pt: 56.0 }, style: query }) { move text => AppMsg.SearchType { text } }
             v.on_key(.Down, ui.Mods {}, .SearchMove { by: 1 })
             v.on_key(.Up, ui.Mods {}, .SearchMove { by: -1 })
             v.on_key(.Enter, ui.Mods {}, .SearchEnter)
             rule(mut v, "line", t)
-            if hits.is_empty() && !std.text.trim(o.query).is_empty() {
+            if hits.is_empty() && !o.searching && !std.text.trim(o.query).is_empty() {
                 v.row("none", ui.Box { h: .Fixed { pt: 60.0 }, align: .Center }) { mut v => line_of(mut v, "text", "Nothing here matches “${o.query}”.", t.muted, 14.0, ui.FACE_REGULAR, w) }
             }
-            for i in 0..hits.len() { hit_row(s, hits[i], i, i == o.selected % std.num.max(hits.len(), 1), t, w, mut v) }
+            // As many as the window has room for, the selected one always among them.
+            let room = std.num.clamp((std.num.max(vp.h - 96.0 - 85.0 - 38.0 - 40.0, 0.0) / HIT_HEIGHT).to_u64(), 2, MAX_FOUND)
+            let selected = o.selected % std.num.max(hits.len(), 1)
+            let start = if selected >= room { selected + 1 - room } else { 0 }
+            let end = std.num.min(start + room, hits.len())
+            for i in start..end { hit_row(s, hits[i], i, i == selected, t, w, mut v) }
+            let more = if end < hits.len() { "↓ ${hits.len() - end} MORE" } else { "" }
+            let news = if o.searching { "Searching catalog…" } else { o.note.clone() }
+            if !more.is_empty() || !news.is_empty() {
+                if !hits.is_empty() { rule(mut v, "last", t) }
+                v.row("foot", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                    line_of(mut v, "news", news, t.muted, 12.0, ui.FACE_REGULAR, w - 130.0)
+                    v.text("more", more, mono_in(mut v, t.muted))
+                }
+            }
         }
     }
 }
+
+priv const HIT_HEIGHT: f32 = 58.0
 
 priv fn hit_row(s: AppState, hit: Hit, ix: u64, chosen: bool, t: Theme, w: f32, mut v: ui.View<AppMsg>) {
     let row = v.style(ui.Style { bg: .Some(if chosen { t.surface } else { ui.Color.clear() }), hover_bg: .Some(t.surface), pressed_bg: .Some(t.surface) })
@@ -615,7 +717,7 @@ priv fn hit_row(s: AppState, hit: Hit, ix: u64, chosen: bool, t: Theme, w: f32, 
         .Channel { name, .. } => (name.clone(), "Tune in", "CHANNEL")
         .Screen { tab } => (tab.label(), "Go to this screen", "SCREEN")
     }
-    v.row_ix(ix, ui.Box { h: .Fixed { pt: 58.0 }, align: .Center, gap: 16.0, pad: ui.Insets.xy(12.0, 0.0), style: row }) { mut v =>
+    v.row_ix(ix, ui.Box { h: .Fixed { pt: HIT_HEIGHT }, align: .Center, gap: 16.0, pad: ui.Insets.xy(12.0, 0.0), style: row }) { mut v =>
         v.on_click(.SearchGo { ix })
         v.describe_label("$title, $kind")
         v.row("thumb", ui.Box { w: .Fixed { pt: 100.0 }, justify: .End }) { mut v => if hit is .Film { film } { thumb(mut v, s, film, 40.0) } }

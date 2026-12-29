@@ -199,7 +199,9 @@ priv struct ThrowReply {
 priv const MAX_JUMP_SEC: f64 = 86_400.0
 
 /// Passes an order on to whoever listens to the event feed.
-priv fn throw_to_player(state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { http.SseHub, std.sys.Fs } fails { Refusal, keeno.store.Error } {
+priv fn throw_to_player(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
+    http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+} fails { Refusal, keeno.store.Error } {
     let body = read_json<ThrowRequest>(req)?
     let order = keeno.brain.sse.RemoteCommand { command: "throw", target: checked_target(body.target)? }
     if body.profile_id is .Some(id) { order.profile_id = .Some(find_profile(mut store, id)?.id) }
@@ -214,7 +216,11 @@ priv fn throw_to_player(state: State, mut store: keeno.store.Store, req: http.Re
         if body.action is .Some(_) && action != "play" { fail bad("only `play` goes with something to play") }
         if body.value is .Some(_) { fail bad("`value` goes with `seek` and `audio_preset`") }
         if body.title is .Some(title) { order.title = .Some(checked_title(title)?) }
-        if body.media_id is .Some(id) { pick_title(mut store, mut order, id, body.episode_id)? }
+        if body.media_id is .Some(id) {
+            // A phone can throw what Home and Search show, whether anybody opened it before or not.
+            let _ = find_or_add_title(config, state, mut store, id, .None)?
+            pick_title(mut store, mut order, id, body.episode_id)?
+        }
         else if body.episode_id is .Some(_) { fail bad("`episode_id` goes with `media_id`") }
         if body.url is .Some(url) {
             let address = url.trim()
@@ -249,7 +255,7 @@ priv fn give_order(mut order: keeno.brain.sse.RemoteCommand, action: str, value:
 }
 
 priv fn pick_title(mut store: keeno.store.Store, mut order: keeno.brain.sse.RemoteCommand, id: str, episode_id: Option<str>) needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
-    let media = store.get_media(id)? ?? fail missing("title")
+    let media = known_title(mut store, id)? ?? fail missing("title")
     if episode_id is .Some(e) {
         let episode = store.get_episode(e)? ?? fail missing("episode")
         if episode.series_id != media.id { fail bad("that episode doesn't belong to that series") }

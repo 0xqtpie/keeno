@@ -66,7 +66,12 @@ pub struct FilmCard {
     pub their_stars: u8 = 0
     pub overview: str = ""
     pub imdb_id: str = ""
+    /// False for a title only the online catalog has so far. Opening it adds it to the library.
+    pub in_library: bool = true
 }
+
+/// The brain's name for what `f` is.
+fn FilmCard.kind(f: FilmCard) -> str { if f.series { "series" } else { "movie" } }
 
 /// The original title when it says something `title` does not.
 pub fn FilmCard.pairing(f: FilmCard) -> Option<str> {
@@ -115,7 +120,7 @@ pub struct HomeData {
     pub library: Vec<FilmCard> = []
     /// The brain's own list. An older brain has none.
     pub indexed: Option<Vec<FilmCard>> = .None
-    /// What Home shows, each title once.
+    /// What Home shows of the household's titles, each once.
     pub mentioned: Vec<FilmCard> = []
     pub loaded: bool = false
 }
@@ -246,11 +251,39 @@ pub fn CacheStep.label(c: CacheStep) -> str {
     match c { .No => "CACHE TO SSD", .Saving | .Copying => "CACHING TO SSD", .Saved => "CACHED TO SSD" }
 }
 
+/// An episode in a series' dossier.
+@derive(std.Eq, std.Show)
+pub struct EpisodeItem {
+    pub id: str
+    /// 0 for specials.
+    pub season: u32
+    pub episode: u32
+    pub title: str
+    pub runtime_min: u32 = 0
+    /// The part already seen, 0 to 1. 0 when not started.
+    pub progress: f32 = 0.0
+    pub left_min: u32 = 0
+}
+
+/// `S01E04`
+pub fn EpisodeItem.code(e: EpisodeItem) -> str { episode_code(e.season, e.episode) }
+
+/// Episodes to show at first, and to add each time more are asked for.
+const EPISODE_PAGE: u64 = 60
+
 /// The film sheet over the dimmed Home.
 @derive(std.Eq, std.Show)
 pub struct DossierState {
     pub film: FilmCard
-    /// Best first.
+    /// A series' episodes, in order.
+    pub episodes: Vec<EpisodeItem> = []
+    /// The season on show.
+    pub season: u32 = 0
+    /// How many of its episodes to show.
+    pub rows: u64 = EPISODE_PAGE
+    /// The id of the episode Play starts, empty to shuffle.
+    pub episode: str = ""
+    /// Versions of the film, or of the chosen episode. Best first.
     pub streams: Vec<StreamOption> = []
     pub selected: u64 = 0
     pub audio: keeno.core.models.AudioPreset = .Flat
@@ -259,11 +292,47 @@ pub struct DossierState {
     pub cache: CacheStep = .No
 }
 
+/// The seasons that have episodes, in order, with specials last.
+pub fn DossierState.seasons(d: DossierState) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let specials = false
+    for e in d.episodes { if e.season == 0 { specials = true } else if !out.contains(e.season) { out.push(e.season) } }
+    out.sort()
+    if specials { out.push(0) }
+    out
+}
+
+/// The episode Play starts, if one is chosen.
+pub fn DossierState.chosen(d: DossierState) -> Option<EpisodeItem> {
+    for e in d.episodes { if e.id == d.episode { return .Some(e.clone()) } }
+    .None
+}
+
+/// Lists a series' episodes, open at the season that is under way, or else at the first.
+fn DossierState.show_episodes(mut d: DossierState, episodes: Vec<EpisodeItem>) {
+    d.episodes = episodes.clone()
+    d.season = d.seasons().get_cloned(0) ?? 0
+    for e in episodes {
+        if e.progress > 0.0 || (!d.film.episode.is_empty() && d.film.episode.starts_with(e.code())) { d.season = e.season; break }
+    }
+}
+
 @derive(std.Eq, std.Show)
 pub enum Hit { Film { film: FilmCard }, Channel { ix: u64, name: str }, Screen { tab: Tab } }
 
 @derive(std.Eq, std.Show)
-pub struct SearchOverlay { pub query: str = "", pub selected: u64 = 0 }
+pub struct SearchOverlay {
+    pub query: str = ""
+    pub selected: u64 = 0
+    /// What the brain last found, in the library and the online catalog.
+    pub found: Vec<FilmCard> = []
+    /// The query it was asked for, empty if it hasn't been asked since the last change.
+    pub asked: str = ""
+    /// An answer to what is typed is still to come.
+    pub searching: bool = false
+    /// Why something may be missing.
+    pub note: str = ""
+}
 
 @derive(Copy, std.Eq, std.Show)
 pub enum SetupField { BrainUrl, YourName, YourHandle, TheirName, TheirHandle, Addon, TorBox, SsdPath }
@@ -407,6 +476,8 @@ pub struct AppState {
     pub match_night: MatchState = MatchState {}
     pub dossier: Option<DossierState> = .None
     pub search: Option<SearchOverlay> = .None
+    /// Counts changes to the search, so that an answer to an earlier query is told from the current one's.
+    pub search_gen: u64 = 0
     pub setup: Option<SetupState> = .None
     pub notice: str = ""
     pub notice_seq: u64 = 0
@@ -422,7 +493,8 @@ pub struct AppState {
     pub play_gen: u64 = 0
     /// Waits for its profile's channels, which may include one for it.
     pub thrown_series: Option<ThrownSeries> = .None
-    /// Counts opened dossiers, so that an answer for an earlier one is told from the current one's.
+    /// Counts opened dossiers and episodes chosen in them, so that an answer for an earlier one is
+    /// told from the current one's.
     pub dossier_gen: u64 = 0
     /// Counts requests for a channel's next episode.
     pub tune_gen: u64 = 0
@@ -459,6 +531,11 @@ pub enum AppMsg {
     SetAudio { to: keeno.core.models.AudioPreset }
     CacheToSsd
     ShuffleSeries { id: str }
+    PickSeason { season: u32 }
+    MoreEpisodes
+    /// Makes an episode the one Play starts, and looks for its versions.
+    PickEpisode { id: str }
+    PlayEpisode { id: str }
 
     /// One tap: opens the channel and plays it.
     TuneIn { ix: u64 }
@@ -486,6 +563,8 @@ pub enum AppMsg {
 
     OpenSearch
     SearchType { text: str }
+    /// Typing paused: asks the online catalog, unless `gen` is no longer the current search.
+    SearchCatalog { gen: u64 }
     SearchMove { by: i32 }
     SearchGo { ix: u64 }
     SearchEnter
@@ -645,21 +724,34 @@ pub fn fold(s: str) -> str {
     out
 }
 
-/// The most results a search shows.
+/// The most results a search finds on this Mac, and in all.
 const MAX_HITS: u64 = 8
+const MAX_FOUND: u64 = 24
+
+/// How long typing has to pause before the online catalog is asked.
+const SEARCH_PAUSE_MS: i64 = 250
+
+/// A query's words, folded for comparing.
+fn words_of(query: str) -> Vec<str> { [w.clone() for w in std.text.replace(fold(query), " ", "\n").split("\n") if !w.is_empty()] }
+
+/// Whether every word is in the title's names, people or year.
+fn FilmCard.has_words(f: FilmCard, words: Vec<str>) -> bool {
+    let all = "${fold("${f.title} ${f.original_title ?? ""}")} ${fold(f.director)} ${fold(f.cinematographer)} ${f.year}"
+    words.all({ w => all.contains(w) })
+}
 
 /// What the search overlay lists for `query`: titles whose names start with it first, then other
-/// matches in names, people and years, then channels and screens. Every word must match.
+/// matches in names, people and years, then channels and screens. Every word must match. What the
+/// brain found beyond those follows, so that nothing moves from under the selection.
 pub fn AppState.hits(s: AppState, query: str) -> Vec<Hit> {
-    let words = [w.clone() for w in std.text.replace(fold(query), " ", "\n").split("\n") if !w.is_empty()]
+    let words = words_of(query)
     if words.is_empty() { return [] }
     let whole = std.text.join(words, " ")
     let first: Vec<Hit> = []
     let rest: Vec<Hit> = []
     for f in s.homes[s.profile.index()].library {
+        if !f.has_words(words) { continue }
         let names = fold("${f.title} ${f.original_title ?? ""}")
-        let all = "$names ${fold(f.director)} ${fold(f.cinematographer)} ${f.year}"
-        if !words.all({ w => all.contains(w) }) { continue }
         let hit = Hit.Film { film: f.clone() }
         if names.starts_with(whole) || names.contains(" $whole") { first.push(move hit) } else { rest.push(move hit) }
     }
@@ -673,6 +765,13 @@ pub fn AppState.hits(s: AppState, query: str) -> Vec<Hit> {
         if words.all({ w => fold(tab.label()).contains(w) }) { first.push(.Screen { tab }) }
     }
     first.truncate(MAX_HITS)
+    let .Some(o) = s.search else { return first }
+    if o.query != query { return first }
+    for f in o.found {
+        if first.len() >= MAX_FOUND { break }
+        let listed = first.any({ h => h is .Film { film } && (film.id == f.id || (!f.imdb_id.is_empty() && film.imdb_id == f.imdb_id)) })
+        if !listed { first.push(.Film { film: f.clone() }) }
+    }
     first
 }
 
@@ -708,6 +807,12 @@ pub fn update(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
         .SetAudio { to } => { if s.dossier is .Some(d) { let next = d.clone(); next.audio = to; s.dossier = .Some(next) } }
         .CacheToSsd => s.cache_to_ssd(mut c)
         .ShuffleSeries { id } => s.shuffle_series(id, mut c)
+        .PickSeason { season } => {
+            if s.dossier is .Some(d) && d.seasons().contains(season) { s.dossier = .Some(DossierState { season, rows: EPISODE_PAGE, ..d.clone() }) }
+        }
+        .MoreEpisodes => { if s.dossier is .Some(d) { s.dossier = .Some(DossierState { rows: d.rows + EPISODE_PAGE, ..d.clone() }) } }
+        .PickEpisode { id } => s.pick_episode(id)
+        .PlayEpisode { id } => s.play_episode(id, mut c)
 
         .TuneIn { ix } => {
             if ix >= s.channels.len() { return }
@@ -789,16 +894,22 @@ pub fn update(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
 
         .OpenSearch => {
             s.setup = .None
+            s.search_gen += 1
             s.search = .Some(SearchOverlay {})
             c.focus(search_field_id())
         }
-        .SearchType { text } => { if s.search.is_some() { s.search = .Some(SearchOverlay { query: text }) } }
+        .SearchType { text } => s.type_search(text, mut c)
+        .SearchCatalog { gen } => { if s.search is .Some(o) && gen == s.search_gen && o.asked.is_empty() { s.ask_catalog() } }
         .SearchMove { by } => {
             let .Some(o) = s.search.clone() else { return }
             let n = s.hits(o.query).len()
-            if n > 0 { s.search = .Some(SearchOverlay { query: o.query.clone(), selected: wrapped(o.selected, by, n) }) }
+            if n > 0 { s.search = .Some(SearchOverlay { selected: wrapped(o.selected, by, n), ..o.clone() }) }
         }
-        .SearchEnter => { if s.search is .Some(o) { s.go_to_hit(o.selected, mut c) } }
+        .SearchEnter => {
+            let .Some(o) = s.search.clone() else { return }
+            // With nothing to open yet, Enter doesn't wait for the pause, and tries again after a failure.
+            if s.hits(o.query).is_empty() { if o.asked.is_empty() || !o.searching { s.ask_catalog() } } else { s.go_to_hit(o.selected, mut c) }
+        }
         .SearchGo { ix } => s.go_to_hit(ix, mut c)
 
         .OpenSetup => {
@@ -923,36 +1034,111 @@ fn AppState.drop_lost_wait(mut s: AppState) {
 fn AppState.who(s: AppState) -> str { s.people[s.profile.index()].id.clone() }
 
 fn AppState.open_dossier(mut s: AppState, id: str) {
-    let .Some(f) = s.find(id) else { return }
+    if s.find(id) is .Some(f) { s.open_film(f) }
+}
+
+/// Opens a title's dossier, whether or not it is in the library.
+fn AppState.open_film(mut s: AppState, f: FilmCard) {
+    let id = f.id.clone()
     s.search = .None
     let live = s.brain is .Online
     s.dossier_gen += 1
     s.dossier = .Some(DossierState { film: f.clone(), streams: if live { [] } else { sample_streams(f) }, seeking_streams: live, cache: if f.kept { .Saved } else { .No } })
     if live {
         s.warm(f)
-        s.ask(.Media { media_id: id.clone(), profile_id: s.who(), gen: s.dossier_gen })
-        // Which episode of a series to play is the shuffle's to say.
-        if !f.series { s.ask(.Streams { media_id: id.clone(), episode_id: .None, quick: false, gen: s.dossier_gen }) }
+        s.ask(.Media { media_id: id.clone(), profile_id: s.who(), gen: s.dossier_gen, kind: f.kind() })
+        // Which episode of a series to play is the shuffle's to say, until one is chosen.
+        if !f.series { s.ask(.Streams { media_id: id, episode_id: .None, quick: false, gen: s.dossier_gen, kind: f.kind() }) }
+    } else if f.series && s.dossier is .Some(d) {
+        let next = d.clone()
+        next.show_episodes([e.item() for e in sample_episodes() if e.series_id == id])
+        s.dossier = .Some(next)
     }
+}
+
+fn AppState.pick_episode(mut s: AppState, id: str) {
+    let .Some(d) = s.dossier.clone() else { return }
+    let next = DossierState { episode: id.clone(), selected: 0, streams: [], problem: "", ..d.clone() }
+    let .Some(e) = next.chosen() else { return }
+    // A second click changes nothing, unless there is something to try again.
+    if d.episode == id && (d.seeking_streams || !d.streams.is_empty()) { return }
+    let live = s.brain is .Online
+    s.dossier_gen += 1
+    next.seeking_streams = live
+    if !live { next.streams = sample_streams(FilmCard { series: false, runtime_min: e.runtime_min, ..d.film.clone() }) }
+    s.dossier = .Some(next)
+    s.ask(.Streams { media_id: d.film.id.clone(), episode_id: .Some(id.clone()), quick: false, gen: s.dossier_gen, kind: d.film.kind() })
+}
+
+/// Plays an episode's best version, or the one picked if the episode is the chosen one.
+fn AppState.play_episode(mut s: AppState, id: str, mut c: ui.Cmds<AppMsg>) {
+    let .Some(d) = s.dossier.clone() else { return }
+    if d.episode == id && !d.streams.is_empty() { s.play_selected(mut c); return }
+    for e in d.episodes {
+        if e.id != id { continue }
+        if !(s.brain is .Online) { s.play_title(d.film, d.audio, mut c); return }
+        let gen = s.await_play(episode_to_play(d, e, s.who()))
+        s.ask(.Streams { media_id: d.film.id.clone(), episode_id: .Some(id.clone()), quick: true, gen, kind: d.film.kind() })
+        return
+    }
+}
+
+/// `e` as something to play, still without a version.
+fn episode_to_play(d: DossierState, e: EpisodeItem, who: str) -> Playable {
+    Playable { path: "", media_id: d.film.id.clone(), episode_id: .Some(e.id.clone()), title: "${d.film.title} ${e.code()}", audio: d.audio, resume_at: e.progress.to_f64(), profile_id: who.clone() }
+}
+
+/// Lists what matches `text` here at once, and has the online catalog asked once typing pauses.
+fn AppState.type_search(mut s: AppState, text: str, mut c: ui.Cmds<AppMsg>) {
+    let .Some(o) = s.search.clone() else { return }
+    // A space at the end asks for nothing new.
+    if words_of(text) == words_of(o.query) { s.search = .Some(SearchOverlay { query: text.clone(), ..o }); return }
+    s.search_gen += 1
+    let words = words_of(text)
+    let live = s.brain is .Online && !words.is_empty()
+    // What was found for the last query stays up as far as it fits this one.
+    let still_fits = if live { [f.clone() for f in o.found if f.has_words(words)] } else { [] }
+    s.search = .Some(SearchOverlay { query: text.clone(), found: still_fits, searching: live })
+    if live { c.after(std.time.millis(SEARCH_PAUSE_MS), .SearchCatalog { gen: s.search_gen }) }
+}
+
+/// Asks the brain for what is typed.
+fn AppState.ask_catalog(mut s: AppState) {
+    let .Some(o) = s.search.clone() else { return }
+    let query = std.text.trim(o.query)
+    if !(s.brain is .Online) || query.is_empty() { return }
+    s.search = .Some(SearchOverlay { asked: query.clone(), searching: true, note: "", ..o })
+    s.ask(.Search { query, gen: s.search_gen })
 }
 
 /// Plays a title from Home: its best version.
 fn AppState.play_title(mut s: AppState, f: FilmCard, audio: keeno.core.models.AudioPreset, mut c: ui.Cmds<AppMsg>) {
     if !(s.brain is .Online) { s.tell("${f.title} is part of the sample library. Start keeno-brain to play your own films.", mut c); return }
+    // A channel needs a series the brain has stored. Its dossier sees to that, and lists the episodes.
+    if f.series && !f.in_library { s.open_film(f); return }
     if f.series { s.shuffle_series(f.id, mut c); return }
     let gen = s.await_play(Playable { path: "", media_id: f.id.clone(), title: f.title.clone(), original: f.pairing(), audio, resume_at: f.progress.to_f64(), profile_id: s.who() })
-    s.ask(.Streams { media_id: f.id.clone(), episode_id: .None, quick: true, gen })
+    s.ask(.Streams { media_id: f.id.clone(), episode_id: .None, quick: true, gen, kind: f.kind() })
 }
 
-/// Plays the version picked in the dossier.
+/// Plays the version picked in the dossier. A series without a chosen episode is shuffled.
 fn AppState.play_selected(mut s: AppState, mut c: ui.Cmds<AppMsg>) {
     let .Some(d) = s.dossier.clone() else { return }
-    if d.film.series { s.shuffle_series(d.film.id, mut c); return }
+    let chosen = d.chosen()
+    if d.film.series && chosen.is_none() { s.shuffle_series(d.film.id, mut c); return }
+    // Nobody has to wait for the whole list to watch an episode.
+    if chosen is .Some(e) && d.streams.is_empty() { s.play_episode(e.id, mut c); return }
     if !(s.brain is .Online) { s.play_title(d.film, d.audio, mut c); return }
     s.supersede_play()
-    let .Some(o) = d.streams.get_cloned(d.selected) else { s.tell("Still looking for versions of ${d.film.title}.", mut c); return }
+    let .Some(o) = d.streams.get_cloned(d.selected) else {
+        s.tell(if d.seeking_streams || d.problem.is_empty() { "Still looking for versions of ${d.film.title}." } else { d.problem }, mut c)
+        return
+    }
     if !o.can_start() { s.tell("This version can't play on this Mac. Pick another.", mut c); return }
-    let p = Playable { path: "", media_id: d.film.id.clone(), title: d.film.title.clone(), original: d.film.pairing(), audio: d.audio, resume_at: d.film.progress.to_f64(), profile_id: s.who(), gen: s.play_gen }
+    let p = if chosen is .Some(e) { episode_to_play(d, e, s.who()) } else {
+        Playable { path: "", media_id: d.film.id.clone(), title: d.film.title.clone(), original: d.film.pairing(), audio: d.audio, resume_at: d.film.progress.to_f64(), profile_id: s.who() }
+    }
+    p.gen = s.play_gen
     s.outbox.push(.Play { film: s.from_stream(p, o) })
 }
 
@@ -999,7 +1185,7 @@ fn AppState.go_to_hit(mut s: AppState, ix: u64, mut c: ui.Cmds<AppMsg>) {
     let .Some(hit) = s.hits(o.query).get_cloned(ix) else { return }
     s.search = .None
     match hit {
-        .Film { film } => s.open_dossier(film.id)
+        .Film { film } => s.open_film(film)
         .Channel { ix: channel, .. } => update(mut s, .TuneIn { ix: channel }, mut c)
         .Screen { tab } => update(mut s, .Go { tab }, mut c)
     }
@@ -1251,7 +1437,10 @@ fn AppState.play_on_air(mut s: AppState, mini: bool, mut c: ui.Cmds<AppMsg>) {
 
 /// Any series in one tap: its own channel, made the first time.
 fn AppState.shuffle_series(mut s: AppState, id: str, mut c: ui.Cmds<AppMsg>) {
-    if s.find(id) is .Some(f) { s.shuffle_title(f, mut c) }
+    // A title just added may only be known to its dossier.
+    let f: Option<FilmCard> = if s.dossier is .Some(d) && d.film.id == id { .Some(d.film.clone()) } else { s.find(id) }
+    let .Some(series) = f else { return }
+    if series.in_library { s.shuffle_title(series, mut c) } else { s.tell("${series.title} is still being looked up. Try again in a moment.", mut c) }
 }
 
 fn AppState.shuffle_title(mut s: AppState, f: FilmCard, mut c: ui.Cmds<AppMsg>) {

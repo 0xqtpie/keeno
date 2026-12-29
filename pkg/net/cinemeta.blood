@@ -1,0 +1,321 @@
+/// Cinemeta v3, Stremio's free catalog of films and series: popular titles, search, and the episodes
+/// of a series. It needs no key.
+///
+/// Every reply is untrusted. An entry without a usable IMDb id or title is skipped, any other bad
+/// field becomes an empty value, and only a reply that isn't the expected JSON at all fails.
+namespace keeno.net.cinemeta
+
+/// Where Cinemeta lives.
+@derive(std.Eq, std.Show)
+pub struct CinemetaConfig {
+    pub base_url: str = "https://v3-cinemeta.strem.io"
+    /// Longest wait for one reply.
+    pub timeout_ms: u32 = 5_000
+}
+
+/// Why a lookup failed.
+@derive(Copy, std.Eq, std.Show)
+pub enum Error {
+    /// The IMDb id or catalog name could not be one, so nothing was sent.
+    InvalidRequest
+    /// No reply arrived.
+    Network { error: keeno.net.HttpsError }
+    /// Cinemeta has no such title.
+    NotFound
+    /// Any other status than 200.
+    Status { status: u16 }
+    /// The reply was not the JSON this client expects.
+    BadResponse
+}
+
+/// One episode of a series.
+@derive(std.Eq, std.Show)
+pub struct CinemetaEpisode {
+    /// 0 holds specials.
+    pub season: u32
+    pub episode: u32
+    pub title: str
+    pub overview: str
+    /// ISO 8601 date, such as `2005-03-24`.
+    pub air_date: Option<str>
+}
+
+/// A film or series as Cinemeta describes it. Search results have little more than a title.
+@derive(std.Eq, std.Show)
+pub struct CinemetaMeta {
+    /// `tt` and digits, always.
+    pub imdb_id: str
+    pub kind: keeno.core.MediaKind
+    pub title: str
+    pub year: Option<u32>
+    /// Length of the film, or of a typical episode.
+    pub runtime_min: Option<u32>
+    /// Everyone credited, joined with `, `.
+    pub director: Option<str>
+    pub overview: str
+    pub genres: Vec<str>
+    /// `https://` addresses.
+    pub poster_url: Option<str>
+    pub backdrop_url: Option<str>
+    /// In order, one per season and number. Filled by [[fetch_meta]] alone.
+    pub episodes: Vec<CinemetaEpisode>
+}
+
+/// Longest catalog and longest list of search results.
+pub const MAX_CATALOG: u64 = 40
+pub const MAX_FOUND: u64 = 20
+
+/// Longest search sent, in bytes.
+pub const MAX_QUERY: u64 = 120
+
+/// Most episodes read, more than any soap has here.
+priv const MAX_EPISODES: u64 = 5_000
+
+/// Most entries looked at in any list, so that a hostile reply can't keep a thread busy.
+priv const MAX_ENTRIES: u64 = 20_000
+
+/// Longest texts kept, in bytes.
+priv const MAX_TITLE: u64 = 300
+priv const MAX_OVERVIEW: u64 = 4_000
+priv const MAX_NAMES: u64 = 12
+
+/// Longest image address, in bytes.
+priv const MAX_URL: u64 = 512
+
+/// A catalog of films or series, such as `top`, best first.
+pub fn fetch_catalog(config: CinemetaConfig, kind: keeno.core.MediaKind, catalog: str) -> Vec<CinemetaMeta> needs { keeno.net.HttpsClient } fails { Error } {
+    if !is_catalog_name(catalog) { fail .InvalidRequest }
+    fetch_list(config, "/catalog/${folder(kind)}/$catalog.json", kind, MAX_CATALOG)?
+}
+
+/// Films or series matching free text, best first. Blank text finds nothing. Text past [[MAX_QUERY]]
+/// is left off.
+pub fn search(config: CinemetaConfig, kind: keeno.core.MediaKind, query: str) -> Vec<CinemetaMeta> needs { keeno.net.HttpsClient } fails { Error } {
+    let wanted = one_line(query, MAX_QUERY)
+    if wanted.is_empty() { return [] }
+    let path = "/catalog/${folder(kind)}/top/search="
+    std.enc.push_percent(mut path, wanted, .Component)
+    path.push(".json")
+    fetch_list(config, path, kind, MAX_FOUND)?
+}
+
+/// Details of one title, with every episode of a series. Fails `NotFound` when Cinemeta answers about
+/// another title.
+///
+/// Ask with the right `kind`: Cinemeta answers about some series as if they were films, and then says
+/// little that is true of them.
+pub fn fetch_meta(config: CinemetaConfig, kind: keeno.core.MediaKind, imdb_id: str) -> CinemetaMeta needs { keeno.net.HttpsClient } fails { Error } {
+    if !is_imdb_id(imdb_id) { fail .InvalidRequest }
+    let body = fetch_body(config, "/meta/${folder(kind)}/$imdb_id.json")?
+    let doc = read_json(body)?
+    // `{}` is how it says that there is no such title.
+    let .Some(entry) = doc.root().get("meta") else { fail .NotFound }
+    if entry.is_null() { fail .NotFound }
+    if !entry.is_object() { fail .BadResponse }
+    let meta = read_meta(entry, kind) ?? fail .BadResponse
+    if meta.imdb_id != imdb_id { fail .NotFound }
+    if kind == .Series { meta.episodes = read_episodes(entry) }
+    meta
+}
+
+/// Whether `id` is `tt` and digits, at most 20 bytes. The id becomes part of addresses.
+pub fn is_imdb_id(id: str) -> bool {
+    let digits = id.strip_prefix("tt") ?? return false
+    !digits.is_empty() && id.len() <= 20 && std.bytes.of_str(digits).all({ b => std.text.is_ascii_digit(b) })
+}
+
+/// Whether `url` is safe to fetch a picture from: `https://` with a host, at most 512 bytes, and only
+/// characters an address may have.
+pub fn is_image_url(url: str) -> bool {
+    let rest = url.strip_prefix("https://") ?? return false
+    !rest.is_empty() && !rest.starts_with("/") && url.len() <= MAX_URL && std.bytes.of_str(url).all({ b => b > 32 && b < 127 && b != '"' && b != '\\' })
+}
+
+// ---- Requests ----
+
+priv fn folder(kind: keeno.core.MediaKind) -> str { match kind { .Movie => "movie", .Series => "series" } }
+
+priv fn is_catalog_name(name: str) -> bool {
+    !name.is_empty() && name.len() <= 40 && std.bytes.of_str(name).all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' })
+}
+
+priv fn fetch_body(config: CinemetaConfig, path: str) -> Vec<u8> needs { keeno.net.HttpsClient } fails { Error } {
+    let req = keeno.net.Request { timeout_ms: config.timeout_ms, ..keeno.net.Request.get("${config.base_url}$path") }
+    let reply = try { keeno.net.HttpsClient.send(req)? } catch { error => fail .Network { error } }
+    match reply.status {
+        200 => reply.body
+        404 => fail .NotFound
+        status => fail .Status { status }
+    }
+}
+
+priv fn read_json(body: [u8]) -> std.json.Doc fails { Error } {
+    std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => fail .BadResponse }
+}
+
+/// The titles of a catalog, each once.
+priv fn fetch_list(config: CinemetaConfig, path: str, kind: keeno.core.MediaKind, most: u64) -> Vec<CinemetaMeta> needs { keeno.net.HttpsClient } fails { Error } {
+    let body = fetch_body(config, path)?
+    let doc = read_json(body)?
+    let root = doc.root()
+    let .Some(entries) = root.get("metas") else { fail .BadResponse }
+    if !entries.is_array() { fail .BadResponse }
+    let titles: Vec<CinemetaMeta> = []
+    let seen: Set<str> = []
+    let looked: u64 = 0
+    let it = entries.elems()
+    while titles.len() < most && looked < MAX_ENTRIES && it.next(entries) is .Some(entry) {
+        looked += 1
+        let .Some(meta) = read_meta(entry, kind) else { continue }
+        if seen.insert(meta.imdb_id.clone()) { titles.push(meta) }
+    }
+    titles
+}
+
+// ---- Reading ----
+
+/// A title without its episodes, or `.None` if the entry isn't one, or is of another kind.
+priv fn read_meta(entry: std.json.DocNode, kind: keeno.core.MediaKind) -> Option<CinemetaMeta> {
+    let imdb_id = text_field(entry, "imdb_id")
+    if !is_imdb_id(imdb_id) { imdb_id = text_field(entry, "id") }
+    let title = one_line(text_field(entry, "name"), MAX_TITLE)
+    let given = text_field(entry, "type")
+    if !is_imdb_id(imdb_id) || title.is_empty() || (given != "" && given != folder(kind)) { return .None }
+    let genres = names(entry, "genres")
+    if genres.is_empty() { genres = names(entry, "genre") }
+    let directors = names(entry, "director")
+    .Some(CinemetaMeta {
+        imdb_id, kind, title
+        year: either(either(year_of(text_field(entry, "releaseInfo")), year_of(text_field(entry, "year"))), year_of(text_field(entry, "released")))
+        runtime_min: minutes_of(text_field(entry, "runtime"))
+        director: if directors.is_empty() { .None } else { .Some(std.text.join(directors, ", ")) }
+        overview: one_line(text_field(entry, "description"), MAX_OVERVIEW)
+        genres
+        poster_url: image_field(entry, "poster")
+        backdrop_url: image_field(entry, "background")
+        episodes: []
+    })
+}
+
+/// Every episode that has a season and a number, in order. Of two with the same, the first counts.
+priv fn read_episodes(meta: std.json.DocNode) -> Vec<CinemetaEpisode> {
+    let episodes: Vec<CinemetaEpisode> = []
+    let .Some(videos) = meta.get("videos") else { return episodes }
+    if !videos.is_array() { return episodes }
+    let seen: Set<(u32, u32)> = []
+    let looked: u64 = 0
+    let it = videos.elems()
+    while episodes.len() < MAX_EPISODES && looked < MAX_ENTRIES && it.next(videos) is .Some(video) {
+        looked += 1
+        let .Some(season) = small(number_field(video, "season")) else { continue }
+        let .Some(number) = small(either(number_field(video, "episode"), number_field(video, "number"))) else { continue }
+        if !seen.insert((season, number)) { continue }
+        episodes.push(CinemetaEpisode {
+            season
+            episode: number
+            title: first_of(one_line(text_field(video, "name"), MAX_TITLE), one_line(text_field(video, "title"), MAX_TITLE)) ?? "Episode $number"
+            overview: first_of(one_line(text_field(video, "overview"), MAX_OVERVIEW), one_line(text_field(video, "description"), MAX_OVERVIEW)) ?? ""
+            air_date: either(day_of(text_field(video, "firstAired")), day_of(text_field(video, "released")))
+        })
+    }
+    episodes.sort_by { a, b => (a.season, a.episode).cmp((b.season, b.episode)) }
+    episodes
+}
+
+/// The field's text, or "" when it is missing or not text.
+priv fn text_field(node: std.json.DocNode, key: str) -> str {
+    let .Some(value) = node.get(key) else { return "" }
+    value.as_str() ?? ""
+}
+
+priv fn number_field(node: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(value) = node.get(key) else { return .None }
+    value.as_u64()
+}
+
+/// A field that lists names, or holds a single one.
+priv fn names(node: std.json.DocNode, key: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let .Some(list) = node.get(key) else { return found }
+    if list.as_str() is .Some(text) {
+        let name = one_line(text, MAX_TITLE)
+        return if name.is_empty() { found } else { [name] }
+    }
+    if !list.is_array() { return found }
+    let looked: u64 = 0
+    let it = list.elems()
+    while found.len() < MAX_NAMES && looked < MAX_ENTRIES && it.next(list) is .Some(entry) {
+        looked += 1
+        let name = one_line(entry.as_str() ?? "", MAX_TITLE)
+        if !name.is_empty() && !found.contains(name) { found.push(name) }
+    }
+    found
+}
+
+priv fn image_field(node: std.json.DocNode, key: str) -> Option<str> {
+    let url = text_field(node, key)
+    if is_image_url(url) { .Some(url) } else { .None }
+}
+
+/// `text` without control characters or space around it, cut to `most` bytes.
+priv fn one_line(text: str, most: u64) -> str {
+    let line = ""
+    for c in text[..std.text.floor_char_boundary(text, std.num.min(text.len(), most * 2))].chars() {
+        if c < 32 || (c >= 127 && c < 160) { line.push(" ") } else { std.text.push_scalar(mut line, c) }
+    }
+    let trimmed = line.trim()
+    if trimmed.len() <= most { return trimmed }
+    trimmed[..std.text.floor_char_boundary(trimmed, most)].trim()
+}
+
+/// `a` if it holds something, otherwise `b`.
+priv fn either<T: std.Clone>(a: Option<T>, b: Option<T>) -> Option<T> { if a is .Some(_) { a.clone() } else { b.clone() } }
+
+/// The first text that isn't empty.
+priv fn first_of(a: str, b: str) -> Option<str> {
+    if !a.is_empty() { .Some(a.clone()) } else if !b.is_empty() { .Some(b.clone()) } else { .None }
+}
+
+/// A season or episode number. No series has 100,000 of either.
+priv fn small(n: Option<u64>) -> Option<u32> { if n is .Some(v) && v < 100_000 { .Some(v.to_u32()) } else { .None } }
+
+/// The digits `text` starts with, at most 9.
+priv fn leading_number(text: str) -> Option<u32> {
+    let bytes = std.bytes.of_str(text)
+    let n: u32 = 0
+    let count: u64 = 0
+    for b in bytes {
+        if !std.text.is_ascii_digit(b) { break }
+        if count == 9 { return .None }
+        n = n * 10 + (b - '0').to_u32()
+        count += 1
+    }
+    if count == 0 { .None } else { .Some(n) }
+}
+
+/// The year that `1995`, `2005–2013` or `1995-12-15T..` starts with, if it is one cinema could have.
+priv fn year_of(text: str) -> Option<u32> {
+    let .Some(year) = leading_number(text.trim()) else { return .None }
+    if year >= 1870 && year < 2200 { .Some(year) } else { .None }
+}
+
+/// Minutes from `167 min` or `2h 47min`. Nothing runs longer than a day.
+priv fn minutes_of(text: str) -> Option<u32> {
+    let written = std.text.ascii_lower_str(text.trim())
+    let first = leading_number(written) ?? return .None
+    let cut = written.split_once("h") ?? std.text.Pair { before: written.clone(), after: "" }
+    // No `h` leaves everything before the cut.
+    let total = if cut.before == written { first } else { std.num.min(first, 24) * 60 + std.num.min(leading_number(cut.after.trim()) ?? 0, 59) }
+    if total > 0 && total <= 1_440 { .Some(total) } else { .None }
+}
+
+/// The day of `2001-01-31T22:00:00.000Z`.
+priv fn day_of(text: str) -> Option<str> {
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() < 10 { return .None }
+    for i in 0..10u64 {
+        let b = bytes.get_cloned(i) ?? 0
+        if i == 4 || i == 7 { if b != '-' { return .None } } else if !std.text.is_ascii_digit(b) { return .None }
+    }
+    .Some(text[..10].clone())
+}

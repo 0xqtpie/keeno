@@ -20,6 +20,9 @@ pub struct Config {
     pub ffmpeg: str
     /// Most the rolling SSD cache may hold, in bytes. 0 switches it off.
     pub cache_bytes: u64
+    /// Whether Home, Search and titles that aren't in the library may ask Cinemeta.
+    pub enable_cinemeta: bool = true
+    pub cinemeta: keeno.net.cinemeta.CinemetaConfig = keeno.net.cinemeta.CinemetaConfig {}
 }
 
 /// What requests running at the same time share. Make one for the whole daemon. Not marked `linear`,
@@ -48,6 +51,8 @@ pub struct State {
     pub copier: keeno.brain.ssd_cache.Copier
     /// Film files being sent to players.
     pub readers: keeno.brain.media.Readers
+    /// What Cinemeta said lately.
+    priv catalog: Catalog
 }
 
 pub fn State.new() -> State {
@@ -57,17 +62,19 @@ pub fn State.new() -> State {
         matches: keeno.brain.matchmaker.MatchHub.new(), hls: keeno.brain.hls.HlsManager.new()
         offers: std.sync.Mutex.new<Vec<Offer>>([]), playlists: std.sync.Mutex.new<Vec<Playlist>>([])
         warmer: Warmer.new(), copier: keeno.brain.ssd_cache.Copier.new(), readers: keeno.brain.media.Readers.new()
+        catalog: Catalog.new()
     }
 }
 
 /// Also ends every film being watched on a phone.
 pub fn State.close(move state: State) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
-    let State { syncing: _, advancing, races, source_changes: _, matches, hls, offers, playlists, warmer, copier, readers } = move state
+    let State { syncing: _, advancing, races, source_changes: _, matches, hls, offers, playlists, warmer, copier, readers, catalog } = move state
     hls.close()
     readers.close()
     copier.close()
     warmer.close()
     matches.close()
+    catalog.close()
     std.sync.Mutex.into_inner(move offers)
     std.sync.Mutex.into_inner(move playlists)
     std.sync.Mutex.into_inner(move advancing)
@@ -104,7 +111,7 @@ pub enum Route {
     Health, ListProfiles, CreateProfile, UpdateProfile, AddMember, Home, Media, ResolveStreams, WatchProgress
     ListChannels, CreateChannel, NextEpisode, ListSources, SaveSource, SyncSources, Art, Events
     ListLiveChannels, Throw, CreateRoom, GetRoom, Swipe, MatchSocket, StartHls, HlsFile, StopHls, Pwa
-    PlayStream, PrewarmStreams, ListCache, AddToCache, DeleteCached, DeleteChannel, Library
+    PlayStream, PrewarmStreams, ListCache, AddToCache, DeleteCached, DeleteChannel, Library, Search
 }
 
 /// Every route with its method and path. A route's id is its position here.
@@ -116,6 +123,7 @@ pub fn routes() -> Vec<(http.Method, str, Route)> {
         (.Patch, "/api/v1/profiles/{id}", .UpdateProfile)
         (.Post, "/api/v1/profiles/{id}/members", .AddMember)
         (.Get, "/api/v1/home", .Home)
+        (.Get, "/api/v1/search", .Search)
         (.Get, "/api/v1/media/{id}", .Media)
         (.Post, "/api/v1/streams/resolve", .ResolveStreams)
         (.Get, "/api/v1/streams/play/{token}", .PlayStream)
@@ -164,14 +172,14 @@ pub fn respond(config: Config, state: State, route: Route, req: http.Request) ->
     }
 }
 
-/// Whatever needs no database. A page of posters asks for dozens at once, and a phone that is
+/// Whatever needs no database, unless a picture is of a title nobody has met yet. A page of posters asks for dozens at once, and a phone that is
 /// watching asks every few seconds.
 priv fn answer_without_library(config: Config, state: State, route: Route, req: http.Request) -> Option<http.Response> needs {
-    http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Process
+    http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks
 } {
     try {
         .Some(match route {
-            .Art => get_art(config, req)?
+            .Art => get_art(config, state, req)?
             .HlsFile => get_hls_file(state, req)?
             .StopHls => stop_hls(state, req)?
             .GetRoom => get_room(state, req)?
@@ -192,8 +200,9 @@ priv fn answer(config: Config, state: State, route: Route, req: http.Request) ->
             .CreateProfile => create_profile(mut store, req)?
             .UpdateProfile => update_profile(mut store, req)?
             .AddMember => add_member(mut store, req)?
-            .Home => get_home(mut store, req)?
-            .Media => get_media(mut store, req)?
+            .Home => get_home(config, state, mut store, req)?
+            .Search => get_search(config, state, mut store, req)?
+            .Media => get_media(config, state, mut store, req)?
             .ResolveStreams => resolve_streams(config, state, mut store, req)?
             .PrewarmStreams => prewarm_streams(state, mut store, req)?
             .ListCache => list_cache(config, state, mut store)?
@@ -209,7 +218,7 @@ priv fn answer(config: Config, state: State, route: Route, req: http.Request) ->
             .SaveSource => save_source(state, mut store, req)?
             .SyncSources => sync_sources(config, state, mut store, req)?
             .ListLiveChannels => list_live_channels(config, state, mut store)?
-            .Throw => throw_to_player(state, mut store, req)?
+            .Throw => throw_to_player(config, state, mut store, req)?
             .CreateRoom => create_room(state, mut store, req)?
             .StartHls => start_hls(config, state, mut store, req)?
             .Art | .Events | .GetRoom | .Swipe | .MatchSocket | .HlsFile | .StopHls | .Pwa | .PlayStream => error_reply(404, "not found")
@@ -477,7 +486,7 @@ priv fn save_progress(mut store: keeno.store.Store, req: http.Request) -> http.R
     at = std.num.min(at, now)
 
     if store.get_profile(report.profile_id)? is .None { fail bad("no such profile") }
-    let media = store.get_media(report.media_id)? ?? fail bad("no such title")
+    let media = known_title(mut store, report.media_id)? ?? fail bad("no such title")
     if media.kind == .Series && report.episode_id is .None { fail bad("say which episode with `episode_id`") }
     if media.kind == .Movie && report.episode_id is .Some(_) { fail bad("a film has no episodes") }
     // The store keeps "" for "no episode", so it must not arrive as an episode's id.
@@ -486,7 +495,7 @@ priv fn save_progress(mut store: keeno.store.Store, req: http.Request) -> http.R
     let reached_end = report.duration_sec > 0 && report.position_sec * 100 >= report.duration_sec * COMPLETED_PCT
     let recorded = store.record_progress(keeno.store.Progress {
         profile_id: report.profile_id.clone()
-        media_id: report.media_id.clone()
+        media_id: media.id.clone()
         episode_id: report.episode_id.clone()
         position_sec: report.position_sec
         duration_sec: report.duration_sec
@@ -508,13 +517,18 @@ priv fn save_progress(mut store: keeno.store.Store, req: http.Request) -> http.R
 /// Artwork changes only when a better scan replaces it, so clients may keep it for a day.
 priv const ART_CACHE: str = "public, max-age=86400"
 
-/// Serves one cached JPEG. The id and variant are checked before they become a path.
-priv fn get_art(config: Config, req: http.Request) -> http.Response needs { std.sys.Fs } fails { Refusal } {
+/// Serves one cached JPEG. The id and variant are checked before they become a path. A picture of a
+/// title from Cinemeta is fetched when it is first asked for.
+priv fn get_art(config: Config, state: State, req: http.Request) -> http.Response needs { keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Refusal } {
     let variant = keeno.brain.artwork.ArtVariant.from_name(path_param(req, 1)?) ?? fail bad("no such artwork size")
-    let path = keeno.brain.artwork.art_path(config.data_dir, path_param(req, 0)?, variant) catch {
+    let id = path_param(req, 0)?
+    let path = keeno.brain.artwork.art_path(config.data_dir, id, variant) catch {
         _ => fail bad("that is not a media id")
     }
-    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail missing("artwork") }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => {
+        if !fetch_art(config, state, id, variant) { fail missing("artwork") }
+        std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail missing("artwork") }
+    } }
     http.Response.bytes(200, move bytes)
         .with_content_type("image/jpeg")
         .with_header("Cache-Control", ART_CACHE)
