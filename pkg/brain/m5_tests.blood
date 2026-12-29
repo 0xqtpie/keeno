@@ -555,6 +555,37 @@ test "a film on disk becomes a stream a phone can play, and nothing of it stays 
     }
 }
 
+/// Asks for a session's playlist until it is there or `ffmpeg` gave up. Gives up after ten seconds.
+priv fn outcome_of(hls: keeno.brain.hls.HlsManager, id: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < deadline {
+        match move hls.read(id, "index.m3u8") {
+            .Ready(_) => return "ready"
+            .Failed => return "failed"
+            .Missing => return "missing"
+            .NotYet => std.sys.Clock.sleep(std.time.millis(20))
+        }
+    }
+    "too late"
+}
+
+test "a list of other files that calls itself a film isn't followed" {
+    provide { Bench } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        make_film(temp.join("other.mkv")?, 2)?
+        std.sys.Fs.write(temp.join("fake.mkv")?, std.bytes.of_str("ffconcat version 1.0\nfile 'other.mkv'\n"))?
+        let hls = keeno.brain.hls.HlsManager.new()
+        defer keeno.brain.hls.HlsManager.close(move hls)
+        for (name, expected) in [("other.mkv", "ready"), ("fake.mkv", "failed")] {
+            let id = hls.start(temp.path(), FFMPEG, .File(temp.join(name)?), .Flat)?
+            assert outcome_of(hls, id) == expected
+            assert std.sys.Fs.exists(temp.join("hls/$id/seg_00000.ts")?)? == (expected == "ready")
+            assert hls.stop(id)
+        }
+    }
+}
+
 priv fn refuse_strangers(dir: str, state: State) needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad, std.sys.IoError } {
     let clip = std.path.join(dir, "films/it's a clip.mkv")
     provide { keeno.brain.server.ApiWorker(config_for(dir), state) } {

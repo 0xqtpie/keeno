@@ -7,7 +7,7 @@ Keeno is a native Metal app, a small always-on server and a phone remote, made f
 There is no account and no telemetry. Your library, history and keys stay on your Mac.
 
 > [!NOTE]
-> **Status: pre-release.** The Mac app plays films stored on the Mac today. It already finds and ranks TorBox and addon streams, but can't play them yet, and it doesn't yet act on orders from the phone remote. The pre-warmer and the SSD cache aren't in yet either. All four are the last pieces before the first release.
+> **Status: Phase 1 complete (macOS Apple Silicon + iPhone/iPad `/remote` PWA).** Native Metal UI, `libmpv` `gpu-next` 4K playback, Stremio addon / TorBox / local SSD playback, speculative pre-warming, rolling SSD cache, live `/remote` control & Tonight's Pick swipe Matchmaker are all wired end-to-end. Android TV / Fire TV (`keeno-tv`) and the AI Film Sommelier are planned for Phase 2.
 
 ## What it does
 
