@@ -1,0 +1,390 @@
+namespace keeno.core.ranker
+
+/// A cached 1080p SDR H.264 WEB-DL from TorBox, which every client can play.
+priv fn sample(id: str) -> keeno.core.models.StreamCandidate {
+    keeno.core.models.StreamCandidate {
+        id: id.clone()
+        source_kind: .TorBox
+        title: "Sample"
+        cached: true
+        width: 1920
+        height: 1080
+        bitrate_kbps: 8_000
+        size_bytes: 6_000_000_000
+        video_codec: .H264
+        hdr_format: .Sdr
+        audio_codec: .Eac3
+        audio_channels: 6
+        quality_tag: .WebDl
+        seeders: 0
+        has_embedded_subs: false
+        is_direct_play: false
+    }
+}
+
+priv fn sample_4k(
+    id: str,
+    hdr_format: keeno.core.models.HdrFormat,
+) -> keeno.core.models.StreamCandidate {
+    keeno.core.models.StreamCandidate {
+        width: 3840
+        height: 2160
+        bitrate_kbps: 25_000
+        video_codec: .Hevc
+        hdr_format
+        ..sample(id)
+    }
+}
+
+priv fn best_id(
+    candidates: Vec<keeno.core.models.StreamCandidate>,
+    caps: keeno.core.models.ClientCaps,
+) -> str {
+    match pick_best(candidates, caps) {
+        .Some(best) => best.candidate.id.clone()
+        .None => "none"
+    }
+}
+
+priv fn ranked_ids(
+    candidates: Vec<keeno.core.models.StreamCandidate>,
+    caps: keeno.core.models.ClientCaps,
+) -> Vec<str> {
+    [r.candidate.id.clone() for r in rank_streams(candidates, caps)]
+}
+
+test "each client picks the stream its hardware suits" {
+    let candidates: Vec<keeno.core.models.StreamCandidate> = [
+        sample("1080p-sdr"),
+        sample_4k("4k-sdr", .Sdr),
+        sample_4k("4k-hdr10", .Hdr10),
+        sample_4k("4k-dv5", .DvProfile5),
+        sample_4k("4k-dv8", .DvProfile8),
+    ]
+    assert best_id(candidates, keeno.core.models.ClientCaps.macbook_xdr()) == "4k-dv8"
+    assert best_id(candidates, keeno.core.models.ClientCaps.dell_sdr()) == "4k-sdr"
+    assert best_id(candidates, keeno.core.models.ClientCaps.iphone_safari()) == "1080p-sdr"
+}
+
+test "no candidates gives no pick" {
+    let none: Vec<keeno.core.models.StreamCandidate> = []
+    let caps = keeno.core.models.ClientCaps.macbook_xdr()
+    assert rank_streams(none, caps).is_empty()
+    assert pick_best(none, caps).is_none()
+}
+
+test "an instant 1080p stream beats an uncached 4K one" {
+    let caps = keeno.core.models.ClientCaps.macbook_xdr()
+    let uncached = keeno.core.models.StreamCandidate {
+        cached: false
+        seeders: 5_000
+        quality_tag: .Remux
+        ..sample_4k("uncached-4k", .DvProfile8)
+    }
+    let local = keeno.core.models.StreamCandidate {
+        source_kind: .Local
+        cached: false
+        ..sample("local-1080p")
+    }
+    let addon = keeno.core.models.StreamCandidate {
+        source_kind: .StremioAddon
+        ..sample("addon-1080p")
+    }
+    assert best_id([uncached.clone(), local], caps) == "local-1080p"
+    assert best_id([uncached.clone(), addon], caps) == "addon-1080p"
+    assert best_id([uncached], caps) == "uncached-4k"
+}
+
+test "the worst instant stream still beats the best uncached one" {
+    let caps = keeno.core.models.ClientCaps {
+        max_width: 1280
+        max_height: 720
+        max_bitrate_kbps: 40_000
+        ..keeno.core.models.ClientCaps.macbook_xdr()
+    }
+    let worst = keeno.core.models.StreamCandidate {
+        width: 7680
+        height: 4320
+        bitrate_kbps: 90_000
+        video_codec: .Unknown
+        audio_channels: 0
+        quality_tag: .Unknown
+        ..sample("worst")
+    }
+    let best = keeno.core.models.StreamCandidate {
+        cached: false
+        width: 1280
+        height: 720
+        hdr_format: .DvProfile8
+        audio_channels: 8
+        quality_tag: .Remux
+        seeders: 5_000
+        has_embedded_subs: true
+        is_direct_play: true
+        ..sample("best")
+    }
+    assert best_id([best, worst], caps) == "worst"
+}
+
+test "a file on disk wins at equal resolution but not against a sharper cached stream" {
+    let caps = keeno.core.models.ClientCaps.macbook_xdr()
+    let disk_1080p = keeno.core.models.StreamCandidate {
+        source_kind: .CachedLocal
+        ..sample("disk-1080p")
+    }
+    let torbox_1080p = keeno.core.models.StreamCandidate {
+        quality_tag: .Remux
+        hdr_format: .Hdr10
+        ..sample("torbox-1080p")
+    }
+    assert best_id([torbox_1080p, disk_1080p.clone()], caps) == "disk-1080p"
+    assert best_id([disk_1080p, sample_4k("torbox-4k", .Hdr10)], caps) == "torbox-4k"
+}
+
+test "Dolby Vision Profile 5 needs Dolby Vision or tone-mapping" {
+    let only_dv5: Vec<keeno.core.models.StreamCandidate> = [sample_4k("dv5", .DvProfile5)]
+    let dell = keeno.core.models.ClientCaps.dell_sdr()
+    let ranked = rank_streams(only_dv5, dell)
+    assert ranked.len() == 1
+    assert !ranked[0].playable
+    assert ranked[0].reason == "Dolby Vision Profile 5 is not supported on this device"
+    assert pick_best(only_dv5, dell).is_none()
+
+    let tone_mapping = keeno.core.models.ClientCaps { can_tonemap_dv_p5: true, ..dell }
+    assert best_id(only_dv5, tone_mapping) == "dv5"
+    assert best_id([sample_4k("dv5", .DvProfile5), sample_4k("hdr10", .Hdr10)], tone_mapping) == "hdr10"
+    assert best_id(only_dv5, keeno.core.models.ClientCaps.iphone_safari()) == "dv5"
+}
+
+test "codecs the client can't decode are never picked" {
+    let av1 = keeno.core.models.StreamCandidate { video_codec: .Av1, ..sample("av1") }
+    let hevc = keeno.core.models.StreamCandidate { video_codec: .Hevc, ..sample("hevc") }
+    let iphone = keeno.core.models.ClientCaps.iphone_safari()
+    let no_hevc = keeno.core.models.ClientCaps { supports_hevc: false, ..iphone }
+    assert pick_best([av1.clone()], iphone).is_none()
+    assert best_id([av1.clone()], keeno.core.models.ClientCaps.macbook_xdr()) == "av1"
+    assert best_id([av1.clone(), hevc.clone()], iphone) == "hevc"
+    assert pick_best([av1.clone(), hevc.clone()], no_hevc).is_none()
+
+    let uncached_h264 = keeno.core.models.StreamCandidate { cached: false, ..sample("h264") }
+    assert best_id([av1, hevc, uncached_h264], no_hevc) == "h264"
+}
+
+test "a cam loses to any other playable stream but is still a last resort" {
+    let caps = keeno.core.models.ClientCaps.macbook_xdr()
+    let cam = keeno.core.models.StreamCandidate {
+        source_kind: .Local
+        quality_tag: .Cam
+        ..sample_4k("cam", .DvProfile8)
+    }
+    let poor = keeno.core.models.StreamCandidate {
+        cached: false
+        width: 640
+        height: 360
+        quality_tag: .Hdtv
+        ..sample("poor")
+    }
+    assert ranked_ids([cam.clone(), poor], caps) == ["poor", "cam"]
+    assert best_id([cam], caps) == "cam"
+}
+
+test "cropped films keep their resolution tier" {
+    let caps = keeno.core.models.ClientCaps.macbook_xdr()
+    let scope_4k = keeno.core.models.StreamCandidate {
+        height: 1600
+        ..sample_4k("scope-4k", .Sdr)
+    }
+    assert best_id([sample("full-1080p"), scope_4k], caps) == "scope-4k"
+    assert resolution_tier(1920, 800) == resolution_tier(1920, 1080)
+    assert resolution_tier(1440, 1080) == resolution_tier(1920, 1080)
+}
+
+test "a stream over the client's bandwidth loses to a smaller one that fits" {
+    let caps = keeno.core.models.ClientCaps {
+        max_bitrate_kbps: 40_000
+        ..keeno.core.models.ClientCaps.macbook_xdr()
+    }
+    let huge = keeno.core.models.StreamCandidate {
+        bitrate_kbps: 90_000
+        ..sample_4k("huge", .Hdr10)
+    }
+    assert best_id([huge, sample("fits")], caps) == "fits"
+}
+
+test "ties break on height, bitrate, seeders, then id" {
+    let caps = keeno.core.models.ClientCaps.macbook_xdr()
+    let taller = keeno.core.models.StreamCandidate { height: 1088, ..sample("z-taller") }
+    let denser = keeno.core.models.StreamCandidate { bitrate_kbps: 9_000, ..sample("y-denser") }
+    let seeded = keeno.core.models.StreamCandidate { seeders: 3, ..sample("x-seeded") }
+    let want = ["z-taller", "y-denser", "x-seeded", "a", "b"]
+    let forward: Vec<keeno.core.models.StreamCandidate> = [
+        sample("a"), sample("b"), seeded.clone(), denser.clone(), taller.clone(),
+    ]
+    let backward: Vec<keeno.core.models.StreamCandidate> = [
+        taller, denser, seeded, sample("b"), sample("a"),
+    ]
+    assert ranked_ids(forward, caps) == want
+    assert ranked_ids(backward, caps) == want
+}
+
+test "the reason reads as a UI line" {
+    let caps = keeno.core.models.ClientCaps.macbook_xdr()
+    let ranked = rank_streams([sample_4k("a", .DvProfile8)], caps)
+    assert ranked[0].reason == "4K DV · TorBox · Instant"
+}
+
+// ---------------------------------------------------------------- properties
+
+priv fn draw_candidate(mut t: std.Tape, id: str) -> keeno.core.models.StreamCandidate {
+    let sizes: Vec<(u32, u32)> = [
+        (0, 0), (640, 360), (1280, 720), (1920, 800), (1920, 1080), (2560, 1440), (3840, 1600),
+        (3840, 2160), (7680, 4320),
+    ]
+    let sources: Vec<keeno.core.models.SourceKind> = [
+        .Local, .CachedLocal, .TorBox, .StremioAddon, .Live,
+    ]
+    let codecs: Vec<keeno.core.models.VideoCodec> = [.H264, .Hevc, .Av1, .Vp9, .Unknown]
+    let formats: Vec<keeno.core.models.HdrFormat> = [
+        .Sdr, .Hdr10, .Hdr10Plus, .Hlg, .DvProfile5, .DvProfile7, .DvProfile8,
+    ]
+    let tags: Vec<keeno.core.models.QualityTag> = [
+        .Remux, .WebDl, .Bluray, .WebRip, .Hdtv, .Cam, .Unknown,
+    ]
+    let size = sizes[t.pick(sizes.len())]
+    keeno.core.models.StreamCandidate {
+        id: id.clone()
+        source_kind: sources[t.pick(sources.len())]
+        title: ""
+        cached: t.bool()
+        width: size.0
+        height: size.1
+        bitrate_kbps: t.pick(250_000).to_u32()
+        size_bytes: t.draw<u64>()
+        video_codec: codecs[t.pick(codecs.len())]
+        hdr_format: formats[t.pick(formats.len())]
+        audio_codec: .Unknown
+        audio_channels: t.draw<u8>()
+        quality_tag: tags[t.pick(tags.len())]
+        seeders: t.draw<u32>()
+        has_embedded_subs: t.bool()
+        is_direct_play: t.bool()
+    }
+}
+
+/// Up to 8 candidates with unique ids.
+priv fn draw_candidates(mut t: std.Tape) -> Vec<keeno.core.models.StreamCandidate> {
+    let count = t.pick(9)
+    let candidates: Vec<keeno.core.models.StreamCandidate> = []
+    for i in 0..count { candidates.push(draw_candidate(mut t, "c$i")) }
+    candidates
+}
+
+priv fn draw_caps(mut t: std.Tape) -> keeno.core.models.ClientCaps {
+    let sizes: Vec<(u32, u32)> = [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)]
+    let size = sizes[t.pick(sizes.len())]
+    keeno.core.models.ClientCaps {
+        max_width: size.0
+        max_height: size.1
+        supports_hdr10: t.bool()
+        supports_dv: t.bool()
+        can_tonemap_dv_p5: t.bool()
+        supports_hevc: t.bool()
+        supports_av1: t.bool()
+        max_audio_channels: t.draw<u8>()
+        max_bitrate_kbps: t.pick(250_000).to_u32()
+    }
+}
+
+test "property: output is every input, in order, however the input was arranged" {
+    verify.property(seed: 671, trials: 300) { mut t =>
+        let candidates = draw_candidates(mut t)
+        let caps = draw_caps(mut t)
+        let ranked = rank_streams(candidates, caps)
+        let ordered = true
+        for i in 1..ranked.len() {
+            // Unique ids make the order strict, so neighbours are never equal.
+            if compare(ranked[i - 1], ranked[i]) != .Less { ordered = false }
+            if !ranked[i - 1].playable && ranked[i].playable { ordered = false }
+            if ranked[i - 1].score < ranked[i].score { ordered = false }
+        }
+        let reversed = candidates.clone()
+        reversed.reverse()
+        ordered && ranked.len() == candidates.len() && rank_streams(reversed, caps) == ranked
+    }
+}
+
+test "property: the pick is playable, and missing only when nothing is" {
+    verify.property(seed: 672, trials: 300) { mut t =>
+        let candidates = draw_candidates(mut t)
+        let caps = draw_caps(mut t)
+        match pick_best(candidates, caps) {
+            .Some(best) => best.playable && blocker(best.candidate, caps).is_none()
+            .None => candidates.all { c => blocker(c, caps).is_some() }
+        }
+    }
+}
+
+test "property: an instant stream beats any uncached one unless it is a cam or unplayable" {
+    verify.property(seed: 673, trials: 500) { mut t =>
+        let caps = draw_caps(mut t)
+        let instant = draw_candidate(mut t, "z-instant")
+        let waiting = draw_candidate(mut t, "a-waiting")
+        t.assume(instant.is_instant() && !waiting.is_instant())
+        t.assume(instant.quality_tag != .Cam && blocker(instant, caps).is_none())
+        best_id([waiting, instant], caps) == "z-instant"
+    }
+}
+
+test "property: cached beats uncached when all else is equal" {
+    verify.property(seed: 674, trials: 300) { mut t =>
+        let caps = draw_caps(mut t)
+        let drawn = draw_candidate(mut t, "z-cached")
+        let cached = keeno.core.models.StreamCandidate { cached: true, ..drawn.clone() }
+        let uncached = keeno.core.models.StreamCandidate {
+            id: "a-uncached"
+            cached: false
+            ..drawn
+        }
+        ranked_ids([uncached, cached], caps) == ["z-cached", "a-uncached"]
+    }
+}
+
+test "property: without tone-mapping an SDR client never gets Dolby Vision Profile 5" {
+    verify.property(seed: 675, trials: 300) { mut t =>
+        let caps = keeno.core.models.ClientCaps {
+            supports_hdr10: false
+            supports_dv: false
+            can_tonemap_dv_p5: false
+            ..draw_caps(mut t)
+        }
+        let candidates = draw_candidates(mut t)
+        candidates.push(keeno.core.models.StreamCandidate {
+            source_kind: .Local
+            hdr_format: .DvProfile5
+            ..draw_candidate(mut t, "dv5")
+        })
+        // Always playable, so there must be a pick.
+        candidates.push(keeno.core.models.StreamCandidate {
+            hdr_format: if t.bool() { .Hdr10 } else { .Sdr }
+            video_codec: .H264
+            ..draw_candidate(mut t, "plain")
+        })
+        match pick_best(candidates, caps) {
+            .Some(best) => best.candidate.hdr_format != .DvProfile5
+            .None => false
+        }
+    }
+}
+
+test "property: a cam is picked only when nothing else is playable" {
+    verify.property(seed: 676, trials: 300) { mut t =>
+        let candidates = draw_candidates(mut t)
+        let caps = draw_caps(mut t)
+        match pick_best(candidates, caps) {
+            .Some(best) => best.candidate.quality_tag != .Cam || candidates.all { c =>
+                c.quality_tag == .Cam || blocker(c, caps).is_some()
+            }
+            .None => true
+        }
+    }
+}
