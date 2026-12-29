@@ -108,6 +108,12 @@ pub fn Store.get_media(mut s: Store, id: str) -> Option<MediaItem> needs { std.s
     if found.get(0) is .Some(row) { .Some(media_from(row)?) } else { .None }
 }
 
+/// The whole library, by title.
+pub fn Store.list_media(mut s: Store) -> Vec<MediaItem> needs { std.sys.Fs } fails { Error } {
+    let found = fetch(mut s.db, "SELECT ${MEDIA_COLUMNS} FROM media_items ORDER BY title, id", [])?
+    [media_from(row)? for row in found.rows]
+}
+
 /// Look up by TMDb id. TMDb numbers films and series separately, so the kind is part of the key.
 pub fn Store.get_media_by_tmdb(mut s: Store, kind: keeno.core.MediaKind, tmdb_id: i64) -> Option<MediaItem> needs { std.sys.Fs } fails { Error } {
     let found = fetch(mut s.db, "SELECT ${MEDIA_COLUMNS} FROM media_items WHERE kind = ?1 AND tmdb_id = ?2", [text(media_kind_text(kind)), .Int(tmdb_id)])?
@@ -126,6 +132,11 @@ pub fn Store.upsert_episode(mut s: Store, e: Episode) needs { std.sys.Fs } fails
         text(e.id), text(e.series_id), .Int(e.season), .Int(e.episode), text(e.title),
         maybe_text(e.overview), maybe_int(e.runtime_min), maybe_text(e.still_path), maybe_text(e.air_date),
     ])?
+}
+
+pub fn Store.get_episode(mut s: Store, id: str) -> Option<Episode> needs { std.sys.Fs } fails { Error } {
+    let found = fetch(mut s.db, "SELECT ${EPISODE_COLUMNS} FROM episodes WHERE id = ?1", [text(id)])?
+    if found.get(0) is .Some(row) { .Some(episode_from(row)?) } else { .None }
 }
 
 /// Every episode of a series in broadcast order, specials (season 0) first.
@@ -159,11 +170,46 @@ pub fn Store.list_local_files_for_media(mut s: Store, media_id: str) -> Vec<Loca
     [local_file_from(row)? for row in found.rows]
 }
 
+/// Every file matched to a title, whatever its source, the latest added first. File times don't
+/// matter: a copied film keeps its old one.
+pub fn Store.list_matched_files(mut s: Store) -> Vec<LocalFile> needs { std.sys.Fs } fails { Error } {
+    let found = fetch(mut s.db, "SELECT ${LOCAL_FILE_COLUMNS} FROM local_files WHERE media_id IS NOT NULL ORDER BY rowid DESC", [])?
+    [local_file_from(row)? for row in found.rows]
+}
+
 // Watch state
 
-/// Record progress, unless the stored state was watched more recently: a heartbeat that arrives late
-/// from another device changes nothing. An `episode_id` that is not an episode of the series
-/// `media_id` fails `UnknownEpisode`.
+/// Record one progress report. Reading, counting and writing happen under one write lock, so
+/// reports that arrive together can't undo each other.
+///
+/// A report older than the stored state moves nothing. If it completes a title nobody had counted
+/// as played, though, that play still counts, whichever of the two got here first. Fails like
+/// [[Store.upsert_watch_state]].
+pub fn Store.record_progress(mut s: Store, p: Progress) -> Recorded needs { std.sys.Fs } fails { Error } {
+    run_script(mut s.db, "BEGIN IMMEDIATE")?
+    errdefer roll_back(mut s.db)
+    let state = WatchState {
+        profile_id: p.profile_id.clone(), media_id: p.media_id.clone(), episode_id: p.episode_id.clone()
+        position_sec: p.position_sec, duration_sec: p.duration_sec, completed: p.completed
+        play_count: if p.completed { 1 } else { 0 }, last_watched_at: p.watched_at
+    }
+    let applied = true
+    if s.get_watch_state(p.profile_id, p.media_id, p.episode_id)? is .Some(before) {
+        applied = p.watched_at >= before.last_watched_at
+        let is_new_play = p.completed && (before.play_count == 0 || (applied && !before.completed))
+        let plays = before.play_count
+        if is_new_play && plays < std.i64.MAX { plays += 1 }
+        if !applied { state = before.clone() }
+        state.play_count = plays
+    }
+    s.upsert_watch_state(state)?
+    run_script(mut s.db, "COMMIT")?
+    Recorded { state, applied }
+}
+
+/// Store a whole state, unless the stored one was watched more recently. `play_count` never goes
+/// down. An `episode_id` that is not an episode of the series `media_id` fails `UnknownEpisode`.
+/// To report playback, use [[Store.record_progress]], which counts plays itself.
 pub fn Store.upsert_watch_state(mut s: Store, w: WatchState) needs { std.sys.Fs } fails { Error } {
     let episode_id = w.episode_id ?? ""
     let saved = run(mut s.db, """
@@ -172,7 +218,8 @@ pub fn Store.upsert_watch_state(mut s: Store, w: WatchState) needs { std.sys.Fs 
         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE ?2 = '' OR EXISTS ($EPISODE_OF_SERIES)
         ON CONFLICT(profile_id, media_id, episode_id) DO UPDATE SET
             position_sec = excluded.position_sec, duration_sec = excluded.duration_sec,
-            completed = excluded.completed, play_count = excluded.play_count,
+            completed = excluded.completed,
+            play_count = CASE WHEN excluded.play_count > watch_state.play_count THEN excluded.play_count ELSE watch_state.play_count END,
             last_watched_at = excluded.last_watched_at
         WHERE excluded.last_watched_at >= watch_state.last_watched_at
     """, [
@@ -197,6 +244,12 @@ pub fn Store.get_watch_state(mut s: Store, profile_id: str, media_id: str, episo
         WHERE profile_id = ?1 AND media_id = ?2 AND episode_id = ?3
     """, [text(profile_id), text(media_id), text(episode_id ?? "")])?
     if found.get(0) is .Some(row) { .Some(watch_state_from(row)?) } else { .None }
+}
+
+/// One profile's progress in a film, or in every episode of a series it has started.
+pub fn Store.list_watch_states_for_media(mut s: Store, profile_id: str, media_id: str) -> Vec<WatchState> needs { std.sys.Fs } fails { Error } {
+    let found = fetch(mut s.db, "SELECT ${WATCH_COLUMNS} FROM watch_state WHERE profile_id = ?1 AND media_id = ?2 ORDER BY episode_id", [text(profile_id), text(media_id)])?
+    [watch_state_from(row)? for row in found.rows]
 }
 
 /// Titles this profile started but did not finish, latest first.
@@ -237,6 +290,12 @@ pub fn Store.upsert_letterboxd_entry(mut s: Store, e: LetterboxdEntry) needs { s
 pub fn Store.get_letterboxd_entry(mut s: Store, profile_id: str, media_id: str) -> Option<LetterboxdEntry> needs { std.sys.Fs } fails { Error } {
     let found = fetch(mut s.db, "SELECT ${LETTERBOXD_COLUMNS} FROM letterboxd_entries WHERE profile_id = ?1 AND media_id = ?2", [text(profile_id), text(media_id)])?
     if found.get(0) is .Some(row) { .Some(letterboxd_from(row)?) } else { .None }
+}
+
+/// Everything Letterboxd says about one profile's titles.
+pub fn Store.list_letterboxd_entries(mut s: Store, profile_id: str) -> Vec<LetterboxdEntry> needs { std.sys.Fs } fails { Error } {
+    let found = fetch(mut s.db, "SELECT ${LETTERBOXD_COLUMNS} FROM letterboxd_entries WHERE profile_id = ?1 ORDER BY media_id", [text(profile_id)])?
+    [letterboxd_from(row)? for row in found.rows]
 }
 
 /// Titles on one profile's watchlist, by title.
@@ -287,6 +346,11 @@ pub fn Store.upsert_channel(mut s: Store, c: Channel) needs { std.sys.Fs } fails
     ])?
 }
 
+pub fn Store.get_channel(mut s: Store, id: str) -> Option<Channel> needs { std.sys.Fs } fails { Error } {
+    let found = fetch(mut s.db, "SELECT ${CHANNEL_COLUMNS} FROM channels WHERE id = ?1", [text(id)])?
+    if found.get(0) is .Some(row) { .Some(channel_from(row)?) } else { .None }
+}
+
 /// One profile's channels, oldest first.
 pub fn Store.list_channels(mut s: Store, profile_id: str) -> Vec<Channel> needs { std.sys.Fs } fails { Error } {
     let found = fetch(mut s.db, "SELECT ${CHANNEL_COLUMNS} FROM channels WHERE profile_id = ?1 ORDER BY created_at, id", [text(profile_id)])?
@@ -298,6 +362,13 @@ pub fn Store.record_channel_play(mut s: Store, play: ChannelPlay) needs { std.sy
     let _ = run(mut s.db, "INSERT INTO channel_history (channel_id, episode_id, played_at) VALUES (?1, ?2, ?3)", [text(play.channel_id), text(play.episode_id), .Int(play.played_at)])?
 }
 
+/// How many plays a channel has logged.
+pub fn Store.count_channel_plays(mut s: Store, channel_id: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let found = fetch(mut s.db, "SELECT count(*) FROM channel_history WHERE channel_id = ?1", [text(channel_id)])?
+    let .Some(row) = found.get(0) else { fail .BadRow { column: 0 } }
+    int_at(row, 0)?
+}
+
 /// A channel's plays, latest first.
 pub fn Store.list_channel_history(mut s: Store, channel_id: str, limit: u64) -> Vec<ChannelPlay> needs { std.sys.Fs } fails { Error } {
     let found = fetch(mut s.db, """
@@ -305,6 +376,60 @@ pub fn Store.list_channel_history(mut s: Store, channel_id: str, limit: u64) -> 
         ORDER BY played_at DESC, rowid DESC LIMIT ?2
     """, [text(channel_id), row_limit(limit)])?
     [channel_play_from(row)? for row in found.rows]
+}
+
+// What Keeno has looked up about a title
+
+/// Note that TMDb was asked about a title at `now_ms`, and whether everything it has is now stored.
+pub fn Store.record_enrichment(mut s: Store, media_id: str, complete: bool, now_ms: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s.db, """
+        INSERT INTO enrichments (media_id, complete, tried_at) VALUES (?1, ?2, ?3)
+        ON CONFLICT(media_id) DO UPDATE SET complete = excluded.complete, tried_at = excluded.tried_at
+    """, [text(media_id), flag(complete), .Int(now_ms)])?
+}
+
+/// Titles whose details have yet to be looked up, by title. One that TMDb didn't know is due again
+/// if it was last tried before `retry_before_ms`, or has changed since.
+pub fn Store.list_unenriched_media(mut s: Store, retry_before_ms: i64) -> Vec<MediaItem> needs { std.sys.Fs } fails { Error } {
+    let found = fetch(mut s.db, """
+        SELECT ${MEDIA_COLUMNS} FROM media_items
+        WHERE id NOT IN (
+            SELECT e.media_id FROM enrichments AS e JOIN media_items AS m ON m.id = e.media_id
+            WHERE e.complete = 1 OR (e.tried_at >= ?1 AND e.tried_at >= m.updated_at)
+        )
+        ORDER BY title, id
+    """, [.Int(retry_before_ms)])?
+    [media_from(row)? for row in found.rows]
+}
+
+/// Note what a look for a film's streams found at `now_ms`: the source that can play it in 4K right
+/// away, or `.None`.
+pub fn Store.record_stream_check(mut s: Store, media_id: str, source_id: Option<str>, now_ms: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s.db, """
+        INSERT INTO stream_checks (media_id, source_id, checked_at) VALUES (?1, ?2, ?3)
+        ON CONFLICT(media_id) DO UPDATE SET source_id = excluded.source_id, checked_at = excluded.checked_at
+    """, [text(media_id), maybe_text(source_id), .Int(now_ms)])?
+}
+
+/// When each title's streams were last looked for, the longest ago first.
+pub fn Store.list_stream_checks(mut s: Store) -> Vec<StreamCheck> needs { std.sys.Fs } fails { Error } {
+    let found = fetch(mut s.db, "SELECT media_id, source_id, checked_at FROM stream_checks ORDER BY checked_at, media_id", [])?
+    [StreamCheck { media_id: text_at(row, 0)?, source_id: maybe_text_at(row, 1)?, checked_at: int_at(row, 2)? } for row in found.rows]
+}
+
+/// Ids of titles that a source, still enabled, could play in 4K when last asked.
+pub fn Store.list_streaming_4k_media_ids(mut s: Store) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let found = fetch(mut s.db, """
+        SELECT c.media_id FROM stream_checks AS c JOIN sources AS s ON s.id = c.source_id
+        WHERE s.enabled = 1 ORDER BY c.media_id
+    """, [])?
+    [text_at(row, 0)? for row in found.rows]
+}
+
+/// Forget what the source `source_id` could play, and which titles nobody could, as when it is new
+/// or has changed.
+pub fn Store.forget_stream_checks(mut s: Store, source_id: str) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s.db, "DELETE FROM stream_checks WHERE source_id IS NULL OR source_id = ?1", [text(source_id)])?
 }
 
 // SSD cache. These manage rows only; the caller owns the files.

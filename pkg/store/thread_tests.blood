@@ -63,3 +63,38 @@ test "threads that open a new database together migrate it once" {
         }
     }
 }
+
+/// Send `reports` reports from one connection. Whether each was stored.
+priv fn report_all(path: str, reports: Vec<Progress>) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let sent = try {
+        let s = Store.open(path)?
+        defer Store.close(move s)
+        for report in reports { let _ = s.record_progress(report)? }
+    }
+    sent.is_ok()
+}
+
+test "progress reports that arrive together keep the play" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.path())
+        let s = Store.open(path)?
+        defer Store.close(move s)
+        seed(mut s)?
+        for round in 0..20i64 {
+            let film = "film-$round"
+            s.upsert_media(a_film(film, "Film $round", 10_000 + round))?
+            scope {
+                // Two players finish the film while a third, a moment later, reports an early position.
+                let a = fork { report_all(path, [a_report(film, 7100, true, 10)]) }
+                let b = fork { report_all(path, [a_report(film, 7150, true, 11)]) }
+                let c = fork { report_all(path, [a_report(film, 7000, false, 12)]) }
+                assert std.tasks.Task.join_ok(move a)
+                assert std.tasks.Task.join_ok(move b)
+                assert std.tasks.Task.join_ok(move c)
+            }
+            assert s.get_watch_state("you", film, .None)? == .Some(a_watch(film, 7000, false, 12))
+        }
+    }
+}

@@ -1,0 +1,335 @@
+namespace keeno.brain.api
+
+// Sources: where films and streams come from. `config_json` holds addon URLs and API keys, so it
+// goes into the store and to the source itself, never into a reply.
+
+/// What a kind of source needs: one field each, stored as `config_json`. Has no `Show`, because
+/// its values are secrets.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SourceConfig {
+    /// `stremio_addon`: the addon's address, ending in `/manifest.json`.
+    @std.Json(omit_empty)
+    manifest_url: Option<str>
+    /// `torbox`.
+    @std.Json(omit_empty)
+    api_key: Option<str>
+    /// `local_dir`: an absolute path.
+    @std.Json(omit_empty)
+    path: Option<str>
+    /// `m3u`: the playlist's address.
+    @std.Json(omit_empty)
+    url: Option<str>
+}
+
+@derive(std.Json)
+priv struct SourceView {
+    id: str
+    /// `stremio_addon`, `torbox`, `local_dir` or `m3u`.
+    kind: str
+    name: str
+    enabled: bool
+    /// Lower comes first.
+    priority: i64
+    /// Whether the settings its kind needs are there. They are never shown.
+    configured: bool
+}
+
+@derive(std.Json)
+priv struct SourceList { sources: Vec<SourceView> }
+
+/// With the `id` of a source this changes it, and fields left out stay as they are.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SourceDraft {
+    id: Option<str>
+    kind: Option<str>
+    name: Option<str>
+    enabled: Option<bool>
+    priority: Option<i64>
+    config: Option<SourceConfig>
+}
+
+priv fn source_kind_name(kind: keeno.core.models.SourceKind) -> str {
+    match kind {
+        .StremioAddon => "stremio_addon"
+        .TorBox => "torbox"
+        .Local => "local_dir"
+        .Live => "m3u"
+        .CachedLocal => "ssd_cache"
+    }
+}
+
+/// The one setting the source's kind needs, or `.None` if it isn't there.
+priv fn setting_of(kind: keeno.core.models.SourceKind, config: SourceConfig) -> Option<str> {
+    match kind {
+        .StremioAddon => config.manifest_url.clone()
+        .TorBox => config.api_key.clone()
+        .Local => config.path.clone()
+        .Live => config.url.clone()
+        .CachedLocal => .None
+    }
+}
+
+/// The setting a stored source holds.
+priv fn stored_setting(s: keeno.store.Source) -> Option<str> {
+    let config = std.json.decode<SourceConfig>(s.config_json.expose()) ?? return .None
+    setting_of(s.kind, config)
+}
+
+priv fn source_view(s: keeno.store.Source) -> SourceView {
+    SourceView {
+        id: s.id.clone(), kind: source_kind_name(s.kind), name: s.name.clone(), enabled: s.enabled
+        priority: s.priority, configured: stored_setting(s) is .Some(_)
+    }
+}
+
+priv fn list_sources(mut store: keeno.store.Store) -> http.Response needs { std.sys.Fs } fails { keeno.store.Error } {
+    http.Response.json(200, SourceList { sources: [source_view(s) for s in store.list_sources()?] })
+}
+
+priv fn save_source(state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Refusal, keeno.store.Error } {
+    let draft = read_json<SourceDraft>(req)?
+    let source = match draft.id {
+        .Some(id) => find_source(mut store, id)?
+        .None => keeno.store.Source {
+            id: new_id("source")?
+            kind: checked_kind(draft.kind ?? "")?
+            name: ""
+            config_json: std.Redacted.new("{}")
+            enabled: true
+            priority: 0
+            created_at: now_ms()
+        }
+    }
+    if draft.kind is .Some(kind) && kind != source_kind_name(source.kind) { fail bad("a source can't change its kind") }
+    if draft.name is .Some(_) || draft.id is .None { source.name = checked_name(draft.name ?? "")? }
+    if draft.enabled is .Some(enabled) { source.enabled = enabled }
+    if draft.priority is .Some(priority) { source.priority = priority }
+    match draft.config {
+        .Some(config) => { source.config_json = checked_config(source.kind, config)? }
+        .None => if draft.id is .None { fail bad("a new source needs its `config`") }
+    }
+    store.upsert_source(source)?
+    if source.kind is .StremioAddon | .TorBox && (draft.id is .None || draft.enabled is .Some(_) || draft.config is .Some(_)) {
+        // What it offers may have changed, and it may have what nobody else did.
+        store.forget_stream_checks(source.id)?
+    }
+    let _ = state.source_changes.fetch_add(1, .AcqRel)
+    http.Response.json(if draft.id is .None { 201 } else { 200 }, source_view(source))
+}
+
+priv fn find_source(mut store: keeno.store.Store, id: str) -> keeno.store.Source needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    for s in move store.list_sources()? { if s.id == id { return s } }
+    fail missing("source")
+}
+
+priv fn checked_kind(kind: str) -> keeno.core.models.SourceKind fails { Refusal } {
+    match kind {
+        "stremio_addon" => .StremioAddon
+        "torbox" => .TorBox
+        "local_dir" => .Local
+        "m3u" => .Live
+        _ => fail bad("`kind` should be `stremio_addon`, `torbox`, `local_dir` or `m3u`")
+    }
+}
+
+/// `config` as it is stored: only what the kind needs, checked. No message repeats a value.
+priv fn checked_config(kind: keeno.core.models.SourceKind, config: SourceConfig) -> std.Redacted<str> fails { Refusal } {
+    let value = (setting_of(kind, config) ?? "").trim()
+    if value.is_empty() {
+        fail bad(match kind {
+            .StremioAddon => "a Stremio addon needs `config.manifest_url`"
+            .TorBox => "TorBox needs `config.api_key`"
+            .Local => "a folder needs `config.path`"
+            .Live | .CachedLocal => "a playlist needs `config.url`"
+        })
+    }
+    if has_control(value) { fail bad("the setting contains control characters") }
+    let kept = SourceConfig { manifest_url: .None, api_key: .None, path: .None, url: .None }
+    match kind {
+        .StremioAddon => {
+            if !value.starts_with("https://") && !value.starts_with("stremio://") { fail bad("an addon's address starts with https:// or stremio://") }
+            kept.manifest_url = .Some(value)
+        }
+        .TorBox => { kept.api_key = .Some(value) }
+        .Local => {
+            if !value.starts_with("/") { fail bad("a folder needs its full path, starting with /") }
+            kept.path = .Some(std.path.normalize(value))
+        }
+        .Live | .CachedLocal => {
+            if !value.starts_with("https://") && !value.starts_with("http://") { fail bad("a playlist's address starts with https:// or http://") }
+            kept.url = .Some(value)
+        }
+    }
+    std.Redacted.new(std.json.encode(kept))
+}
+
+// ---------------------------------------------------------------- sync
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SyncRequest {
+    /// Scan only this folder. Left out, scan every enabled one and sync Letterboxd too.
+    source_id: Option<str>
+}
+
+@derive(std.Json)
+priv struct FolderSync {
+    source_id: str
+    /// `ok`, `not_configured`, or `unavailable` when the folder can't be read, as when its drive is
+    /// unplugged.
+    status: str
+    added: u64 = 0
+    updated: u64 = 0
+    skipped: u64 = 0
+    errors: u64 = 0
+}
+
+@derive(std.Json)
+priv struct AccountSync {
+    profile_id: str
+    /// `ok`, or why Letterboxd didn't give everything. What it did give is stored.
+    status: str
+    stored: u64
+    dropped: u64
+    now_in_4k: u64
+}
+
+@derive(std.Json)
+priv struct SyncReply {
+    sources: Vec<FolderSync>
+    letterboxd: Vec<AccountSync>
+    /// Details and artwork from TMDb.
+    metadata: keeno.brain.enrich.Summary
+    /// Watchlisted films whose streams were looked for.
+    streams_checked: u64
+}
+
+/// Scans folders and Letterboxd, looks up what is new, and answers when that is done. One sync runs
+/// at a time.
+priv fn sync_sources(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
+    http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+} fails { Refusal, keeno.store.Error } {
+    let only: Option<str> = if req.body_bytes().is_empty() { .None } else { read_json<SyncRequest>(req)?.source_id }
+    let folders: Vec<keeno.store.Source> = []
+    match only {
+        .Some(id) => {
+            let source = find_source(mut store, id)?
+            if source.kind != .Local { fail bad("only folders can be scanned") }
+            folders.push(source)
+        }
+        .None => for s in store.list_sources()? { if s.enabled && s.kind == .Local { folders.push(s.clone()) } }
+    }
+    if state.syncing.swap(true, .AcqRel) { fail Refusal { status: 409, message: "a sync is already running" } }
+    defer state.syncing.store(false, .Release)
+
+    let reply = SyncReply { sources: [], letterboxd: [], metadata: keeno.brain.enrich.Summary { status: "not_configured" }, streams_checked: 0 }
+    for source in folders { reply.sources.push(sync_folder(mut store, source)?) }
+    if only is .None {
+        let profiles = store.list_profiles()?
+        for profile in profiles {
+            let .Some(handle) = profile.letterboxd_handle else { continue }
+            reply.letterboxd.push(sync_account(mut store, profile.id, handle)?)
+        }
+    }
+    if config.tmdb is .Some(tmdb) {
+        reply.metadata = keeno.brain.enrich.enrich_library(mut store, config.data_dir, tmdb, now_ms())?
+    }
+    if only is .None {
+        // After TMDb, which is where most IMDb ids come from.
+        reply.streams_checked = check_watchlist_streams(mut store)?
+        let streaming = store.list_streaming_4k_media_ids()?
+        for account in mut reply.letterboxd {
+            let films = keeno.brain.scanner.now_in_4k(mut store, account.profile_id, streaming) catch {
+                keeno.brain.scanner.Error.Store { error } => fail error
+                keeno.brain.scanner.Error.FolderUnavailable | keeno.brain.scanner.Error.WatchFailed => continue
+            }
+            account.now_in_4k = films.len()
+        }
+    }
+
+    let failures: u64 = 0
+    if reply.metadata.status != "ok" && reply.metadata.status != "not_configured" { failures += 1 }
+    let done = keeno.brain.sse.SyncComplete { files_added: 0, files_updated: 0, letterboxd_stored: 0, failures }
+    for f in reply.sources {
+        done.files_added += f.added
+        done.files_updated += f.updated
+        if f.status != "ok" { done.failures += 1 }
+    }
+    for a in reply.letterboxd {
+        done.letterboxd_stored += a.stored
+        if a.status != "ok" { done.failures += 1 }
+    }
+    keeno.brain.sse.publish(.SyncComplete(done))
+    http.Response.json(200, reply)
+}
+
+priv fn sync_folder(mut store: keeno.store.Store, source: keeno.store.Source) -> FolderSync needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+    let .Some(path) = stored_setting(source) else { return FolderSync { source_id: source.id.clone(), status: "not_configured" } }
+    let summary = keeno.brain.scanner.scan_directory(mut store, source.id, path, now_ms() / 1_000) catch {
+        keeno.brain.scanner.Error.Store { error } => fail error
+        keeno.brain.scanner.Error.FolderUnavailable | keeno.brain.scanner.Error.WatchFailed => return FolderSync { source_id: source.id.clone(), status: "unavailable" }
+    }
+    FolderSync {
+        source_id: source.id.clone(), status: "ok", added: summary.added, updated: summary.updated
+        skipped: summary.skipped, errors: summary.errors
+    }
+}
+
+/// Most watchlist pages read, at 28 films each.
+priv const MAX_WATCHLIST_PAGES: u32 = 200
+
+/// Reads one member's feed and watchlist, and stores whatever arrived.
+priv fn sync_account(mut store: keeno.store.Store, profile_id: str, handle: str) -> AccountSync needs { keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+    let films = keeno.brain.scanner.LetterboxdFilms {}
+    let status = match move (try fetch_films(handle, mut films)) {
+        .Ok(_) => "ok"
+        .Err(error) => letterboxd_failure(error)
+    }
+    // Only the counts are reported, so the household's overlap is left for Home to work out.
+    let result = keeno.brain.scanner.sync_letterboxd_to_store(mut store, profile_id, "", films, now_ms() / 1_000) catch {
+        keeno.brain.scanner.Error.Store { error } => fail error
+        keeno.brain.scanner.Error.FolderUnavailable | keeno.brain.scanner.Error.WatchFailed => return AccountSync { profile_id: profile_id.clone(), status: "unavailable", stored: 0, dropped: 0, now_in_4k: 0 }
+    }
+    AccountSync {
+        profile_id: profile_id.clone(), status, stored: result.stored, dropped: result.dropped, now_in_4k: 0
+    }
+}
+
+/// Fills `films` page by page, so that a failure keeps the pages before it.
+priv fn fetch_films(handle: str, mut films: keeno.brain.scanner.LetterboxdFilms) needs { keeno.net.HttpsClient } fails { keeno.net.letterboxd.Error } {
+    films.logged = keeno.net.letterboxd.fetch_rss(handle)?
+    // The length every page so far has given for the whole list, if they agree.
+    let agreed: Option<u64> = .None
+    for page in 1..=MAX_WATCHLIST_PAGES {
+        let found = keeno.net.letterboxd.fetch_watchlist_page(handle, page)?
+        films.watchlist.append_cloned(found.items)
+        if page == 1 { agreed = found.total } else if found.total != agreed { agreed = .None }
+        if found.next == .Last {
+            // Films that don't add up to Letterboxd's own count mean one was missed: the site has been
+            // redesigned, or the list changed between two pages and moved a film across. Taking films
+            // off the watchlist needs proof that they left it.
+            films.whole_watchlist = agreed == Option.Some(count_distinct(films.watchlist))
+            return
+        }
+        if found.items.is_empty() { return }
+    }
+}
+
+/// How many different films `items` holds. One that moved to the next page mid-read is there twice.
+priv fn count_distinct(items: Vec<keeno.net.letterboxd.WatchlistItem>) -> u64 {
+    let names = [item.slug.clone() ?? "${item.title} ${item.year ?? 0}" for item in items]
+    names.sort_unstable()
+    names.dedup()
+    names.len()
+}
+
+priv fn letterboxd_failure(error: keeno.net.letterboxd.Error) -> str {
+    match error {
+        .InvalidHandle | .NotFound => "account_not_found"
+        .Blocked => "blocked"
+        .BadStatus { .. } | .Malformed => "unexpected_answer"
+        .Network { .. } => "unreachable"
+    }
+}

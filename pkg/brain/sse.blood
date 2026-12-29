@@ -1,0 +1,79 @@
+/// The live event feed behind `GET /api/v1/events`: what one client does, every other one hears.
+///
+/// Frames go through `http.SseHub`, which drops a client's subscription when its connection ends
+/// and skips a client that stops reading. An event that finds nobody listening is lost, so clients
+/// load current state over the API when they connect.
+namespace keeno.brain.sse
+
+/// The one topic everybody subscribes to.
+pub const TOPIC: str = "events"
+
+/// How often an idle stream gets a comment line, so that proxies and phones keep it open.
+priv const HEARTBEAT_MS: u64 = 15_000
+
+/// Playback moved. Ids match the API's; `episode_id` is null for a film.
+@derive(std.Eq, std.Json, std.Show)
+pub struct WatchProgress {
+    pub profile_id: str
+    pub media_id: str
+    pub episode_id: Option<str>
+    pub position_sec: i64
+    pub duration_sec: i64
+    pub completed: bool
+    /// Unix milliseconds.
+    pub watched_at: i64
+}
+
+/// Something started to play. `channel_id` is set when a Comfort Channel chose it.
+@derive(std.Eq, std.Json, std.Show)
+pub struct NowPlaying {
+    pub profile_id: str
+    pub media_id: str
+    pub episode_id: Option<str>
+    pub channel_id: Option<str>
+}
+
+/// A sync finished, so shelves may have changed.
+@derive(Copy, std.Eq, std.Json, std.Show)
+pub struct SyncComplete {
+    pub files_added: u64
+    pub files_updated: u64
+    pub letterboxd_stored: u64
+    /// Folders and Letterboxd accounts that couldn't be read.
+    pub failures: u64
+}
+
+/// An order for the player, such as `pause`.
+@derive(std.Eq, std.Json, std.Show)
+pub struct RemoteCommand {
+    pub command: str
+    pub profile_id: Option<str>
+}
+
+pub enum Event {
+    WatchProgress(WatchProgress)
+    NowPlaying(NowPlaying)
+    SyncComplete(SyncComplete)
+    RemoteCommand(RemoteCommand)
+}
+
+/// The event as it goes out: its name in `event:` and its fields as JSON in `data:`.
+pub fn Event.frame(event: Event) -> http.SseFrame {
+    match event {
+        .WatchProgress(e) => http.SseFrame { event: "watch_progress", data: std.json.encode(e) }
+        .NowPlaying(e) => http.SseFrame { event: "now_playing", data: std.json.encode(e) }
+        .SyncComplete(e) => http.SseFrame { event: "sync_complete", data: std.json.encode(e) }
+        .RemoteCommand(e) => http.SseFrame { event: "remote_command", data: std.json.encode(e) }
+    }
+}
+
+/// Sends `event` to everyone listening.
+pub fn publish(event: Event) needs { http.SseHub } {
+    let _ = http.SseHub.publish(TOPIC, event.frame())
+}
+
+/// Turns a request into a live stream. `.None` when the hub can't take another listener.
+pub fn open(conn: http.ConnId) -> Option<http.Outcome> needs { http.SseHub } {
+    if !http.SseHub.subscribe(conn, TOPIC) { return .None }
+    .Some(http.Outcome.Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: HEARTBEAT_MS } })
+}

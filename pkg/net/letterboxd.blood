@@ -1,0 +1,485 @@
+/// `keeno.net.letterboxd`: reads a member's films from the three places Letterboxd offers without
+/// an API key: the public RSS feed, public watchlist pages, and the CSV files of an account export.
+///
+/// All of it is untrusted. A film with missing details is kept with those details `None`, one with
+/// no title is skipped, and a document that can't be read at all fails `Malformed`.
+namespace keeno.net.letterboxd
+
+/// Why a member's films could not be read.
+@derive(Copy, std.Eq, std.Show)
+pub enum Error {
+    /// Not a Letterboxd username, so no request was sent.
+    InvalidHandle
+    /// No such member, or the page is private.
+    NotFound
+    /// Letterboxd turned the request away (403 or 429). Wait before trying again.
+    Blocked
+    /// Any other status than 200.
+    BadStatus { status: u16 }
+    /// The feed or CSV file is damaged, cut short, or something else entirely.
+    Malformed
+    /// No response arrived.
+    Network { error: keeno.net.HttpsError }
+}
+
+/// A film or series the member has logged, rated, or marked as watched.
+@derive(std.Eq, std.Show)
+pub struct DiaryEntry {
+    pub title: str
+    pub year: Option<u32> = .None
+    /// 1 to 10, so `7` is three and a half stars.
+    pub rating_half_stars: Option<u8> = .None
+    /// ISO date, such as `2024-03-02`. `None` when only the fact of watching is known.
+    pub watched_date: Option<str> = .None
+    pub rewatch: bool = false
+    pub tmdb_movie_id: Option<u64> = .None
+    pub tmdb_tv_id: Option<u64> = .None
+    /// Letterboxd's own name for the film, such as `rome-open-city`. CSV exports leave it out.
+    pub slug: Option<str> = .None
+    /// An `https` page on `letterboxd.com` or `boxd.it`.
+    pub link: Option<str> = .None
+}
+
+/// A film the member wants to see.
+@derive(std.Eq, std.Show)
+pub struct WatchlistItem {
+    pub title: str
+    pub year: Option<u32> = .None
+    pub slug: Option<str> = .None
+    pub link: Option<str> = .None
+}
+
+/// Whether more watchlist pages follow one.
+@derive(Copy, std.Eq, std.Show)
+pub enum NextPage {
+    More
+    /// The page says it is the last.
+    Last
+    /// The page doesn't say, or isn't a whole watchlist page.
+    Unknown
+}
+
+/// One page of a watchlist.
+@derive(std.Eq, std.Show)
+pub struct WatchlistPage {
+    pub items: Vec<WatchlistItem>
+    /// Films on the entire watchlist, by Letterboxd's own count. `None` unless this is certainly a
+    /// watchlist page that arrived whole.
+    pub total: Option<u64>
+    pub next: NextPage
+}
+
+priv const SITE: str = "https://letterboxd.com"
+priv const MAX_HANDLE_BYTES: u64 = 64
+
+/// Whether `handle` can go into a URL as it is: ASCII letters, digits, `_` and `-` only.
+pub fn is_valid_handle(handle: str) -> bool {
+    handle.len() <= MAX_HANDLE_BYTES && is_name(handle)
+}
+
+/// The member's recent activity, newest first. Letterboxd lists only the latest 50 or so entries.
+pub fn fetch_rss(handle: str) -> Vec<DiaryEntry> needs { keeno.net.HttpsClient } fails { Error } {
+    if !is_valid_handle(handle) { fail .InvalidHandle }
+    parse_rss(fetch("$SITE/$handle/rss/")?)?
+}
+
+/// One page of the member's watchlist, counting from 1. A page with neither films nor Letterboxd's
+/// watchlist markup, such as a bot check that answers 200, fails `Malformed`.
+pub fn fetch_watchlist_page(handle: str, page: u32) -> WatchlistPage needs { keeno.net.HttpsClient } fails { Error } {
+    if !is_valid_handle(handle) { fail .InvalidHandle }
+    let number = std.num.max(page, 1)
+    let html = fetch("$SITE/$handle/watchlist/page/$number/")?
+    let found = parse_watchlist_page(std.text.from_utf8_lossy(html))
+    if found.items.is_empty() && found.total is .None { fail .Malformed }
+    found
+}
+
+priv fn fetch(url: str) -> Vec<u8> needs { keeno.net.HttpsClient } fails { Error } {
+    let response = try { keeno.net.HttpsClient.send(keeno.net.Request.get(url))? } catch {
+        error => fail .Network { error }
+    }
+    match response.status {
+        200 => response.body
+        404 => fail .NotFound
+        403 | 429 => fail .Blocked
+        status => fail .BadStatus { status }
+    }
+}
+
+// RSS
+
+/// The parts of an RSS item Keeno reads.
+@derive(Copy, std.Eq)
+priv enum Field { Title, Year, Rating, WatchedDate, Rewatch, MovieId, TvId, Link }
+
+priv fn field_named(tag: [u8]) -> Option<Field> {
+    if tag.eq("letterboxd:filmTitle") { return .Some(.Title) }
+    if tag.eq("letterboxd:filmYear") { return .Some(.Year) }
+    if tag.eq("letterboxd:memberRating") { return .Some(.Rating) }
+    if tag.eq("letterboxd:watchedDate") { return .Some(.WatchedDate) }
+    if tag.eq("letterboxd:rewatch") { return .Some(.Rewatch) }
+    if tag.eq("tmdb:movieId") { return .Some(.MovieId) }
+    if tag.eq("tmdb:tvId") { return .Some(.TvId) }
+    if tag.eq("link") { return .Some(.Link) }
+    .None
+}
+
+/// Every film in a Letterboxd RSS feed, in feed order. Lists and journal posts are left out.
+pub fn parse_rss(xml_bytes: [u8]) -> Vec<DiaryEntry> fails { Error } {
+    let scanner = xml.Scanner.new()
+    scanner.try_push(xml_bytes) catch { _ => fail .Malformed }
+    scanner.finish()
+    let entries: Vec<DiaryEntry> = []
+    let entry = DiaryEntry { title: "" }
+    let in_item = false
+    let field: Option<Field> = .None
+    let value = ""
+    let complete = false
+    loop {
+        let step = scanner.next() catch { _ => fail .Malformed }
+        let .Token(token) = step else { break }
+        let buffer = scanner.buffer()
+        match token.kind {
+            .StartTag => {
+                if token.qualified(buffer).eq("item") {
+                    entry = DiaryEntry { title: "" }
+                    in_item = true
+                }
+                field = if in_item { field_named(token.qualified(buffer)) } else { .None }
+                value.clear()
+            }
+            .Text => if field is .Some(_) { value.push(xml.decode(token.content(buffer))) }
+            .Cdata => if field is .Some(_) { value.push(std.text.from_utf8_lossy(token.content(buffer))) }
+            .EndTag => {
+                if field is .Some(f) { entry.set(f, value.trim_view()) }
+                field = .None
+                if token.qualified(buffer).eq("rss") { complete = true }
+                if in_item && token.qualified(buffer).eq("item") {
+                    in_item = false
+                    if entry.title != "" { entries.push(entry.clone()) }
+                }
+            }
+            .EmptyTag | .Comment | .Pi | .Declaration => {}
+        }
+    }
+    // An error page has no feed in it, and a dropped connection leaves one without its end.
+    if !complete { fail .Malformed }
+    entries
+}
+
+priv fn DiaryEntry.set(mut entry: DiaryEntry, field: Field, value: str) {
+    match field {
+        .Title => entry.title = value.clone()
+        .Year => entry.year = parse_year(value)
+        .Rating => entry.rating_half_stars = parse_half_stars(value)
+        .WatchedDate => entry.watched_date = parse_date(value)
+        .Rewatch => entry.rewatch = is_yes(value)
+        .MovieId => entry.tmdb_movie_id = parse_id(value)
+        .TvId => entry.tmdb_tv_id = parse_id(value)
+        .Link => {
+            entry.link = safe_link(value)
+            entry.slug = slug_in(value)
+        }
+    }
+}
+
+// CSV export
+
+/// Films in an export's `watchlist.csv`.
+pub fn parse_watchlist_csv(csv_bytes: [u8]) -> Vec<WatchlistItem> fails { Error } {
+    let rows = parse_export(csv_bytes)?
+    [WatchlistItem { title: row.title.clone(), year: row.year, slug: row.slug.clone(), link: row.link.clone() } for row in rows]
+}
+
+/// Films in an export's `ratings.csv`. Its dates say when a film was rated, so they are dropped.
+pub fn parse_ratings_csv(csv_bytes: [u8]) -> Vec<DiaryEntry> fails { Error } { parse_export(csv_bytes)? }
+
+/// Films in an export's `watched.csv`. Its dates say when a film was marked, so they are dropped.
+pub fn parse_watched_csv(csv_bytes: [u8]) -> Vec<DiaryEntry> fails { Error } { parse_export(csv_bytes)? }
+
+/// Viewings in an export's `diary.csv`, one for each time a film was logged.
+pub fn parse_diary_csv(csv_bytes: [u8]) -> Vec<DiaryEntry> fails { Error } { parse_export(csv_bytes)? }
+
+/// Where each column sits. The defaults are the order every export file starts with, for a file
+/// whose header row is gone.
+@derive(Copy)
+priv struct Columns {
+    priv title: u64 = 1
+    priv year: u64 = 2
+    priv link: u64 = 3
+    priv rating: u64 = 4
+    priv rewatch: u64 = 5
+    priv watched_date: u64 = 7
+}
+
+/// Read a header row, or `None` if `record` is already a film. A column it doesn't name stays
+/// past the end of every row, so it reads as blank.
+priv fn read_header(record: csv.OwnedRecord) -> Option<Columns> {
+    let absent = std.u64.MAX
+    let columns = Columns { title: absent, year: absent, link: absent, rating: absent, rewatch: absent, watched_date: absent }
+    let known: u64 = 0
+    for i in 0..record.len() {
+        known += 1
+        match std.text.ascii_lower_str(text_at(record, i)) {
+            "name" => columns.title = i
+            "year" => columns.year = i
+            "letterboxd uri" => columns.link = i
+            "rating" => columns.rating = i
+            "rewatch" => columns.rewatch = i
+            "watched date" => columns.watched_date = i
+            "date" => {}
+            _ => known -= 1
+        }
+    }
+    // One match could be a film called "Name".
+    if columns.title != absent && known >= 2 { .Some(columns) } else { .None }
+}
+
+priv fn parse_export(csv_bytes: [u8]) -> Vec<DiaryEntry> fails { Error } {
+    let cursor = csv.Cursor.new(csv.bom_len(csv_bytes), 1)
+    let record = csv.OwnedRecord.new()
+    let columns = Columns {}
+    let first = true
+    let entries: Vec<DiaryEntry> = []
+    loop {
+        let row = cursor.next_record(csv_bytes, csv.Options.rfc4180(), mut record) catch { _ => fail .Malformed }
+        if row is .None { break }
+        if first && read_header(record) is .Some(found) {
+            columns = found
+            first = false
+            continue
+        }
+        first = false
+        let title = text_at(record, columns.title)
+        if title == "" { continue }
+        let link = text_at(record, columns.link)
+        entries.push(DiaryEntry {
+            title
+            year: parse_year(text_at(record, columns.year))
+            rating_half_stars: parse_half_stars(text_at(record, columns.rating))
+            watched_date: parse_date(text_at(record, columns.watched_date))
+            rewatch: is_yes(text_at(record, columns.rewatch))
+            slug: slug_in(link)
+            link: safe_link(link)
+        })
+    }
+    entries
+}
+
+/// Column `i` without surrounding space, or `""` if the row is too short.
+priv fn text_at(record: csv.OwnedRecord, i: u64) -> str {
+    std.text.from_utf8_lossy(record.field(i)).trim()
+}
+
+// Watchlist pages
+
+/// More than any real page holds; Letterboxd shows 28 posters on each.
+priv const MAX_POSTERS: u64 = 500
+
+/// Films in the poster grid of a watchlist page, in page order. A page that has no posters, or
+/// that Letterboxd has redesigned past recognition, gives an empty list.
+pub fn parse_watchlist_html(html: str) -> Vec<WatchlistItem> {
+    let items: Vec<WatchlistItem> = []
+    // A poster whose title must come from the image inside it, and its year.
+    let untitled: Option<(str, Option<str>)> = .None
+    let at: u64 = 0
+    while items.len() < MAX_POSTERS && next_tag(html, at) is .Some(tag) {
+        at = tag.end
+        if tag.name == "img" {
+            if untitled is .Some((slug, year)) && attribute(tag, ["alt"]) is .Some(alt) {
+                items.push(poster(slug, std.text.strip_prefix(alt, "Poster for ") ?? alt, year))
+                untitled = .None
+            }
+            continue
+        }
+        let .Some(slug) = poster_slug(tag) else { continue }
+        // Posters nest, and the inner element repeats the slug.
+        if items.any({ item => item.slug == Option.Some(slug.clone()) }) { continue }
+        let year = attribute(tag, ["data-film-release-year"])
+        if untitled is .Some((waiting, waiting_year)) {
+            if waiting != slug { items.push(poster(waiting, "", waiting_year)) } else if year is .None { year = waiting_year }
+        }
+        untitled = .None
+        match attribute(tag, ["data-film-name", "data-item-name", "data-item-full-display-name"]) {
+            .Some(title) => items.push(poster(slug, title, year))
+            .None => untitled = .Some((slug, year))
+        }
+    }
+    if untitled is .Some((slug, year)) { items.push(poster(slug, "", year)) }
+    items
+}
+
+/// A watchlist page with what it says about the rest of the list. Letterboxd marks the list with
+/// `js-watchlist-content` and its length, and writes "Older" as a link while there are older films
+/// and as plain text on the last page. A list that fits one page has no such line at all.
+pub fn parse_watchlist_page(html: str) -> WatchlistPage {
+    let page = WatchlistPage { items: parse_watchlist_html(html), total: .None, next: .Unknown }
+    // A page cut short can hide films or the link to the next page.
+    if !std.text.ascii_lower_str(html).trim_end().ends_with("</html>") { return page }
+    let paginated = false
+    let at: u64 = 0
+    while next_tag(html, at) is .Some(tag) {
+        at = tag.end
+        if has_class(tag, "js-watchlist-content") && attribute(tag, ["data-num-entries"]) is .Some(count) {
+            page.total = .Some(std.num.parse_u64(count) catch { std.Malformed { .. } | std.Overflow { .. } => continue })
+        }
+        if has_class(tag, "pagination") { paginated = true }
+        if has_class(tag, "next") { page.next = if tag.name == "a" { .More } else { .Last } }
+    }
+    if page.total is .None { page.next = .Unknown } else if !paginated && page.next == .Unknown { page.next = .Last }
+    page
+}
+
+priv fn has_class(tag: Tag, name: str) -> bool {
+    let .Some(classes) = attribute(tag, ["class"]) else { return false }
+    classes.split(" ").contains(name)
+}
+
+priv fn poster_slug(tag: Tag) -> Option<str> {
+    if attribute(tag, ["data-film-slug", "data-item-slug"]) is .Some(slug) && is_name(slug) { return .Some(slug) }
+    if attribute(tag, ["data-target-link", "data-item-link"]) is .Some(link) { return slug_in(link) }
+    .None
+}
+
+/// Build an item from a poster's label, which may end in the year: `Rome, Open City (1945)`.
+priv fn poster(slug: str, label: str, year: Option<str>) -> WatchlistItem {
+    let title = label.trim()
+    let known_year = parse_year(year ?? "")
+    if title.ends_with(")") && title.len() > 7 && title.is_char_boundary(title.len() - 7) {
+        let split = title.len() - 7
+        if title[split..].starts_with(" (") && parse_year(title[split + 2..title.len() - 1]) is .Some(labelled) {
+            title = title[..split].trim()
+            if known_year is .None { known_year = .Some(labelled) }
+        }
+    }
+    WatchlistItem {
+        // The slug reads well enough: `rome-open-city`.
+        title: if title == "" { slug.replace("-", " ") } else { title }
+        year: known_year
+        slug: .Some(slug.clone())
+        link: .Some("$SITE/film/$slug/")
+    }
+}
+
+// HTML isn't XML, so `xml.Scanner` refuses real pages. This reads start tags and nothing else.
+
+priv struct Attribute { priv name: str, priv value: str }
+
+priv struct Tag { priv name: str, priv attributes: Vec<Attribute>, priv end: u64 }
+
+/// Value of the first of `names` that `tag` has and that isn't blank, with entities decoded.
+priv fn attribute(tag: Tag, names: Vec<str>) -> Option<str> {
+    for name in names {
+        for found in tag.attributes {
+            if found.name == name && !found.value.trim_view().is_empty() { return .Some(xml.decode(found.value).trim()) }
+        }
+    }
+    .None
+}
+
+/// The next start tag at or after `from`, skipping comments and scripts. `None` once no whole tag
+/// is left, so each byte is read a fixed number of times however broken the page is.
+priv fn next_tag(html: str, from: u64) -> Option<Tag> {
+    let at = from
+    loop {
+        at = (html.find_from("<", at) catch { NotFound {} => return .None }) + 1
+        if std.text.matches_at(html, at, "!--") {
+            at = html.find_from("-->", at) catch { NotFound {} => return .None }
+            continue
+        }
+        if at >= html.len() { return .None }
+        if !std.text.is_ascii_alpha(html.byte(at)) { continue }
+        let tag = read_tag(html, at)?
+        if tag.name == "script" || tag.name == "style" {
+            at = html.find_from("</${tag.name}", tag.end) catch { NotFound {} => return .None }
+            continue
+        }
+        return .Some(tag)
+    }
+}
+
+/// Read the tag whose name starts at `start`. `None` if the page ends inside it.
+priv fn read_tag(html: str, start: u64) -> Option<Tag> {
+    let at = html.skip_bytes(start, { b => !ends_name(b) })
+    let tag = Tag { name: std.text.ascii_lower_str(html[start..at].clone()), attributes: [], end: at }
+    loop {
+        at = html.skip_bytes(at, { b => std.text.is_ascii_space(b) || b == '/' || b == '=' })
+        if at >= html.len() { return .None }
+        if html.byte(at) == '>' {
+            tag.end = at + 1
+            return .Some(tag)
+        }
+        let name_end = html.skip_bytes(at, { b => !ends_name(b) })
+        let name = std.text.ascii_lower_str(html[at..name_end].clone())
+        at = html.skip_bytes(name_end, { b => std.text.is_ascii_space(b) })
+        let value = ""
+        if at < html.len() && html.byte(at) == '=' {
+            at = html.skip_bytes(at + 1, { b => std.text.is_ascii_space(b) })
+            if at >= html.len() { return .None }
+            let quote = html.byte(at)
+            if quote == '"' || quote == '\'' {
+                let close = html.skip_bytes(at + 1, { b => b != quote })
+                if close >= html.len() { return .None }
+                value = html[at + 1..close].clone()
+                at = close + 1
+            } else {
+                let close = html.skip_bytes(at, { b => !std.text.is_ascii_space(b) && b != '>' })
+                value = html[at..close].clone()
+                at = close
+            }
+        }
+        tag.attributes.push(Attribute { name, value })
+    }
+}
+
+priv fn ends_name(b: u8) -> bool { std.text.is_ascii_space(b) || b == '/' || b == '>' || b == '=' }
+
+// Values
+
+/// Whether `s` is safe as one URL path segment.
+priv fn is_name(s: str) -> bool {
+    s != "" && s.skip_bytes(0, { b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' }) == s.len()
+}
+
+/// A plausible release year. The first films date from the 1870s.
+priv fn parse_year(s: str) -> Option<u32> {
+    let year = std.num.parse_u32(s) ?? 0
+    if year >= 1870 && year <= 2199 { .Some(year) } else { .None }
+}
+
+/// Stars as half stars: `3.5` is 7. `None` for anything that isn't 0.5 to 5 in steps of a half.
+priv fn parse_half_stars(s: str) -> Option<u8> {
+    let doubled = (std.num.parse_f64(s) ?? 0.0) * 2.0
+    let half_stars = doubled.to_u8()
+    if half_stars >= 1 && half_stars <= 10 && half_stars.to_f64() == doubled { .Some(half_stars) } else { .None }
+}
+
+/// `s` if it is shaped like `2024-03-02`.
+priv fn parse_date(s: str) -> Option<str> {
+    if s.len() != 10 { return .None }
+    for i in 0..s.len() {
+        let expected = if i == 4 || i == 7 { s.byte(i) == '-' } else { std.text.is_ascii_digit(s.byte(i)) }
+        if !expected { return .None }
+    }
+    .Some(s.clone())
+}
+
+/// A TMDb id. Zero and numbers SQLite can't store are `None`.
+priv fn parse_id(s: str) -> Option<u64> {
+    let id = std.num.parse_u64(s) ?? 0
+    if id > 0 && id <= std.i64.MAX.to_u64() { .Some(id) } else { .None }
+}
+
+priv fn is_yes(s: str) -> bool { std.text.eq_ignore_ascii_case(s, "yes") }
+
+/// `link` if it leads to Letterboxd, so that no feed can plant another address in the UI.
+priv fn safe_link(link: str) -> Option<str> {
+    if link.starts_with("$SITE/") || link.starts_with("https://boxd.it/") { .Some(link.clone()) } else { .None }
+}
+
+/// The film named by a Letterboxd path, such as `/member/film/heat-1995/1/`.
+priv fn slug_in(link: str) -> Option<str> {
+    let start = (link.find("/film/") catch { NotFound {} => return .None }) + 6
+    let slug = link[start..link.skip_bytes(start, { b => b != '/' })]
+    if is_name(slug) { .Some(slug.clone()) } else { .None }
+}

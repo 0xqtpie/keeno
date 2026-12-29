@@ -1,0 +1,356 @@
+namespace keeno.net.racer
+
+const HASH_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const HASH_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+/// One answer and how long it takes. A `status` of 0 means the host is down.
+priv struct Reply {
+    url: str
+    body: str
+    after_ms: i64 = 0
+    status: u16 = 200
+}
+
+/// `keeno.net.FakeHttps` with delays. It owns its replies because Blood refuses to share a layer
+/// that borrows them between tasks. `sent` counts requests.
+priv layer SlowHttps(
+    move replies: Vec<Reply>,
+    move sent: std.sync.Shared<std.sync.Atomic<u64>>,
+): keeno.net.HttpsClient needs { std.tasks.Tasks } {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        sent.with { n => n.fetch_add(1, .Relaxed) }
+        for reply in replies {
+            if !std.Redacted.eq_str(req.url, reply.url) { continue }
+            if reply.after_ms > 0 {
+                std.tasks.sleep(std.time.millis(reply.after_ms)) catch { std.tasks.Cancelled {} => fail .TimedOut }
+            }
+            if reply.status == 0 { fail .Unreachable }
+            return keeno.net.Response { status: reply.status, body: std.bytes.of_str(reply.body) }
+        }
+        fail .Unreachable
+    }
+}
+
+priv fn addon(id: str, priority: i32) -> keeno.net.stremio.AddonConfig {
+    keeno.net.stremio.AddonConfig {
+        id: id.clone()
+        name: id.clone()
+        manifest_url: std.Redacted.new("https://$id.test/s3cret/manifest.json")
+        priority
+    }
+}
+
+/// What the addon `id` answers for the film `tt1`.
+priv fn film(id: str, body: str, after_ms: i64) -> Reply {
+    Reply { url: "https://$id.test/s3cret/stream/movie/tt1.json", body: body.clone(), after_ms }
+}
+
+priv fn linked(name: str, url: str) -> str {
+    "{\"streams\":[{\"name\":\"$name\",\"url\":\"$url\"}]}"
+}
+
+priv fn torrent(name: str, hash: str) -> str {
+    "{\"streams\":[{\"name\":\"$name\",\"infoHash\":\"$hash\"}]}"
+}
+
+priv fn torbox() -> keeno.net.torbox.TorBoxConfig {
+    keeno.net.torbox.TorBoxConfig { api_key: std.Redacted.new("hunter2") }
+}
+
+priv fn cache_check(hash: str, body: str, after_ms: i64) -> Reply {
+    Reply {
+        url: "https://api.torbox.app/v1/api/torrents/checkcached?hash=$hash&format=list"
+        body: body.clone()
+        after_ms
+    }
+}
+
+priv fn film_query(addons: Vec<keeno.net.stremio.AddonConfig>) -> Query {
+    Query {
+        addons: addons.clone()
+        torbox: .None
+        local_candidates: []
+        kind: .Movie
+        imdb_id: "tt1"
+        season: .None
+        episode: .None
+        caps: .macbook_xdr()
+    }
+}
+
+priv fn counter() -> std.sync.Shared<std.sync.Atomic<u64>> { std.sync.Shared.new_atomic<u64>(0) }
+
+priv fn urls(result: RaceResult) -> Vec<str> {
+    [stream.url.expose().to_owned() for stream in result.streams]
+}
+
+test "all sources are ranked together, best first" {
+    let replies: Vec<Reply> = [
+        film("one", linked("[TB+] 1080p WEB-DL x264", "https://cdn.test/hd"), 10),
+        film("two", linked("[TB+] 2160p WEB-DL HDR10 x265", "https://cdn.test/uhd"), 900),
+        film("three", linked("[TB download] 2160p REMUX x265", "https://cdn.test/slow"), 20),
+    ]
+    provide { std.tasks.Tasks.Deterministic, SlowHttps(move replies, counter()) } {
+        let result = race_sources([addon("one", 0), addon("two", 0), addon("three", 0)], .None, [], .Movie, "tt1", .None, .None, .macbook_xdr())
+        assert urls(result) == ["https://cdn.test/uhd", "https://cdn.test/hd", "https://cdn.test/slow"]
+        assert result.source_errors.is_empty()
+    }
+}
+
+test "broken addons cost only their own streams" {
+    let replies: Vec<Reply> = [
+        film("good", linked("[TB+] 1080p", "https://cdn.test/hd"), 5),
+        film("cut", "{\"streams\":[{\"na", 0),
+        Reply { status: 502, ..film("sick", "s3cret", 0) },
+        Reply { status: 0, ..film("down", "", 0) },
+    ]
+    provide { std.tasks.Tasks.Deterministic, SlowHttps(move replies, counter()) } {
+        let result = race(film_query([addon("cut", 0), addon("good", 0), addon("sick", 0), addon("down", 0)]), .Everything, DEADLINES)
+        assert urls(result) == ["https://cdn.test/hd"]
+        assert result.source_errors == [
+            SourceError { addon_id: "cut", failure: .Addon(.BadJson) },
+            SourceError { addon_id: "sick", failure: .Addon(.Status { code: 502 }) },
+            SourceError { addon_id: "down", failure: .Addon(.Unreachable) },
+        ]
+    }
+}
+
+test "no sources give an empty result" {
+    provide { std.tasks.Tasks.Deterministic, SlowHttps([], counter()) } {
+        let result = race(film_query([]), .Everything, DEADLINES)
+        assert result.streams.is_empty() && result.source_errors.is_empty()
+    }
+}
+
+test "after the soft deadline an instant stream ends the race" {
+    let replies: Vec<Reply> = [
+        film("quick", linked("[TB+] 720p", "https://cdn.test/sd"), 100),
+        film("late", linked("[TB+] 2160p", "https://cdn.test/uhd"), 2_600),
+    ]
+    provide { std.tasks.Tasks.Deterministic, SlowHttps(move replies, counter()) } {
+        let started = std.tasks.fiber_now()
+        let result = race(film_query([addon("quick", 0), addon("late", 0)]), .Everything, DEADLINES)
+        assert std.tasks.fiber_now() - started == 2_500_000_000
+        assert urls(result) == ["https://cdn.test/sd"]
+        assert result.source_errors == [SourceError { addon_id: "late", failure: .TimedOut }]
+    }
+}
+
+test "without an instant stream the race goes on, but never past the hard deadline" {
+    let replies: Vec<Reply> = [
+        film("quick", linked("[TB download] 2160p", "https://cdn.test/wait"), 100),
+        film("late", linked("[TB+] 1080p", "https://cdn.test/hd"), 4_000),
+        film("stuck", linked("[TB+] 2160p", "https://cdn.test/uhd"), 60_000),
+    ]
+    let again = replies.clone()
+    provide { std.tasks.Tasks.Deterministic, SlowHttps(move replies, counter()) } {
+        let started = std.tasks.fiber_now()
+        let result = race(film_query([addon("quick", 0), addon("late", 0), addon("stuck", 0)]), .Everything, DEADLINES)
+        assert std.tasks.fiber_now() - started == 4_000_000_000
+        assert urls(result) == ["https://cdn.test/hd", "https://cdn.test/wait"]
+    }
+    provide { std.tasks.Tasks.Deterministic, SlowHttps(move again, counter()) } {
+        let started = std.tasks.fiber_now()
+        let result = race(film_query([addon("quick", 0), addon("stuck", 0)]), .Everything, DEADLINES)
+        assert std.tasks.fiber_now() - started == 6_000_000_000
+        assert urls(result) == ["https://cdn.test/wait"]
+        assert result.source_errors == [SourceError { addon_id: "stuck", failure: .TimedOut }]
+    }
+}
+
+test "race_to_play returns at the first stream in full quality" {
+    let replies: Vec<Reply> = [
+        film("sd", linked("[TB+] 720p", "https://cdn.test/sd"), 50),
+        film("uhd", linked("[TB+] 2160p WEB-DL", "https://cdn.test/uhd"), 300),
+        film("slow", linked("[TB+] 2160p REMUX", "https://cdn.test/remux"), 2_000),
+    ]
+    provide { std.tasks.Tasks.Deterministic, SlowHttps(move replies, counter()) } {
+        let started = std.tasks.fiber_now()
+        let result = race_to_play([addon("sd", 0), addon("uhd", 0), addon("slow", 0)], .None, [], .Movie, "tt1", .None, .None, .macbook_xdr())
+        assert std.tasks.fiber_now() - started == 300_000_000
+        assert urls(result) == ["https://cdn.test/uhd", "https://cdn.test/sd"]
+        assert result.source_errors == [SourceError { addon_id: "slow", failure: .NotNeeded }]
+    }
+}
+
+test "race_to_play asks nobody when the film is already on disk" {
+    let sent = counter()
+    let local = keeno.net.stremio.ResolvedStream {
+        candidate: keeno.core.models.StreamCandidate {
+            id: "local:1"
+            source_kind: .Local
+            title: "Film.mkv"
+            cached: false
+            width: 3840
+            height: 1600
+            bitrate_kbps: 0
+            size_bytes: 1
+            video_codec: .Hevc
+            hdr_format: .Hdr10
+            audio_codec: .Dts
+            audio_channels: 6
+            quality_tag: .Remux
+            seeders: 0
+            has_embedded_subs: true
+            is_direct_play: true
+        }
+        url: std.Redacted.new("")
+        info_hash: .None
+        addon_id: "local"
+        binge_group: .None
+    }
+    provide { std.tasks.Tasks.Deterministic, SlowHttps([], sent.share()) } {
+        let result = race(Query { local_candidates: [local], ..film_query([addon("one", 0)]) }, .FirstPick, DEADLINES)
+        assert result.streams.len() == 1
+        assert result.streams[0].candidate.id == "local:1"
+        assert result.source_errors == [SourceError { addon_id: "one", failure: .NotNeeded }]
+    }
+    assert sent.with({ n => n.load(.Relaxed) }) == 0
+    std.sync.Shared.release_atomic(move sent)
+}
+
+test "TorBox decides which bare torrents are instant" {
+    let replies: Vec<Reply> = [
+        film("a", torrent("2160p WEB-DL", HASH_A), 10),
+        film("b", torrent("⚡ 2160p WEB-DL", HASH_B), 10),
+        cache_check(HASH_A, "{\"success\":true,\"data\":[{\"hash\":\"$HASH_A\"}]}", 50),
+        cache_check(HASH_B, "{\"success\":true,\"data\":null}", 50),
+    ]
+    provide { std.tasks.Tasks.Deterministic, SlowHttps(move replies, counter()) } {
+        let query = Query { torbox: .Some(torbox()), ..film_query([addon("b", 0), addon("a", 0)]) }
+        let result = race(query, .Everything, DEADLINES)
+        assert result.source_errors.is_empty()
+        assert result.streams.len() == 2
+        assert result.streams[0].info_hash == .Some(HASH_A)
+        assert result.streams[0].candidate.cached
+        assert result.streams[0].candidate.source_kind == .TorBox
+        // Its addon claims it is cached, but only TorBox could play it.
+        assert !result.streams[1].candidate.cached
+    }
+}
+
+test "a failed or slow cache check keeps the streams" {
+    let replies: Vec<Reply> = [
+        film("a", torrent("2160p", HASH_A), 10),
+        film("b", torrent("1080p", HASH_B), 10),
+        Reply { status: 500, ..cache_check(HASH_A, "hunter2", 10) },
+        cache_check(HASH_B, "", 60_000),
+    ]
+    provide { std.tasks.Tasks.Deterministic, SlowHttps(move replies, counter()) } {
+        let query = Query { torbox: .Some(torbox()), ..film_query([addon("a", 0), addon("b", 0)]) }
+        let result = race(query, .Everything, DEADLINES)
+        assert result.streams.len() == 2
+        assert result.source_errors == [
+            SourceError { addon_id: "a", failure: .TorBox(.Status { code: 500 }) },
+            SourceError { addon_id: "b", failure: .TorBox(.TimedOut) },
+        ]
+    }
+}
+
+test "the same file from two addons is listed once, as cached if either says so" {
+    let replies: Vec<Reply> = [
+        film("a", linked("2160p", "https://cdn.test/same"), 0),
+        film("b", linked("[TB+] 2160p", "https://cdn.test/same"), 0),
+        film("c", torrent("2160p", HASH_A), 0),
+        film("d", torrent("2160p", HASH_A), 0),
+    ]
+    provide { std.tasks.Tasks.Deterministic, SlowHttps(move replies, counter()) } {
+        let result = race(film_query([addon("a", 0), addon("b", 0), addon("c", 0), addon("d", 0)]), .Everything, DEADLINES)
+        assert result.streams.len() == 2
+        assert result.streams[0].candidate.cached
+        assert result.streams[0].addon_id == "b"
+        assert result.streams[1].addon_id == "c"
+    }
+}
+
+test "equally good streams follow addon priority, whoever answers first" {
+    let replies: Vec<Reply> = [
+        film("low", linked("[TB+] 2160p", "https://cdn.test/low"), 1),
+        film("high", linked("[TB+] 2160p", "https://cdn.test/high"), 500),
+    ]
+    provide { std.tasks.Tasks.Deterministic, SlowHttps(move replies, counter()) } {
+        let result = race(film_query([addon("low", -1), addon("high", 5)]), .Everything, DEADLINES)
+        assert urls(result) == ["https://cdn.test/high", "https://cdn.test/low"]
+    }
+}
+
+test "real threads race in parallel and stop at the deadline" {
+    let replies: Vec<Reply> = [
+        film("a", linked("[TB+] 1080p", "https://cdn.test/a"), 60),
+        film("b", linked("[TB+] 720p", "https://cdn.test/b"), 60),
+        film("stuck", linked("[TB+] 2160p", "https://cdn.test/uhd"), 30_000),
+    ]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, SlowHttps(move replies, counter()) } {
+        let started = std.sys.Clock.now()
+        let result = race(film_query([addon("a", 0), addon("b", 0), addon("stuck", 0)]), .Everything, Deadlines { soft_ms: 300, hard_ms: 600 })
+        assert std.sys.Clock.now() - started < 10_000_000_000
+        assert urls(result) == ["https://cdn.test/a", "https://cdn.test/b"]
+        assert result.source_errors == [SourceError { addon_id: "stuck", failure: .TimedOut }]
+    }
+}
+
+test "identical races at the same time ask each addon once" {
+    let sent = counter()
+    let replies: Vec<Reply> = [film("a", linked("[TB+] 2160p", "https://cdn.test/a"), 300)]
+    provide { std.tasks.PoolTasks, SlowHttps(move replies, sent.share()) } {
+        let races = SharedRaces.new()
+        let query = film_query([addon("a", 0)])
+        let (first, second) = all { race_shared(races, query, .Everything, DEADLINES), race_shared(races, query, .Everything, DEADLINES) }
+        assert urls(first) == ["https://cdn.test/a"]
+        assert urls(second) == ["https://cdn.test/a"]
+        assert sent.with({ n => n.load(.Relaxed) }) == 1
+        // Nothing is kept: asking again later sends again.
+        let third = races.race_sources(query.addons, .None, [], .Movie, "tt1", .None, .None, .macbook_xdr())
+        assert urls(third) == ["https://cdn.test/a"]
+        assert sent.with({ n => n.load(.Relaxed) }) == 2
+        races.release()
+    }
+    std.sync.Shared.release_atomic(move sent)
+}
+
+test "identical presses of Play share one race" {
+    let sent = counter()
+    let replies: Vec<Reply> = [film("a", linked("[TB+] 2160p", "https://cdn.test/a"), 300)]
+    provide { std.tasks.PoolTasks, SlowHttps(move replies, sent.share()) } {
+        let races = SharedRaces.new()
+        let query = film_query([addon("a", 0)])
+        let (first, second) = all {
+            races.race_to_play(query.addons, .None, [], .Movie, "tt1", .None, .None, .macbook_xdr())
+            races.race_to_play(query.addons, .None, [], .Movie, "tt1", .None, .None, .macbook_xdr())
+        }
+        assert urls(first) == ["https://cdn.test/a"] && urls(second) == ["https://cdn.test/a"]
+        assert sent.with({ n => n.load(.Relaxed) }) == 1
+        races.release()
+    }
+    std.sync.Shared.release_atomic(move sent)
+}
+
+test "different requests never share a race" {
+    let base = film_query([addon("a", 0)])
+    let other_token = addon("a", 0)
+    other_token.manifest_url = std.Redacted.new("https://a.test/other/manifest.json")
+    let key = query_key(base)
+    assert key == query_key(base)
+    assert key != query_key(Query { imdb_id: "tt2", ..base.clone() })
+    assert key != query_key(Query { caps: .dell_sdr(), ..base.clone() })
+    assert key != query_key(Query { torbox: .Some(torbox()), ..base.clone() })
+    assert key != query_key(Query { addons: [other_token], ..base.clone() })
+    assert !key.contains("s3cret")
+}
+
+test "a printed result shows no addon address, link or key" {
+    let replies: Vec<Reply> = [
+        film("a", linked("[TB+] 2160p", "https://cdn.test/s3cret"), 0),
+        film("b", torrent("2160p", HASH_A), 0),
+        Reply { status: 403, ..cache_check(HASH_A, "hunter2", 0) },
+    ]
+    provide { std.tasks.Tasks.Deterministic, SlowHttps(move replies, counter()) } {
+        let query = Query { torbox: .Some(torbox()), ..film_query([addon("a", 0), addon("b", 0), addon("gone", 0)]) }
+        let result = race(query, .Everything, DEADLINES)
+        assert result.source_errors.len() == 2
+        let shown = "$result"
+        assert !shown.contains("s3cret")
+        assert !shown.contains("hunter2")
+        assert !shown.contains("gone.test")
+    }
+}

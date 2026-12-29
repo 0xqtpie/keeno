@@ -1,0 +1,968 @@
+/// `keeno.brain.scanner`: puts films into the library. It reads the video files on local SSD and
+/// NAS folders, follows changes to them, and stores what `keeno.net.letterboxd` has parsed.
+///
+/// A film is recognised by its title and year alone, so a file and a watchlist entry for the same
+/// film meet on one `media_items` row (see [[media_id]]). These rows are placeholders: fill in their
+/// details from TMDb in place, keeping the id, or the next scan will create them again.
+///
+/// Nothing here deletes a row. An unmounted drive looks exactly like an emptied one, and must not
+/// cost the household its library.
+namespace keeno.brain.scanner
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Error {
+    /// The folder is missing or unreadable, as when its drive is unmounted. Nothing was changed.
+    FolderUnavailable
+    /// macOS would not watch for changes.
+    WatchFailed
+    Store { error: keeno.store.Error }
+}
+
+// Media folders
+
+/// A folder that is switched on as a source.
+@derive(std.Eq, std.Show)
+pub struct MediaFolder {
+    pub source_id: str
+    /// As configured.
+    pub dir: str
+    /// Where `dir` really is, which is how scanned paths begin. Same as `dir` while it's unavailable.
+    priv root: str
+}
+
+/// The part of a source's configuration that says where its folder is.
+@derive(std.Json)
+priv struct FolderConfig { path: Option<str> }
+
+/// The media folders in use. Files elsewhere, such as those of a source that has since been switched
+/// off or pointed at another folder, keep their rows but are not to be offered. See [[is_offered]].
+pub fn active_folders(mut store: keeno.store.Store) -> Vec<MediaFolder> needs { std.sys.Fs } fails { keeno.store.Error } {
+    let folders: Vec<MediaFolder> = []
+    for source in store.list_sources()? {
+        if !source.enabled || source.kind != .Local { continue }
+        let config = std.json.decode<FolderConfig>(source.config_json.expose()) ?? FolderConfig { path: .None }
+        let dir = config.path ?? ""
+        if !dir.starts_with("/") { continue }
+        folders.push(MediaFolder { source_id: source.id.clone(), root: std.sys.Fs.resolve(dir) ?? dir.clone(), dir })
+    }
+    folders
+}
+
+/// Whether `file` belongs to one of `folders` and lies inside it.
+pub fn is_offered(folders: Vec<MediaFolder>, file: keeno.store.LocalFile) -> bool {
+    folders.any({ f => f.source_id == file.source_id && f.holds(file.path) })
+}
+
+/// Whether `path` lies inside the folder.
+pub fn MediaFolder.holds(folder: MediaFolder, path: str) -> bool { is_inside(folder.root, path) || is_inside(folder.dir, path) }
+
+priv fn is_inside(dir: str, path: str) -> bool {
+    let base = dir.strip_suffix("/") ?? dir.clone()
+    path.starts_with("$base/")
+}
+
+/// Whether a file is 4K. A 2160p film in 2.39:1 is only about 1600 lines tall, so either side counts.
+pub fn is_4k(file: keeno.store.LocalFile) -> bool { (file.width ?? 0) >= 3840 || (file.height ?? 0) >= 2160 }
+
+// File names
+
+/// Extensions Keeno plays, in lower case.
+pub const VIDEO_EXTENSIONS: [str; 7] = ["mkv", "mp4", "m4v", "mov", "avi", "ts", "webm"]
+
+/// What a file's name says about it. A detail the name leaves out is `None`, `Unknown` or `Sdr`.
+@derive(std.Eq, std.Show)
+pub struct ParsedFilename {
+    pub kind: keeno.core.MediaKind = .Movie
+    /// The film or series. Empty for a name such as `S03E07.mkv`.
+    pub title: str
+    pub year: Option<u32> = .None
+    pub season: Option<u32> = .None
+    pub episode: Option<u32> = .None
+    pub episode_title: Option<str> = .None
+    /// Nominal frame size: every 2160p release counts as 3840 by 2160, whatever its crop.
+    pub width: Option<u32> = .None
+    pub height: Option<u32> = .None
+    pub video_codec: keeno.core.models.VideoCodec = .Unknown
+    pub hdr_format: keeno.core.models.HdrFormat = .Sdr
+    pub audio_codec: keeno.core.models.AudioCodec = .Unknown
+    pub quality_tag: keeno.core.models.QualityTag = .Unknown
+}
+
+/// Whether `path` names a video Keeno should index. Hidden files are not, which also covers the
+/// `._` files macOS leaves beside every file on a drive that isn't APFS.
+pub fn is_video_path(path: str) -> bool {
+    let name = leaf(path)
+    if name.starts_with(".") { return false }
+    for e in VIDEO_EXTENSIONS {
+        if has_extension(name, e) { return true }
+    }
+    false
+}
+
+priv fn has_extension(name: str, extension: str) -> bool {
+    std.text.ascii_lower_str(name).ends_with(".$extension")
+}
+
+priv fn leaf(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+
+/// Read a release name such as `Blade.Runner.2049.2017.2160p.UHD.BluRay.REMUX.mkv`, or a plain one
+/// such as `Star Trek TNG - 3x15 - Yesterday's Enterprise.mkv`.
+pub fn parse_media_filename(filename: str) -> ParsedFilename {
+    let name = stem(leaf(filename))
+    let words = split_words(name)
+    let count = words.len()
+
+    // The title runs up to the episode number, the year, or the first word about the encoding.
+    let numbered: Option<Numbered> = .None
+    let limit = count
+    for i in 0..count {
+        numbered = episode_at(words, i)
+        if numbered is .Some(_) || (i > 0 && describes_encoding(words, i)) {
+            limit = i
+            break
+        }
+    }
+    let year_at = find_year(words, 1, limit)
+    // Words such as `web` and `cam` also turn up in titles, so they count only as a last resort.
+    if limit == count && year_at is .None {
+        for i in 1..count {
+            if may_describe_encoding(words, i) { limit = i; break }
+        }
+    }
+    let title_end = year_at ?? limit
+    let parsed = ParsedFilename { title: tidy(text_between(name, words, 0, title_end)) }
+    // `Title.1080p.2015`
+    if year_at is .None && numbered is .None { year_at = find_year(words, limit, count) }
+    if year_at is .Some(i) { parsed.year = year_of(words[i]) }
+
+    if numbered is .Some(n) {
+        parsed.kind = .Series
+        parsed.season = .Some(n.season)
+        parsed.episode = .Some(n.episode)
+        let end = n.end
+        while end < count && !describes_encoding(words, end) && !may_describe_encoding(words, end) { end += 1 }
+        let title = tidy(text_between(name, words, n.end, end))
+        if title != "" { parsed.episode_title = .Some(title) }
+    }
+    parsed.read_encoding(words, title_end)
+    parsed
+}
+
+priv fn stem(name: str) -> str {
+    for e in VIDEO_EXTENSIONS {
+        if has_extension(name, e) { return name[..name.len() - e.len() - 1].clone() }
+    }
+    name.clone()
+}
+
+/// A run of characters between separators.
+priv struct Word {
+    /// In lower case.
+    priv text: str
+    /// Byte offset in the name.
+    priv start: u64
+    priv in_brackets: bool
+    /// Whether a `+` follows, which tells `HDR10+` from `HDR10`.
+    priv plus: bool
+}
+
+priv fn is_separator(b: u8) -> bool {
+    b == ' ' || b == '.' || b == '_' || b == '-' || b == '+' || b == ',' || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}'
+}
+
+/// Separators are ASCII, so every slice taken here starts and ends between characters.
+priv fn split_words(name: str) -> Vec<Word> {
+    let words: Vec<Word> = []
+    let at: u64 = 0
+    loop {
+        let start = name.skip_bytes(at, { b => is_separator(b) })
+        if start >= name.len() { break }
+        at = name.skip_bytes(start, { b => !is_separator(b) })
+        words.push(Word {
+            text: std.text.ascii_lower_str(name[start..at].clone())
+            start
+            in_brackets: start > 0 && (name.byte(start - 1) == '(' || name.byte(start - 1) == '[')
+            plus: at < name.len() && name.byte(at) == '+'
+        })
+    }
+    words
+}
+
+/// The part of `name` from word `from` up to word `to`, with the separators after it.
+priv fn text_between(name: str, words: Vec<Word>, from: u64, to: u64) -> str {
+    if from >= to || from >= words.len() { return "" }
+    let start = if from == 0 { 0 } else { words[from].start }
+    let end = if to < words.len() { words[to].start } else { name.len() }
+    name[start..end].clone()
+}
+
+/// Turn a slice of a file name into a title: `The.Office.US.` is `The Office US`.
+priv fn tidy(raw: str) -> str {
+    let s = raw.replace("_", " ")
+    if !s.trim_view().contains(" ") { s = s.replace(".", " ") }
+    s = trim_punctuation(s)
+    // `[Group] Title`, but not the film `[REC]`.
+    if s.starts_with("[") && (try s.find("]")) is .Ok(close) {
+        let rest = trim_punctuation(s[close + 1..].clone())
+        s = if rest == "" { s[1..close].clone() } else { rest }
+    }
+    let words = [word.clone() for word in s.split(" ") if word != ""]
+    std.text.join(words, " ")
+}
+
+/// Drop what separated the title from its neighbours, such as the `(` before a year.
+priv fn trim_punctuation(s: str) -> str {
+    let end = s.rskip_bytes(s.len(), { b => b == ' ' || b == '-' || b == ',' || b == '(' || b == '[' || b == '{' })
+    let start = s.skip_bytes(0, { b => b == ' ' || b == '-' || b == ',' })
+    if start < end { s[start..end].clone() } else { "" }
+}
+
+priv fn word_text(words: Vec<Word>, i: u64) -> str {
+    if words.get_view(i) is .Some(word) { word.text.clone() } else { "" }
+}
+
+/// Word `i` run together with the next, so that `WEB-DL`, `Blu-ray` and `H.264` read as one.
+priv fn joined(words: Vec<Word>, i: u64) -> str { "${word_text(words, i)}${word_text(words, i + 1)}" }
+
+@derive(Copy)
+priv struct Numbered { priv season: u32, priv episode: u32, priv end: u64 }
+
+/// The episode number written at word `i`: `S03E07`, `S03 E07`, `3x15` or `Season 3 Episode 15`.
+priv fn episode_at(words: Vec<Word>, i: u64) -> Option<Numbered> {
+    let text = word_text(words, i)
+    if text == "season" && word_text(words, i + 2) == "episode" {
+        let season = whole_number(word_text(words, i + 1))?
+        let episode = whole_number(word_text(words, i + 3))?
+        return .Some(Numbered { season, episode, end: i + 4 })
+    }
+    if text.starts_with("s") {
+        let (season, at) = number_at(text, 1)?
+        if at < text.len() {
+            if text.byte(at) != 'e' { return .None }
+            let (episode, end) = number_at(text, at + 1)?
+            // `S03E07E08` is a double episode, filed under its first; `S03E07v2` is a reissue.
+            if end < text.len() && text.byte(end) != 'e' && text.byte(end) != 'v' { return .None }
+            return .Some(Numbered { season, episode, end: i + 1 })
+        }
+        let next = word_text(words, i + 1)
+        if !next.starts_with("e") { return .None }
+        return .Some(Numbered { season, episode: whole_number(next[1..].clone())?, end: i + 2 })
+    }
+    let (season, at) = number_at(text, 0)?
+    // Two digits at most on the left, so a frame size such as `1920x1080` is no episode.
+    if at > 2 || at >= text.len() || text.byte(at) != 'x' { return .None }
+    let digits = text.len() - at - 1
+    if digits < 2 || digits > 3 { return .None }
+    .Some(Numbered { season, episode: whole_number(text[at + 1..].clone())?, end: i + 1 })
+}
+
+/// The number at byte `from` of `s`, and where it ends. More than four digits is no number here.
+priv fn number_at(s: str, from: u64) -> Option<(u32, u64)> {
+    let end = s.skip_bytes(from, { b => std.text.is_ascii_digit(b) })
+    if end == from || end - from > 4 { return .None }
+    .Some((std.num.parse_u32(s[from..end].clone()) ?? 0, end))
+}
+
+priv fn whole_number(s: str) -> Option<u32> {
+    let (n, end) = number_at(s, 0)?
+    if end == s.len() { .Some(n) } else { .None }
+}
+
+/// Years past 2039 are taken for part of the title, as in `Blade Runner 2049`.
+priv fn year_of(word: Word) -> Option<u32> {
+    let year = whole_number(word.text)?
+    if word.text.len() == 4 && year >= 1880 && year <= 2039 { .Some(year) } else { .None }
+}
+
+/// The last year in brackets among words `from..to`, else the last year. A title can hold a year of
+/// its own, but the release year follows it.
+priv fn find_year(words: Vec<Word>, from: u64, to: u64) -> Option<u64> {
+    let bare: Option<u64> = .None
+    let bracketed: Option<u64> = .None
+    for i in from..std.num.max(from, to) {
+        if words[i].text.len() != 4 || year_of(words[i]) is .None { continue }
+        bare = .Some(i)
+        if words[i].in_brackets { bracketed = .Some(i) }
+    }
+    if bracketed is .Some(_) { bracketed } else { bare }
+}
+
+/// Whether word `i` can only be about the encoding, never part of a title.
+priv fn describes_encoding(words: Vec<Word>, i: u64) -> bool {
+    let text = word_text(words, i)
+    frame_size(text) is .Some(_) || !(video_codec_at(words, i) is .Unknown)
+        || (!(quality_at(words, i) is .Unknown) && !is_common_word(text, joined(words, i)))
+}
+
+/// Whether word `i` may be about the encoding, though it could also belong to a title.
+priv fn may_describe_encoding(words: Vec<Word>, i: u64) -> bool {
+    !(quality_at(words, i) is .Unknown) || !(audio_codec_at(words, i) is .Unknown) || hdr_at(words, i) is .Some(_)
+}
+
+priv fn is_common_word(text: str, pair: str) -> bool {
+    (text == "web" && pair != "webdl" && pair != "webrip") || text == "cam" || text == "ts"
+}
+
+priv fn frame_size(text: str) -> Option<(u32, u32)> {
+    match text {
+        "2160p" | "4k" | "uhd" => return .Some((3840, 2160))
+        "1440p" => return .Some((2560, 1440))
+        "1080p" | "1080i" => return .Some((1920, 1080))
+        "720p" => return .Some((1280, 720))
+        "576p" | "576i" => return .Some((1024, 576))
+        "480p" | "480i" => return .Some((854, 480))
+        _ => {}
+    }
+    let (width, at) = number_at(text, 0)?
+    if at < 3 || at >= text.len() || text.byte(at) != 'x' { return .None }
+    let height = whole_number(text[at + 1..].clone())?
+    if height >= 100 { .Some((width, height)) } else { .None }
+}
+
+priv fn quality_at(words: Vec<Word>, i: u64) -> keeno.core.models.QualityTag {
+    match joined(words, i) {
+        "webdl" => return .WebDl
+        "webrip" => return .WebRip
+        "bluray" => return .Bluray
+        _ => {}
+    }
+    match word_text(words, i) {
+        "remux" | "bdremux" => .Remux
+        "bluray" | "bdrip" | "brrip" => .Bluray
+        "webdl" | "web" => .WebDl
+        "webrip" => .WebRip
+        "hdtv" => .Hdtv
+        "cam" | "hdcam" | "camrip" | "ts" | "hdts" | "telesync" => .Cam
+        _ => .Unknown
+    }
+}
+
+priv fn video_codec_at(words: Vec<Word>, i: u64) -> keeno.core.models.VideoCodec {
+    match joined(words, i) {
+        "h265" => return .Hevc
+        "h264" => return .H264
+        _ => {}
+    }
+    match word_text(words, i) {
+        "hevc" | "x265" | "h265" => .Hevc
+        "avc" | "x264" | "h264" => .H264
+        "av1" => .Av1
+        "vp9" => .Vp9
+        _ => .Unknown
+    }
+}
+
+priv fn audio_codec_at(words: Vec<Word>, i: u64) -> keeno.core.models.AudioCodec {
+    let text = word_text(words, i)
+    if text == "truehd" { return .TrueHd }
+    if text.starts_with("dts") { return .Dts }
+    if text == "e" && word_text(words, i + 1).starts_with("ac") { return .Eac3 }
+    if text == "eac3" || text.starts_with("ddp") || (text == "dd" && words[i].plus) { return .Eac3 }
+    if text == "ac3" || text == "dd" || text == "dd5" || text == "dd2" || joined(words, i) == "ac3" { return .Ac3 }
+    if text == "flac" { return .Flac }
+    if text == "opus" { return .Opus }
+    if text.starts_with("aac") { return .Aac }
+    .Unknown
+}
+
+@derive(Copy, std.Eq)
+priv enum HdrWord { DolbyVision, Hdr10, Hdr10Plus, Hlg }
+
+priv fn hdr_at(words: Vec<Word>, i: u64) -> Option<HdrWord> {
+    if joined(words, i) == "dolbyvision" { return .Some(.DolbyVision) }
+    match word_text(words, i) {
+        "dv" | "dovi" | "dolbyvision" => .Some(.DolbyVision)
+        "hdr10plus" | "hdr10p" => .Some(.Hdr10Plus)
+        "hdr10" => .Some(if words[i].plus { .Hdr10Plus } else { .Hdr10 })
+        "hdr" => .Some(.Hdr10)
+        "hlg" => .Some(.Hlg)
+        _ => .None
+    }
+}
+
+/// Read the words from `from` on, once the title is out of the way.
+priv fn ParsedFilename.read_encoding(mut parsed: ParsedFilename, words: Vec<Word>, from: u64) {
+    let dolby_vision = false
+    let explicit_size = false
+    for i in from..words.len() {
+        let text = word_text(words, i)
+        if !explicit_size && frame_size(text) is .Some((width, height)) {
+            parsed.width = .Some(width)
+            parsed.height = .Some(height)
+            // `UHD.BluRay.1080p` is a 1080p encode of a UHD disc.
+            explicit_size = text != "uhd" && text != "4k"
+        }
+        if parsed.video_codec is .Unknown { parsed.video_codec = video_codec_at(words, i) }
+        if parsed.audio_codec is .Unknown { parsed.audio_codec = audio_codec_at(words, i) }
+        let quality = quality_at(words, i)
+        // `BluRay.REMUX` is a remux.
+        if parsed.quality_tag is .Unknown || quality is .Remux { parsed.quality_tag = quality }
+        match hdr_at(words, i) {
+            .Some(.DolbyVision) => dolby_vision = true
+            .Some(.Hdr10Plus) => parsed.hdr_format = .Hdr10Plus
+            .Some(.Hdr10) => if parsed.hdr_format is .Sdr { parsed.hdr_format = .Hdr10 }
+            .Some(.Hlg) => if parsed.hdr_format is .Sdr { parsed.hdr_format = .Hlg }
+            .None => {}
+        }
+    }
+    if dolby_vision {
+        // An untouched disc is profile 7. Otherwise a disc source, or a name that also promises HDR,
+        // means a base layer any screen can show. The rest is taken for profile 5, the one that
+        // turns green without Dolby Vision.
+        let has_base_layer = parsed.quality_tag is .Bluray || !(parsed.hdr_format is .Sdr)
+        parsed.hdr_format = if parsed.quality_tag is .Remux { .DvProfile7 } else if has_base_layer { .DvProfile8 } else { .DvProfile5 }
+    }
+}
+
+// Titles
+
+/// The library id for a title: `film:heat:1995`, `series:the-office-us`. Case, punctuation and
+/// spacing don't matter, since file names and Letterboxd rarely agree on them.
+pub fn media_id(kind: keeno.core.MediaKind, title: str, year: Option<u32>) -> str {
+    let prefix = match kind { .Movie => "film", .Series => "series" }
+    let key = title_key(title)
+    if year is .Some(y) { "$prefix:$key:$y" } else { "$prefix:$key" }
+}
+
+priv fn title_key(title: str) -> str {
+    let key = ""
+    let gap = false
+    for c in std.text.lower(title).chars() {
+        // Straight and curly apostrophes vanish, because file names drop them.
+        if c == '\'' || c == 0x2019 { continue }
+        if c >= 128 || std.text.is_ascii_alnum(c.to_u8()) || c == '&' {
+            if (gap || c == '&') && key != "" { key.push("-") }
+            gap = c == '&'
+            if c == '&' { key.push("and") } else { key.push_scalar(c) }
+        } else {
+            gap = true
+        }
+    }
+    // A title of nothing but punctuation still needs a key of its own.
+    if key == "" { std.text.to_hex(std.bytes.of_str(title)) } else { key }
+}
+
+priv fn placeholder(id: str, kind: keeno.core.MediaKind, title: str, year: Option<u32>, now_ms: i64) -> keeno.store.MediaItem {
+    keeno.store.MediaItem {
+        id: id.clone(), kind, title: title.clone(), year: if year is .Some(y) { .Some(y.to_i64()) } else { .None }
+        tmdb_id: .None, imdb_id: .None, original_title: .None, runtime_min: .None, aspect_ratio: .None
+        director: .None, cinematographer: .None, overview: .None, genres_json: "[]", poster_path: .None
+        backdrop_path: .None, palette_json: .None, updated_at: now_ms
+    }
+}
+
+// Scanning
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ScanSummary {
+    pub added: u64 = 0
+    pub updated: u64 = 0
+    /// Videos left alone: unchanged since the last scan, or samples.
+    pub skipped: u64 = 0
+    /// Files and folders that couldn't be read.
+    pub errors: u64 = 0
+}
+
+/// A video with `sample` in its name is skipped below this size: 50 MiB.
+pub const SAMPLE_MAX_BYTES: u64 = 52_428_800
+
+@derive(Copy, std.Eq)
+priv enum Outcome { Added, Updated, Skipped, Unreadable }
+
+/// Index every video under `root_dir` for the source `source_id`, which must already be stored.
+/// Scanning again changes only what differs. Files that have gone keep their rows.
+pub fn scan_directory(mut store: keeno.store.Store, source_id: str, root_dir: str, now_sec: i64) -> ScanSummary needs { std.sys.Fs } fails { Error } {
+    scan_directory_until(mut store, source_id, root_dir, now_sec, { => false })?
+}
+
+/// [[scan_directory]], but it stops between two files once `is_over` says so. A big network drive
+/// takes minutes, and the daemon must be able to quit.
+pub fn scan_directory_until(mut store: keeno.store.Store, source_id: str, root_dir: str, now_sec: i64, is_over: () -> bool) -> ScanSummary needs { std.sys.Fs } fails { Error } {
+    let .Some(root) = available_folder(root_dir) else { fail .FolderUnavailable }
+    let options = walk.Options.from_strs([root.clone()])
+    // A stray `.gitignore` must not hide films.
+    options.no_ignore = true
+    let walker = walk.Walk.new(move options)
+    let shelf = Shelf { media_id: "", files: [], episodes: [] }
+    let summary = ScanSummary {}
+    while walker.next() is .Some(entry) {
+        if is_over() { break }
+        if !(entry.kind is .File) { continue }
+        let path = entry.path.to_str_lossy()
+        if !is_video_path(path) { continue }
+        match index_file(mut store, mut shelf, source_id, root, path, now_sec * 1000)? {
+            .Added => summary.added += 1
+            .Updated => summary.updated += 1
+            .Skipped => summary.skipped += 1
+            .Unreadable => summary.errors += 1
+        }
+    }
+    summary.errors += walker.all_errors().len()
+    summary
+}
+
+/// `dir` with links resolved, once it has been listed. Listing also catches a folder that exists
+/// but that macOS won't let Keeno read.
+priv fn available_folder(dir: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let root = std.sys.Fs.resolve(dir)?
+        let _ = std.sys.Fs.list(root)?
+        .Some(root)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// What the store knows about one title. A scan visits a series' episodes together, so keeping the
+/// latest title spares it a full reload for each file.
+priv struct Shelf {
+    priv media_id: str
+    priv files: Vec<keeno.store.LocalFile>
+    priv episodes: Vec<keeno.store.Episode>
+}
+
+priv fn Shelf.load(mut shelf: Shelf, mut store: keeno.store.Store, media: str) needs { std.sys.Fs } fails { Error } {
+    if shelf.media_id == media { return }
+    try {
+        shelf.files = store.list_local_files_for_media(media)?
+        shelf.episodes = store.list_episodes(media)?
+        shelf.media_id = media.clone()
+    } catch { error => fail .Store { error } }
+}
+
+priv fn index_file(mut store: keeno.store.Store, mut shelf: Shelf, source_id: str, root: str, path: str, now_ms: i64) -> Outcome needs { std.sys.Fs } fails { Error } {
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .Unreadable }
+    if !(stat.kind is .File) { return .Skipped }
+    if stat.len < SAMPLE_MAX_BYTES && split_words(stem(leaf(path))).any({ word => word.text == "sample" }) { return .Skipped }
+
+    let parsed = identify(root, path)
+    let media = media_id(parsed.kind, parsed.title, parsed.year)
+    shelf.load(mut store, media)?
+    let id = file_id(source_id, path)
+    let known = shelf.files.find_index({ file => file.id == id })
+    let size_bytes = stat.len.to_i64()
+    let mtime = stat.modified.ns / 1_000_000
+    if known is .Some(i) && shelf.files[i].size_bytes == size_bytes && shelf.files[i].mtime == mtime { return .Skipped }
+
+    let file = keeno.store.LocalFile {
+        id, source_id: source_id.clone(), path: path.clone(), size_bytes, mtime
+        media_id: .Some(media.clone()), episode_id: .None
+        video_codec: video_codec_name(parsed.video_codec), hdr_format: hdr_name(parsed.hdr_format)
+        audio_codec: audio_codec_name(parsed.audio_codec)
+        width: if parsed.width is .Some(n) { .Some(n.to_i64()) } else { .None }
+        height: if parsed.height is .Some(n) { .Some(n.to_i64()) } else { .None }
+    }
+    try {
+        if store.get_media(media)? is .None {
+            store.upsert_media(placeholder(media, parsed.kind, parsed.title, parsed.year, now_ms))?
+        }
+        if parsed.season is .Some(season) && parsed.episode is .Some(number) {
+            file.episode_id = .Some(shelf.episode(mut store, season, number, parsed.episode_title)?)
+        }
+        store.upsert_local_file(file)?
+    } catch { error => fail .Store { error } }
+    if known is .Some(i) {
+        shelf.files[i] = file
+        return .Updated
+    }
+    shelf.files.push(file)
+    .Added
+}
+
+/// Id of an episode of the loaded series, storing a placeholder for it if it's new.
+priv fn Shelf.episode(mut shelf: Shelf, mut store: keeno.store.Store, season: u32, number: u32, title: Option<str>) -> str needs { std.sys.Fs } fails { keeno.store.Error } {
+    let wanted = (season.to_i64(), number.to_i64())
+    if shelf.episodes.find_index({ e => (e.season, e.episode) == wanted }) is .Some(i) { return shelf.episodes[i].id.clone() }
+    let episode = keeno.store.Episode {
+        id: "${shelf.media_id}:s${season}e$number", series_id: shelf.media_id.clone()
+        season: wanted.0, episode: wanted.1, title: (title ?? "Episode $number").clone()
+        overview: .None, runtime_min: .None, still_path: .None, air_date: .None
+    }
+    store.upsert_episode(episode)?
+    let id = episode.id.clone()
+    shelf.episodes.push(episode)
+    id
+}
+
+/// Parse a file's name, taking the title from its folders if the name has none: in
+/// `The Office/Season 3/S03E07.mkv` the series is `The Office`.
+priv fn identify(root: str, path: str) -> ParsedFilename {
+    let parsed = parse_media_filename(path)
+    let dir = std.path.parent(path) ?? ""
+    while parsed.title == "" && dir.len() > root.len() {
+        let name = leaf(dir)
+        if !is_season_folder(name) {
+            let folder = parse_media_filename(name)
+            parsed.title = folder.title
+            if parsed.year is .None { parsed.year = folder.year }
+        }
+        dir = std.path.parent(dir) ?? ""
+    }
+    if parsed.title == "" { parsed.title = stem(leaf(path)) }
+    parsed
+}
+
+/// `Season 3`, `Series 3`, `S03` or `Specials`.
+priv fn is_season_folder(name: str) -> bool {
+    let words = split_words(name)
+    let first = word_text(words, 0)
+    if first == "specials" || first == "extras" { return words.len() == 1 }
+    if first == "season" || first == "series" { return whole_number(word_text(words, 1)) is .Some(_) }
+    words.len() == 1 && first.starts_with("s") && whole_number(first[1..].clone()) is .Some(_)
+}
+
+/// Stable id for one path of one source, safe to put in a URL.
+priv fn file_id(source_id: str, path: str) -> str {
+    let digest = std.hash.blake3("${source_id.len()}:$source_id$path")
+    std.text.to_hex(digest[..16].to_vec())
+}
+
+priv fn video_codec_name(codec: keeno.core.models.VideoCodec) -> Option<str> {
+    match codec { .H264 => .Some("h264"), .Hevc => .Some("hevc"), .Av1 => .Some("av1"), .Vp9 => .Some("vp9"), .Unknown => .None }
+}
+
+priv fn audio_codec_name(codec: keeno.core.models.AudioCodec) -> Option<str> {
+    match codec {
+        .Aac => .Some("aac"), .Ac3 => .Some("ac3"), .Eac3 => .Some("eac3"), .TrueHd => .Some("truehd")
+        .Dts => .Some("dts"), .Flac => .Some("flac"), .Opus => .Some("opus"), .Unknown => .None
+    }
+}
+
+/// Dolby Vision keeps its profile, which decides whether a screen without it can show the file. A
+/// name that doesn't mention HDR proves nothing, so it stores `None`.
+priv fn hdr_name(format: keeno.core.models.HdrFormat) -> Option<str> {
+    match format {
+        .Sdr => .None, .Hdr10 => .Some("hdr10"), .Hdr10Plus => .Some("hdr10+"), .Hlg => .Some("hlg")
+        .DvProfile5 => .Some("dv5"), .DvProfile7 => .Some("dv7"), .DvProfile8 => .Some("dv8")
+    }
+}
+
+// Watching
+
+/// A change to one video file. A rename is a `Removed` and an `Added`.
+@derive(std.Eq, std.Show)
+pub enum WatchEvent {
+    Added { path: str }
+    Modified { path: str }
+    Removed { path: str }
+}
+
+priv struct Folder {
+    /// As configured.
+    priv dir: str
+    /// Where `dir` really is, and its id in the watch. `None` while it can't be watched.
+    priv live: Option<(str, u32)>
+    priv needs_scan: bool
+}
+
+/// Follows the configured media folders. Call [[DirectoryWatcher.poll]] regularly, and scan whatever
+/// [[DirectoryWatcher.take_unscanned]] returns.
+pub linear struct DirectoryWatcher {
+    priv watch: watch.Watch
+    priv folders: Vec<Folder>
+}
+
+/// Watch `dirs` and everything in them. A missing folder isn't an error: it is picked up as soon as
+/// its drive is mounted.
+pub fn DirectoryWatcher.open(dirs: Vec<str>) -> DirectoryWatcher needs { std.sys.Fs } fails { Error } {
+    let config = watch.Config.new()
+    // Same rule as the scan: hidden files, and anything in a hidden folder, don't count.
+    config.ignore = [".*"]
+    let inner = watch.Watch.open(move config) catch { std.sys.IoError { .. } => fail .WatchFailed }
+    let watcher = DirectoryWatcher {
+        watch: move inner
+        folders: [Folder { dir: dir.clone(), live: .None, needs_scan: false } for dir in dirs]
+    }
+    watcher.attach_missing()
+    move watcher
+}
+
+pub fn DirectoryWatcher.close(move watcher: DirectoryWatcher) needs { std.sys.Fs } {
+    let DirectoryWatcher { watch: inner, folders: _ } = move watcher
+    watch.Watch.close(move inner)
+}
+
+/// Changes since the last call, without waiting for any. A change takes a moment to arrive, because
+/// bursts of writes to one file are merged.
+pub fn DirectoryWatcher.poll(mut watcher: DirectoryWatcher) -> Vec<WatchEvent> needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let changes: Vec<watch.Event> = []
+    let _ = watcher.watch.next_batch(mut changes, 0) catch { std.sys.IoError { .. } => fail .WatchFailed }
+    let lost: Vec<watch.Overflow> = []
+    let _ = watcher.watch.take_overflow(mut lost)
+    absorb_changes(mut watcher, changes, lost)
+}
+
+/// Turn what the system reported into changes to videos. `lost` names a folder when events for it
+/// were dropped, or when the folder itself went away.
+priv fn absorb_changes(mut watcher: DirectoryWatcher, changes: Vec<watch.Event>, lost: Vec<watch.Overflow>) -> Vec<WatchEvent> needs { std.sys.Fs } {
+    let events: Vec<WatchEvent> = []
+    for change in changes {
+        let .Some((i, path)) = watcher.locate(change.path) else { continue }
+        if is_video_path(path) {
+            events.push(match change.kind {
+                .Create => WatchEvent.Added { path }
+                .Update => WatchEvent.Modified { path }
+                .Delete => WatchEvent.Removed { path }
+            })
+        } else if !(change.kind is .Delete) && is_folder(path) {
+            // A folder moved into place arrives as one event that doesn't name its files.
+            watcher.folders[i].needs_scan = true
+        }
+    }
+    for folder in mut watcher.folders {
+        if folder.live is .Some((_, id)) && lost.any({ o => o.root_id == id }) { folder.live = .None }
+    }
+    watcher.attach_missing()
+    events
+}
+
+/// Folders, as configured, whose changes may have been missed: each one when it is first watched,
+/// when its drive comes back, and when the system dropped events. Each is returned once.
+pub fn DirectoryWatcher.take_unscanned(mut watcher: DirectoryWatcher) -> Vec<str> {
+    let dirs: Vec<str> = []
+    for folder in mut watcher.folders {
+        if folder.needs_scan { dirs.push(folder.dir.clone()) }
+        folder.needs_scan = false
+    }
+    dirs
+}
+
+priv fn DirectoryWatcher.attach_missing(mut watcher: DirectoryWatcher) needs { std.sys.Fs } {
+    for i in 0..watcher.folders.len() {
+        if watcher.folders[i].live is .Some(_) { continue }
+        let .Some(root) = available_folder(watcher.folders[i].dir) else { continue }
+        if watcher.watch.attach(root) is .Some(id) {
+            watcher.folders[i].live = .Some((root, id))
+            watcher.folders[i].needs_scan = true
+        }
+    }
+}
+
+/// The folder holding `path`, and `path` spelled the way [[scan_directory]] spells it. Events use
+/// the case on disk, which need not be the case the folder was configured with.
+priv fn DirectoryWatcher.locate(watcher: DirectoryWatcher, path: str) -> Option<(u64, str)> {
+    for i in 0..watcher.folders.len() {
+        let .Some((root, _)) = watcher.folders[i].live else { continue }
+        let n = root.len()
+        if path.len() <= n || path.byte(n) != '/' { continue }
+        if std.text.eq_ignore_ascii_case(path[..n], root) { return .Some((i, "$root${path[n..]}")) }
+    }
+    .None
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    stat.kind is .Dir
+}
+
+/// Bring the store up to date with one change under `root_dir`. Returns whether anything changed.
+///
+/// A removed file keeps its row but loses its title and episode, so it is no longer offered for
+/// playback. If the whole folder is unavailable, removals are ignored.
+pub fn apply_watch_event(mut store: keeno.store.Store, source_id: str, root_dir: str, event: WatchEvent, now_sec: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    let .Some(root) = available_folder(root_dir) else { fail .FolderUnavailable }
+    let shelf = Shelf { media_id: "", files: [], episodes: [] }
+    match event {
+        .Added(path) | .Modified(path) => {
+            let outcome = index_file(mut store, mut shelf, source_id, root, path, now_sec * 1000)?
+            outcome is .Added || outcome is .Updated
+        }
+        .Removed(path) => {
+            // The file may be back already, and an unreadable one isn't gone.
+            if std.sys.Fs.exists(path) ?? true { return false }
+            let parsed = identify(root, path)
+            shelf.load(mut store, media_id(parsed.kind, parsed.title, parsed.year))?
+            let id = file_id(source_id, path)
+            let .Some(i) = shelf.files.find_index({ file => file.id == id }) else { return false }
+            let gone = keeno.store.LocalFile { media_id: .None, episode_id: .None, ..shelf.files[i].clone() }
+            store.upsert_local_file(gone) catch { error => fail .Store { error } }
+            true
+        }
+    }
+}
+
+// Letterboxd
+
+/// One member's films from any mix of RSS, watchlist pages and CSV files.
+pub struct LetterboxdFilms {
+    pub watchlist: Vec<keeno.net.letterboxd.WatchlistItem> = []
+    pub logged: Vec<keeno.net.letterboxd.DiaryEntry> = []
+    /// Whether `watchlist` is the member's entire watchlist, so that films missing from it come off
+    /// the stored one. Leave it off after a failed page.
+    pub whole_watchlist: bool = false
+}
+
+@derive(std.Eq, std.Show)
+pub struct LetterboxdSync {
+    /// Watchlist and diary entries stored.
+    pub stored: u64
+    /// Films taken off the watchlist.
+    pub dropped: u64
+    /// Films on every member's watchlist. See `Store.list_watchlist_overlap`.
+    pub overlap: Vec<keeno.store.MediaItem>
+    /// See [[now_in_4k]].
+    pub now_in_4k: Vec<keeno.store.MediaItem>
+}
+
+/// Store `films` for the solo profile `profile_id`, then look up what they mean for the household.
+/// `together_id` is the shared profile whose overlap to return.
+pub fn sync_letterboxd_to_store(mut store: keeno.store.Store, profile_id: str, together_id: str, films: LetterboxdFilms, now_sec: i64) -> LetterboxdSync needs { std.sys.Fs } fails { Error } {
+    try { sync_films(mut store, profile_id, together_id, films, now_sec * 1000)? } catch { error => fail .Store { error } }
+}
+
+priv fn sync_films(mut store: keeno.store.Store, profile_id: str, together_id: str, films: LetterboxdFilms, now_ms: i64) -> LetterboxdSync needs { std.sys.Fs } fails { keeno.store.Error } {
+    let wished = if films.watchlist.any({ item => item.year is .None }) { wished_titles(mut store)? } else { [] }
+    let current: Vec<str> = []
+    for item in films.watchlist {
+        let film = Film { kind: .Movie, title: item.title.clone(), year: film_year(item.title, item.year, item.slug), tmdb_id: .None }
+        let id = place_film(mut store, wished, film, now_ms)?
+        let entry = letterboxd_entry(mut store, profile_id, id)?
+        entry.in_watchlist = true
+        entry.synced_at = now_ms
+        store.upsert_letterboxd_entry(entry)?
+        current.push(id)
+    }
+    // Feeds run newest first and a film can appear twice, so end on its latest viewing. Entries
+    // without a date come from `ratings.csv`, which holds the current rating.
+    let logged: Vec<keeno.net.letterboxd.DiaryEntry> = []
+    for i in 0..films.logged.len() { logged.push(films.logged[films.logged.len() - 1 - i].clone()) }
+    logged.sort_by({ a, b => std.text.cmp(a.watched_date ?? "9999", b.watched_date ?? "9999") })
+    for viewing in logged {
+        let id = place_film(mut store, wished, film_of(viewing), now_ms)?
+        let entry = letterboxd_entry(mut store, profile_id, id)?
+        entry.watched = true
+        if viewing.rating_half_stars is .Some(rating) { entry.rating_half_stars = .Some(rating.to_i64()) }
+        entry.synced_at = now_ms
+        store.upsert_letterboxd_entry(entry)?
+    }
+    let dropped: u64 = 0
+    if films.whole_watchlist {
+        for film in store.list_watchlist(profile_id)? {
+            if current.contains(film.id) { continue }
+            let entry = letterboxd_entry(mut store, profile_id, film.id)?
+            entry.in_watchlist = false
+            entry.synced_at = now_ms
+            store.upsert_letterboxd_entry(entry)?
+            dropped += 1
+        }
+    }
+    LetterboxdSync {
+        stored: films.watchlist.len() + films.logged.len()
+        dropped
+        overlap: store.list_watchlist_overlap(together_id)?
+        now_in_4k: radar(mut store, profile_id, [])?
+    }
+}
+
+priv fn letterboxd_entry(mut store: keeno.store.Store, profile_id: str, id: str) -> keeno.store.LetterboxdEntry needs { std.sys.Fs } fails { keeno.store.Error } {
+    if store.get_letterboxd_entry(profile_id, id)? is .Some(entry) { return entry.clone() }
+    keeno.store.LetterboxdEntry {
+        profile_id: profile_id.clone(), media_id: id.clone(), in_watchlist: false, watched: false
+        rating_half_stars: .None, lists_json: "[]", synced_at: 0
+    }
+}
+
+/// Films on a profile's watchlist, not yet watched, that can now be seen in 4K: from a local file,
+/// or because the id is in `streaming_4k`, the titles a source has just offered in 4K.
+pub fn now_in_4k(mut store: keeno.store.Store, profile_id: str, streaming_4k: Vec<str>) -> Vec<keeno.store.MediaItem> needs { std.sys.Fs } fails { Error } {
+    try { radar(mut store, profile_id, streaming_4k)? } catch { error => fail .Store { error } }
+}
+
+priv fn radar(mut store: keeno.store.Store, profile_id: str, streaming_4k: Vec<str>) -> Vec<keeno.store.MediaItem> needs { std.sys.Fs } fails { keeno.store.Error } {
+    let found: Vec<keeno.store.MediaItem> = []
+    let folders = active_folders(mut store)?
+    for film in store.list_watchlist(profile_id)? {
+        if !streaming_4k.contains(film.id) && !has_local_4k(mut store, folders, film)? { continue }
+        if letterboxd_entry(mut store, profile_id, film.id)?.watched { continue }
+        if store.get_watch_state(profile_id, film.id, .None)? is .Some(state) && state.completed { continue }
+        found.push(film.clone())
+    }
+    found
+}
+
+/// Whether a folder in use holds the film in 4K.
+pub fn has_local_4k(mut store: keeno.store.Store, folders: Vec<MediaFolder>, film: keeno.store.MediaItem) -> bool needs { std.sys.Fs } fails { keeno.store.Error } {
+    let year: Option<u32> = if film.year is .Some(y) && y >= 0 { .Some(y.to_u32()) } else { .None }
+    // The row may have been stored under another id, before its year was known or from TMDb.
+    for id in [film.id.clone(), media_id(film.kind, film.title, year)] {
+        if store.list_local_files_for_media(id)?.any({ f => is_4k(f) && is_offered(folders, f) }) { return true }
+    }
+    false
+}
+
+priv struct Film {
+    priv kind: keeno.core.MediaKind
+    priv title: str
+    priv year: Option<u32>
+    priv tmdb_id: Option<i64>
+}
+
+priv fn film_of(viewing: keeno.net.letterboxd.DiaryEntry) -> Film {
+    let kind = if viewing.tmdb_tv_id is .Some(_) { keeno.core.MediaKind.Series } else { keeno.core.MediaKind.Movie }
+    let tmdb = if viewing.tmdb_tv_id is .Some(_) { viewing.tmdb_tv_id } else { viewing.tmdb_movie_id }
+    Film {
+        kind, title: viewing.title.clone(), year: film_year(viewing.title, viewing.year, viewing.slug)
+        tmdb_id: if tmdb is .Some(id) && id <= std.i64.MAX.to_u64() { .Some(id.to_i64()) } else { .None }
+    }
+}
+
+/// `year`, or else the one Letterboxd adds to a slug when films share a title: `suspiria-2018`. That
+/// is not the year in a title such as `blade-runner-2049`.
+priv fn film_year(title: str, year: Option<u32>, slug: Option<str>) -> Option<u32> {
+    if year is .Some(_) { return year }
+    let words = split_words(slug ?? "")
+    let last = words.get_view(std.num.max(words.len(), 1) - 1)?
+    if words.len() < 2 || title_key(title).ends_with(last.text) { return .None }
+    year_of(last)
+}
+
+/// Key and id of every film on any watchlist, for matching one whose year is unknown.
+priv fn wished_titles(mut store: keeno.store.Store) -> Vec<(str, str)> needs { std.sys.Fs } fails { keeno.store.Error } {
+    let titles: Vec<(str, str)> = []
+    for profile in store.list_profiles()? {
+        for film in store.list_watchlist(profile.id)? { titles.push((title_key(film.title), film.id.clone())) }
+    }
+    titles
+}
+
+/// Id of the library row for `film`, adding a placeholder if there is none.
+priv fn place_film(mut store: keeno.store.Store, wished: Vec<(str, str)>, film: Film, now_ms: i64) -> str needs { std.sys.Fs } fails { keeno.store.Error } {
+    if film.tmdb_id is .Some(tmdb_id) && store.get_media_by_tmdb(film.kind, tmdb_id)? is .Some(row) { return row.id.clone() }
+    let year: Option<i64> = if film.year is .Some(y) { .Some(y.to_i64()) } else { .None }
+    let id = media_id(film.kind, film.title, film.year)
+    let taken = false
+    // Letterboxd may have named the film before without its year.
+    for candidate in [id.clone(), media_id(film.kind, film.title, .None)] {
+        let .Some(row) = store.get_media(candidate)? else { continue }
+        if conflicts(row.year, year) || conflicts(row.tmdb_id, film.tmdb_id) {
+            if candidate == id { taken = true }
+            continue
+        }
+        if (row.year is .None && year is .Some(_)) || (row.tmdb_id is .None && film.tmdb_id is .Some(_)) {
+            store.upsert_media(keeno.store.MediaItem {
+                year: if row.year is .None { year } else { row.year }
+                tmdb_id: if row.tmdb_id is .None { film.tmdb_id } else { row.tmdb_id }
+                updated_at: now_ms
+                ..row.clone()
+            })?
+        }
+        return candidate.clone()
+    }
+    if film.year is .None {
+        // Without a year, only an unambiguous title will do.
+        let key = title_key(film.title)
+        let matches: Vec<str> = []
+        for wish in wished {
+            if wish.0 == key && !matches.contains(wish.1) { matches.push(wish.1.clone()) }
+        }
+        if matches.len() == 1 { return matches[0].clone() }
+    }
+    // Two films can share a title and a year, but not a TMDb id.
+    if taken && film.tmdb_id is .Some(tmdb_id) { id = "$id:tmdb$tmdb_id" }
+    let row = placeholder(id, film.kind, film.title, film.year, now_ms)
+    row.tmdb_id = film.tmdb_id
+    store.upsert_media(row)?
+    id
+}
+
+priv fn conflicts(a: Option<i64>, b: Option<i64>) -> bool {
+    if a is .Some(x) && b is .Some(y) { x != y } else { false }
+}

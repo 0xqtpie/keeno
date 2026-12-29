@@ -1,0 +1,206 @@
+/// Artwork on the SSD: shrinks posters and stills to the sizes clients draw, and derives each
+/// film's color world from them. Image bytes come from the network, so nothing here trusts them.
+namespace keeno.brain.artwork
+
+/// The sizes Keeno stores.
+@derive(Copy, std.Eq, std.Show)
+pub enum ArtVariant { PosterSm, PosterMd, BackdropHd, StillMd }
+
+/// Widest the variant may be, in pixels.
+pub fn ArtVariant.max_width(variant: ArtVariant) -> u32 {
+    match variant {
+        .PosterSm => 342
+        .PosterMd => 500
+        .BackdropHd => 1280
+        .StillMd => 640
+    }
+}
+
+/// File name on disk, such as `poster_sm.jpg`.
+pub fn ArtVariant.file_name(variant: ArtVariant) -> str {
+    match variant {
+        .PosterSm => "poster_sm.jpg"
+        .PosterMd => "poster_md.jpg"
+        .BackdropHd => "backdrop_hd.jpg"
+        .StillMd => "still_md.jpg"
+    }
+}
+
+/// The variant a client asked for, such as `poster_sm`. Anything else is `.None`.
+pub fn ArtVariant.from_name(name: str) -> Option<ArtVariant> {
+    match name {
+        "poster_sm" => .Some(.PosterSm)
+        "poster_md" => .Some(.PosterMd)
+        "backdrop_hd" => .Some(.BackdropHd)
+        "still_md" => .Some(.StillMd)
+        _ => .None
+    }
+}
+
+/// Where a variant is cached: `{cache_dir}/art/{key}/{variant}.jpg`, with the key [[folder_key]]
+/// makes of `media_id`. Fails `InvalidMediaId` for an id that isn't one.
+pub fn art_path(cache_dir: str, media_id: str, variant: ArtVariant) -> str fails { Error } {
+    if !is_safe_id(media_id) { fail .InvalidMediaId }
+    std.path.join(std.path.join(std.path.join(cache_dir, "art"), folder_key(media_id)), variant.file_name())
+}
+
+/// Longest key, inside the 255-byte limit on file names.
+priv const MAX_KEY_LEN: u64 = 200
+
+/// `media_id` as a directory name in plain ASCII, the same every time and different for every id:
+/// `film:heat:1995` is `film%3aheat%3a1995`. File systems disagree on how to spell `é`, so anything
+/// but letters, digits, `-` and `_` is percent-encoded. A long id in, say, Chinese becomes a digest.
+priv fn folder_key(media_id: str) -> str {
+    let key = ""
+    for b in std.bytes.of_str(media_id) {
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' { key.push_byte(b) } else { key.push("%${std.text.to_hex([b])}") }
+    }
+    // No encoded id starts with `~`.
+    if key.len() > MAX_KEY_LEN { "~${std.text.to_hex(std.hash.blake3(std.bytes.of_str(media_id)).to_vec())}" } else { key }
+}
+
+/// Episode stills sit inside their series' color world, so they get none of their own.
+priv fn ArtVariant.has_world(variant: ArtVariant) -> bool { !(variant is .StillMd) }
+
+/// Why artwork was refused.
+@derive(Copy, std.Eq, std.Show)
+pub enum Error {
+    /// The id can't be used as a directory name.
+    InvalidMediaId
+    /// The bytes are not an image Keeno can read.
+    Unreadable
+    /// The image has too many pixels to decode safely.
+    TooLarge
+    /// The cache directory could not be written.
+    Write { kind: std.sys.IoKind }
+}
+
+/// Artwork written to the cache.
+@derive(std.Eq, std.Show)
+pub struct CachedArt {
+    pub path: str
+    pub width: u32
+    pub height: u32
+    /// The film's palette. `None` for episode stills.
+    pub color_world: Option<keeno.core.color_world.ColorWorld>
+}
+
+/// Derives a film's palette from encoded artwork. An image too small or too transparent to have
+/// a palette gets the default world. The same bytes always give the same palette.
+pub fn extract_color_world_from_image(img_bytes: [u8]) -> keeno.core.color_world.ColorWorld needs { std.tasks.Tasks } fails { Error } {
+    world_of(decode(img_bytes)?)?
+}
+
+/// Shrinks artwork to fit `variant`, keeping its shape and never enlarging it, and stores it at
+/// [[art_path]]. Readers see the old file or the new one, never part
+/// of either.
+pub fn resize_and_cache_art(cache_dir: str, media_id: str, variant: ArtVariant, raw_bytes: [u8]) -> CachedArt needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let path = art_path(cache_dir, media_id, variant)?
+    let source = decode(raw_bytes)?
+    let (width, height) = fit_width(source.w, source.h, variant.max_width())
+    let encoded = try {
+        let sized = image.resample(source, width, height, .Lanczos)?
+        // JPEG has no transparency; Keeno draws artwork on a near-black canvas.
+        image.jpeg_encode(image.flatten_rgba(sized, BLACK)?, JPEG_QUALITY)?
+    } catch { e => fail image_error(e) }
+    let color_world: Option<keeno.core.color_world.ColorWorld> =
+        if variant.has_world() { .Some(world_of(source)?) } else { .None }
+
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? cache_dir)?
+        std.sys.Fs.write_atomic(path, encoded)?
+    } catch { std.sys.IoError { kind, .. } => fail .Write { kind } }
+    CachedArt { path, width, height, color_world }
+}
+
+// ---- Decoding and sizing ----
+
+/// High enough that title lettering on posters stays clean.
+priv const JPEG_QUALITY: u32 = 90
+priv const BLACK: u32 = 0
+
+priv fn decode(bytes: [u8]) -> image.Image fails { Error } {
+    try { image.decode(bytes, image.Caps.default())? } catch { e => fail image_error(e) }
+}
+
+priv fn image_error(e: image.Error) -> Error {
+    match e {
+        .Malformed | .Unsupported => .Unreadable
+        .PixelLimit { .. } => .TooLarge
+    }
+}
+
+/// `w` by `h` scaled down to at most `max_width` wide.
+priv fn fit_width(w: u32, h: u32, max_width: u32) -> (u32, u32) {
+    if w <= max_width { return (w, h) }
+    let scaled = (h.to_u64() * max_width.to_u64() + w.to_u64() / 2) / w.to_u64()
+    (max_width, std.num.max(scaled, 1).to_u32())
+}
+
+/// Longest id accepted, in bytes.
+priv const MAX_ID_LEN: u64 = 128
+
+/// Allows letters of any script, digits, `-`, `_`, `:` and single inner dots. [[folder_key]] would
+/// make any id harmless, but one with a slash, `..` or a control character in it is an attack.
+priv fn is_safe_id(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_ID_LEN || id.starts_with(".") || id.contains("..") { return false }
+    for c in id.chars() {
+        let is_word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        // 128 to 159 are control characters too.
+        if !is_word && c != '-' && c != '_' && c != ':' && c != '.' && c < 160 { return false }
+    }
+    true
+}
+
+// ---- Palette ----
+
+/// Longest side of the image that colors are read from. Bigger adds time, not colors.
+priv const THUMB_SIDE: u32 = 96
+/// Dominant colors read from each image.
+priv const SWATCHES: u64 = 5
+/// Fewer visible thumbnail pixels than this are a placeholder, not artwork.
+priv const MIN_PIXELS: u64 = 16
+/// Pixels fainter than this don't count as visible.
+priv const MIN_ALPHA: u8 = 128
+
+priv fn world_of(source: view image.Image) -> keeno.core.color_world.ColorWorld needs { std.tasks.Tasks } fails { Error } {
+    let (w, h) = fit_side(source.w, source.h, THUMB_SIDE)
+    let thumb = try { image.resample(source, w, h, .Box)? } catch { e => fail image_error(e) }
+    keeno.core.color_world.derive_color_world(dominant_colors(thumb))
+}
+
+/// `w` by `h` scaled down so that neither side exceeds `side`.
+priv fn fit_side(w: u32, h: u32, side: u32) -> (u32, u32) {
+    if w >= h { return fit_width(w, h, side) }
+    let (long, short) = fit_width(h, w, side)
+    (short, long)
+}
+
+/// The image's main colors, weighted by how many pixels each covers. Empty if there is too little
+/// to see.
+priv fn dominant_colors(thumb: view image.Image) -> Vec<keeno.core.color_world.WeightedSwatch> needs { std.tasks.Tasks } {
+    // Channels run 0 to 1, the scale k-means' default stop threshold is meant for.
+    let samples: Vec<f64> = []
+    for i in 0..thumb.pixels.len() / 4 {
+        if thumb.pixels[i * 4 + 3] < MIN_ALPHA { continue }
+        for channel in 0..3u64 { samples.push(thumb.pixels[i * 4 + channel].to_f64() / 255.0) }
+    }
+    if samples.len() / 3 < MIN_PIXELS { return [] }
+
+    // One thread: starting workers would cost more than clustering so few pixels.
+    let options = kmeans.Options { k: SWATCHES, max_iter: 24, threads: 1 }
+    let model = match move (try kmeans.fit(samples, 3, options)) {
+        .Ok(m) => move m
+        .Err(_) => return []
+    }
+    [keeno.core.color_world.WeightedSwatch {
+        rgb: keeno.core.color_world.Rgb8 {
+            r: channel_byte(model.centroids[i * 3])
+            g: channel_byte(model.centroids[i * 3 + 1])
+            b: channel_byte(model.centroids[i * 3 + 2])
+        }
+        weight: model.counts[i].to_f64()
+    } for i in 0..model.counts.len()]
+}
+
+priv fn channel_byte(v: f64) -> u8 { std.f64.clamp(v * 255.0 + 0.5, 0.0, 255.0).to_u8() }

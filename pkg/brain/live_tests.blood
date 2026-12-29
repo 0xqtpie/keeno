@@ -1,0 +1,225 @@
+/// The daemon over real sockets: requests that arrive together, and folders that change while it runs.
+/// Nothing leaves the machine.
+namespace keeno.brain.api
+
+/// One answer and how long it takes.
+priv struct Timed { url: str, body: Vec<u8>, after_ms: i64 = 0 }
+
+/// `keeno.net.FakeHttps` with delays. Owns its replies, because Blood refuses to share a layer that
+/// borrows them between tasks. `sent` counts requests.
+priv layer TimedHttps(move replies: Vec<Timed>, move sent: std.sync.Shared<std.sync.Atomic<u64>>): keeno.net.HttpsClient needs { std.tasks.Tasks } {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        sent.with { n => n.fetch_add(1, .Relaxed) }
+        for reply in replies {
+            if !std.Redacted.eq_str(req.url, reply.url) { continue }
+            if reply.after_ms > 0 {
+                std.tasks.sleep(std.time.millis(reply.after_ms)) catch { std.tasks.Cancelled {} => fail .TimedOut }
+            }
+            return keeno.net.Response { status: 200, body: reply.body.clone() }
+        }
+        fail .Unreachable
+    }
+}
+
+/// Sends one request and returns the whole answer, or what went wrong.
+priv fn ask(port: u16, method: str, target: str, body: str) -> str needs { std.sys.Clock, std.sys.Net } {
+    try {
+        let fd = connect(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.send(fd, "$method $target HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+        let seen = std.bytes.Bytes.new()
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        while std.sys.Clock.now() < deadline {
+            let got: u64 = std.sys.Net.recv_upto(fd, mut seen, 65_536) catch {
+                io => if io.kind is .WouldBlock { std.sys.Clock.sleep(std.time.millis(1)); continue } else { fail io }
+            }
+            if got == 0 { break }
+        }
+        std.bytes.to_str(seen.view_of())?.clone()
+    } catch {
+        std.sys.IoError { kind, .. } => "the connection failed: $kind"
+        std.Malformed { .. } => "the server sent something other than text"
+    }
+}
+
+/// What follows the first `before` in `text`, up to the next quote.
+priv fn quoted_after(text: str, before: str) -> str {
+    let rest = text.split_once(before) ?? return ""
+    let value = rest.after.split_once("\"") ?? return ""
+    value.before.clone()
+}
+
+/// Asks until the answer contains `needle`, or doesn't if `wanted` is false. Gives up after five seconds.
+priv fn ask_until(port: u16, target: str, needle: str, wanted: bool) -> bool needs { std.sys.Clock, std.sys.Net } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let answer = ask(port, "GET", target, "")
+        if answer.starts_with("HTTP/1.1 200") && answer.contains(needle) == wanted { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+/// A profile `ada`, and a series of forty episodes on channel `diner`.
+priv fn seed_channel(dir: str) needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+    seed(dir)?
+    let store = keeno.store.Store.open(keeno.store.db_path(dir))?
+    defer keeno.store.Store.close(move store)
+    for n in 4i64..=40 { store.upsert_episode(episode("sf-$n", n))? }
+    store.upsert_profile(keeno.store.Profile { id: "ada", name: "Ada", kind: .Solo, letterboxd_handle: .None, avatar_color: "#c8a45c", created_at: 1 })?
+}
+
+/// Thirty-two calls for the next episode, eight at a time, then eight reports that the film ended.
+priv fn crowd(port: u16) -> str needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    let made = ask(port, "POST", "/api/v1/channels", "{\"profile_id\":\"ada\",\"name\":\"Diner\",\"shows\":[{\"series_id\":\"seinfeld\"}]}")
+    let id = quoted_after(made, "\"id\":\"")
+    if id.is_empty() { return "no channel: $made" }
+    let answers = std.tasks.for_n_bounded(32, 8, { _i => ask(port, "POST", "/api/v1/channels/$id/next", "{}") })
+    let played: Set<str> = []
+    for answer in answers {
+        // The first episode in the answer is the one to play.
+        let number = quoted_after(answer, "\"id\":\"sf-")
+        if number.is_empty() { return "no episode: $answer" }
+        if !played.insert(number.clone()) { return "episode $number played twice" }
+    }
+    let ended = std.tasks.for_n_bounded(8, 8, { i =>
+        ask(port, "POST", "/api/v1/watch/progress", "{\"profile_id\":\"ada\",\"media_id\":\"heat\",\"position_sec\":10200,\"duration_sec\":10200,\"completed\":true,\"watched_at\":${5_000 + i}}")
+    })
+    for answer in ended { if !answer.contains("\"play_count\":1,") { return "counted wrong: $answer" } }
+    "ok"
+}
+
+test "calls at the same moment get different episodes, and one viewing counts once" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-live")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_channel(temp.path())?
+        let signals = std.sys.Signals.open([])?
+        defer { signals.close() ?? () }
+        let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
+        let port = bound.port()
+        let outcome: str = scope {
+            let token = std.tasks.scope_token()
+            let client = fork { let result = crowd(port); std.tasks.CancelToken.cancel(token); result }
+            let _ = try (move bound).serve(config_for(temp.path()), signals)
+            match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => "the client task died" }
+        }
+        assert outcome == "ok"
+    }
+}
+
+/// Copies films into folders that are followed, and turns one folder off.
+priv fn fill_folders(port: u16, first: str, second: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let home = "/api/v1/home?profile_id=ada"
+    if !ask_until(port, home, "\"shelves\":", true) { return "no home" }
+    let is_written = try { std.sys.Fs.write(std.path.join(first, "Heat.1995.1080p.x264.mkv"), b"film")? }
+    if is_written is .Err(_) { return "can't write" }
+    if !ask_until(port, home, "film:heat:1995", true) { return "the new film didn't show up" }
+
+    // A folder added while the daemon runs is scanned and followed too.
+    let made = ask(port, "POST", "/api/v1/sources", "{\"kind\":\"local_dir\",\"name\":\"More\",\"config\":{\"path\":\"$second\"}}")
+    let id = quoted_after(made, "\"id\":\"")
+    if id.is_empty() { return "no source: $made" }
+    if !ask_until(port, home, "film:ran:1985", true) { return "the added folder wasn't scanned" }
+    let is_added = try { std.sys.Fs.write(std.path.join(second, "Alien.1979.1080p.x264.mkv"), b"film")? }
+    if is_added is .Err(_) { return "can't write" }
+    if !ask_until(port, home, "film:alien:1979", true) { return "the added folder isn't followed" }
+
+    let off = ask(port, "POST", "/api/v1/sources", "{\"id\":\"$id\",\"enabled\":false}")
+    if !off.starts_with("HTTP/1.1 200") { return "can't turn it off: $off" }
+    if !ask_until(port, home, "film:ran:1985", false) { return "a folder that is off still offers films" }
+    if !ask_until(port, home, "film:heat:1995", true) { return "the other folder went too" }
+    "ok"
+}
+
+test "films copied to a followed folder show up without a sync, and the daemon still quits promptly" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-live")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_channel(temp.path())?
+        let (first, second) = (temp.join("first")?, temp.join("second")?)
+        std.sys.Fs.make_dir_all(first)?
+        std.sys.Fs.make_dir_all(second)?
+        std.sys.Fs.write(std.path.join(second, "Ran.1985.1080p.x264.mkv"), b"film")?
+        {
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            store.upsert_source(keeno.store.Source {
+                id: "disk", kind: .Local, name: "Films", config_json: std.Redacted.new("{\"path\":\"$first\"}"), enabled: true, priority: 0, created_at: 1
+            })?
+        }
+        let signals = std.sys.Signals.open([])?
+        defer { signals.close() ?? () }
+        let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
+        let port = bound.port()
+        let (outcome, asked_to_stop) = scope {
+            let token = std.tasks.scope_token()
+            let client = fork {
+                let result = fill_folders(port, first, second)
+                let at = std.sys.Clock.now()
+                std.tasks.CancelToken.cancel(token)
+                (result, at)
+            }
+            let _ = try (move bound).serve(config_for(temp.path()), signals)
+            match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => ("the client task died", 0u64) }
+        }
+        assert outcome == "ok"
+        assert std.sys.Clock.now() - asked_to_stop < 3_000_000_000
+    }
+}
+
+priv const SLOW_ADDON: str = "https://slow.test/s3cret-config/stream/movie/tt0113277.json"
+
+/// Plays a film that is on disk in 4K, then has four clients list its streams at once.
+priv fn press_play(port: u16, sent: std.sync.Shared<std.sync.Atomic<u64>>) -> str needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    if !ask_until(port, "/api/v1/media/film%3Aheat%3A1995", "Heat.1995.2160p", true) { return "the film wasn't found" }
+    let wanted = "\"media_id\":\"film:heat:1995\",\"imdb_id\":\"tt0113277\",\"client_caps\":{\"max_width\":3840}"
+    let started = std.sys.Clock.now()
+    let played = ask(port, "POST", "/api/v1/streams/resolve", "{$wanted}")
+    let took_ms = (std.sys.Clock.now() - started) / 1_000_000
+    if !played.contains("\"source\":\"local\"") { return "the file on disk wasn't offered: $played" }
+    if took_ms >= 300 { return "took $took_ms ms" }
+
+    let before = sent.with { n => n.load(.Relaxed) }
+    let listed = std.tasks.for_n_bounded(4, 4, { _i => ask(port, "POST", "/api/v1/streams/resolve", "{\"fast\":false,$wanted}") })
+    for answer in listed { if !answer.contains("1080p WEB-DL") { return "the addon's stream is missing: $answer" } }
+    let asked = sent.with { n => n.load(.Relaxed) } - before
+    if asked != 1 { return "asked the addon $asked times" }
+    "ok"
+}
+
+test "Play doesn't wait for a slow addon, and clients asking together share one search" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    let replies: Vec<Timed> = [Timed { url: SLOW_ADDON, body: std.bytes.of_str("{\"streams\":[{\"name\":\"1080p WEB-DL x264\",\"url\":\"https://cdn.test/heat\"}]}"), after_ms: 1_000 }]
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-live")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let films = temp.join("films")?
+        std.sys.Fs.make_dir_all(films)?
+        std.sys.Fs.write(std.path.join(films, "Heat.1995.2160p.x265.mkv"), b"film")?
+        {
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            store.upsert_source(keeno.store.Source {
+                id: "disk", kind: .Local, name: "Films", config_json: std.Redacted.new("{\"path\":\"$films\"}"), enabled: true, priority: 0, created_at: 1
+            })?
+            store.upsert_source(keeno.store.Source {
+                id: "slow", kind: .StremioAddon, name: "Slow", config_json: std.Redacted.new("{\"manifest_url\":\"https://slow.test/s3cret-config/manifest.json\"}")
+                enabled: true, priority: 1, created_at: 1
+            })?
+        }
+        let signals = std.sys.Signals.open([])?
+        defer { signals.close() ?? () }
+        let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
+        let port = bound.port()
+        let outcome: str = scope {
+            let token = std.tasks.scope_token()
+            let client = fork { let result = press_play(port, sent); std.tasks.CancelToken.cancel(token); result }
+            let _ = try (move bound).serve(config_for(temp.path()), signals)
+            match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => "the client task died" }
+        }
+        assert outcome == "ok"
+    }
+}

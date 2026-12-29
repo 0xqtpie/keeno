@@ -1,0 +1,78 @@
+/// `LiveHttps`: `HttpsClient` over macOS `NSURLSession`, through `c/keeno_https.m`.
+namespace keeno.net
+
+/// A running or settled request in `c/keeno_https.m`. Free it exactly once. It can't be `linear`,
+/// because Blood 0.0.26 doesn't count a `move` into an `extern service` as consuming it.
+@repr(transparent)
+@derive(Copy)
+priv struct SessionRequest { priv raw: u64 }
+
+/// `c/keeno_https.h`.
+pub shareable extern service UrlSession {
+    fn start(method: i32, url: [u8], headers: [u8], body: [u8], timeout_ms: u32, max_bytes: u64) -> SessionRequest = "keeno_https_start"
+    fn wait(request: SessionRequest, slice_ms: u32) -> i32 = "keeno_https_wait"
+    fn status(request: SessionRequest) -> u16 = "keeno_https_response_status"
+    fn body_len(request: SessionRequest) -> u64 = "keeno_https_response_body_len"
+    fn copy_body(request: SessionRequest, mut out: [u8]) -> u64 = "keeno_https_response_copy_body"
+    fn free(request: SessionRequest) = "keeno_https_response_free"
+}
+
+/// How long a cancelled task can keep waiting for its request.
+priv const CANCEL_CHECK_MS: u32 = 50
+
+/// Sends through one process-wide `NSURLSession`, which reuses connections but keeps no cookies,
+/// cache or credentials. macOS checks certificates.
+///
+/// Redirects are followed, except from `https` to `http` or to another origin with a body; those
+/// come back as their 3xx response. Only harmless headers follow a redirect to another origin.
+pub layer LiveHttps: HttpsClient needs { UrlSession } {
+    fn send(req: Request) -> Response fails { HttpsError } { send_live(req)? }
+}
+
+/// What a program's `main` provides: `provide { keeno.net.Live } { .. }`.
+pub bundle Live = { UrlSession, LiveHttps }
+
+priv fn send_live(req: Request) -> Response needs { UrlSession } fails { HttpsError } {
+    let method: i32 = match req.method { .Get => 0, .Post => 1 }
+    let url = std.bytes.of_str(std.Redacted.expose(req.url))
+    let request = UrlSession.start(method, url, encode_headers(req.headers), req.body, req.timeout_ms, req.max_bytes)
+    defer UrlSession.free(request)
+    settle(request)?
+    let body: Vec<u8> = Vec.filled(UrlSession.body_len(request), 0)
+    let _ = UrlSession.copy_body(request, mut body)
+    Response { status: UrlSession.status(request), body }
+}
+
+/// Waits until `request` has a response to read.
+priv fn settle(request: SessionRequest) needs { UrlSession } fails { HttpsError } {
+    while true {
+        // `keeno_https_outcome` in `c/keeno_https.h`.
+        match UrlSession.wait(request, CANCEL_CHECK_MS) {
+            0 => if std.tasks.scope_cancelled() { fail .TimedOut }
+            1 => return
+            3 => fail .TimedOut
+            4 => fail .InvalidUrl
+            5 => fail .InvalidHeader
+            6 => fail .BodyTooLarge
+            _ => fail .Unreachable
+        }
+    }
+}
+
+/// Each name and value as a little-endian `u32` length and its bytes, `User-Agent` first so a
+/// caller's own replaces it.
+priv fn encode_headers(headers: [Header]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_field(mut out, "User-Agent")
+    push_field(mut out, user_agent())
+    for header in headers {
+        push_field(mut out, header.name)
+        push_field(mut out, std.Redacted.expose(header.value))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+}

@@ -104,19 +104,19 @@ test "a fresh open creates every table, and opening again keeps the data" {
         {
             let s = Store.open(path)?
             defer Store.close(move s)
-            assert s.schema_version()? == 1
-            assert number(mut s, "SELECT count(*) FROM sqlite_schema WHERE type = 'table'")? == 12
+            assert s.schema_version()? == SCHEMA_VERSION
+            assert number(mut s, "SELECT count(*) FROM sqlite_schema WHERE type = 'table'")? == 14
             s.upsert_profile(a_profile("you", .Solo, 1))?
-            applied_at = number(mut s, "SELECT applied_at FROM schema_migrations")?
+            applied_at = number(mut s, "SELECT max(applied_at) FROM schema_migrations")?
             assert applied_at > 1_700_000_000_000
         }
         for _ in 0..2 {
             let s = Store.open(path)?
             defer Store.close(move s)
-            assert s.schema_version()? == 1
+            assert s.schema_version()? == SCHEMA_VERSION
             assert s.get_profile("you")? == .Some(a_profile("you", .Solo, 1))
-            assert number(mut s, "SELECT count(*) FROM schema_migrations")? == 1
-            assert number(mut s, "SELECT applied_at FROM schema_migrations")? == applied_at
+            assert number(mut s, "SELECT count(*) FROM schema_migrations")? == SCHEMA_VERSION.to_i64()
+            assert number(mut s, "SELECT max(applied_at) FROM schema_migrations")? == applied_at
         }
     }
 }
@@ -139,6 +139,27 @@ test "a database from a newer build is refused and left alone" {
     }
 }
 
+test "a library from the first release is upgraded in place" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.path())
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            run_script(mut db, V1)?
+            run_script(mut db, "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)")?
+            run_script(mut db, "INSERT INTO schema_migrations VALUES (1, 1)")?
+            run_script(mut db, "INSERT INTO profiles VALUES ('you', 'Name of you', 'solo', NULL, '#c8a45c', 1)")?
+        }
+        let s = Store.open(path)?
+        defer Store.close(move s)
+        assert s.schema_version()? == SCHEMA_VERSION
+        assert s.get_profile("you")? == .Some(a_profile("you", .Solo, 1))
+        assert s.list_stream_checks()?.is_empty()
+    }
+}
+
 test "a newer schema found under the write lock is rolled back" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let s = Store.open_memory()?
@@ -148,7 +169,7 @@ test "a newer schema found under the write lock is rolled back" {
         // Skips the check made before the lock, as if the upgrade landed right after it.
         assert (try apply_pending(mut s.db, 2)) == .Err(.NewerSchema { found: newer })
         assert !s.db.is_in_transaction()
-        assert number(mut s, "SELECT count(*) FROM schema_migrations")? == 2
+        assert number(mut s, "SELECT count(*) FROM schema_migrations")? == newer.to_i64()
     }
 }
 
@@ -428,6 +449,66 @@ test "a late heartbeat never overwrites newer progress" {
     }
 }
 
+priv fn a_report(media_id: str, position_sec: i64, completed: bool, watched_at: i64) -> Progress {
+    Progress { profile_id: "you", media_id: media_id.clone(), episode_id: .None, position_sec, duration_sec: 7200, completed, watched_at }
+}
+
+test "the store counts plays, and a late report never takes one away" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        assert s.record_progress(a_report("heat", 60, false, 10))?.state.play_count == 0
+        // The credits report again and again, and count once.
+        for at in [20i64, 21, 21] { assert s.record_progress(a_report("heat", 7100, true, at))?.state.play_count == 1 }
+        // A rewatch is a second play once it ends.
+        assert s.record_progress(a_report("heat", 5, false, 30))? == Recorded { state: WatchState { play_count: 1, ..a_watch("heat", 5, false, 30) }, applied: true }
+        // This completion was counted long ago.
+        assert s.record_progress(a_report("heat", 7100, true, 21))? == Recorded { state: WatchState { play_count: 1, ..a_watch("heat", 5, false, 30) }, applied: false }
+        assert s.record_progress(a_report("heat", 7100, true, 40))?.state.play_count == 2
+
+        // A first completion that loses the race to a newer report still counts.
+        let _ = s.record_progress(a_report("rome", 9, false, 50))?
+        assert s.record_progress(a_report("rome", 7100, true, 49))? == Recorded { state: WatchState { play_count: 1, ..a_watch("rome", 9, false, 50) }, applied: false }
+        assert s.get_watch_state("you", "rome", .None)? == .Some(WatchState { play_count: 1, ..a_watch("rome", 9, false, 50) })
+
+        // Storing a whole state can't lower the count either.
+        s.upsert_watch_state(WatchState { play_count: 0, ..a_watch("heat", 3, false, 60) })?
+        assert s.get_watch_state("you", "heat", .None)? == .Some(WatchState { play_count: 2, ..a_watch("heat", 3, false, 60) })
+
+        // A refusal ends its transaction.
+        assert (try s.record_progress(Progress { episode_id: .Some("nope"), ..a_report("tng", 1, false, 1) })) == .Err(.UnknownEpisode)
+        assert !s.db.is_in_transaction()
+    }
+}
+
+test "lookups are remembered until they are due again" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        s.record_enrichment("heat", true, 5)?
+        s.record_enrichment("rome", false, 5)?
+        assert s.list_unenriched_media(5)?.map({ m => m.id.clone() }) == ["tng"]
+        assert s.list_unenriched_media(6)?.map({ m => m.id.clone() }) == ["rome", "tng"]
+        // New facts about a title that wasn't found are worth another try.
+        s.upsert_media(MediaItem { year: .Some(1945), updated_at: 9, ..a_film("rome", "Rome, Open City", 307) })?
+        assert s.list_unenriched_media(5)?.map({ m => m.id.clone() }) == ["rome", "tng"]
+
+        s.upsert_source(Source { id: "torz", kind: .StremioAddon, name: "Torz", config_json: std.Redacted.new("{}"), enabled: true, priority: 1, created_at: 1 })?
+        s.record_stream_check("heat", .Some("torz"), 7)?
+        s.record_stream_check("rome", .None, 6)?
+        assert s.list_stream_checks()?.map({ c => c.media_id.clone() }) == ["rome", "heat"]
+        assert s.list_streaming_4k_media_ids()? == ["heat"]
+        assert s.set_source_enabled("torz", false)?
+        assert s.list_streaming_4k_media_ids()?.is_empty()
+        s.forget_stream_checks("another")?
+        assert s.list_stream_checks()?.map({ c => c.media_id.clone() }) == ["heat"]
+        s.forget_stream_checks("torz")?
+        assert s.list_stream_checks()?.is_empty()
+    }
+}
+
 test "watch state refuses an episode that is not part of the series" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let s = Store.open_memory()?
@@ -679,7 +760,7 @@ test "opening waits for a busy database, then gives up" {
         provide { Clock.PeerYields(peer) } {
             let s = Store.open(path)?
             defer Store.close(move s)
-            assert s.schema_version()? == 1
+            assert s.schema_version()? == SCHEMA_VERSION
         }
     }
 }
@@ -703,5 +784,56 @@ test "a held write lock stops a migration once, not once per retry" {
         defer Store.close(move s)
         assert s.schema_version()? == SCHEMA_VERSION
         assert number(mut s, "PRAGMA busy_timeout")? == BUSY_TIMEOUT_MS
+    }
+}
+
+test "whole-library and per-profile listings" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        assert s.list_media()?.map({ m => m.id.clone() }) == ["heat", "rome", "tng"]
+        assert s.get_episode("tng-1-2")?.map({ move e => e.series_id.clone() }) == .Some("tng")
+        assert s.get_episode("tng-9-9")? is .None
+
+        s.upsert_source(Source {
+            id: "ssd", kind: .Local, name: "SSD", config_json: std.Redacted.new("{}"),
+            enabled: true, priority: 1, created_at: 1,
+        })?
+        // The newest row is the oldest file.
+        for (id, media, width, mtime) in [("a", "rome", 1920i64, 9i64), ("b", "heat", 3840, 5), ("c", "heat", 1280, 4)] {
+            s.upsert_local_file(LocalFile {
+                id: id.clone(), source_id: "ssd", path: "/$id.mkv", size_bytes: 1, mtime, media_id: .Some(media.clone()),
+                episode_id: .None, video_codec: .None, hdr_format: .None, audio_codec: .None, width: .Some(width), height: .Some(800),
+            })?
+        }
+        assert s.list_matched_files()?.map({ f => f.id.clone() }) == ["c", "b", "a"]
+
+        s.upsert_watch_state(WatchState { episode_id: .Some("tng-1-1"), ..a_watch("tng", 60, false, 1) })?
+        s.upsert_watch_state(a_watch("heat", 60, false, 1))?
+        assert s.list_watch_states_for_media("you", "tng")?.map({ w => w.episode_id.clone() }) == [.Some("tng-1-1")]
+        assert s.list_watch_states_for_media("partner", "tng")?.is_empty()
+
+        s.upsert_letterboxd_entry(a_wish("you", "rome"))?
+        s.upsert_letterboxd_entry(a_wish("partner", "heat"))?
+        assert s.list_letterboxd_entries("you")? == [a_wish("you", "rome")]
+    }
+}
+
+test "a channel can be looked up and its plays counted" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        assert s.get_channel("trek")? is .None
+        let trek = Channel {
+            id: "trek", profile_id: "you", name: "Trek", shows_json: "[]", season_filters_json: "[]",
+            audio_preset: .Flat, sleep_min: .None, created_at: 1,
+        }
+        s.upsert_channel(trek)?
+        assert s.get_channel("trek")? == .Some(trek.clone())
+        assert s.count_channel_plays("trek")? == 0
+        for at in 1..=3i64 { s.record_channel_play(ChannelPlay { channel_id: "trek", episode_id: "tng-1-1", played_at: at })? }
+        assert s.count_channel_plays("trek")? == 3
     }
 }

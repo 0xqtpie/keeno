@@ -1,0 +1,64 @@
+namespace keeno.brain.enrich
+
+priv fn titled(title: str, year: Option<i64>) -> keeno.store.MediaItem {
+    keeno.store.MediaItem {
+        id: "film:x", kind: .Movie, tmdb_id: .None, imdb_id: .None, title: title.clone(), original_title: .None
+        year, runtime_min: .None, aspect_ratio: .None, director: .None, cinematographer: .None, overview: .None
+        genres_json: "[]", poster_path: .None, backdrop_path: .None, palette_json: .None, updated_at: 1
+    }
+}
+
+priv fn hit(id: u64, title: str, original: Option<str>, year: Option<u32>) -> keeno.net.tmdb.SearchHit {
+    keeno.net.tmdb.SearchHit {
+        tmdb_id: id, kind: .Movie, title: title.clone(), original_title: original.clone(), year, overview: ""
+        poster_path: .Some("/p.jpg"), backdrop_path: .None
+    }
+}
+
+test "a hit with another title is never taken, even first and from the same year" {
+    let hits: Vec<keeno.net.tmdb.SearchHit> = [hit(1, "Heat Wave", .None, .Some(1995)), hit(2, "The Heat", .Some("Hitze"), .Some(1995))]
+    assert best_match(titled("Heat", .Some(1995)), hits) is .None
+    assert best_match(titled("Heat", .None), hits) is .None
+    hits.push(hit(3, "HEAT", .None, .Some(1995)))
+    assert best_match(titled("Heat", .Some(1995)), hits) == .Some(3)
+}
+
+test "the same title needs the right year" {
+    let hits: Vec<keeno.net.tmdb.SearchHit> = [hit(1, "Suspiria", .None, .Some(1977)), hit(2, "Suspiria", .None, .None), hit(3, "Suspiria", .None, .Some(2017)), hit(4, "Suspiria", .None, .Some(2018))]
+    assert best_match(titled("Suspiria", .Some(2018)), hits) == .Some(4)
+    assert best_match(titled("Suspiria", .Some(1978)), hits) == .Some(1)
+    assert best_match(titled("Suspiria", .Some(1990)), hits) is .None
+}
+
+test "accents and punctuation don't keep a title from matching" {
+    let amelie: Vec<keeno.net.tmdb.SearchHit> = [hit(194, "Amélie", .Some("Le Fabuleux Destin d'Amélie Poulain"), .Some(2001))]
+    // The last one spells its accent as a character of its own, as a Mac's disk may.
+    for name in ["Amélie", "Amelie", "AMÉLIE", "amelie", "Ame\u{301}lie", "Le fabuleux destin d’Amelie Poulain"] {
+        assert best_match(titled(name, .Some(2001)), amelie) == .Some(194)
+    }
+    assert best_match(titled("Amélie", .Some(2001)), [hit(194, "Amelie", .None, .Some(2001))]) == .Some(194)
+    for (a, b) in [("WALL·E", "Wall-E"), ("Æon Flux", "Aeon Flux"), ("Léon: The Professional", "Leon The Professional"), ("Smultronstället", "Smultronstallet"), ("¡Three Amigos!", "Three Amigos"), ("花樣年華", "花樣年華")] {
+        assert same_title(a, b) && same_title(b, a)
+    }
+    for (a, b) in [("Amélie", "Amelia"), ("花樣年華", "重慶森林"), ("", ""), ("", "Heat"), ("…", "Heat")] { assert !same_title(a, b) }
+}
+
+test "a title TMDb only has lookalikes for stays as it was" {
+    let search = "{\"results\":[{\"id\":9,\"media_type\":\"movie\",\"title\":\"Heat Wave\",\"release_date\":\"1995-01-01\",\"poster_path\":\"/p.jpg\"}]}"
+    // Would be asked for next if the first hit were taken.
+    let details = "{\"id\":9,\"title\":\"Heat Wave\",\"release_date\":\"1995-01-01\",\"external_ids\":{\"imdb_id\":\"tt9999999\"}}"
+    let api = "https://api.themoviedb.org/3"
+    let replies: Vec<keeno.net.Canned> = [
+        keeno.net.Canned { url: "$api/search/multi?include_adult=false&query=Heat", response: keeno.net.Response { status: 200, body: std.bytes.of_str(search) } },
+        keeno.net.Canned { url: "$api/movie/9?append_to_response=credits,images,external_ids,recommendations", response: keeno.net.Response { status: 200, body: std.bytes.of_str(details) } },
+    ]
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, keeno.net.FakeHttps(replies) } {
+        let store = keeno.store.Store.open_memory()?
+        defer keeno.store.Store.close(move store)
+        let heat = titled("Heat", .Some(1995))
+        store.upsert_media(heat)?
+        let done = enrich_library(mut store, "/nowhere", keeno.net.tmdb.TmdbConfig { bearer_token: std.Redacted.new("t") }, 1_000)?
+        assert done == Summary { status: "ok", not_found: 1 }
+        assert store.get_media(heat.id)? == .Some(heat)
+    }
+}

@@ -1,0 +1,424 @@
+/// Asks every source for one title at the same time and ranks what they answer.
+///
+/// Each addon runs in its own task and reports to one channel, so a slow or broken addon costs
+/// only its own streams. Cancelling a task can't interrupt an `HttpsClient` layer that ignores
+/// cancellation: the race still waits for that layer to return.
+namespace keeno.net.racer
+
+/// How long to wait for sources. From `soft_ms` on, the race ends as soon as something can play
+/// at once. At `hard_ms` it ends with whatever is there.
+@derive(Copy)
+priv struct Deadlines {
+    soft_ms: i64
+    hard_ms: i64
+}
+
+const DEADLINES: Deadlines = Deadlines { soft_ms: 2_500, hard_ms: 6_000 }
+
+/// When a race is over before every source has answered.
+@derive(Copy, std.Eq, std.Show)
+priv enum Goal {
+    /// At the deadlines only.
+    Everything
+    /// Also at the first stream worth playing right away.
+    FirstPick
+}
+
+/// Why a source is missing from a result, wholly or in part.
+@derive(Copy, std.Eq, std.Show)
+pub enum SourceFailure {
+    /// The addon gave no streams.
+    Addon(keeno.net.stremio.Error)
+    /// The addon answered, but TorBox didn't say which of its torrents are cached.
+    TorBox(keeno.net.torbox.Error)
+    /// The race ended before the addon answered.
+    TimedOut
+    /// `race_to_play` had its pick before the addon answered.
+    NotNeeded
+}
+
+@derive(std.Eq, std.Show)
+pub struct SourceError {
+    pub addon_id: str
+    pub failure: SourceFailure
+}
+
+@derive(std.Show)
+pub struct RaceResult {
+    /// Best first for the client that asked. Streams it can't play come last.
+    pub streams: Vec<keeno.net.stremio.ResolvedStream>
+    /// One entry per addon that failed, in the order the addons were given.
+    pub source_errors: Vec<SourceError>
+}
+
+/// One request, owned so that tasks and shared races can read it.
+priv struct Query {
+    addons: Vec<keeno.net.stremio.AddonConfig>
+    torbox: Option<keeno.net.torbox.TorBoxConfig>
+    local_candidates: Vec<keeno.net.stremio.ResolvedStream>
+    kind: keeno.core.MediaKind
+    imdb_id: str
+    season: Option<u32>
+    episode: Option<u32>
+    caps: keeno.core.models.ClientCaps
+}
+
+/// What the tasks tell the race. `slot` is the addon's position in the request.
+priv enum Event {
+    Streams { slot: u64, streams: Vec<keeno.net.stremio.ResolvedStream>, checking: bool }
+    Cached { slot: u64, hashes: Vec<str> }
+    Failed { slot: u64, failure: SourceFailure }
+    SoftDeadline
+    HardDeadline
+}
+
+@derive(Copy, std.Eq)
+priv enum Phase { Asked, Checking, Done }
+
+/// What is known about one addon so far.
+priv struct Slot {
+    phase: Phase = .Asked
+    streams: Vec<keeno.net.stremio.ResolvedStream> = []
+    failure: Option<SourceFailure> = .None
+}
+
+/// Every stream the sources offer, ranked for `caps`. Never fails: broken and late addons end up
+/// in `source_errors`. Takes at most 6 s, and 2.5 s once something can play at once.
+///
+/// With `torbox`, streams that name only a torrent are checked against its cache.
+pub fn race_sources(
+    addons: Vec<keeno.net.stremio.AddonConfig>,
+    torbox: Option<keeno.net.torbox.TorBoxConfig>,
+    local_candidates: Vec<keeno.net.stremio.ResolvedStream>,
+    kind: keeno.core.MediaKind,
+    imdb_id: str,
+    season: Option<u32>,
+    episode: Option<u32>,
+    caps: keeno.core.models.ClientCaps,
+) -> RaceResult needs { keeno.net.HttpsClient, std.tasks.Tasks } {
+    let query = Query {
+        addons: addons.clone()
+        torbox: torbox.clone()
+        local_candidates: local_candidates.clone()
+        kind
+        imdb_id: imdb_id.clone()
+        season
+        episode
+        caps
+    }
+    race(query, .Everything, DEADLINES)
+}
+
+/// Like `race_sources`, but for pressing Play: returns as soon as one stream can play at once in
+/// the client's full resolution, without waiting for the other sources. A lesser stream still
+/// waits for `race_sources`' deadlines, so a fast 720p never beats a 4K that is 200 ms behind.
+pub fn race_to_play(
+    addons: Vec<keeno.net.stremio.AddonConfig>,
+    torbox: Option<keeno.net.torbox.TorBoxConfig>,
+    local_candidates: Vec<keeno.net.stremio.ResolvedStream>,
+    kind: keeno.core.MediaKind,
+    imdb_id: str,
+    season: Option<u32>,
+    episode: Option<u32>,
+    caps: keeno.core.models.ClientCaps,
+) -> RaceResult needs { keeno.net.HttpsClient, std.tasks.Tasks } {
+    let query = Query {
+        addons: addons.clone()
+        torbox: torbox.clone()
+        local_candidates: local_candidates.clone()
+        kind
+        imdb_id: imdb_id.clone()
+        season
+        episode
+        caps
+    }
+    race(query, .FirstPick, DEADLINES)
+}
+
+/// Lets callers who ask the same thing at the same time share one race, such as the pre-warmer
+/// and a click on Play. Keeps nothing once a race is over.
+///
+/// Give each task its own handle with `share`, and give every handle back with `release`.
+pub struct SharedRaces { priv flights: std.sync.SingleFlight<str, RaceResult, std.tasks.NoError> }
+
+pub fn SharedRaces.new() -> SharedRaces { SharedRaces { flights: std.sync.SingleFlight.new() } }
+
+pub fn SharedRaces.share(races: SharedRaces) -> SharedRaces {
+    SharedRaces { flights: races.flights.share() }
+}
+
+pub fn SharedRaces.release(move races: SharedRaces) {
+    let SharedRaces { flights } = move races
+    std.sync.SingleFlight.release(move flights)
+}
+
+/// `race_sources`, joining an identical race that is already running. If the caller's task is
+/// cancelled while it waits, only the local streams come back.
+pub fn SharedRaces.race_sources(
+    races: SharedRaces,
+    addons: Vec<keeno.net.stremio.AddonConfig>,
+    torbox: Option<keeno.net.torbox.TorBoxConfig>,
+    local_candidates: Vec<keeno.net.stremio.ResolvedStream>,
+    kind: keeno.core.MediaKind,
+    imdb_id: str,
+    season: Option<u32>,
+    episode: Option<u32>,
+    caps: keeno.core.models.ClientCaps,
+) -> RaceResult needs { keeno.net.HttpsClient, std.tasks.Tasks } {
+    let query = Query {
+        addons: addons.clone()
+        torbox: torbox.clone()
+        local_candidates: local_candidates.clone()
+        kind
+        imdb_id: imdb_id.clone()
+        season
+        episode
+        caps
+    }
+    race_shared(races, query, .Everything, DEADLINES)
+}
+
+/// `race_to_play`, joining an identical one that is already running. It never joins a
+/// `race_sources`, which may still have seconds to go. If the caller's task is cancelled while it
+/// waits, only the local streams come back.
+pub fn SharedRaces.race_to_play(
+    races: SharedRaces,
+    addons: Vec<keeno.net.stremio.AddonConfig>,
+    torbox: Option<keeno.net.torbox.TorBoxConfig>,
+    local_candidates: Vec<keeno.net.stremio.ResolvedStream>,
+    kind: keeno.core.MediaKind,
+    imdb_id: str,
+    season: Option<u32>,
+    episode: Option<u32>,
+    caps: keeno.core.models.ClientCaps,
+) -> RaceResult needs { keeno.net.HttpsClient, std.tasks.Tasks } {
+    let query = Query {
+        addons: addons.clone()
+        torbox: torbox.clone()
+        local_candidates: local_candidates.clone()
+        kind
+        imdb_id: imdb_id.clone()
+        season
+        episode
+        caps
+    }
+    race_shared(races, query, .FirstPick, DEADLINES)
+}
+
+priv fn race_shared(races: SharedRaces, query: Query, goal: Goal, deadlines: Deadlines) -> RaceResult
+    needs { keeno.net.HttpsClient, std.tasks.Tasks } {
+    let nothing_asked = settle(query, [Slot {} for _ in query.addons], .TimedOut)
+    let key = "$goal ${query_key(query)}"
+    let outcome = races.flights.run_cloned(key, { => .Ok(race(query, goal, deadlines)) }) catch {
+        std.tasks.Cancelled {} => return nothing_asked
+    }
+    match move outcome {
+        .Ok(result) => result
+        .Err(_) => nothing_asked
+    }
+}
+
+/// Equal for equal queries. A digest, because the query holds credentials.
+priv fn query_key(query: Query) -> str {
+    let parts: Vec<str> = ["${query.kind} ${query.imdb_id} ${query.season} ${query.episode} ${query.caps}"]
+    for addon in query.addons { parts.push("$addon ${addon.manifest_url.expose()}") }
+    if query.torbox is .Some(config) { parts.push("$config ${config.api_key.expose()}") }
+    for stream in query.local_candidates { parts.push("$stream ${stream.url.expose()}") }
+    std.enc.hex_32(std.hash.blake3(std.bytes.of_str(std.text.join(parts, "\n"))))
+}
+
+// ---------------------------------------------------------------- the race
+
+priv fn race(query: Query, goal: Goal, deadlines: Deadlines) -> RaceResult
+    needs { keeno.net.HttpsClient, std.tasks.Tasks } {
+    let slots = [Slot {} for _ in query.addons]
+    if goal == .FirstPick && best_so_far(query, slots) == .FullQuality {
+        return settle(query, slots, .NotNeeded)
+    }
+    let unanswered: SourceFailure = .TimedOut
+    let events = std.sync.Channel.unbounded<Event>()
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        // First, so that blocked addons can never keep it from getting a thread.
+        tasks.push_linear(fork { watch_deadlines(events, deadlines) })
+        for i in 0..query.addons.len() { tasks.push_linear(fork { ask(events, query, i) }) }
+
+        let late = false
+        while slots.any({ slot => slot.phase != .Done }) {
+            // Fails only when the caller's own scope was cancelled.
+            let event = events.recv() catch { std.sync.ChannelClosed {} => break }
+            if event is .HardDeadline { break }
+            if event is .SoftDeadline { late = true }
+            record(mut slots, move event)
+            let best = best_so_far(query, slots)
+            if late && best != .Nothing { break }
+            if goal == .FirstPick && best == .FullQuality {
+                unanswered = .NotNeeded
+                break
+            }
+        }
+        std.tasks.scope_token().cancel()
+        tasks.drain_with { move task => std.tasks.Task.join_ok(move task) }
+    }
+    std.sync.Channel.release(move events)
+    settle(query, slots, unanswered)
+}
+
+priv fn watch_deadlines(events: std.sync.Channel<Event>, deadlines: Deadlines)
+    needs { std.tasks.Tasks } {
+    std.tasks.sleep(std.time.millis(deadlines.soft_ms)) catch {
+        std.tasks.Cancelled {} => return
+    }
+    let _ = events.try_send(.SoftDeadline)
+    std.tasks.sleep(std.time.millis(deadlines.hard_ms - deadlines.soft_ms)) catch {
+        std.tasks.Cancelled {} => return
+    }
+    let _ = events.try_send(.HardDeadline)
+}
+
+/// Asks one addon, then TorBox about the torrents it named without a link. The streams are
+/// reported before TorBox is asked, so a slow check can't hold them back.
+priv fn ask(events: std.sync.Channel<Event>, query: Query, slot: u64)
+    needs { keeno.net.HttpsClient } {
+    let .Some(addon) = query.addons.get_view(slot) else { return }
+    let (kind, season, episode) = (query.kind, query.season, query.episode)
+    let streams = keeno.net.stremio.fetch_streams(addon, kind, query.imdb_id, season, episode) catch {
+        e => {
+            let _ = events.try_send(.Failed { slot, failure: .Addon(e) })
+            return
+        }
+    }
+    let hashes: Vec<str> = []
+    for stream in streams {
+        if !stream.has_url() && stream.info_hash is .Some(hash) { hashes.push(hash.clone()) }
+    }
+    let checking = query.torbox.is_some() && !hashes.is_empty()
+    let _ = events.try_send(.Streams { slot, streams, checking })
+    if !checking { return }
+    let .Some(torbox) = query.torbox else { return }
+    let known = keeno.net.torbox.check_cached(torbox, hashes) catch {
+        e => {
+            let _ = events.try_send(.Failed { slot, failure: .TorBox(e) })
+            return
+        }
+    }
+    let cached = [hash.clone() for hash in hashes if known.get_cloned_str(hash) == .Some(true)]
+    let _ = events.try_send(.Cached { slot, hashes: cached })
+}
+
+priv fn record(mut slots: Vec<Slot>, move event: Event) {
+    match move event {
+        .Streams { slot, streams, checking } => {
+            // Without a link only TorBox can play a torrent, so an addon's own badge says nothing.
+            for stream in mut streams {
+                if !stream.has_url() { stream.candidate.cached = false }
+            }
+            slots[slot].streams = streams
+            slots[slot].phase = if checking { .Checking } else { .Done }
+        }
+        .Cached { slot, hashes } => {
+            for stream in mut slots[slot].streams {
+                if !stream.has_url() && stream.info_hash is .Some(hash) && hashes.contains(hash) {
+                    stream.candidate.cached = true
+                    stream.candidate.source_kind = .TorBox
+                }
+            }
+            slots[slot].phase = .Done
+        }
+        .Failed { slot, failure } => {
+            slots[slot].failure = .Some(failure)
+            slots[slot].phase = .Done
+        }
+        .SoftDeadline | .HardDeadline => {}
+    }
+}
+
+// ---------------------------------------------------------------- results
+
+@derive(Copy, std.Eq)
+priv enum Best {
+    /// Nothing the client can start right now.
+    Nothing
+    Instant
+    /// Instant, as sharp as the client's screen, and not filmed in a cinema.
+    FullQuality
+}
+
+priv fn best_so_far(query: Query, slots: Vec<Slot>) -> Best {
+    let candidates = [stream.candidate.clone() for stream in query.local_candidates]
+    for slot in slots {
+        for stream in slot.streams { candidates.push(stream.candidate.clone()) }
+    }
+    let .Some(best) = keeno.core.ranker.pick_best(candidates, query.caps) else { return .Nothing }
+    if !best.candidate.is_instant() { return .Nothing }
+    // Either side may fill the screen: widescreen films lose height and 4:3 ones lose width.
+    let fills = best.candidate.width >= query.caps.max_width || best.candidate.height >= query.caps.max_height
+    if fills && best.candidate.quality_tag != .Cam { .FullQuality } else { .Instant }
+}
+
+/// `unanswered` is what to report for addons that were still working.
+priv fn settle(query: Query, slots: Vec<Slot>, unanswered: SourceFailure) -> RaceResult {
+    let source_errors: Vec<SourceError> = []
+    for i in 0..query.addons.len() {
+        let failure: Option<SourceFailure> = match slots[i].phase {
+            .Asked => .Some(unanswered)
+            .Checking => .Some(if unanswered == .TimedOut { .TorBox(.TimedOut) } else { unanswered })
+            .Done => slots[i].failure
+        }
+        if failure is .Some(why) {
+            source_errors.push(SourceError { addon_id: query.addons[i].id.clone(), failure: why })
+        }
+    }
+    RaceResult { streams: rank(distinct(query, slots), query.caps), source_errors }
+}
+
+/// Every stream once, local ones first and then by addon priority. Of two that lead to the same
+/// file, a cached one is kept over one that isn't, and otherwise the first.
+priv fn distinct(query: Query, slots: Vec<Slot>) -> Vec<keeno.net.stremio.ResolvedStream> {
+    let order = [i for i in 0..query.addons.len()]
+    order.sort_by { a, b => query.addons[b].priority.cmp(query.addons[a].priority).then(a.cmp(b)) }
+    let all = query.local_candidates.clone()
+    for i in order { all.append_cloned(slots[i].streams) }
+
+    let secret = std.text.join([addon.manifest_url.expose().to_owned() for addon in query.addons], " ")
+    let seen = keeno.net.torbox.keyed_map<u64>(secret)
+    let kept: Vec<keeno.net.stremio.ResolvedStream> = []
+    for stream in all {
+        let key = same_file_key(stream)
+        if seen.get_cloned_str(key) is .Some(at) {
+            if stream.candidate.cached && !kept[at].candidate.cached { kept[at] = stream.clone() }
+        } else {
+            seen.insert(key, kept.len())
+            kept.push(stream.clone())
+        }
+    }
+    kept
+}
+
+priv fn same_file_key(stream: keeno.net.stremio.ResolvedStream) -> str {
+    if stream.has_url() { return "url ${stream.url.expose()}" }
+    match stream.info_hash {
+        .Some(hash) => "torrent $hash ${stream.file_index}"
+        .None => "id ${stream.candidate.id}"
+    }
+}
+
+/// Best first. The ranker breaks its last ties by id, so each candidate goes in under its
+/// position: equally good streams keep their order, and addons may reuse each other's ids.
+priv fn rank(
+    streams: Vec<keeno.net.stremio.ResolvedStream>,
+    caps: keeno.core.models.ClientCaps,
+) -> Vec<keeno.net.stremio.ResolvedStream> {
+    let candidates: Vec<keeno.core.models.StreamCandidate> = []
+    for i in 0..streams.len() {
+        let id = ""
+        std.text.push_u64_pad_start(mut id, i, 20, std.text.Char('0'))
+        candidates.push(keeno.core.models.StreamCandidate { id, ..streams[i].candidate.clone() })
+    }
+    let best_first: Vec<keeno.net.stremio.ResolvedStream> = []
+    for ranked in keeno.core.ranker.rank_streams(candidates, caps) {
+        let at = std.num.parse_u64(ranked.candidate.id) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        if streams.get_view(at) is .Some(stream) { best_first.push(stream.to_owned()) }
+    }
+    best_first
+}

@@ -5,24 +5,389 @@ priv fn status_of(url: str) -> u16 needs { HttpsClient } fails { HttpsError } {
 }
 
 test "FakeHttps answers known URLs and refuses the rest" {
-    let replies = [Canned { url: "https://a.test/manifest.json", response: Response { status: 200, body: [] } }]
+    let replies: Vec<Canned> = [Canned { url: "https://a.test/manifest.json", response: Response { status: 200, body: [] } }]
     provide { FakeHttps(replies) } {
         assert status_of("https://a.test/manifest.json")? == 200
+        assert (try status_of("https://a.test/manifest.json?x=1")) == .Err(HttpsError.Unreachable)
         assert (try status_of("https://b.test/")) == .Err(HttpsError.Unreachable)
     }
 }
 
-test "printing a request hides its URL and header values" {
+test "FakeHttps answers forked tasks" {
+    let a = Canned { url: "https://a.test/", response: Response { status: 200, body: b"a" } }
+    let b = Canned { url: "https://b.test/", response: Response { status: 404, body: [] } }
+    provide { std.tasks.PoolTasks, FakeHttps([a, b]) } {
+        scope {
+            let first = fork { status_of("https://a.test/")? }
+            let second = fork { status_of("https://b.test/")? }
+            assert std.tasks.Task.join(move first) == .Ok(200)
+            assert std.tasks.Task.join(move second) == .Ok(404)
+        }
+    }
+}
+
+test "FakeHttpsError fails every request" {
+    provide { FakeHttpsError(.TimedOut) } {
+        assert (try status_of("https://a.test/")) == .Err(HttpsError.TimedOut)
+    }
+}
+
+test "printing a request hides its URL, header values and body" {
     let req = Request {
+        method: .Post
         headers: [Header { name: "Authorization", value: std.Redacted.new("Bearer hunter2") }]
+        body: b"passw0rd"
         ..Request.get("https://addon.test/s3cret/manifest.json")
     }
     let shown = "$req"
     assert shown.contains("Authorization")
+    assert shown.contains("body_len: 8")
     assert !shown.contains("hunter2")
     assert !shown.contains("s3cret")
+    assert !shown.contains("passw0rd")
+    // The body as a list of byte values.
+    assert !shown.contains("112")
+}
+
+test "printing a response hides its body" {
+    let res = Response { status: 200, body: b"https://cdn.test/signed" }
+    assert "$res" == "Response { status: 200, body_len: 23 }"
 }
 
 test "the user agent names Keeno and its version" {
     assert user_agent() == "keeno/0.1.0"
+}
+
+// The tests below run the real `NSURLSession` against a server on 127.0.0.1.
+
+const OK_REPLY: str = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+
+/// Reads one request: its head, then as much body as `Content-Length` says.
+priv fn read_request(conn: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    while true {
+        let text = got.to_str() ?? ""
+        if (try text.find("\r\n\r\n")) is .Ok(head_end) {
+            let want = std.num.parse_u64(header_of(text, "content-length")) ?? 0
+            if got.len() >= head_end + 4 + want { return text }
+        }
+        if std.sys.Net.recv_upto(conn, mut got, 65536)? == 0 { return text }
+    }
+    ""
+}
+
+/// The value of header `name` (in lower case) in a raw request, or `""`.
+priv fn header_of(request: str, name: str) -> str {
+    for line in request.lines() {
+        let colon = line.find(":") ?? continue
+        let key = std.text.ascii_lower_str(line[0..colon].clone())
+        if key == name { return line[colon + 1..line.len()].trim().clone() }
+    }
+    ""
+}
+
+/// Answers one connection per reply and returns the requests. An empty reply answers nothing and
+/// waits for the client to hang up.
+priv fn serve(listener: std.os.Fd, replies: [str]) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let requests: Vec<str> = []
+    for reply in replies {
+        let conn = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        requests.push(read_request(conn)?)
+        // The client may hang up early on purpose.
+        std.sys.Net.send(conn, reply) ?? ()
+        if reply.is_empty() {
+            let rest = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(conn, mut rest, 1) ?? 0
+        }
+    }
+    requests
+}
+
+priv fn listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+}
+
+priv fn url_of(listener: std.os.Fd, path: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    "http://127.0.0.1:${std.sys.Net.local_port(listener)?}$path"
+}
+
+/// A finished exchange: what the client got, and what the server was sent.
+priv struct Exchange {
+    result: Result<Response, HttpsError>
+    requests: Vec<str>
+}
+
+/// Sends `req` to a server that answers with `replies`, one connection each.
+priv fn exchange(listener: std.os.Fd, replies: [str], req: Request) -> Exchange needs { HttpsClient, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    scope {
+        let server = fork { serve(listener, replies)? }
+        let result = try HttpsClient.send(req)
+        Exchange { result, requests: std.tasks.Task.join(move server)? }
+    }
+}
+
+@timeout(ms: 20000)
+test "LiveHttps sends a GET with the caller's headers and reads the answer" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, Live } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let req = Request {
+            headers: [Header { name: "Authorization", value: std.Redacted.new("Bearer t0ken") }]
+            ..Request.get(url_of(listener, "/a%20b/x|é?q=1%2C2&r=50%")?)
+        }
+        let got = exchange(listener, [OK_REPLY], req)?
+        assert got.result == .Ok(Response { status: 200, body: b"hello" })
+        // Escapes stay as they were; only what a URL can't hold gets encoded.
+        assert got.requests[0].starts_with("GET /a%20b/x%7C%C3%A9?q=1%2C2&r=50%25 HTTP/1.1\r\n")
+        assert header_of(got.requests[0], "authorization") == "Bearer t0ken"
+        assert header_of(got.requests[0], "user-agent") == user_agent()
+    }
+}
+
+@timeout(ms: 20000)
+test "LiveHttps sends a POST body and returns an error status as a response" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, Live } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let req = Request {
+            method: .Post
+            headers: [
+                Header { name: "Content-Type", value: std.Redacted.new("application/json") }
+                Header { name: "Authorization", value: std.Redacted.new("Bearer t0ken") }
+                Header { name: "user-agent", value: std.Redacted.new("custom/2") }
+            ]
+            body: b"{\"q\":\"dune\"}"
+            ..Request.get(url_of(listener, "/search")?)
+        }
+        let got = exchange(listener, ["HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno"], req)?
+        assert got.result == .Ok(Response { status: 401, body: b"no" })
+        assert got.requests[0].starts_with("POST /search HTTP/1.1\r\n")
+        assert got.requests[0].ends_with("\r\n\r\n{\"q\":\"dune\"}")
+        assert header_of(got.requests[0], "content-type") == "application/json"
+        assert header_of(got.requests[0], "authorization") == "Bearer t0ken"
+        assert header_of(got.requests[0], "user-agent") == "custom/2"
+    }
+}
+
+test "LiveHttps refuses URLs that aren't absolute http or https" {
+    provide { Live } {
+        for url in ["", "file:///etc/passwd", "ftp://a.test/x", "data:text/plain,hi", "/manifest.json", "a.test/x", "http://", "https:///x", "http://a.test/a b", "http://a.test/\r\nX: y", "http://[::1"] {
+            assert (try status_of(url)) == .Err(HttpsError.InvalidUrl)
+        }
+    }
+}
+
+test "LiveHttps refuses headers that could forge another" {
+    provide { Live } {
+        for header in [
+            Header { name: "Authorization", value: std.Redacted.new("Bearer t\n") }
+            Header { name: "X-A", value: std.Redacted.new("b\r\nX-C: d") }
+            Header { name: "X-A: b\r\nX-C", value: std.Redacted.new("d") }
+            Header { name: "", value: std.Redacted.new("d") }
+        ] {
+            let req = Request { headers: [header.clone()], ..Request.get("http://127.0.0.1:1/") }
+            assert (try HttpsClient.send(req)) == .Err(HttpsError.InvalidHeader)
+        }
+    }
+}
+
+test "LiveHttps reports a closed port as unreachable" {
+    provide { Live } {
+        assert (try status_of("http://127.0.0.1:1/test")) == .Err(HttpsError.Unreachable)
+    }
+}
+
+@timeout(ms: 20000)
+test "LiveHttps accepts a body of exactly max_bytes and refuses one byte more" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, Live } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let fits = Request { max_bytes: 5, ..Request.get(url_of(listener, "/")?) }
+        let over = Request { max_bytes: 4, ..Request.get(url_of(listener, "/")?) }
+        // The size is announced up front, or only found out while reading.
+        for reply in [OK_REPLY, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello"] {
+            assert exchange(listener, [reply.clone()], fits)?.result == .Ok(Response { status: 200, body: b"hello" })
+            assert exchange(listener, [reply.clone()], over)?.result == .Err(HttpsError.BodyTooLarge)
+        }
+    }
+}
+
+priv fn serve_gzip(listener: std.os.Fd, packed: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let conn = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let _ = read_request(conn)?
+    std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ${packed.len()}\r\nConnection: close\r\n\r\n")?
+    std.sys.Net.send(conn, packed)?
+}
+
+@timeout(ms: 20000)
+test "LiveHttps counts max_bytes after decompression" {
+    let zeros: Vec<u8> = Vec.filled(100_000, 0)
+    let packed = std.compress.gzip.compress(zeros)
+    assert packed.len() < 10_000
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, Live } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let req = Request { max_bytes: 10_000, ..Request.get(url_of(listener, "/")?) }
+        scope {
+            let server = fork { serve_gzip(listener, packed) ?? () }
+            let result = try HttpsClient.send(req)
+            std.tasks.Task.join_ok(move server)
+            assert result == .Err(HttpsError.BodyTooLarge)
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "LiveHttps times out on a silent server and hangs up" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, Live } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let req = Request { timeout_ms: 200, ..Request.get(url_of(listener, "/")?) }
+        // The server finishes only because the client closed its connection.
+        assert exchange(listener, [""], req)?.result == .Err(HttpsError.TimedOut)
+    }
+}
+
+/// Sends a byte every 50 ms for four seconds, so the connection never goes idle.
+priv fn drip(listener: std.os.Fd) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.tasks.Cancelled } {
+    let conn = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let _ = read_request(conn)?
+    std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Length: 80\r\nConnection: close\r\n\r\n")?
+    for _ in 0..80 {
+        std.tasks.sleep(std.time.millis(50))?
+        std.sys.Net.send(conn, "x")?
+    }
+}
+
+@timeout(ms: 20000)
+test "LiveHttps limits the whole exchange, not just idle time" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, Live } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let req = Request { timeout_ms: 500, ..Request.get(url_of(listener, "/")?) }
+        scope {
+            let server = fork { drip(listener) ?? () }
+            let result = try HttpsClient.send(req)
+            std.tasks.Task.join_ok(move server)
+            assert result == .Err(HttpsError.TimedOut)
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "cancelling a task scope stops its LiveHttps request" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Live } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = url_of(listener, "/")?
+        let started = std.sys.Clock.now()
+        scope {
+            let server = fork { serve(listener, [""])? }
+            let gave_up = try {
+                let _ = with_timeout(std.time.millis(200)) { status_of(url) ?? 0 }
+                false
+            } catch { std.tasks.Timeout { .. } => true }
+            let _ = std.tasks.Task.join(move server)?
+            assert gave_up
+        }
+        // Far below the request's own ten seconds.
+        assert std.sys.Clock.now() - started < 5_000_000_000
+    }
+}
+
+priv fn redirect_to(status: str, url: str) -> str {
+    "HTTP/1.1 $status\r\nLocation: $url\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+}
+
+@timeout(ms: 20000)
+test "LiveHttps keeps the token on a same-origin redirect and drops it on any other" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, Live } {
+        let api = listen()?
+        defer std.sys.Net.close_quiet(move api)
+        let cdn = listen()?
+        defer std.sys.Net.close_quiet(move cdn)
+        let to_self = redirect_to("302 Found", "/next")
+        let to_cdn = redirect_to("302 Found", url_of(cdn, "/file")?)
+        let req = Request {
+            headers: [
+                Header { name: "Authorization", value: std.Redacted.new("Bearer t0ken") }
+                Header { name: "X-Api-Key", value: std.Redacted.new("k3y") }
+                Header { name: "Range", value: std.Redacted.new("bytes=0-4") }
+            ]
+            ..Request.get(url_of(api, "/start")?)
+        }
+        scope {
+            let cdn_server = fork { serve(cdn, [OK_REPLY]) ?? [] }
+            let at_api = try exchange(api, [to_self, to_cdn], req)
+            let at_cdn = std.tasks.Task.join_ok(move cdn_server)
+            let got = at_api?
+            assert got.result == .Ok(Response { status: 200, body: b"hello" })
+            assert got.requests[1].starts_with("GET /next ")
+            assert header_of(got.requests[1], "authorization") == "Bearer t0ken"
+            assert header_of(got.requests[1], "x-api-key") == "k3y"
+            assert at_cdn[0].starts_with("GET /file ")
+            assert header_of(at_cdn[0], "range") == "bytes=0-4"
+            assert !at_cdn[0].contains("t0ken")
+            assert !at_cdn[0].contains("k3y")
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "LiveHttps never re-sends a body to another origin" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, Live } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let req = Request { method: .Post, body: b"s3cret", ..Request.get(url_of(listener, "/")?) }
+        let got = exchange(listener, [redirect_to("307 Temporary Redirect", "http://127.0.0.1:1/")], req)?
+        assert got.result == .Ok(Response { status: 307, body: [] })
+    }
+}
+
+@timeout(ms: 20000)
+test "LiveHttps keeps no cookies between requests" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, Live } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let req = Request.get(url_of(listener, "/")?)
+        let sets = "HTTP/1.1 200 OK\r\nSet-Cookie: sid=1; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        assert exchange(listener, [sets], req)?.result == .Ok(Response { status: 200, body: [] })
+        assert header_of(exchange(listener, [OK_REPLY], req)?.requests[0], "cookie") == ""
+    }
+}
+
+/// Answers `count` connections with the first line of their request.
+priv fn echo_lines(listener: std.os.Fd, count: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    for _ in 0..count {
+        let conn = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        let line = read_request(conn)?.lines().get(0) ?? ""
+        std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Length: ${line.len()}\r\nConnection: close\r\n\r\n$line")?
+    }
+}
+
+@timeout(ms: 20000)
+test "LiveHttps gives each concurrent task its own answer" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, Live } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { echo_lines(listener, 24) ?? () }
+            let clients = Vec.new_linear<std.tasks.Task<bool, HttpsError>>()
+            for i in 0..24 {
+                clients.push_linear(fork {
+                    let body = HttpsClient.send(Request.get("http://127.0.0.1:$port/$i"))?.body
+                    body == std.bytes.of_str("GET /$i HTTP/1.1")
+                })
+            }
+            let right: u64 = 0
+            clients.drain_with { move client => if std.tasks.Task.join(move client) == .Ok(true) { right += 1 } }
+            std.tasks.Task.join_ok(move server)
+            assert right == 24
+        }
+    }
 }

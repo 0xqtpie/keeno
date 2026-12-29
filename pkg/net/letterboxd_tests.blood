@@ -1,0 +1,257 @@
+namespace keeno.net.letterboxd
+
+// Shaped like the real feed: a rated film, a rewatch with no rating, a series, and a list post.
+priv const FEED: str = """
+    <?xml version='1.0' encoding='utf-8'?>
+    <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:letterboxd="https://letterboxd.com" xmlns:tmdb="https://themoviedb.org">
+    <channel>
+    <title>Letterboxd - Ana</title>
+    <link>https://letterboxd.com/ana/</link>
+    <atom:link rel="self" href="https://letterboxd.com/ana/rss/" type="application/rss+xml"/>
+    <item> <title>Rome, Open City, 1945 - ★★★★½</title> <link>https://letterboxd.com/ana/film/rome-open-city/</link> <guid isPermaLink="false">letterboxd-review-1</guid> <pubDate>Sun, 3 Mar 2024 10:11:12 +1300</pubDate> <letterboxd:watchedDate>2024-03-02</letterboxd:watchedDate> <letterboxd:rewatch>No</letterboxd:rewatch> <letterboxd:filmTitle>Rome, Open City</letterboxd:filmTitle> <letterboxd:filmYear>1945</letterboxd:filmYear> <letterboxd:memberRating>4.5</letterboxd:memberRating> <tmdb:movieId>307</tmdb:movieId> <description><![CDATA[ <p><img src="https://a.ltrbxd.com/x.jpg?v=1&w=2"/></p> <p>Raw & <item> devastating.</p> ]]></description> <dc:creator>Ana</dc:creator></item>
+    <item> <title>Schindler&#039;s List, 1993</title> <link>https://letterboxd.com/ana/film/schindlers-list/1/</link> <letterboxd:watchedDate>2024-02-10</letterboxd:watchedDate> <letterboxd:rewatch>Yes</letterboxd:rewatch> <letterboxd:filmTitle>Schindler&#039;s List</letterboxd:filmTitle> <letterboxd:filmYear>1993</letterboxd:filmYear> <tmdb:movieId>424</tmdb:movieId></item>
+    <item> <letterboxd:filmTitle><![CDATA[Fleabag & Friends]]></letterboxd:filmTitle> <letterboxd:memberRating>5.0</letterboxd:memberRating> <tmdb:tvId>67070</tmdb:tvId></item>
+    <item> <title>My favourites</title> <link>https://letterboxd.com/ana/list/my-favourites/</link> <guid isPermaLink="false">letterboxd-list-9</guid> <description><![CDATA[<ul><li>Heat</li></ul>]]></description></item>
+    </channel>
+    </rss>
+"""
+
+/// A feed holding one item with the given fields.
+priv fn feed_of(fields: str) -> str { "<rss><channel><item>$fields</item></channel></rss>" }
+
+priv fn rating_of(text: str) -> Option<u8> fails { Error } {
+    parse_rss(feed_of("<letterboxd:filmTitle>F</letterboxd:filmTitle><letterboxd:memberRating>$text</letterboxd:memberRating>"))?[0].rating_half_stars
+}
+
+priv fn reply(url: str, status: u16, body: str) -> keeno.net.Canned {
+    keeno.net.Canned { url: url.clone(), response: keeno.net.Response { status, body: std.bytes.of_str(body) } }
+}
+
+test "the feed gives each film with its rating, date, TMDb id and slug" {
+    let entries = parse_rss(FEED)?
+    assert entries.len() == 3
+    assert entries[0] == DiaryEntry {
+        title: "Rome, Open City", year: .Some(1945), rating_half_stars: .Some(9), watched_date: .Some("2024-03-02")
+        rewatch: false, tmdb_movie_id: .Some(307), slug: .Some("rome-open-city")
+        link: .Some("https://letterboxd.com/ana/film/rome-open-city/")
+    }
+    assert entries[1].title == "Schindler's List"
+    assert entries[1].rewatch
+    assert entries[1].rating_half_stars is .None
+    assert entries[1].slug == .Some("schindlers-list")
+    assert entries[2] == DiaryEntry { title: "Fleabag & Friends", rating_half_stars: .Some(10), tmdb_tv_id: .Some(67070) }
+}
+
+test "ratings are whole numbers of half stars from 0.5 to 5" {
+    assert rating_of("0.5")? == .Some(1)
+    assert rating_of("3.5")? == .Some(7)
+    assert rating_of("4")? == .Some(8)
+    assert rating_of("5.0")? == .Some(10)
+    for bad in ["0", "5.5", "3.3", "-1", "1e400", "nan", "inf", "", "★★★"] { assert rating_of(bad)? is .None }
+}
+
+test "bad values in a feed are dropped without losing the film" {
+    let entries = parse_rss(feed_of("""
+        <letterboxd:filmTitle>F</letterboxd:filmTitle><letterboxd:filmYear>99999999999999999999</letterboxd:filmYear>
+        <letterboxd:watchedDate>yesterday!</letterboxd:watchedDate><tmdb:movieId>-3</tmdb:movieId><tmdb:tvId>18446744073709551615</tmdb:tvId>
+        <link>javascript:alert(1)//film/../../x</link>
+    """))?
+    assert entries == [DiaryEntry { title: "F" }]
+}
+
+test "a damaged, cut short, or foreign document fails instead of looking empty" {
+    for bad in ["", "not xml", "<html><body>Just a moment...</body></html>", "<rss><channel><item", "<rss><channel></channel>", "<rss><item a=b></item></rss>", "<rss>&\u{0}</rss>"] {
+        assert (try parse_rss(bad)) == .Err(Error.Malformed)
+    }
+    assert (try parse_rss(b"<rss>\xff\xfe</rss>")) == .Err(Error.Malformed)
+    assert parse_rss("<rss><channel></channel></rss>")?.is_empty()
+}
+
+test "a feed cut at any byte fails cleanly" {
+    let bytes = std.bytes.of_str(FEED)
+    // Only whitespace can follow the closing tag, so every shorter prefix lacks it.
+    let end = FEED.find("</rss>")?
+    for n in 0..end { assert (try parse_rss(bytes.view_range(0, n))) == .Err(Error.Malformed) }
+}
+
+test "a feed can't name an external entity" {
+    let feed = "<!DOCTYPE rss [<!ENTITY x SYSTEM \"file:///etc/passwd\">]>${feed_of("<letterboxd:filmTitle>&x;</letterboxd:filmTitle>")}"
+    assert parse_rss(feed)?[0].title == "&x;"
+}
+
+test "a watchlist export keeps quoted titles, missing years and CRLF lines" {
+    let items = parse_watchlist_csv("""
+        Date,Name,Year,Letterboxd URI\r
+        2024-01-05,"Rome, Open City",1945,https://boxd.it/29Qs\r
+        2024-01-06,"The ""Teddy"" Boys",,https://boxd.it/abc\r
+        \r
+        2024-01-07,花樣年華,2000,https://boxd.it/ghi\r
+        2024-01-08,,1999,https://boxd.it/untitled\r
+        2024-01-09,Short row
+    """)?
+    assert items == [
+        WatchlistItem { title: "Rome, Open City", year: .Some(1945), link: .Some("https://boxd.it/29Qs") },
+        WatchlistItem { title: "The \"Teddy\" Boys", link: .Some("https://boxd.it/abc") },
+        WatchlistItem { title: "花樣年華", year: .Some(2000), link: .Some("https://boxd.it/ghi") },
+        WatchlistItem { title: "Short row" },
+    ]
+}
+
+test "a ratings export reads half stars" {
+    let entries = parse_ratings_csv("Date,Name,Year,Letterboxd URI,Rating\n2024-01-05,Heat,1995,https://boxd.it/2a,3.5\n2024-01-05,Cats,2019,https://boxd.it/2b,0.5\n2024-01-05,Unrated,2019,https://boxd.it/2c,\n")?
+    assert entries.map({ e => e.rating_half_stars }) == [Option.Some(7), Option.Some(1), Option.None]
+    // The date is when it was rated, which must not pass for a viewing.
+    assert entries[0].watched_date is .None
+}
+
+test "a watched export lists films without dates" {
+    let entries = parse_watched_csv("Date,Name,Year,Letterboxd URI\n2024-01-05,Heat,1995,https://boxd.it/2a\n")?
+    assert entries == [DiaryEntry { title: "Heat", year: .Some(1995), link: .Some("https://boxd.it/2a") }]
+}
+
+test "a diary export reads the watched date, not the logged date" {
+    let entries = parse_diary_csv("Date,Name,Year,Letterboxd URI,Rating,Rewatch,Tags,Watched Date\n2024-01-05,Heat,1995,https://boxd.it/2a,4.5,Yes,\"crime, la\",2024-01-04\n")?
+    assert entries == [DiaryEntry {
+        title: "Heat", year: .Some(1995), rating_half_stars: .Some(9), watched_date: .Some("2024-01-04")
+        rewatch: true, link: .Some("https://boxd.it/2a")
+    }]
+}
+
+test "columns follow the header, and a file without one uses the usual order" {
+    let moved = parse_ratings_csv("\u{feff}Rating,YEAR,Name\n2.5,1995,Heat\n")?
+    assert moved == [DiaryEntry { title: "Heat", year: .Some(1995), rating_half_stars: .Some(5) }]
+    let bare = parse_ratings_csv("2024-01-05,Heat,1995,https://boxd.it/2a,3.5\n")?
+    assert bare == [DiaryEntry { title: "Heat", year: .Some(1995), rating_half_stars: .Some(7), link: .Some("https://boxd.it/2a") }]
+    // A film can be called "Name" without passing for a header.
+    assert parse_watchlist_csv("2024-01-05,Name,1995,https://boxd.it/2a\n")?.len() == 1
+}
+
+test "an empty export has no films and an unclosed quote fails" {
+    assert parse_watchlist_csv("")?.is_empty()
+    assert parse_watchlist_csv("Date,Name,Year,Letterboxd URI\n")?.is_empty()
+    assert (try parse_watchlist_csv("Date,Name,Year\n2024-01-05,\"Heat,1995\n")) == .Err(Error.Malformed)
+    assert parse_watchlist_csv(b"2024-01-05,\xff\xfe,1995\n")?[0].title == "\u{fffd}\u{fffd}"
+}
+
+// Both generations of Letterboxd's poster grid.
+priv const GRID: str = """
+    <!DOCTYPE html><html><head><script>if (a < b) { x = '<div data-film-slug="from-script">' }</script></head><body>
+    <!-- <div data-film-slug="commented-out"></div> -->
+    <a href=/ana/ class=avatar><img src="a.jpg" alt="Ana"></a>
+    <ul class="poster-list">
+    <li class="poster-container"><div class="film-poster" data-film-id="1" data-film-slug="rome-open-city" data-target-link="/film/rome-open-city/" data-film-release-year="1945"><img src="e.png" alt="Rome, Open City"/><span class="frame"></span></div></li>
+    <li class="poster-container"><div data-film-slug="schindlers-list" data-film-name="Schindler&#039;s List"><img alt="ignored"></div></li>
+    <li class="griditem"><div class="react-component" data-component-class="LazyPoster" data-item-name="In the Mood for Love (2000)" data-item-slug="in-the-mood-for-love" data-item-link="/film/in-the-mood-for-love/"><div class="film-poster" data-film-slug="in-the-mood-for-love"><img alt="Poster for In the Mood for Love (2000)"></div></div></li>
+    <li><div data-target-link='/film/heat-1995/'><img alt='Poster for Heat (1995)'></div></li>
+    <li><div data-film-slug="no-title-here"></div></li>
+    <li><div data-target-link="/ana/list/noir/"></div></li>
+    </ul></body></html>
+"""
+
+test "a watchlist page gives each poster once, whichever markup it uses" {
+    assert parse_watchlist_html(GRID).map({ i => (i.title.clone(), i.year, (i.slug ?? "").clone()) }) == [
+        ("Rome, Open City", Option.Some(1945), "rome-open-city"),
+        ("Schindler's List", Option.None, "schindlers-list"),
+        ("In the Mood for Love", Option.Some(2000), "in-the-mood-for-love"),
+        ("Heat", Option.Some(1995), "heat-1995"),
+        ("no title here", Option.None, "no-title-here"),
+    ]
+    assert parse_watchlist_html(GRID)[0].link == .Some("https://letterboxd.com/film/rome-open-city/")
+}
+
+// Taken from a real page in December 2026.
+priv const MORE: str = "<div class=\"pagination\"> <div class=\"paginate-nextprev paginate-disabled\"><span class=\"previous\">Newer</span></div> <div class=\"paginate-nextprev\"><a class=\"next\" href=\"/ana/watchlist/page/2/\">Older</a></div></div>"
+priv const LAST: str = "<div class=\"pagination\"> <div class=\"paginate-nextprev\"><a class=\"previous\" href=\"/ana/watchlist/\">Newer</a></div> <div class=\"paginate-nextprev paginate-disabled\"><span class=\"next\">Older</span></div></div>"
+priv const CHALLENGE: str = "<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><form action=\"/ana/watchlist/page/3/?__cf_chl_f_tk=x\"><a class=\"next\">Verify you are human</a></form></body></html>"
+
+priv fn list_page(total: str, posters: str, pagination: str) -> str {
+    "<html><body class=\"screen-member-child-page watchlist wide\"><div class=\"cols-2 js-watchlist-content\" data-num-entries=\"$total\">$posters$pagination</div></body></html>\n"
+}
+
+test "a watchlist page says whether more follow, and nothing else gets to" {
+    let film = "<div data-item-slug=\"heat-1995\" data-item-name=\"Heat (1995)\"></div>"
+    let first = parse_watchlist_page(list_page("29", film, MORE))
+    assert first.items.len() == 1 && first.total == .Some(29) && first.next == .More
+    assert parse_watchlist_page(list_page("29", film, LAST)).next == .Last
+    // A short list has no pagination.
+    assert parse_watchlist_page(list_page("1", film, "")).next == .Last
+    // A pagination line that has changed says nothing.
+    assert parse_watchlist_page(list_page("29", film, "<div class=\"pagination\"><a href=\"/ana/watchlist/page/2/\">Older</a></div>")).next == .Unknown
+
+    for page in [CHALLENGE, "", "<html></html>", list_page("many", "", LAST), "<html><body>$film$LAST</body></html>"] {
+        let found = parse_watchlist_page(page)
+        assert found.total is .None && found.next == .Unknown
+    }
+    // Cut anywhere before its end, a page proves nothing.
+    let whole = list_page("1", film, LAST)
+    for n in 0..whole.trim_end().len() {
+        let cut = parse_watchlist_page(whole[..n].clone())
+        assert cut.total is .None && cut.next == .Unknown
+    }
+}
+
+test "a year in a film's own title stays there" {
+    let items = parse_watchlist_html("<div data-item-slug='blade-runner-2049' data-item-name='Blade Runner 2049 (2017)'><div data-item-slug='a' data-item-name='(1945)'><div data-item-slug='b' data-item-name='ééé (19x5)'>")
+    assert items.map({ i => i.title.clone() }) == ["Blade Runner 2049", "(1945)", "ééé (19x5)"]
+    assert items[0].year == .Some(2017)
+}
+
+test "hostile slugs are refused" {
+    for slug in ["../../admin", "a/b", "a b", "a?x=1", "é", ""] {
+        assert parse_watchlist_html("<div data-film-slug=\"$slug\" data-film-name=\"X\">").is_empty()
+    }
+}
+
+test "broken pages never trap" {
+    for page in ["", "<", "<a", "<a ", "<a b", "<a b=", "<a b='", "<a b=c", "< a>", "<!--", "<script>", "</", "<img alt=x>", "é<é>é", "<div data-film-slug>"] {
+        assert parse_watchlist_html(page).is_empty()
+    }
+    let bytes = std.bytes.of_str(GRID)
+    for n in 0..bytes.len() {
+        assert parse_watchlist_html(std.text.from_utf8_lossy(bytes.view_range(0, n))).len() <= 5
+    }
+}
+
+test "only plain usernames reach a URL" {
+    for good in ["ana", "Ana_B-2"] { assert is_valid_handle(good) }
+    for bad in ["", "ana/../bob", "ana?x=1", "ana#", "ana b", "ana%2f", "@ana", "anä", "ana\n", "ana.evil.test", std.text.repeat("a", 65)] {
+        assert !is_valid_handle(bad)
+        provide { keeno.net.FakeHttps([]) } {
+            // Reaching the network would fail `Network` instead.
+            assert (try fetch_rss(bad)) == .Err(Error.InvalidHandle)
+            assert (try fetch_watchlist_page(bad, 1)) == .Err(Error.InvalidHandle)
+        }
+    }
+}
+
+test "fetching asks for the member's public pages" {
+    let replies: Vec<keeno.net.Canned> = [
+        reply("https://letterboxd.com/ana/rss/", 200, FEED),
+        reply("https://letterboxd.com/ana/watchlist/page/1/", 200, GRID),
+        reply("https://letterboxd.com/ana/watchlist/page/2/", 200, list_page("29", "", LAST)),
+        reply("https://letterboxd.com/ana/watchlist/page/3/", 200, CHALLENGE),
+    ]
+    provide { keeno.net.FakeHttps(replies) } {
+        assert fetch_rss("ana")?.len() == 3
+        assert fetch_watchlist_page("ana", 1)?.items.len() == 5
+        assert fetch_watchlist_page("ana", 0)?.items.len() == 5
+        assert fetch_watchlist_page("ana", 2)? == WatchlistPage { items: [], total: .Some(29), next: .Last }
+        assert (try fetch_watchlist_page("ana", 3)) == .Err(Error.Malformed)
+    }
+}
+
+test "each kind of refusal is told apart" {
+    let replies: Vec<keeno.net.Canned> = [
+        reply("https://letterboxd.com/gone/rss/", 404, ""),
+        reply("https://letterboxd.com/busy/rss/", 429, ""),
+        reply("https://letterboxd.com/wall/watchlist/page/1/", 403, "<html>Just a moment...</html>"),
+        reply("https://letterboxd.com/down/rss/", 503, ""),
+    ]
+    provide { keeno.net.FakeHttps(replies) } {
+        assert (try fetch_rss("gone")) == .Err(Error.NotFound)
+        assert (try fetch_rss("busy")) == .Err(Error.Blocked)
+        assert (try fetch_watchlist_page("wall", 1)) == .Err(Error.Blocked)
+        assert (try fetch_rss("down")) == .Err(Error.BadStatus { status: 503 })
+        assert (try fetch_rss("offline")) == .Err(Error.Network { error: .Unreachable })
+    }
+}
