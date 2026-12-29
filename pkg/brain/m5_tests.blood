@@ -62,7 +62,7 @@ test "live channels come from the playlists that are on, and never give away the
             }
         }
         provide { Api(config_for(temp.path())) } {
-            provide { keeno.brain.server.ApiExchange, http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+            provide { keeno.brain.server.ApiExchange } {
                 let server = http.TestServer.new(keeno.brain.server.http_config())?
                 let res = server.get("/api/v1/live/channels")
                 assert res.status == 200
@@ -70,15 +70,83 @@ test "live channels come from the playlists that are on, and never give away the
                 for secret in ["viewer", "hunter2", "s3cret", "get.php"] { assert !text.contains(secret) }
                 let live = res.json<LiveChannels>()?
                 assert live.channels.len() == 2 && !live.truncated
-                assert live.channels[0].name == "One" && live.channels[0].url is .None && live.channels[0].logo is .None
-                assert live.channels[1].group == "Free" && live.channels[1].url == Option.Some("https://open.test/two.m3u8")
+                assert live.channels[0].name == "One" && live.channels[0].logo is .None && live.channels[1].group == "Free"
                 assert live.source_errors.len() == 1 && live.source_errors[0].source_id == "down" && live.source_errors[0].reason == "unreachable"
 
-                // The player gets the whole address, by way of the channel's id.
-                let id = live.channels[0].id.clone()
-                let _ = events()
-                assert post(server, "/api/v1/remote/throw", "{\"channel_id\":\"$id\"}").status == 200
                 assert is_error(post(server, "/api/v1/remote/throw", "{\"channel_id\":\"nope\"}"), 404)
+            }
+        }
+    }
+}
+
+priv const IPTV_LIST: str = "https://iptv.example/list.m3u"
+
+/// Switches the playlist `tv` on or off and points it at `address`, behind the API's back.
+priv fn store_playlist(dir: str, address: str, enabled: bool) needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+    let store = keeno.store.Store.open(keeno.store.db_path(dir))?
+    defer keeno.store.Store.close(move store)
+    store.upsert_source(keeno.store.Source {
+        id: "tv", kind: .Live, name: "TV", config_json: std.Redacted.new("{\"url\":\"$address\"}"), enabled, priority: 0, created_at: 1
+    })?
+}
+
+test "an account inside a channel's own address reaches neither the list nor the event feed" {
+    // Nothing in the playlist's address hints at the account.
+    let playlist = "#EXTM3U\n#EXTINF:-1 tvg-logo=\"https://iptv.example/user/pass123/logo.png\",Cinema\nhttps://iptv.example/user/pass123/live.m3u8\n#EXTINF:-1 tvg-logo=\"https://logos.example/a.png?key=pass123\" group-title=\"https://iptv.example/user/pass123\",https://iptv.example/user/pass123/2.ts\nhttps://iptv.example/user/pass123/2.ts\n#EXTINF:-1 tvg-logo=\"https://logos.example/open.png\",Open\nhttps://viewer:pass123@iptv.example/3.ts\n"
+    let replies: Vec<keeno.net.Canned> = [page(IPTV_LIST, playlist)]
+    provide { Bench, keeno.net.FakeHttps(replies), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        store_playlist(temp.path(), IPTV_LIST, true)?
+        assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let res = server.get("/api/v1/live/channels")
+                let live = res.json<LiveChannels>()?
+                assert [c.name.clone() for c in live.channels] == ["Cinema", "Unnamed channel", "Open"]
+                assert live.channels[2].logo == Option.Some("https://logos.example/open.png")
+                let listed = res.body_text()?
+                assert !listed.contains("pass123") && !listed.contains("iptv.example")
+                for channel in live.channels {
+                    let thrown = post(server, "/api/v1/remote/throw", "{\"channel_id\":\"${channel.id}\"}")
+                    assert thrown.status == 200 && !thrown.body_text()?.contains("pass123")
+                    let heard = events()
+                    assert heard.len() == 1 && heard[0].contains("\"channel_id\":\"${channel.id}\"") && heard[0].contains("\"title\":\"${channel.name}\"")
+                    assert heard[0].contains("\"url\":null") && !heard[0].contains("pass123") && !heard[0].contains("iptv.example")
+                }
+            }
+        }
+    }
+}
+
+test "a listed channel can't be thrown once its playlist is off or points elsewhere" {
+    let moved = "https://iptv.example/other.m3u"
+    let replies: Vec<keeno.net.Canned> = [page(IPTV_LIST, "#EXTM3U\n#EXTINF:-1,One\nhttps://iptv.example/1.ts\n"), page(moved, "#EXTM3U\n#EXTINF:-1,Two\nhttps://iptv.example/2.ts\n")]
+    provide { Bench, keeno.net.FakeHttps(replies), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        store_playlist(temp.path(), IPTV_LIST, true)?
+        assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let throw_it = "/api/v1/remote/throw"
+                let list = "/api/v1/live/channels"
+                // Through the API, which forgets the channels, and behind its back, which only the store shows.
+                for step in 0..4u64 {
+                    store_playlist(temp.path(), IPTV_LIST, true)?
+                    let body = "{\"channel_id\":\"${server.get(list).json<LiveChannels>()?.channels[0].id}\"}"
+                    assert post(server, throw_it, body).status == 200 && events().len() == 1
+                    match step {
+                        0 => { assert post(server, "/api/v1/sources", "{\"id\":\"tv\",\"enabled\":false}").status == 200 }
+                        1 => { assert post(server, "/api/v1/sources", "{\"id\":\"tv\",\"config\":{\"url\":\"$moved\"}}").status == 200 }
+                        2 => store_playlist(temp.path(), IPTV_LIST, false)?
+                        _ => store_playlist(temp.path(), moved, true)?
+                    }
+                    assert is_error(post(server, throw_it, body), 404) && events().is_empty()
+                }
+                assert server.get(list).json<LiveChannels>()?.channels[0].name == "Two"
             }
         }
     }
@@ -408,6 +476,33 @@ priv fn playlist_of(server: http.TestServer, path: str) -> str needs { http.Exch
         std.sys.Clock.sleep(std.time.millis(20))
     }
     "too late"
+}
+
+test "a stream known only by its torrent's hash isn't offered for watching here" {
+    let replies: Vec<keeno.net.Canned> = [
+        page("https://addon.test/s3cret-config/stream/movie/tt0113277.json", "{\"streams\":[{\"name\":\"1080p WEB-DL x264\",\"url\":\"https://cdn.test/heat\"},{\"name\":\"2160p REMUX x265\",\"infoHash\":\"$HASH\"}]}")
+        page("https://api.torbox.app/v1/api/torrents/checkcached?hash=$HASH&format=list", "{\"success\":true,\"data\":[{\"hash\":\"$HASH\"}]}")
+    ]
+    provide { Bench, keeno.net.FakeHttps(replies), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_films(temp.path(), 1)?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                assert post(server, "/api/v1/sources", "{\"kind\":\"stremio_addon\",\"name\":\"Addon\",\"config\":{\"manifest_url\":\"$ADDON_URL\"}}").status == 201
+                assert post(server, "/api/v1/sources", "{\"kind\":\"torbox\",\"name\":\"TorBox\",\"config\":{\"api_key\":\"$TORBOX_KEY\"}}").status == 201
+                let streams = post(server, "/api/v1/streams/resolve", "{\"media_id\":\"heat\",\"fast\":false}").json<ResolveReply>()?.streams
+                let ready = ["${s.source} ${s.watch_here_ready}" for s in streams]
+                ready.sort_unstable()
+                assert ready == ["local true", "stremio_addon true", "torbox false"]
+                // TorBox has it cached, so without the flag a phone would offer it.
+                for s in streams { if s.source == "torbox" {
+                    assert s.instant && is_error(post(server, "/api/v1/hls/start", "{\"stream_token\":\"${s.token}\"}"), 409)
+                } }
+            }
+        }
+    }
 }
 
 /// Whether a process by that id is there, finished or not.
