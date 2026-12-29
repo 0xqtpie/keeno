@@ -1,0 +1,181 @@
+/// Discover, page by page. Cinemeta and the pictures are made up.
+namespace keeno.brain.api
+
+priv fn discover(server: http.TestServer, query: str) -> DiscoverReply needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    let res = server.get("/api/v1/discover$query")
+    assert res.status == 200
+    res.json<DiscoverReply>()?
+}
+
+priv fn ids_of(cards: Vec<Card>) -> Vec<str> { [c.id.clone() for c in cards] }
+
+test "Discover goes through a catalog page by page, and asks for each page once" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    let replies = [
+        list_page("movie/top", many_metas("Film", 1_000, 49)), list_page("movie/top/skip=40", many_metas("Film", 1_040, 12))
+        list_page("series/top/genre=Sci-Fi&skip=40", many_metas("Show", 3_000, 45)), list_page("movie/year/genre=2024", many_metas("New", 4_000, 3))
+        list_page("movie/top/genre=Western", ""), Timed { url: LARGE_POSTER.clone(), body: red_png(400, 600) }
+    ].to_vec()
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-discover")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { Api(online(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let first = discover(server, "?kind=movie&catalog=top")?
+                assert first.kind == "movie" && first.catalog == "top" && first.genre is .None && first.skip == 0 && first.note is .None
+                assert first.items.len() == 40 && first.has_more && first.items[0].id == "imdb:tt1000" && !first.items[0].in_library
+                let last = discover(server, "?kind=movie&catalog=top&skip=40")?
+                assert last.skip == 40 && last.items.len() == 12 && !last.has_more && last.items[0].id == "imdb:tt1040"
+                assert count_of(sent) == 2
+
+                // Kept for the next time, also under the names it has by default.
+                assert ids_of(discover(server, "")?.items) == ids_of(first.items) && discover(server, "?skip=40&limit=40")?.items.len() == 12
+                assert count_of(sent) == 2
+
+                let shows = discover(server, "?kind=series&genre=Sci-Fi&skip=40")?
+                assert shows.kind == "series" && shows.genre == .Some("Sci-Fi") && shows.items.len() == 40 && shows.items[0].kind == "series"
+                assert discover(server, "?catalog=year&genre=2024&limit=3")?.has_more && !discover(server, "?catalog=year&genre=2024")?.has_more
+                let none = discover(server, "?genre=Western")?
+                assert none.items.is_empty() && !none.has_more && none.note is .None
+
+                // A picture costs its own request and no question about the title.
+                let asked = count_of(sent)
+                assert server.get("/api/v1/art/imdb%3Att1039/poster_md").status == 200 && count_of(sent) == asked + 1
+            }
+        }
+    }
+}
+
+test "a page longer than Cinemeta's own goes on where that one ends" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    let replies = [
+        // Cinemeta dropped a title from its first 50, so the next ones start with one that was there.
+        list_page("movie/top", many_metas("Film", 1_000, 49)), list_page("movie/top/skip=49", many_metas("Film", 1_048, 50))
+        list_page("series/top", many_metas("Show", 2_000, 49))
+        list_page("series/top/skip=60", many_metas("Show", 3_000, 49)), list_page("series/top/skip=109", many_metas("Show", 3_048, 3))
+        list_page("movie/top/genre=War", many_metas("War", 5_000, 38)), list_page("movie/top/genre=War&skip=38", many_metas("War", 5_038, 50))
+    ].to_vec()
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-discover")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { Api(online(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let films = discover(server, "?limit=60")?
+                assert ids_of(films.items) == ["imdb:tt${1_000 + i}" for i in 0..60u64] && films.has_more
+                assert discover(server, "?limit=60")?.items.len() == 60 && count_of(sent) == 2
+                // What there is is shown when the rest doesn't come, which is tried again.
+                for _ in 0..2 {
+                    let shows = discover(server, "?kind=series&limit=60")?
+                    assert shows.items.len() == 49 && shows.has_more && shows.note is .None
+                }
+                assert count_of(sent) == 6
+                let last = discover(server, "?kind=series&limit=60&skip=60")?
+                assert last.items.len() == 51 && !last.has_more
+                // Unusable titles don't end the catalog early.
+                let war = discover(server, "?genre=War")?
+                assert war.items.len() == 40 && war.has_more
+            }
+        }
+    }
+}
+
+test "a title on Discover that the library has is the library's own, with the viewer's progress" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    let replies = [list_page("movie/top", "{\"id\":\"tt0113277\",\"name\":\"Heat, as Cinemeta has it\"},{\"id\":\"tt77\",\"name\":\"Other\"}")].to_vec()
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-discover")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let world = keeno.core.color_world.ColorWorld { ink_accent: keeno.core.color_world.Rgb8 { r: 171, g: 205, b: 239 }, ..keeno.core.color_world.default_world() }
+        provide { Api(online(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                assert ids_of(discover(server, "")?.items) == ["imdb:tt0113277", "imdb:tt77"]
+                // The page is kept, and what the library knows is looked up each time.
+                seed(temp.path())?
+                {
+                    let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+                    defer keeno.store.Store.close(move store)
+                    store.upsert_media(keeno.store.MediaItem { imdb_id: .Some("tt0113277"), palette_json: .Some(std.json.encode(world)), ..film("heat", "Heat") })?
+                }
+                let who = new_profile(server, "{\"name\":\"Ada\"}")?
+                assert post(server, "/api/v1/watch/progress", "{\"profile_id\":\"$who\",\"media_id\":\"heat\",\"position_sec\":600,\"duration_sec\":10000}").status == 200
+                let items = discover(server, "?profile_id=$who")?.items
+                assert ids_of(items) == ["heat", "imdb:tt77"] && items[0].title == "Heat" && items[0].in_library && items[0].palette == world
+                assert items[0].progress is .Some(p) && p.position_sec == 600 && items[1].progress is .None
+                assert discover(server, "")?.items[0].progress is .None && count_of(sent) == 1
+                assert is_error(server.get("/api/v1/discover?profile_id=nobody"), 404)
+            }
+        }
+    }
+}
+
+test "without Cinemeta, Discover's first page is the library's and says so" {
+    provide { Bench, keeno.net.FakeHttpsError(.TimedOut), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-discover")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        for config in [online(temp.path()), config_for(temp.path())] {
+            provide { Api(config) } {
+                provide { keeno.brain.server.ApiExchange } {
+                    let server = http.TestServer.new(keeno.brain.server.http_config())?
+                    let films = discover(server, "")?
+                    assert ids_of(films.items) == ["heat", "mood"] && !films.has_more && films.note is .Some(_)
+                    assert ids_of(discover(server, "?limit=1")?.items) == ["heat"] && ids_of(discover(server, "?kind=series")?.items) == ["seinfeld"]
+                    for query in ["?skip=40", "?genre=Drama"] {
+                        let none = discover(server, query)?
+                        assert none.items.is_empty() && !none.has_more && none.note is .Some(_)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a broken answer from Cinemeta is a note, and isn't kept" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    let replies = [Timed { url: "$CINEMETA/catalog/movie/top/skip=40.json", body: std.bytes.of_str("<html>") }].to_vec()
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-discover")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { Api(online(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                for _ in 0..2 { assert discover(server, "?skip=40")?.note is .Some(_) }
+                assert count_of(sent) == 2
+            }
+        }
+    }
+}
+
+test "Discover refuses what it can't make an address of" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-discover")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { Api(online(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                for query in [
+                    "kind=person", "kind=all", "catalog=calendar-videos", "catalog=top%2Fx", "genre=a%2Fb", "genre=..%2F..", "genre=Drama%26skip%3D9", "genre=%00", "genre=%ff"
+                    "skip=-1", "skip=x", "skip=4294967296", "skip=99999999999999999999999", "limit=0", "limit=61", "limit=1e3"
+                ] { assert is_error(server.get("/api/v1/discover?$query"), 400) }
+                assert discover(server, "?skip=4294967295&limit=60")?.items.is_empty()
+                assert post(server, "/api/v1/discover", "{}").status == 405
+            }
+        }
+    }
+}
+
+test "pages are kept for 15 minutes, 64 at a time" {
+    let catalog = Catalog.new()
+    defer Catalog.close(move catalog)
+    let page = DiscoverPage { titles: [], has_more: true }
+    for i in 0..65u64 { catalog.keep_page("page $i", page, 1_000 + i) }
+    assert catalog.kept_page("page 0", 2_000) is .None && catalog.kept_page("page 1", 2_000) is .Some(_)
+    assert catalog.kept_page("page 64", 1_064 + PAGE_NS - 1) is .Some(_) && catalog.kept_page("page 64", 1_064 + PAGE_NS) is .None
+}
