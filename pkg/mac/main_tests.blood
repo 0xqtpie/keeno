@@ -110,17 +110,17 @@ test "without controls on screen there are no timers" {
 test "pointer and keys bring the controls back, and hidden controls settle" {
     provide { std.sys.Host, keeno.player.Mpv } {
         let inputs = [
-            ui.Input.Move { x: 600.0, y: 300.0 }, .Down { x: 600.0, y: 300.0 }, .Key { key: .Space }, .Key { key: .Tab },
+            ui.Input.Move { x: 600.0, y: 300.0 }, .Down { x: 600.0, y: 300.0 }, .Key { key: .Space },
             .Key { key: .Char { ch: 'a' } }, .Key { key: .Char { ch: 's' } }, .Key { key: .Left },
         ]
         for input in inputs {
             let s = preview_screen(false)
-            s.on(.HideOsd)
             let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
             let sh = ui.FakeShell {}
-            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_player)
-            assert w.step_with(s, mut sh, ui.OutlineText {}, draw_player) == ui.engine.FrameKind.Idle
-            w.input_with(mut s, input, draw_player, { mut s, move m, move c => s.on(m); c })
+            for each in [ui.Input.Key { key: .F { n: 12 } }, input.clone()] {
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_hidable)
+                w.input_with(mut s, each, draw_hidable, { mut s, move m, move c => s.update(m, mut c); c })
+            }
             assert s.osd
         }
     }
@@ -164,5 +164,107 @@ test "dragging the scrub bar holds the controls up and shows where it will land"
         assert wakes(s) == (true, false)
         w.input_with(mut s, .Up { x: 700.0, y }, draw_player, { mut s, move m, move c => s.on(m); c })
         assert s.drag.is_none() && s.osd
+    }
+}
+
+/// A tone of `seconds` as a WAV inside its own URL, so no file is needed.
+priv fn tone(seconds: u64) -> str {
+    let rate: u64 = 4000
+    let n = seconds * rate
+    let out = "hex://52494646${le32(36 + n)}57415645666d74201000000001000100${le32(rate)}${le32(rate)}0100080064617461${le32(n)}"
+    for _i in 0..n / 8 { out.push("7070707090909090") }
+    out
+}
+
+priv fn le32(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..4u64 {
+        let byte = n >> (i * 8) & 255
+        out.push(digits[byte / 16..byte / 16 + 1])
+        out.push(digits[byte % 16..byte % 16 + 1])
+    }
+    out
+}
+
+/// Waits up to 5s for `p` to rest at `want` seconds.
+priv fn rests_at(p: keeno.player.Player, want: f64) -> bool needs { keeno.player.Mpv, std.sys.Clock } fails { keeno.player.Error } {
+    for _i in 0..500 {
+        let now = p.playback()?
+        let off = (now.time_pos ?? -100.0) - want
+        if !now.seeking && off < 0.1 && off > -0.1 { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+@target(os: "macos")
+test "arrow keys skip from where the film is, not from where the screen last saw it" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let p = keeno.player.Player.headless()?
+        defer p.close()
+        p.pause()?
+        let _ = load(p, tone(30))?
+        assert rests_at(p, 0.0)?
+        for osd in [false, true] {
+            for (key, want) in [(ui.KeyIn.Right, 25.0f64), (.Left, 5.0)] {
+                p.seek_abs(15.0)?
+                assert rests_at(p, 15.0)?
+                let s = preview_screen(false)
+                s.play.time_pos = .Some(2.0)
+                s.play.duration = .Some(30.0)
+                s.player = .Some(p)
+                let inputs: Vec<ui.Input> = if osd { [.Key { key }] } else { [.Key { key: .F { n: 12 } }, .Key { key }] }
+                let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
+                let sh = ui.FakeShell {}
+                for each in inputs {
+                    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_hidable)
+                    w.input_with(mut s, each, draw_hidable, { mut s, move m, move c => s.update(m, mut c); c })
+                }
+                assert rests_at(p, want)?
+                assert s.osd
+                // Bringing the controls back reads the player first, so they show the new place.
+                if !osd { assert s.position() == want }
+            }
+        }
+    }
+}
+
+@target(os: "macos")
+test "a film that cannot start leaves no player open" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        // More rounds than there are players: a leak would run out of them.
+        for _i in 0..12 {
+            for bad in ["", "/a\0b.mkv"] {
+                let p = keeno.player.Player.headless()?
+                assert (try load(p, bad)) == Result.Err(keeno.player.Error.BadArgument)
+                assert (try p.playback()).err() == .Some(keeno.player.Error.Closed)
+            }
+        }
+    }
+}
+
+/// The player screen, with F12 standing in for the timer that hides its controls.
+priv fn draw_hidable(s: Screen, mut v: ui.View<Msg>) {
+    draw_player(s, mut v)
+    v.key(.F { n: 12 }, ui.Mods {}, .HideOsd)
+}
+
+@target(os: "macos")
+test "any key brings hidden controls back" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        // f, m, 0, 9, F, /, é
+        let keys: Vec<ui.KeyIn> = [.Tab, .Enter, .Escape, .Up, .Down, .Home, .PageUp, .Backspace, .F { n: 5 }]
+        for ch in [102u32, 109, 48, 57, 70, 47, 233] { keys.push(.Char { ch }) }
+        for key in keys {
+            let s = preview_screen(false)
+            let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
+            let sh = ui.FakeShell {}
+            for each in [ui.Input.Key { key: .F { n: 12 } }, .Key { key }] {
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_hidable)
+                w.input_with(mut s, each, draw_hidable, { mut s, move m, move c => s.update(m, mut c); c })
+            }
+            assert s.osd && s.stirred
+        }
     }
 }

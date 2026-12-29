@@ -106,14 +106,19 @@ fn Screen.stir(mut s: Screen) {
 }
 
 pub fn Screen.on(mut s: Screen, msg: Msg) -> () needs { keeno.player.Mpv, std.sys.Clock } {
+    let hidden = !s.osd
     match msg {
         .Tick => { s.refresh(); return }
         .News => { s.read_events(); return }
         .HideOsd => { s.osd = false; s.fading = true; return }
         .Sweep => { s.fading = false; return }
-        .Stir => {}
+        _ => {}
+    }
+    // Nothing reads the player while the controls are hidden, so what the screen knows is old.
+    if hidden { s.refresh() }
+    match msg {
         .PlayPause => s.play_pause()
-        .Skip { seconds } => s.seek_to(s.position() + seconds)
+        .Skip { seconds } => s.skip(seconds)
         .Drag { at } => s.drag = .Some(at)
         .Drop { at } => {
             s.drag = .None
@@ -130,10 +135,17 @@ pub fn Screen.on(mut s: Screen, msg: Msg) -> () needs { keeno.player.Mpv, std.sy
         }
         .CycleSubtitles => s.cycle_subtitles()
         .ToggleMini => s.mini = !s.mini
+        _ => {}
     }
-    let hidden = !s.osd
     s.stir()
     if hidden { s.refresh() }
+}
+
+/// `on`, for the running app. Hiding the controls gives the film the keyboard, so that any key
+/// reaches `on_film_input` and brings them back.
+pub fn Screen.update(mut s: Screen, msg: Msg, mut c: ui.Cmds<Msg>) -> () needs { keeno.player.Mpv, std.sys.Clock } {
+    s.on(msg)
+    if msg is .HideOsd { c.focus(ui.key("player")) }
 }
 
 /// Shows why a request failed.
@@ -157,6 +169,14 @@ priv fn Screen.seek_to(mut s: Screen, seconds: f64) -> () needs { keeno.player.M
         let r = try p.seek_abs(to)
         s.note(r)
     }
+}
+
+/// Skips from where the film really is, which only the player knows.
+priv fn Screen.skip(mut s: Screen, seconds: f64) -> () needs { keeno.player.Mpv } {
+    let .Some(p) = s.player else { return }
+    let r = try p.seek_rel(seconds)
+    s.note(r)
+    if r.is_ok() && s.play.duration is .Some(length) { s.seeking_to = .Some(std.num.clamp(s.position() + seconds, 0.0, length)) }
 }
 
 /// Off, then the script's own size, then two larger ones.
@@ -249,7 +269,7 @@ pub fn play_film(film: str) -> u8 needs { ui.WindowHost, keeno.player.Mpv, std.s
     let wake: Option<i32> = .None
     let was_fading = false
     defer { if s.player is .Some(p) { p.close() } }
-    while r.next(mut s, { s, mut sh => s.shell(mut sh, wake) }, { _id, s, mut v => draw_player(s, mut v) }, { mut s, move m, mut _c => s.on(m) }) {
+    while r.next(mut s, { s, mut sh => s.shell(mut sh, wake) }, { _id, s, mut v => draw_player(s, mut v) }, { mut s, move m, mut c => s.update(m, mut c) }) {
         if s.player.is_none() {
             let opened = try start(film)
             match opened {
@@ -274,8 +294,15 @@ pub fn play_film(film: str) -> u8 needs { ui.WindowHost, keeno.player.Mpv, std.s
 
 priv fn start(film: str) -> (keeno.player.Player, i32) needs { keeno.player.Mpv } fails { keeno.player.Error } {
     let p = keeno.player.Player.attach(.On)?
+    (p, load(p, film)?)
+}
+
+/// Starts `film` and returns the player's event descriptor. Closes the player if that fails: nobody
+/// else would.
+fn load(p: keeno.player.Player, film: str) -> i32 needs { keeno.player.Mpv } fails { keeno.player.Error } {
+    errdefer p.close()
     p.load_url(film)?
-    (p, p.event_fd()?)
+    p.event_fd()?
 }
 
 /// A title from a file name. A URL can hold an account token, so none of it is shown.

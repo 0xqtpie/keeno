@@ -861,7 +861,8 @@ int32_t keeno_mpv_seek(keeno_mpv_t id, double seconds, uint32_t absolute) {
     // mpv reads a negative absolute time as "from the end".
     if (asprintf(&at, "%.3f", absolute && seconds < 0 ? 0.0 : seconds) < 0) return end_call(p, KEENO_MPV_E_CREATE);
     drop_idle_look_ahead(p);
-    int32_t r = run_command(p, (const char *[]){"seek", at, absolute ? "absolute" : "relative", NULL});
+    // By default a relative seek goes on to the next keyframe, often seconds too far.
+    int32_t r = run_command(p, (const char *[]){"seek", at, absolute ? "absolute" : "relative+exact", NULL});
     free(at);
     return end_call(p, r);
 }
