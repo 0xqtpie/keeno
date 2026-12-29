@@ -32,6 +32,8 @@
 - `ui.app` requires `ui` as a direct dependency first (adding `ui.app` alone is refused); empty workspace members fail workspace-wide `check`/`test`/`map`.
 - Blood `0.0.26` syntax notes: `@derive(std.Clone)` is rejected (cloning is automatic); layer slice params use `x: [T]` (not `view x: ...`); `[str]` has no `.get_view` (use `Vec<str>`); `ui.app.run` `on` callback takes `mut cmds` with no return value (follow `blood guide ui`, not `pkg/ui` README).
 - Harmless `ld` warning when linking Homebrew `libmpv` (built for macOS 26.0 while Blood targets 15.0).
+- `bsqlite` quirks: WAL is native, but `PRAGMA foreign_keys = ON` must be set per connection; `busy_timeout` cannot be set until a connection opens, so `Store.open` retries `Busy` for ~5s; new DB files default to `0644` (we set `0600`); `EXPLAIN`, `WITH RECURSIVE`, and most correlated subqueries are unsupported.
+- `color` package keeps OKLab conversion private in `0.0.26` (`keeno.core.color_world` implements the published OKLab matrices and cross-checks against `color.parse_oklch`).
 - `design/` contains early HTML visual explorations (`visual-directions.html`, `visual-directions-v2.html`) and local poster assets; do not ship copyrighted film posters in public release builds.
 
 ## Next Step
