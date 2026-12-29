@@ -109,6 +109,24 @@ fixture; write pkg/net/a.blood 'let v = tls.version() // gate:allow-tls'
 expect "gate:allow-tls comment passes" 0 "[PASS] no unaudited TLS"
 fixture; write pkg/net/a.blood 'let v = tls.version("gate:allow-tls")'
 expect "gate:allow-tls in a string does not count" 1 "pkg/net/a.blood:1:"
+for dep in tls tls.io http.tls; do
+  fixture; write $net $'Package {\n    deps: [Dep {\n        name:\n            "'$dep$'"\n    }]\n}'
+  expect "multiline manifest dep on $dep fails" 1 "$net:4: unaudited TLS dependency"
+done
+fixture; write $net $'Package {\n    deps: [Dep {\n        name // why\n\n        : // "http"\n        // more\n        "tls"\n    }]\n}'
+expect "comments and blank lines do not hide a manifest dep" 1 "$net:7: unaudited TLS dependency"
+fixture; write $net $'Package {\n    name:\n        "keeno.net"\n    grants: [Grant {\n        via: [\n            "http",\n            "tls.io"\n        ]\n    }]\n}'
+expect "a multiline Grant via passes" 0 "[PASS] no unaudited TLS"
+for layer in Host Live 'Bearer(token)' 'Reactor(config)' 'ReactorWithTls(config)'; do
+  fixture; write pkg/net/a.blood $'namespace keeno.net\npub fn f() { provide http.Client.'"$layer"$' { } }'
+  expect "http.Client.$layer fails" 1 "pkg/net/a.blood:2: live http.Client transport"
+done
+fixture; write pkg/net/a.blood 'provide http.ClientFetch(config) { }'
+expect "http.ClientFetch fails" 1 "pkg/net/a.blood:1: live http.Client transport"
+fixture; write pkg/net/a.blood $'// not http.Client.Live\npub fn f(s: http.Server) needs { http.Client } {}\nprovide http.Client.Stub(config) { }\nlet r = http.ClientRequest.get("http.Client.Live")\nlet h = http.Client.Hosted'
+expect "http.Server, the http.Client interface and Stub pass" 0 "[PASS] no unaudited TLS"
+fixture; write pkg/net/a.blood 'provide http.Client.Live { } // gate:allow-tls'
+expect "gate:allow-tls covers http.Client" 0 "[PASS] no unaudited TLS"
 
 echo "# secrets"
 # Assembled at runtime so no secret scanner mistakes this file for a leak.
@@ -129,6 +147,49 @@ secret_case "TORBOX_API_KEY uuid" "TorBox/TMDb credential" "TORBOX_API_KEY=$uuid
 secret_case "TMDB_API_KEY hex" "TorBox/TMDb credential" "\"TMDB_API_KEY\": \"${uuid//-/}\""
 secret_case "typed Blood constant" "TorBox/TMDb credential" "pub const TMDB_API_KEY: str = \"$body\""
 secret_case "configured addon URL" "configured addon URL" "https://addon.test/stremio/$uuid/manifest.json"
+secret_case "TMDb ?api_key= URL" "credential in URL query" "https://api.themoviedb.org/3/movie/1?api_key=${uuid//-/}"
+secret_case "second query parameter" "credential in URL query" "curl 'https://x.test/a?token=<token>&access_token=$body&b=1'"
+secret_case "query default value" "credential in URL query" "https://x.test/a?token=\${TOKEN:-$uuid}"
+section_case() { # section_case NAME LINE TEXT: TEXT holds $uuid on line LINE
+  fixture; write config.toml "$3"
+  expect "$1 fails" 1 "config.toml:$2: TorBox/TMDb section credential"
+  if grep -qF -e "$uuid" "$tmp/out"; then not_ok "$1 is redacted" "the secret was printed"; fi
+}
+section_case "[torbox] api_key" 2 $'[torbox]\napi_key = "'$uuid'"'
+section_case "[tmdb] token" 4 $'[server]\nport = 1\n[tmdb] # films\n  token = \''$uuid$'\''
+section_case "[providers.torbox] api_key" 5 $'[providers.torbox]\nenabled = true\n\n# note\napi_key="'$uuid'"'
+section_case "commented-out section" 2 $'# [torbox]\n# api_key = "'$uuid'"'
+section_case "CRLF section" 2 $'[torbox]\r\napi_key = "'$uuid$'"\r'
+for bad in Client.Live tls.connect; do
+  fixture; write pkg/net/a.blood "let c = http.$bad(\"$body\")"
+  expect "http.$bad with a secret fails" 1 "pkg/net/a.blood:1:"
+  if grep -qF -e "$body" "$tmp/out"; then
+    not_ok "http.$bad line is not echoed" "the secret was printed"
+  else
+    ok "http.$bad line is not echoed"
+  fi
+done
+fixture; write $net "Package { deps: [Dep { name: \"tls\", note: \"$body\" }] }"
+expect "manifest TLS dep with a secret fails" 1 "$net:1: unaudited TLS dependency"
+if grep -qF -e "$body" "$tmp/out"; then not_ok "manifest line is not echoed" "the secret was printed"; else ok "manifest line is not echoed"; fi
+fixture; write docs/urls.md 'https://x.test/a?api_key=YOUR_KEY&token=<key>
+https://x.test/a?api_key=${TMDB_API_KEY_FOR_ACCOUNT_12}&token=$TOKEN
+https://x.test/a?token=00000000000000000000000000000000
+https://x.test/a?token=test_token_1234567890123&api_key=example-key-1234567890
+https://x.test/a?token=dummy_1234567890123456&access_token=fake_1234567890123456
+https://x.test/a?token={token}&page=3f2b8c1e9a4d4e7f8b6a1c5d9e0f7a23'
+expect "placeholder query credentials pass" 0 "[PASS] no hardcoded secrets"
+fixture; write config.toml '[torbox]
+api_key = "" # see docs/how-to-get-a-key-in-2024-v2
+token = "YOUR_TORBOX_TOKEN_1234567890"
+[providers.tmdb]
+api_key = "<your key>"
+token = "${TMDB_TOKEN}"
+access_token = "00000000-0000-0000-0000-000000000000"
+[cache]
+key = "'$uuid'"'
+write other.toml "token = \"$uuid\""
+expect "placeholder and unrelated section values pass" 0 "[PASS] no hardcoded secrets"
 fixture; write docs/setup.md 'TORBOX_API_KEY=your_torbox_api_key_goes_here_123
 TMDB_API_KEY=<your key>
 TMDB_API_KEY="00000000-0000-0000-0000-000000000000"

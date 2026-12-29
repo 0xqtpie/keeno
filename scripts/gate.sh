@@ -193,24 +193,33 @@ check_core_caps() {
 }
 
 check_tls() {
-  local name="no unaudited TLS (tls, tls.io, http.tls) under pkg/"
+  local name="no unaudited TLS (tls, tls.io, http.tls, live http.Client) under pkg/"
   if [ ${#blood_files[@]} -eq 0 ]; then
     skip "$name (no .blood files yet)"
     return
   fi
   # Blood has no imports: code reaches a package by its dotted path, and
   # manifests by Dep name. `Grant { via: ["http", "tls"] }` is allowed, because
-  # the plain http package cannot be used without it.
+  # the plain http package cannot be used without it. So are http.Client itself,
+  # its Stub and its wrappers; the transports listed here do HTTPS through
+  # pkg/tls, and Bearer sends a secret over one of them.
+  # Never prints the source line: it could hold a pasted credential.
   # shellcheck disable=SC2016
   if ! awk "$blood_lexer"'
-    comment ~ /gate:allow-tls/ { next }
+    function report(category) { printf "%s:%d: %s\n", substr(FILENAME, 3), FNR, category }
+    FNR == 1 { pending = "" }
+    comment ~ /gate:allow-tls/ { pending = ""; next }
     code ~ /(^|[^A-Za-z0-9_.])(http\.)?tls\.[A-Za-z_]/ ||
-    code ~ /(^|[^A-Za-z0-9_.])http\.tls([^A-Za-z0-9_]|$)/ ||
-    (FILENAME ~ /\/package\.blood$/ &&
-      (text ~ /(^|[^A-Za-z0-9_])name[ \t]*:[ \t]*"(http\.)?tls(\.[A-Za-z0-9_.-]+)?"/ ||
-       text ~ /"([^"]*\/)?pkg\/(http\/)?tls["\/]/)) {
-      line = $0; sub(/^[ \t]+/, "", line)
-      printf "%s:%d: %s\n", substr(FILENAME, 3), FNR, line
+    code ~ /(^|[^A-Za-z0-9_.])http\.tls([^A-Za-z0-9_]|$)/ { report("unaudited TLS package"); next }
+    code ~ /(^|[^A-Za-z0-9_.])http\.(Client\.(Host|Live|Bearer|Reactor|ReactorWithTls)|ClientFetch)([^A-Za-z0-9_]|$)/ {
+      report("live http.Client transport"); next
+    }
+    FILENAME ~ /\/package\.blood$/ {
+      # `pending` carries an unfinished "name:" over line breaks and comments.
+      field = pending " " text; pending = ""
+      if (field ~ /(^|[^A-Za-z0-9_])name[[:space:]]*:[[:space:]]*"(http\.)?tls(\.[A-Za-z0-9_.-]+)?"/ ||
+          field ~ /"([^"]*\/)?pkg\/(http\/)?tls["\/]/) report("unaudited TLS dependency")
+      else if (match(field, /(^|[^A-Za-z0-9_])name[[:space:]]*(:[[:space:]]*)?$/)) pending = substr(field, RSTART)
     }
   ' "${blood_files[@]}" >"$work/tls" 2>&1; then
     fail "$name (scan error)"
@@ -241,13 +250,42 @@ scan_secret() {
       if (length(bare) >= 32 && bare ~ /^[0-9A-Fa-f]+$/) return 1
       digits = t; gsub(/[^0-9]/, "", digits)
       if (length(digits) < 2) return 0
-      return tolower(t) !~ /your|example|placeholder|change_?me|redacted|xxxx|dummy|fake|insert|replace/
+      return tolower(t) !~ /your|example|placeholder|change_?me|redacted|xxxx|dummy|fake|test|insert|replace/
     }
     function real_assignment(s,   n, i, parts) {
       if (!match(tolower(s), /(torbox|tmdb)[a-z0-9_]*(key|token)[^a-z0-9_=:,]*[=:,]/)) return 0
       n = split(substr(s, RSTART + RLENGTH), parts, /[^A-Za-z0-9_-]+/)
       for (i = 1; i <= n; i++) if (looks_real(parts[i])) return 1
       return 0
+    }
+    # Variable references and <placeholders> are dropped before looking.
+    function real_value(v,   n, i, parts) {
+      gsub(/\$\{?[A-Za-z_][A-Za-z0-9_]*|<[^>]*>|\{[^{}]*\}/, " ", v)
+      n = split(v, parts, /[^A-Za-z0-9_-]+/)
+      for (i = 1; i <= n; i++) if (looks_real(parts[i])) return 1
+      return 0
+    }
+    function real_query(s,   v) {
+      while (match(tolower(s), /[?&;](api_?key|(access_)?token)=/)) {
+        s = substr(s, RSTART + RLENGTH); v = s
+        sub(/[][:space:]"\047`&#)].*/, "", v)
+        if (real_value(v)) return 1
+      }
+      return 0
+    }
+    # Sees TOML section headers and key lines in file order. The leading
+    # punctuation covers indented, commented-out and quoted examples.
+    function real_section_key(s,   q) {
+      if (path != section_path) { section_path = path; in_provider = 0 }
+      if (s ~ /^[^A-Za-z0-9[]*\[\[?[^][,]+\]\]?[[:space:]]*(#.*)?$/) {
+        sub(/\].*/, "", s); in_provider = tolower(s) ~ /torbox|tmdb/
+        return 0
+      }
+      if (!in_provider || !match(tolower(s), /^[^a-z0-9]*[a-z0-9_-]*(key|token)["\047]?[[:space:]]*=[[:space:]]*/)) return 0
+      s = substr(s, RSTART + RLENGTH); q = substr(s, 1, 1)
+      if (q == "\"" || q == "\047") { s = substr(s, 2); if (index(s, q)) s = substr(s, 1, index(s, q) - 1) }
+      else sub(/[[:space:]#].*/, "", s)
+      return real_value(s)
     }
     {
       tab = index($0, "\t"); path = substr($0, 3, tab - 3)
@@ -270,7 +308,13 @@ scan_all_secrets() {
       'https?://[^/[:space:]]+/([^[:space:]]*/)?[A-Za-z0-9_%=|.-]{32,}/([^[:space:]]*/)?manifest\.json' &&
     scan_secret "TorBox/TMDb credential" \
       '([Tt][Oo][Rr][Bb][Oo][Xx]|[Tt][Mm][Dd][Bb])[A-Za-z0-9_]*([Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn])' \
-      'real_assignment(content)'
+      'real_assignment(content)' &&
+    scan_secret "credential in URL query" \
+      '[?&;][A-Za-z_]*([Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn])=' \
+      'real_query(content)' &&
+    scan_secret "TorBox/TMDb section credential" \
+      '^[^A-Za-z0-9[]*\[\[?[^][,]+\]\]?[[:space:]]*(#.*)?$|([Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn])[^=]*=' \
+      'real_section_key(content)'
 }
 
 check_secrets() {
