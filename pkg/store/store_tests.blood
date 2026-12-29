@@ -2,7 +2,7 @@ namespace keeno.store
 
 // Fixtures. Ids are short on purpose: `you` and `partner` are solo, `us` is their Together profile.
 
-priv fn a_profile(id: str, kind: ProfileKind, created_at: i64) -> Profile {
+priv fn a_profile(id: str, kind: keeno.core.models.ProfileKind, created_at: i64) -> Profile {
     Profile { id: id.clone(), name: "Name of $id", kind, letterboxd_handle: .None, avatar_color: "#c8a45c", created_at }
 }
 
@@ -213,7 +213,7 @@ test "sources round-trip in priority order without printing their config" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let s = Store.open_memory()?
         defer Store.close(move s)
-        let kinds: Vec<SourceKind> = [.StremioAddon, .Torbox, .LocalDir, .M3u]
+        let kinds: Vec<keeno.core.models.SourceKind> = [.StremioAddon, .TorBox, .Local, .Live]
         for i in 0..kinds.len() {
             s.upsert_source(Source {
                 id: "s$i", kind: kinds[i], name: "Source $i", config_json: std.Redacted.new("{\"n\":$i}"),
@@ -222,7 +222,8 @@ test "sources round-trip in priority order without printing their config" {
         }
         let listed = s.list_sources()?
         assert [x.id.clone() for x in listed] == ["s3", "s2", "s1", "s0"]
-        assert [x.kind for x in listed] == [SourceKind.M3u, SourceKind.LocalDir, SourceKind.Torbox, SourceKind.StremioAddon]
+        let expected: Vec<keeno.core.models.SourceKind> = [.Live, .Local, .TorBox, .StremioAddon]
+        assert [x.kind for x in listed] == expected
         assert listed[0].config_json.expose() == "{\"n\":3}"
         assert listed[0].name == "Source 3" && listed[0].enabled && listed[0].priority == 7 && listed[0].created_at == 5
         assert !"${listed[0]}".contains("\"n\"")
@@ -279,7 +280,7 @@ test "local files round-trip and survive losing their title" {
         defer Store.close(move s)
         seed(mut s)?
         s.upsert_source(Source {
-            id: "ssd", kind: .LocalDir, name: "SSD", config_json: std.Redacted.new("{}"),
+            id: "ssd", kind: .Local, name: "SSD", config_json: std.Redacted.new("{}"),
             enabled: true, priority: 0, created_at: 1,
         })?
         let file = LocalFile {
@@ -377,6 +378,55 @@ test "watchlist overlap holds only films every linked profile wants" {
     }
 }
 
+test "enums keep the text already stored in SQLite" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        let sources: Vec<(keeno.core.models.SourceKind, str)> = [(.StremioAddon, "stremio_addon"), (.TorBox, "torbox"), (.Local, "local_dir"), (.Live, "m3u")]
+        for (kind, stored) in sources {
+            s.upsert_source(Source {
+                id: "s", kind, name: "Source", config_json: std.Redacted.new("{}"), enabled: true, priority: 1, created_at: 1,
+            })?
+            assert number(mut s, "SELECT count(*) FROM sources WHERE kind = '$stored'")? == 1
+            assert [x.kind for x in s.list_sources()?] == [kind]
+        }
+        let presets: Vec<(keeno.core.models.AudioPreset, str)> = [(.Flat, "flat"), (.DialogueBoost, "dialogue_boost"), (.NightMode, "night_mode")]
+        for (audio_preset, stored) in presets {
+            s.upsert_channel(Channel {
+                id: "c", profile_id: "you", name: "C", shows_json: "[]", season_filters_json: "{}", audio_preset,
+                sleep_min: .None, created_at: 1,
+            })?
+            assert number(mut s, "SELECT count(*) FROM channels WHERE audio_preset = '$stored'")? == 1
+            assert [c.audio_preset for c in s.list_channels("you")?] == [audio_preset]
+        }
+        assert number(mut s, "SELECT count(*) FROM profiles WHERE kind = 'solo'")? == 2
+        assert number(mut s, "SELECT count(*) FROM profiles WHERE kind = 'together'")? == 1
+    }
+}
+
+test "a cache stream cannot be stored as a source" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let refused = try s.upsert_source(Source {
+            id: "s", kind: .CachedLocal, name: "Cache", config_json: std.Redacted.new("{}"), enabled: true, priority: 1, created_at: 1,
+        })
+        assert refused == .Err(.UnsupportedSource)
+        assert s.list_sources()?.is_empty()
+    }
+}
+
+test "an unknown audio preset is a bad row" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        run_script(mut s.db, "INSERT INTO channels VALUES ('c', 'you', 'C', '[]', '{}', 'loud', NULL, 1)")?
+        assert (try s.list_channels("you")) is .Err(.BadRow { column: 5 })
+    }
+}
+
 test "channels round-trip with their play log" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let s = Store.open_memory()?
@@ -384,7 +434,7 @@ test "channels round-trip with their play log" {
         seed(mut s)?
         let trek = Channel {
             id: "trek", profile_id: "you", name: "Bedtime Trek", shows_json: "[\"tng\"]",
-            season_filters_json: "{}", audio_preset: "night_mode", sleep_min: .Some(30), created_at: 2,
+            season_filters_json: "{}", audio_preset: .NightMode, sleep_min: .Some(30), created_at: 2,
         }
         let endless = Channel { id: "endless", sleep_min: .None, created_at: 1, ..trek.clone() }
         s.upsert_channel(trek)?

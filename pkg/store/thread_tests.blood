@@ -1,0 +1,65 @@
+namespace keeno.store
+
+/// Open `path`, log `plays` plays, then report whether every step worked.
+priv fn log_plays(path: str, plays: i64) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let logged = try {
+        let s = Store.open(path)?
+        defer Store.close(move s)
+        for i in 0..plays { s.record_channel_play(ChannelPlay { channel_id: "trek", episode_id: "tng-1-1", played_at: i })? }
+    }
+    logged.is_ok()
+}
+
+/// Open and close `path`, reporting the schema version or the failure.
+priv fn open_once(path: str) -> Result<u64, Error> needs { std.sys.Clock, std.sys.Fs } {
+    try {
+        let s = Store.open(path)?
+        defer Store.close(move s)
+        s.schema_version()?
+    }
+}
+
+test "threads writing through their own connections lose nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.path())
+        let s = Store.open(path)?
+        defer Store.close(move s)
+        seed(mut s)?
+        s.upsert_channel(Channel {
+            id: "trek", profile_id: "you", name: "Trek", shows_json: "[]", season_filters_json: "{}",
+            audio_preset: .Flat, sleep_min: .None, created_at: 1,
+        })?
+        scope {
+            let a = fork { log_plays(path, 40) }
+            let b = fork { log_plays(path, 40) }
+            let c = fork { log_plays(path, 40) }
+            assert std.tasks.Task.join_ok(move a)
+            assert std.tasks.Task.join_ok(move b)
+            assert std.tasks.Task.join_ok(move c)
+        }
+        assert s.list_channel_history("trek", 1000)?.len() == 120
+    }
+}
+
+test "threads that open a new database together migrate it once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for round in 0..10 {
+            let path = tmp.join("$round.db")?
+            scope {
+                let a = fork { open_once(path) }
+                let b = fork { open_once(path) }
+                let c = fork { open_once(path) }
+                assert std.tasks.Task.join_ok(move a) == .Ok(SCHEMA_VERSION)
+                assert std.tasks.Task.join_ok(move b) == .Ok(SCHEMA_VERSION)
+                assert std.tasks.Task.join_ok(move c) == .Ok(SCHEMA_VERSION)
+            }
+            let s = Store.open(path)?
+            defer Store.close(move s)
+            assert number(mut s, "SELECT count(*) FROM schema_migrations")? == SCHEMA_VERSION.to_i64()
+        }
+    }
+}
