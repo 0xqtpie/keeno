@@ -1,0 +1,98 @@
+// Keeno's bridge between Blood and libmpv. See keeno_mpv_layer.m for how video gets behind the UI.
+#ifndef KEENO_MPV_LAYER_H
+#define KEENO_MPV_LAYER_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+// Players are named by id, never by pointer: an id that is 0, stale or already destroyed is refused
+// with KEENO_MPV_E_HANDLE from any thread.
+typedef uint64_t keeno_mpv_t;
+
+// Results are >= 0, an MPV_ERROR_* (-1..-20), or one of these.
+enum {
+    KEENO_MPV_E_HANDLE = -1001,
+    KEENO_MPV_E_ARGUMENT = -1002,
+    KEENO_MPV_E_NO_WINDOW = -1003,
+    KEENO_MPV_E_MAIN_THREAD = -1004,
+    KEENO_MPV_E_TOO_MANY = -1005,
+    KEENO_MPV_E_CREATE = -1006,
+};
+
+enum {
+    KEENO_MPV_ATTACHED = 1u, // gpu-next video inside the app's window; otherwise vo=null
+    KEENO_MPV_SILENT = 2u,   // ao=null
+};
+
+enum {
+    KEENO_MPV_PAUSED = 1u << 0,
+    KEENO_MPV_EOF = 1u << 1,
+    KEENO_MPV_SEEKING = 1u << 2,
+    KEENO_MPV_BUFFERING = 1u << 3,
+    KEENO_MPV_IDLE = 1u << 4,
+    KEENO_MPV_MUTED = 1u << 5,
+    KEENO_MPV_ON_SCREEN = 1u << 6, // mpv's video view is inside the app's window
+};
+
+// Doubles are NaN while mpv has no value for them; tracks are 0 when off.
+typedef struct {
+    double time_pos, duration, fps, volume, sub_delay, sub_scale;
+    int64_t width, height, cache_percent, audio_track, sub_track;
+    uint64_t tracks_rev;
+    uint32_t flags, events_dropped;
+} keeno_mpv_snapshot_t;
+
+enum {
+    KEENO_MPV_EV_FILE_LOADED = 1,
+    KEENO_MPV_EV_END_FILE = 2, // detail: mpv_end_file_reason
+    KEENO_MPV_EV_PLAYBACK_RESTART = 3,
+    KEENO_MPV_EV_PROPERTY_CHANGED = 4, // coalesced; never sent for time_pos alone
+    KEENO_MPV_EV_REQUEST_FAILED = 5,   // a request made on the main thread failed later
+    KEENO_MPV_EV_SHUTDOWN = 6,
+};
+
+typedef struct {
+    uint32_t kind;
+    int32_t detail, error;
+} keeno_mpv_event_t;
+
+enum { KEENO_MPV_TEXT_TRACKS = 0, KEENO_MPV_TEXT_HWDEC, KEENO_MPV_TEXT_VO, KEENO_MPV_TEXT_AF, KEENO_MPV_TEXT_SUB_ASS, KEENO_MPV_TEXT_COUNT };
+
+// Attached players must be created on the main thread, once the app's window exists.
+int32_t keeno_mpv_create(uint32_t mode, uint64_t *id);
+// Stops playback, removes the video view and frees mpv. Repeating it is a no-op.
+void keeno_mpv_destroy(keeno_mpv_t id);
+
+// Setters and commands report failure directly, except on an attached player's main thread: there
+// they return at once and a failure arrives as KEENO_MPV_EV_REQUEST_FAILED (waiting could deadlock).
+int32_t keeno_mpv_command(keeno_mpv_t id, const uint8_t *a, size_t an, const uint8_t *b, size_t bn, const uint8_t *c, size_t cn);
+int32_t keeno_mpv_set_text(keeno_mpv_t id, const uint8_t *name, size_t name_n, const uint8_t *value, size_t value_n);
+int32_t keeno_mpv_set_number(keeno_mpv_t id, const uint8_t *name, size_t name_n, double value);
+int32_t keeno_mpv_set_flag(keeno_mpv_t id, const uint8_t *name, size_t name_n, uint32_t on);
+// Replaces the audio filters with `graph` ("lavfi=[...]", or empty for none) without interrupting
+// playback. Say so if the graph looks ahead, that is, buffers audio before it plays.
+int32_t keeno_mpv_set_audio(keeno_mpv_t id, const uint8_t *graph, size_t graph_n, uint32_t looks_ahead);
+int32_t keeno_mpv_toggle_pause(keeno_mpv_t id);
+int32_t keeno_mpv_seek(keeno_mpv_t id, double seconds, uint32_t absolute);
+int32_t keeno_mpv_set_sub_scale(keeno_mpv_t id, double scale);
+int32_t keeno_mpv_set_ass_override(keeno_mpv_t id, uint32_t on);
+
+// These read cached state and never wait for mpv.
+int32_t keeno_mpv_snapshot(keeno_mpv_t id, keeno_mpv_snapshot_t *out);
+int32_t keeno_mpv_next_event(keeno_mpv_t id, keeno_mpv_event_t *out); // 1 = wrote one, 0 = none
+// Copies up to cap bytes of UTF-8 without a NUL and returns the full length.
+int64_t keeno_mpv_text(keeno_mpv_t id, uint32_t which, uint8_t *buf, size_t cap);
+int64_t keeno_mpv_error_text(int32_t code, uint8_t *buf, size_t cap);
+
+// Readable while keeno_mpv_next_event has something to return, so an app can sleep until then. It
+// belongs to the player: only wait on it.
+int32_t keeno_mpv_event_fd(keeno_mpv_t id);
+
+// Points from the top left of the window's content. A width or height <= 0 fills the window, behind
+// the UI. Any other frame floats over the UI and keeps its distance to the nearest corner.
+int32_t keeno_mpv_set_frame(keeno_mpv_t id, double x, double y, double w, double h, double corner_radius, uint32_t animated);
+// Fades a blur of the video in or out inside one rectangle, behind the UI. When the window resizes it
+// keeps its distance to the left, right and bottom edges.
+int32_t keeno_mpv_set_frost(keeno_mpv_t id, double x, double y, double w, double h, double corner_radius, uint32_t shown);
+
+#endif
