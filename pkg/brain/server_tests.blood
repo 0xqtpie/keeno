@@ -244,7 +244,7 @@ test "sources and streams never reveal an addon's address or a key" {
         keeno.net.Canned {
             url: "https://addon.test/s3cret-config/stream/movie/tt0113277.json"
             response: keeno.net.Response { status: 200, body: std.bytes.of_str(
-                "{\"streams\":[{\"name\":\"[TB+] 1080p WEB-DL x264\",\"title\":\"Heat https://cdn.test/s3cret-config/title.mkv\",\"description\":\"https%3A%2F%2Fcdn.test%2Fs3cret-config%2Fheat.mkv\",\"url\":\"https://cdn.test/s3cret-config/heat\"},{\"name\":\"2160p REMUX x265\",\"infoHash\":\"$HASH\"}]}"
+                "{\"streams\":[{\"name\":\"[TB+] 1080p WEB-DL x264\",\"title\":\"Heat https://cdn.test/s3cret-config/title.mkv\",\"description\":\"https%3A%2F%2Fcdn.test%2Fs3cret-config%2Fheat.mkv\",\"url\":\"https://cdn.test/s3cret-config/heat\"},{\"name\":\"2160p REMUX x265\",\"infoHash\":\"$HASH\",\"behaviorHints\":{\"filename\":\"https:%2F%2Fcdn.example%2Fsecret-token-xyz%2Fmovie.mkv\"}}]}"
             ) }
         },
         keeno.net.Canned {
@@ -308,6 +308,7 @@ test "sources and streams never reveal an addon's address or a key" {
                 assert is_error(mistyped, 400)
                 said.push(mistyped.body_text()?)
 
+                assert said.contains("[redacted-url]") && !said.contains("secret-token-xyz")
                 assert !said.contains("s3cret-config") && !said.contains(TORBOX_KEY) && !said.contains("config_json")
             }
         }
@@ -363,6 +364,56 @@ test "a Letterboxd sync drops films only when it has read the whole watchlist" {
                 for (who, wanted) in [(ada, false), (bob, true), (cy, true), (dee, true), (eve, true)] {
                     let listed = [e.media_id.clone() for e in store.list_letterboxd_entries(who)? if e.in_watchlist]
                     assert listed.contains("mood") == wanted
+                }
+            }
+        }
+    }
+}
+
+/// Films `from` up to `to`, as a watchlist page shows them.
+priv fn posters(from: u64, to: u64) -> str {
+    std.text.join([ "<div data-item-name=\"Film $n (1990)\" data-item-slug=\"film-$n\"></div>" for n in from..to], "")
+}
+
+test "a watchlist that changes between two pages drops nothing" {
+    let site = "https://letterboxd.com"
+    let more = "<a class=\"next\" href=\"/watchlist/page/2/\">Older</a>"
+    let last = "<span class=\"next\">Older</span>"
+    let replies: Vec<keeno.net.Canned> = []
+    for (who, first_total, second) in [
+        // A film left the list, so the one at the top of page 2 moved to page 1 after it was read.
+        ("ada", 30u64, watchlist_page(29, posters(29, 30), last)),
+        // One film left and another joined: the count holds, but a film was read twice.
+        ("bob", 29, watchlist_page(29, posters(27, 28), last)),
+        ("cy", 29, watchlist_page(29, posters(28, 29), last)),
+    ] {
+        replies.push(page("$site/$who/rss/", "<rss><channel></channel></rss>"))
+        replies.push(page("$site/$who/watchlist/page/1/", watchlist_page(first_total, posters(0, 28), more)))
+        replies.push(page("$site/$who/watchlist/page/2/", second))
+    }
+    provide { Bench, keeno.net.FakeHttps(replies), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-api")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+                defer keeno.store.Store.close(move store)
+                let members: Vec<str> = []
+                for handle in ["ada", "bob", "cy"] {
+                    let id = new_profile(server, "{\"name\":\"$handle\",\"letterboxd_handle\":\"$handle\"}")?
+                    store.upsert_letterboxd_entry(keeno.store.LetterboxdEntry {
+                        profile_id: id.clone(), media_id: "mood", in_watchlist: true, watched: false
+                        rating_half_stars: .None, lists_json: "[]", synced_at: 1
+                    })?
+                    members.push(id)
+                }
+                let accounts = post(server, "/api/v1/sources/sync", "{}").json<SyncReply>()?.letterboxd
+                assert accounts.len() == 3 && accounts.all({ a => a.status == "ok" && a.stored == 29 })
+                // Only the last list held still.
+                for (i, kept) in [(0u64, true), (1, true), (2, false)] {
+                    assert store.list_watchlist(members[i])?.any({ f => f.id == "mood" }) == kept
                 }
             }
         }
