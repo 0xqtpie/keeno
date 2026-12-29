@@ -160,6 +160,48 @@ test "a library from the first release is upgraded in place" {
     }
 }
 
+test "a library from before languages gets them, keeps what it has, and is looked up again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.path())
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            for script in [V1, V2, V3] { run_script(mut db, script)? }
+            run_script(mut db, "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)")?
+            run_script(mut db, "INSERT INTO schema_migrations VALUES (1, 1), (2, 1), (3, 1)")?
+            run_script(mut db, "INSERT INTO profiles VALUES ('you', 'Name of you', 'solo', NULL, '#c8a45c', 1)")?
+            run_script(mut db, "INSERT INTO media_items (id, kind, tmdb_id, title, genres_json, updated_at) VALUES ('heat', 'movie', 949, 'Heat', '[]', 1), ('rome', 'movie', 307, 'Rome, Open City', '[]', 1)")?
+            run_script(mut db, "INSERT INTO enrichments VALUES ('heat', 1, 5), ('rome', 0, 5)")?
+        }
+        for _ in 0..2 {
+            let s = Store.open(path)?
+            defer Store.close(move s)
+            assert s.schema_version()? == 4
+            let you = s.get_profile("you")? ?? fail Error.File
+            assert you == a_profile("you", .Solo, 1) && you.audio_pref == "original" && you.sub_pref == "auto_en"
+            assert s.get_media("heat")? == .Some(a_film("heat", "Heat", 949)) && a_film("heat", "Heat", 949).original_language is .None
+            // What TMDb didn't know waits its turn as before.
+            assert [m.id.clone() for m in s.list_unenriched_media(5)?] == ["heat"]
+        }
+    }
+}
+
+test "preferences are stored, changed and listed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let you = Profile { audio_pref: "ja", sub_pref: "off", ..a_profile("you", .Solo, 1) }
+        s.upsert_profile(you)?
+        assert s.get_profile("you")? == .Some(you.clone())
+        you.audio_pref = "en"
+        you.sub_pref = "fr"
+        s.upsert_profile(you)?
+        assert s.list_profiles()? == [you]
+    }
+}
+
 test "a newer schema found under the write lock is rolled back" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let s = Store.open_memory()?
@@ -353,9 +395,11 @@ test "media round-trips, and TMDb ids are looked up per kind" {
             runtime_min: .Some(99), aspect_ratio: .Some(1.66), director: .Some("Wong Kar-wai"),
             cinematographer: .Some("Christopher Doyle"), overview: .Some("Two neighbours."),
             genres_json: "[\"Drama\"]", poster_path: .Some("/p.jpg"), backdrop_path: .Some("/b.jpg"),
-            palette_json: .Some("{}"), updated_at: 42,
+            palette_json: .Some("{}"), updated_at: 42, original_language: .Some("zh"),
         }
+        s.upsert_media(MediaItem { original_language: .None, ..mood.clone() })?
         s.upsert_media(mood)?
+        assert s.list_media()? == [mood.clone()]
         s.upsert_media(a_series("other", "Same number", 843))?
         s.upsert_media(MediaItem { tmdb_id: .None, ..a_film("home", "Home video", 0) })?
         s.upsert_media(MediaItem { tmdb_id: .None, ..a_film("home2", "Home video 2", 0) })?
@@ -417,7 +461,7 @@ test "two rows of one series become one, with everything that hung on either" {
         s.upsert_source(Source { id: "ssd", kind: .Local, name: "LaCie", config_json: std.Redacted.new("{}"), enabled: true, priority: 0, created_at: 1 })?
         // From the catalog, opened and watched. From disk, with details from TMDb.
         s.upsert_media(MediaItem { tmdb_id: .None, imdb_id: .Some("tt0384766"), overview: .Some("Legions."), ..a_series("imdb:tt0384766", "Rome", 0) })?
-        s.upsert_media(MediaItem { imdb_id: .Some("tt0384766"), overview: .Some("Other."), director: .Some("Michael Apted"), poster_path: .Some("/art/old.jpg"), ..a_series("series:rome", "Rome", 1891) })?
+        s.upsert_media(MediaItem { imdb_id: .Some("tt0384766"), overview: .Some("Other."), original_language: .Some("en"), director: .Some("Michael Apted"), poster_path: .Some("/art/old.jpg"), ..a_series("series:rome", "Rome", 1891) })?
         for n in 1i64..3 { s.upsert_episode(an_episode("imdb:tt0384766:s1e$n", "imdb:tt0384766", 1, n))? }
         for n in 2i64..4 { s.upsert_episode(an_episode("series:rome:s1e$n", "series:rome", 1, n))? }
         let file = LocalFile { id: "f", source_id: "ssd", path: "/r2.mkv", size_bytes: 1, mtime: 1, media_id: .Some("series:rome"), episode_id: .Some("series:rome:s1e2"), video_codec: .None, hdr_format: .None, audio_codec: .None, width: .None, height: .None }
@@ -436,7 +480,7 @@ test "two rows of one series become one, with everything that hung on either" {
         assert s.list_media()?.len() == 1
         for id in ["imdb:tt0384766", "series:rome", "series:roma"] {
             let m = s.get_media(id)? ?? fail Error.File
-            assert m.id == "imdb:tt0384766" && m.tmdb_id == .Some(1891) && m.overview == .Some("Legions.") && m.director == .Some("Michael Apted")
+            assert m.id == "imdb:tt0384766" && m.tmdb_id == .Some(1891) && m.overview == .Some("Legions.") && m.original_language == .Some("en") && m.director == .Some("Michael Apted")
             // The picture is filed under the id that is gone.
             assert m.poster_path is .None
         }

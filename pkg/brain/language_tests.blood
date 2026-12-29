@@ -1,0 +1,159 @@
+/// Languages end to end: what a profile prefers, what a title was made in, and which stream that puts
+/// first. Nothing leaves the machine.
+namespace keeno.brain.api
+
+priv const GUY_STREAMS: str = "https://addon.test/s3cret-config/stream/series/tt0182576%3A1%3A1.json"
+priv const CAR_STREAMS: str = "https://addon.test/s3cret-config/stream/movie/tt14039582.json"
+
+/// An addon's entry whose link ends in `id`.
+priv fn offer_of(id: str, name: str, details: str) -> str {
+    "{\"name\":\"[TB+] Torrentio\",\"title\":\"$details\",\"url\":\"https://cdn.test/$id\",\"behaviorHints\":{\"filename\":\"$name\"}}"
+}
+
+priv fn offers_of(entries: Vec<str>) -> str { "{\"streams\":[${std.text.join(entries, ",")}]}" }
+
+priv fn language_replies() -> Vec<keeno.net.Canned> {
+    [
+        page(GUY_STREAMS, offers_of([
+            offer_of("lat", "Family.Guy.S01E01.2160p.DSNP.WEB-DL.H.265.LAT-BOGO.mkv", "👤 90 💾 4 GB")
+            offer_of("hun", "Family.Guy.S01E01.1080p.WEB-DL.H.264.HUN-CL.mkv", "👤 80 💾 3 GB")
+            offer_of("ita", "Family.Guy.S01E01.1080p.WEB-DL.H.264.mkv", "👤 70 💾 5 GB\\n🇮🇹")
+            offer_of("multi", "Family.Guy.S01E01.MULTi.1080p.WEB-DL.H.264.mkv", "👤 60 💾 2 GB")
+            offer_of("eng", "Family.Guy.S01E01.1080p.WEB-DL.H.264-PHOENiX.mkv", "👤 5 💾 1 GB")
+        ]))
+        page(CAR_STREAMS, offers_of([
+            offer_of("eng", "Drive.My.Car.2021.ENGLISH.2160p.WEB-DL.H.265.mkv", "👤 9 💾 9 GB")
+            offer_of("jpn", "Drive.My.Car.2021.JAPANESE.1080p.WEB-DL.H.264.mkv", "👤 9 💾 4 GB")
+        ]))
+    ]
+}
+
+/// *Family Guy* with its first episode, and *Drive My Car*.
+priv fn seed_languages(dir: str) needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+    let store = keeno.store.Store.open(keeno.store.db_path(dir))?
+    defer keeno.store.Store.close(move store)
+    store.upsert_media(keeno.store.MediaItem { kind: .Series, imdb_id: .Some("tt0182576"), original_language: .Some("en"), ..film("guy", "Family Guy") })?
+    store.upsert_episode(keeno.store.Episode { id: "guy-1", series_id: "guy", season: 1, ..episode("guy-1", 1) })?
+    store.upsert_media(keeno.store.MediaItem { imdb_id: .Some("tt14039582"), original_language: .Some("ja"), ..film("car", "Drive My Car") })?
+}
+
+/// The streams `/streams/resolve` answers `body` with.
+priv fn resolved(server: http.TestServer, body: str) -> Vec<StreamView> needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    post(server, "/api/v1/streams/resolve", body).json<ResolveReply>()?.streams
+}
+
+/// What the first stream of *Drive My Car* speaks, with `extra` in the request.
+priv fn car_speaks(server: http.TestServer, extra: str) -> str needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    let streams = resolved(server, "{\"media_id\":\"car\",\"fast\":false$extra}")?
+    if streams.get_cloned(0) is .Some(first) { std.text.join(first.languages, " ") } else { "nothing" }
+}
+
+test "Family Guy starts in English, and its dubs come last with their language on them" {
+    provide { Bench, keeno.net.FakeHttps(language_replies()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-lang")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_languages(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let _ = add_addon(server)?
+                let streams = resolved(server, "{\"media_id\":\"guy\",\"episode_id\":\"guy-1\",\"fast\":false}")?
+                assert [s.summary.clone() for s in streams] == [
+                    "1080p SDR · Addon · Instant", "1080p SDR · MULTI · Addon · Instant", "4K SDR · SPA · Addon · Instant", "1080p SDR · ITA · Addon · Instant", "1080p SDR · HUN · Addon · Instant"
+                ]
+                assert streams[0].title.contains("PHOENiX") && streams[0].languages.is_empty() && !streams[0].multi_audio
+                assert streams[1].multi_audio && streams[2].languages == ["es"]
+                let spoken: fn(str) -> str = { code => "{\"media_id\":\"guy\",\"season\":1,\"episode\":1,\"fast\":false,\"client_caps\":{\"preferred_audio_lang\":\"$code\"}}" }
+                assert resolved(server, spoken("it"))?[0].languages == ["it"] && resolved(server, spoken("hu"))?[0].languages == ["hu"]
+            }
+        }
+    }
+}
+
+test "a request's language comes before the profile's, and that before the film's own" {
+    provide { Bench, keeno.net.FakeHttps(language_replies()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-lang")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_languages(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let _ = add_addon(server)?
+                let purist = new_profile(server, "{\"name\":\"Ada\"}")?
+                let anglophone = new_profile(server, "{\"name\":\"Bob\",\"audio_pref\":\"en\"}")?
+                assert car_speaks(server, "")? == "ja"
+                assert car_speaks(server, ",\"profile_id\":\"$purist\"")? == "ja"
+                assert car_speaks(server, ",\"profile_id\":\"$anglophone\"")? == "en"
+                assert car_speaks(server, ",\"profile_id\":\"$anglophone\",\"client_caps\":{\"preferred_audio_lang\":\"ja\"}")? == "ja"
+                assert car_speaks(server, ",\"client_caps\":{\"preferred_audio_lang\":\"en\"}")? == "en"
+                // What was asked for one title doesn't stick to the screen.
+                assert car_speaks(server, "")? == "ja"
+
+                for code in ["", "EN", "english", "original", "../"] {
+                    assert is_error(post(server, "/api/v1/streams/resolve", "{\"media_id\":\"car\",\"client_caps\":{\"preferred_audio_lang\":\"$code\"}}"), 400)
+                }
+                assert is_error(post(server, "/api/v1/streams/resolve", "{\"media_id\":\"car\",\"profile_id\":\"nobody\"}"), 400)
+
+                let dossier = server.get("/api/v1/media/car").json<Dossier>()?
+                assert dossier.original_language == .Some("ja") && dossier.media.original_language == .Some("ja")
+                assert post(server, "/api/v1/streams/prewarm", "{\"media_id\":\"car\",\"profile_id\":\"$anglophone\"}").status == 202
+            }
+        }
+    }
+}
+
+test "a film nobody has looked up is taken to be English, and so is one that isn't in the library" {
+    provide { Bench, keeno.net.FakeHttps(language_replies()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-lang")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let _ = add_addon(server)?
+                assert resolved(server, "{\"media_id\":\"x\",\"imdb_id\":\"tt14039582\",\"kind\":\"movie\",\"fast\":false}")?[0].languages == ["en"]
+            }
+        }
+    }
+}
+
+test "streams found ahead of time are kept apart by language, not by who asked for it" {
+    let wanted: fn(str) -> Wanted = { code =>
+        Wanted { kind: .Movie, imdb_id: "tt14039582", season: .None, episode: .None, language: keeno.core.models.Language.from_code(code) ?? .english() }
+    }
+    let spoken = CapsBody { preferred_audio_lang: .Some("ja") }
+    assert warm_key(wanted("ja"), CapsBody {}) == warm_key(wanted("ja"), spoken)
+    assert warm_key(wanted("ja"), CapsBody {}) != warm_key(wanted("en"), CapsBody {})
+    let warmer = Warmer.new()
+    defer Warmer.close(move warmer)
+    remember_caps(warmer, CapsBody { max_width: 1920, ..spoken })
+    let screen = last_caps(warmer)
+    assert screen.max_width == 1920 && screen.preferred_audio_lang is .None
+}
+
+test "a profile's preferences are checked, changed and shown" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-lang")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let made = post(server, "/api/v1/profiles", "{\"name\":\"Ada\"}").json<ProfileView>()?
+                assert made.audio_pref == "original" && made.sub_pref == "auto_en"
+                let one = "/api/v1/profiles/${made.id}"
+                let changed = server.call(http.TestReq.patch(one).body_json("{\"audio_pref\":\"fr\",\"sub_pref\":\"off\"}")).json<ProfileView>()?
+                assert changed.audio_pref == "fr" && changed.sub_pref == "off" && changed.name == "Ada"
+                // One is changed without the other.
+                assert server.call(http.TestReq.patch(one).body_json("{\"sub_pref\":\"en\"}")).status == 200
+                let listed = server.get("/api/v1/profiles").json<ProfileList>()?.profiles
+                assert listed.len() == 1 && listed[0].audio_pref == "fr" && listed[0].sub_pref == "en"
+
+                for bad_pref in ["", "EN", "xx", "auto_en", "off", "eng", "english"] {
+                    assert is_error(server.call(http.TestReq.patch(one).body_json("{\"audio_pref\":\"$bad_pref\"}")), 400)
+                    assert is_error(post(server, "/api/v1/profiles", "{\"name\":\"Bob\",\"audio_pref\":\"$bad_pref\"}"), 400)
+                }
+                for bad_pref in ["", "original", "xx", "EN"] { assert is_error(server.call(http.TestReq.patch(one).body_json("{\"sub_pref\":\"$bad_pref\"}")), 400) }
+                assert server.get("/api/v1/profiles").json<ProfileList>()?.profiles[0].audio_pref == "fr"
+            }
+        }
+    }
+}
