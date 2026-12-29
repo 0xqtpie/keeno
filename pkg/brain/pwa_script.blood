@@ -1,0 +1,635 @@
+namespace keeno.brain.pwa
+
+// What the page does. Everything from the API goes in as text, never as HTML.
+
+priv const SCRIPT: str = r#"'use strict';
+const $ = id => document.getElementById(id);
+const memory = {
+  get(key) { try { return localStorage.getItem('keeno.' + key); } catch { return null; } },
+  set(key, value) { try { localStorage.setItem('keeno.' + key, value); } catch { /* private browsing */ } },
+};
+const el = (tag, text, props) => Object.assign(document.createElement(tag), { textContent: text ?? '' }, props);
+const wait = ms => new Promise(done => setTimeout(done, ms));
+const sentence = text => text.charAt(0).toUpperCase() + text.slice(1) + (/[.!?]$/.test(text) ? '' : '.');
+
+async function api(path, body, signal) {
+  const options = { method: body === undefined ? 'GET' : 'POST', signal };
+  if (body !== undefined) { options.headers = { 'Content-Type': 'application/json' }; options.body = JSON.stringify(body); }
+  let answer;
+  try { answer = await fetch('/api/v1' + path, options); } catch { throw new Error("Keeno isn't answering. Check that this phone is on the home network"); }
+  const data = answer.status === 204 ? null : await answer.json().catch(() => null);
+  if (!answer.ok) throw Object.assign(new Error((data && data.error) || 'that did not work'), { status: answer.status });
+  return data;
+}
+
+let toastTimer;
+function say(text) {
+  $('toast').textContent = sentence(text);
+  $('toast').hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { $('toast').hidden = true; }, 4000);
+}
+const attempt = action => async event => {
+  if (event) event.preventDefault();
+  try { await action(event); } catch (error) { say(error.message); }
+};
+
+// ---- words and pictures
+
+const clock = seconds => {
+  const s = Math.max(0, Math.floor(seconds)), h = Math.floor(s / 3600), pad = n => String(n).padStart(2, '0');
+  return h ? h + ':' + pad(Math.floor(s / 60) % 60) + ':' + pad(s % 60) : Math.floor(s / 60) + ':' + pad(s % 60);
+};
+const endsAt = minutes => new Date(Date.now() + minutes * 60000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const runtime = minutes => minutes >= 60 ? Math.floor(minutes / 60) + 'h ' + String(minutes % 60).padStart(2, '0') + 'm' : minutes + 'm';
+const shapeOf = film => film.aspect_ratio >= 1 && film.aspect_ratio <= 3 ? film.aspect_ratio : 16 / 9;
+const about = film => [film.director, film.year, film.runtime_min ? runtime(film.runtime_min) : null].filter(Boolean).join(' · ');
+
+function picture(frame, img, film) {
+  frame.style.setProperty('--shape', shapeOf(film));
+  const id = film.id || film.media_id;
+  if (img.dataset.film === id) return;
+  img.dataset.film = id;
+  img.hidden = true;
+  img.onload = () => { img.hidden = false; };
+  img.src = '/api/v1/art/' + encodeURIComponent(id) + '/backdrop_hd';
+}
+function tint(element, palette) {
+  if (!palette) return;
+  const names = { ground: 'ground', surface: 'surface', line: 'hairline', accent: 'ink_accent', ink: 'ink_primary', muted: 'ink_muted' };
+  for (const [name, key] of Object.entries(names)) {
+    const c = palette[key];
+    if (c) element.style.setProperty('--' + name, 'rgb(' + c.r + ',' + c.g + ',' + c.b + ')');
+  }
+}
+function original(element, film) {
+  element.textContent = film.original_title || '';
+  element.hidden = !film.original_title;
+}
+function row(title, detail, mark, action) {
+  const button = el('button', '', { type: 'button' });
+  button.append(el('b', title), el('span', detail || '\u00a0'), el('em', mark));
+  button.addEventListener('click', attempt(action));
+  const item = el('li');
+  item.append(button);
+  return item;
+}
+function fill(list, rows, otherwise) {
+  list.replaceChildren(...(rows.length ? rows : [el('li', otherwise, { className: 'empty' })]));
+}
+function choose(group, chosen) {
+  for (const button of group.querySelectorAll('button')) button.setAttribute('aria-pressed', String(button === chosen));
+}
+
+// ---- screens
+
+function show(view) {
+  $('toast').hidden = true;
+  for (const section of document.querySelectorAll('.view')) section.hidden = section.id !== 'view-' + view;
+  for (const button of document.querySelectorAll('.rail button')) {
+    if (button.dataset.view === view) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current');
+  }
+  const address = view === 'match' ? '/remote/match' + (room ? '?room=' + room.room_id : '') : '/remote';
+  if (location.pathname + location.search !== address) history.replaceState(null, '', address);
+  if (view === 'live') loadChannels();
+}
+
+// ---- profiles and library
+
+let profile = memory.get('profile');
+const films = new Map();
+
+async function loadProfiles() {
+  const { profiles } = await api('/profiles');
+  profiles.sort((a, b) => (a.kind === 'together') - (b.kind === 'together') || a.created_at - b.created_at);
+  if (!profiles.some(p => p.id === profile)) profile = profiles.length ? profiles[0].id : null;
+  $('profiles').replaceChildren(...profiles.map(p => {
+    const button = el('button', p.name, { type: 'button' });
+    button.setAttribute('aria-pressed', String(p.id === profile));
+    button.addEventListener('click', attempt(async () => {
+      profile = p.id;
+      memory.set('profile', p.id);
+      choose($('profiles'), button);
+      await loadHome();
+    }));
+    return button;
+  }));
+}
+
+async function loadHome() {
+  if (!profile) {
+    fill($('shelf'), [], 'Add a profile in Keeno on the Mac to see your films here.');
+    fill($('library'), [], 'Add a profile in Keeno on the Mac to see your films here.');
+    return;
+  }
+  const home = await api('/home?profile_id=' + encodeURIComponent(profile));
+  const seen = new Set(), items = [];
+  for (const item of [...home.shelves.flatMap(shelf => shelf.items), ...home.hero]) {
+    films.set(item.id, item);
+    if (!seen.has(item.id)) { seen.add(item.id); items.push(item); }
+  }
+  const line = item => item.progress ? clock(item.progress.duration_sec - item.progress.position_sec) + ' left' : about(item);
+  fill($('shelf'), items.slice(0, 12).map(item => row(item.title, line(item), 'Play', () => playOnMac(item))), 'Your library is empty. Add a folder or an addon in Keeno on the Mac.');
+  fill($('library'), items.map(item => row(item.title, about(item), item.kind === 'series' ? 'Series' : '', () => pick(item))), 'Your library is empty. Add a folder or an addon in Keeno on the Mac.');
+  const last = items.find(item => item.progress);
+  if (last && !now.live) {
+    const p = last.progress;
+    setNow({ media_id: last.id, episode_id: p.episode_id, position_sec: p.position_sec, duration_sec: p.duration_sec }, false);
+  }
+}
+
+async function filmOf(id) {
+  if (!films.has(id)) films.set(id, (await api('/media/' + encodeURIComponent(id))).media);
+  return films.get(id);
+}
+
+// ---- remote
+
+/** What the Mac is doing, as far as it has said. `live` is false until the first event. */
+const now = { media_id: null, position_sec: 0, duration_sec: 0, playing: false, live: false, heard: 0 };
+
+async function setNow(change, live) {
+  Object.assign(now, change, { heard: Date.now() });
+  if (live) now.live = true;
+  const id = now.media_id;
+  if (!id) return drawNow();
+  try {
+    const film = await filmOf(id);
+    if (id !== now.media_id) return;
+    picture($('now-frame'), $('now-art'), film);
+    tint($('now'), film.palette);
+    $('now-title').textContent = film.title;
+    original($('now-original'), film);
+    $('now-meta').textContent = about(film);
+    if (!now.duration_sec && film.runtime_min) now.duration_sec = film.runtime_min * 60;
+  } catch { $('now-title').textContent = 'A stream'; }
+  drawNow();
+}
+/** A player that stops reporting has stopped, so guesses end after a minute and a half. */
+const isPlaying = () => now.playing && Date.now() - now.heard < 90000;
+function drawNow() {
+  const playing = isPlaying(), at = Math.min(now.position_sec + (playing ? (Date.now() - now.heard) / 1000 : 0), now.duration_sec || Infinity);
+  $('toggle').classList.toggle('playing', playing);
+  $('toggle').setAttribute('aria-label', playing ? 'Pause' : 'Play');
+  if (!now.media_id && !now.url) return;
+  $('now-label').textContent = playing ? 'Now playing' : now.live ? 'Paused' : 'Last watched';
+  $('now-at').textContent = clock(at);
+  $('now-of').textContent = clock(now.duration_sec);
+  $('now-ends').textContent = now.duration_sec ? 'ENDS AT ' + endsAt((now.duration_sec - at) / 60) : '';
+  $('now-bar').style.transform = 'scaleX(' + (now.duration_sec ? at / now.duration_sec : 0) + ')';
+}
+
+let listening = false;
+async function order(body, done) {
+  const { listeners } = await api('/remote/throw', { target: 'mac', ...(profile ? { profile_id: profile } : {}), ...body });
+  if (listeners <= (listening ? 1 : 0)) say('Open Keeno on the Mac first. Nothing there is listening');
+  else if (done) say(done);
+}
+const playOnMac = film => order({ media_id: film.id || film.media_id }, 'Sent ' + film.title + ' to the Mac');
+
+function connect() {
+  const events = new EventSource('/api/v1/events');
+  const on = (name, act) => events.addEventListener(name, event => { try { act(JSON.parse(event.data)); } catch { /* not for this version */ } });
+  events.onopen = () => {
+    listening = true;
+    $('link').textContent = 'Live';
+    $('link').classList.add('on');
+  };
+  events.onerror = () => {
+    listening = false;
+    $('link').textContent = 'Offline';
+    $('link').classList.remove('on');
+    // A browser retries a dropped connection by itself, but not one that was refused.
+    if (events.readyState === EventSource.CLOSED) setTimeout(connect, 5000);
+  };
+  on('watch_progress', e => {
+    const moved = e.media_id !== now.media_id || e.position_sec !== now.position_sec;
+    setNow({ media_id: e.media_id, episode_id: e.episode_id, position_sec: e.position_sec, duration_sec: e.duration_sec, playing: moved && !e.completed }, true);
+  });
+  on('now_playing', e => setNow({ media_id: e.media_id, episode_id: e.episode_id, position_sec: 0, duration_sec: 0, playing: true }, true));
+  on('remote_command', e => {
+    const at = isPlaying() ? now.position_sec + (Date.now() - now.heard) / 1000 : now.position_sec;
+    if (e.command === 'pause') setNow({ position_sec: at, playing: false }, true);
+    if (e.command === 'play') setNow({ playing: true }, true);
+    if (e.command === 'seek') setNow({ position_sec: Math.max(0, at + e.seek_by_sec) }, now.live);
+    if (e.command === 'audio_preset') choose($('clarity'), $('clarity').querySelector('[data-preset=' + e.audio_preset + ']'));
+  });
+  on('sync_complete', () => loadHome().catch(() => {}));
+  on('match_found', e => { if (room && e.room_id === room.room_id) reveal(e); });
+}
+
+// ---- Tonight's Pick
+
+let room = null, deck = [], socket = null, retry = 0;
+/** Counts every entering and leaving. An answer that arrives after it moved is about a room the user has left. */
+let roomGen = 0;
+const me = memory.get('me') || 'phone-' + [...crypto.getRandomValues(new Uint8Array(8))].map(b => b.toString(16).padStart(2, '0')).join('');
+memory.set('me', me);
+
+const isOn = name => document.querySelector('[data-filter=' + name + ']').getAttribute('aria-pressed') === 'true';
+
+async function openRoom() {
+  const gen = ++roomGen;
+  const made = await api('/match/rooms', {
+    ...(profile ? { profile_id: profile } : {}), together_overlap: isOn('overlap'), cached_4k_only: isOn('sharp'), ...(isOn('short') ? { max_runtime_min: 120 } : {}),
+  });
+  if (gen !== roomGen) return;
+  await enter(made.room_id);
+  if (!room || room.room_id !== made.room_id) return;
+  if (isOn('overlap') && made.deck_source === 'catalog') say('Your watchlists share nothing that fits, so these come from the whole library');
+}
+async function enter(code) {
+  leave();
+  const gen = roomGen;
+  let view;
+  try { view = await api('/match/' + encodeURIComponent(code)); } catch (error) { if (gen !== roomGen) return; throw error; }
+  if (gen !== roomGen) return;
+  room = view;
+  // What this phone answered before it was reloaded.
+  const kept = JSON.parse(memory.get('votes') || '{}');
+  room.answered = new Set(kept.room === room.room_id ? kept.films : []);
+  deck = view.candidates.filter(film => !room.answered.has(film.media_id));
+  $('room-code').textContent = room.room_id;
+  lock(room, false);
+  $('lobby').hidden = true;
+  $('room').hidden = false;
+  $('view-match').classList.add('in-room');
+  show('match');
+  people(view.participants);
+  deal();
+  join(room);
+  if (view.matched_media_id) reveal({ media_id: view.matched_media_id });
+}
+function leave() {
+  roomGen++;
+  room = null;
+  if (socket) socket.close();
+  socket = null;
+  $('lobby').hidden = false;
+  $('room').hidden = true;
+  $('view-match').classList.remove('in-room');
+}
+function join(mine) {
+  if (room !== mine) return;
+  const line = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api/v1/match/' + mine.room_id + '/ws?participant_id=' + me);
+  socket = line;
+  line.onopen = () => { if (room === mine) retry = 0; };
+  line.onmessage = event => {
+    if (room !== mine) return;
+    const heard = JSON.parse(event.data);
+    if (heard.participants) people(heard.participants);
+    if (heard.type === 'match') reveal(heard);
+    if (heard.type === 'error') say(heard.message);
+  };
+  line.onclose = async () => {
+    if (room !== mine) return;
+    $('partner').textContent = 'Reconnecting';
+    $('partner').classList.remove('here');
+    await wait(Math.min(1000 * 2 ** retry++, 15000));
+    if (room !== mine) return;
+    // Something may have happened while the line was down.
+    try {
+      const view = await api('/match/' + mine.room_id);
+      if (room !== mine) return;
+      people(view.participants);
+      if (view.matched_media_id) return reveal({ media_id: view.matched_media_id });
+    } catch (error) {
+      if (room !== mine) return;
+      if (error.status === 404) { leave(); return say('That room has ended'); }
+    }
+    join(mine);
+  };
+}
+function people(list) {
+  const others = list.filter(p => p.participant_id !== me), here = others.filter(p => p.connected);
+  const most = Math.max(0, ...others.map(p => p.swiped));
+  $('partner').classList.toggle('here', here.length > 0);
+  $('partner').textContent = here.length > 1 ? here.length + ' others are here' : here.length ? 'Partner here · ' + most + ' swiped' : others.length ? 'Partner stepped away' : 'Waiting for partner';
+}
+function deal() {
+  const film = deck[0], total = room.candidates.length;
+  $('card').hidden = $('answers').hidden = !film;
+  $('deck-end').hidden = Boolean(film);
+  $('count').textContent = film ? total - deck.length + 1 + '/' + total : total + '/' + total;
+  if (!film) {
+    $('deck-end-text').textContent = 'No match so far. Your partner may still be swiping, and a match shows up here by itself.';
+    return;
+  }
+  const card = $('card');
+  card.classList.remove('settling');
+  card.style.transform = card.style.opacity = '';
+  $('verdict').style.opacity = 0;
+  tint($('room'), film.palette);
+  picture($('card-frame'), $('card-art'), film);
+  $('card-ratio').textContent = shapeOf(film).toFixed(2) + ':1';
+  $('card-title').textContent = film.title;
+  original($('card-original'), film);
+  $('card-overview').textContent = film.overview || '';
+  const facts = [['Director', film.director, 'wide'], ['Year', film.year], ['Runtime', film.runtime_min && runtime(film.runtime_min)], ['Ends at', film.runtime_min && endsAt(film.runtime_min)], ['Picture', film.in_4k ? '4K' : 'HD']];
+  $('card-facts').replaceChildren(...facts.filter(f => f[1]).map(([name, value, kind]) => {
+    const pair = el('div', '', { className: kind || '' });
+    pair.append(el('dt', name), el('dd', String(value)));
+    return pair;
+  }));
+  if (deck[1]) new Image().src = '/api/v1/art/' + encodeURIComponent(deck[1].media_id) + '/backdrop_hd';
+}
+/**
+ * Brings one answer to the daemon. It goes as a request rather than over the socket, because only a
+ * request says whether it arrived. Without a connection it is tried again until it does: answering the
+ * same film twice counts once. False if the room was left first.
+ */
+async function deliver(mine, body) {
+  for (let tries = 0; room === mine; tries++) {
+    const limit = new AbortController(), timer = setTimeout(() => limit.abort(), 8000);
+    try {
+      const result = await api('/match/' + mine.room_id + '/swipe', body, limit.signal);
+      if (room !== mine) return false;
+      if (result.matched) reveal(result);
+      return true;
+    } catch (error) {
+      if (room !== mine) return false;
+      if (error.status === 404) { leave(); say('That room has ended'); return false; }
+      if (error.status && error.status < 500) throw error;
+      if (tries === 0) {
+        settle();
+        say('No connection. Your answer is kept and sent as soon as Keeno is back');
+      }
+    } finally { clearTimeout(timer); }
+    await wait(Math.min(1000 * 2 ** tries, 8000));
+  }
+  return false;
+}
+function settle() {
+  $('card').classList.add('settling');
+  $('card').style.transform = $('card').style.opacity = '';
+  $('verdict').style.opacity = 0;
+}
+function fling(yes) {
+  $('card').classList.add('settling');
+  $('card').style.transform = 'translateX(' + (yes ? 110 : -110) + '%) rotate(' + (yes ? 6 : -6) + 'deg)';
+  $('card').style.opacity = 0;
+  return wait(240);
+}
+function lock(mine, on) {
+  mine.pending = on;
+  if (room === mine) $('pass').disabled = $('like').disabled = on;
+}
+/** Moves on to the next film only once the daemon has the answer to this one. */
+async function answer(yes) {
+  const film = deck[0], mine = room;
+  if (!film || !mine || mine.pending) return;
+  lock(mine, true);
+  try {
+    const flung = fling(yes);
+    if (!await deliver(mine, { participant_id: me, media_id: film.media_id, vote: yes ? 'yes' : 'no' })) return;
+    await flung;
+    if (room !== mine) return;
+    deck.shift();
+    mine.answered.add(film.media_id);
+    memory.set('votes', JSON.stringify({ room: mine.room_id, films: [...mine.answered] }));
+  } catch (error) { if (room === mine) say(error.message); }
+  finally {
+    lock(mine, false);
+    if (room === mine) deal();
+  }
+}
+
+let found = null;
+function reveal(match) {
+  const film = room && room.candidates.find(c => c.media_id === match.media_id);
+  if (!film || (found && found.media_id === film.media_id)) return;
+  found = film;
+  tint($('reveal'), film.palette);
+  picture($('reveal-frame'), $('reveal-art'), film);
+  $('reveal-title').textContent = film.title;
+  $('reveal-meta').textContent = [about(film), film.runtime_min ? 'Ends at ' + endsAt(film.runtime_min) : null].filter(Boolean).join(' · ');
+  $('reveal').hidden = false;
+  $('reveal-play').focus();
+  if (navigator.vibrate) navigator.vibrate([40, 60, 120]);
+}
+function closeReveal() {
+  $('reveal').hidden = true;
+  found = null;
+  leave();
+  show('match');
+}
+
+function swipeable(card) {
+  let start = null, dx = 0;
+  card.addEventListener('pointerdown', event => {
+    if (!room || room.pending || !event.isPrimary) return;
+    start = event.clientX;
+    dx = 0;
+    card.classList.remove('settling');
+    card.setPointerCapture(event.pointerId);
+  });
+  card.addEventListener('pointermove', event => {
+    if (start === null) return;
+    dx = event.clientX - start;
+    card.style.transform = 'translateX(' + dx + 'px) rotate(' + dx / 40 + 'deg)';
+    $('verdict').textContent = dx > 0 ? 'Match' : 'Pass';
+    $('verdict').classList.toggle('no', dx < 0);
+    $('verdict').style.opacity = Math.min(Math.abs(dx) / 90, 1);
+  });
+  const end = commit => () => {
+    if (start === null) return;
+    start = null;
+    if (commit && Math.abs(dx) > 90) return answer(dx > 0);
+    card.classList.add('settling');
+    card.style.transform = '';
+    $('verdict').style.opacity = 0;
+  };
+  card.addEventListener('pointerup', end(true));
+  card.addEventListener('pointercancel', end(false));
+}
+
+async function invite() {
+  const code = room.room_id, link = location.origin + '/remote/match?room=' + code;
+  try {
+    if (navigator.share) return await navigator.share({ title: "Tonight's Pick", url: link });
+    await navigator.clipboard.writeText(link);
+    say('Link copied');
+  } catch (error) {
+    if (error.name !== 'AbortError') say('On the other phone, open ' + location.host + '/remote/match and type ' + code);
+  }
+}
+
+// ---- live
+
+let channels = null;
+async function loadChannels() {
+  if (channels) return;
+  $('live-note').textContent = 'Loading channels';
+  try {
+    const answer = await api('/live/channels');
+    // Tried again next time if a source failed.
+    channels = answer.source_errors.length ? null : answer.channels;
+    $('live-note').textContent = answer.source_errors.length ? 'A playlist could not be read. Check its address in Keeno on the Mac.' : '';
+    drawChannels(answer.channels);
+    $('live-filter').hidden = answer.channels.length < 12;
+    $('live-filter').oninput = () => drawChannels(answer.channels);
+  } catch (error) { $('live-note').textContent = sentence(error.message); }
+}
+async function throwChannel(channel) {
+  try { await order({ channel_id: channel.id }, 'Sent ' + channel.name + ' to the Mac'); } catch (error) {
+    // Its playlist was changed or switched off since this list was loaded.
+    if (error.status === 404) { channels = null; loadChannels(); }
+    throw error;
+  }
+}
+function drawChannels(all) {
+  const wanted = $('live-filter').value.trim().toLowerCase();
+  const some = all.filter(c => (c.name + ' ' + c.group).toLowerCase().includes(wanted));
+  $('live-count').textContent = all.length ? String(some.length) : '';
+  // Long lists stay quick: whoever wants number 300 searches for it.
+  fill($('live'), some.slice(0, 200).map(c => row(c.name, c.group, 'Throw', () => throwChannel(c))),
+    all.length ? 'No channel by that name.' : 'Add an M3U playlist in Keeno on the Mac to see its channels here.');
+}
+
+// ---- watch here
+
+const video = $('video');
+let session = null, watching = null, keepalive = 0;
+/** What was asked for last, whether or not it has started yet. */
+let wanted = null;
+/** Counts every start and stop. A start that finds it moved has been overtaken, and undoes itself. */
+let hlsGen = 0;
+
+const canPlay = () => video.canPlayType('application/vnd.apple.mpegurl') !== '';
+
+async function pick(film) {
+  watching = { film };
+  $('watch-title').textContent = film.title;
+  $('watch-lead').textContent = about(film);
+  $('sources').hidden = false;
+  $('ways').replaceChildren();
+  $('ways-note').textContent = '';
+  $('view-watch').scrollTop = 0;
+  const dossier = await api('/media/' + encodeURIComponent(film.id));
+  if (!watching || watching.film !== film) return;
+  const episodes = new Map(dossier.episodes.map(e => [e.id, 'S' + e.season + ' E' + e.episode + ' · ' + e.title]));
+  const picture = file => (file.width >= 3800 ? '4K' : file.width >= 1900 ? '1080p' : file.height ? file.height + 'p' : '') + (file.video_codec ? ' ' + file.video_codec.toUpperCase() : '');
+  const rows = dossier.local_files.map(file => row(episodes.get(file.episode_id) || 'On this Mac', picture(file).trim(), 'Watch', () => watch({ local_file_id: file.id }, 0)));
+  if (film.kind !== 'series') rows.push(row('Look for streams', 'TorBox and your addons', 'Search', () => search(film)));
+  fill($('ways'), rows, 'No episode of this series is on the Mac.');
+  if (dossier.local_files.some(file => file.video_codec === 'hevc')) $('ways-note').textContent = 'An iPhone plays only the sound of an HEVC file. H264 plays in full.';
+}
+async function search(film) {
+  $('ways-note').textContent = 'Looking for streams';
+  const answer = await api('/streams/resolve', { media_id: film.id, fast: false, client_caps: { max_width: 1920, max_height: 1080, supports_hevc: false, supports_av1: false } });
+  if (!watching || watching.film !== film) return;
+  const some = answer.streams.filter(s => s.playable && s.instant && s.watch_here_ready).slice(0, 12);
+  $('ways-note').textContent = some.length ? '' : 'No stream that a phone can play is ready.';
+  if (some.length) $('ways').replaceChildren(...some.map(s => row(s.summary || s.title, s.title, 'Watch', () => watch({ stream_token: s.token }, 0))));
+}
+const endSession = id => fetch('/api/v1/hls/' + id, { method: 'DELETE', keepalive: true }).catch(() => {});
+
+async function watch(source, from) {
+  if (!canPlay()) throw new Error('This browser can not play HLS. Open the page in Safari');
+  const ended = stop(), gen = ++hlsGen, start = Math.floor(from);
+  const isOvertaken = () => gen !== hlsGen;
+  wanted = { source, from: start };
+  const preset = $('here-clarity').querySelector('[aria-pressed=true]').dataset.preset;
+  $('player').hidden = false;
+  $('watch-note').textContent = 'Getting the film ready';
+  await ended;
+  if (isOvertaken()) return;
+  try {
+    const made = await api('/hls/start', { ...source, audio_preset: preset, start_sec: start });
+    if (isOvertaken()) return void await endSession(made.session_id);
+    session = { id: made.session_id, playlist: made.playlist };
+    for (let tries = 0; tries < 80; tries++) {
+      const reply = await fetch(made.playlist).catch(() => null);
+      if (isOvertaken()) return;
+      if (reply && reply.ok) return play(made.playlist);
+      if (reply && reply.status !== 503) throw new Error('That film can not be watched here');
+      await wait(500);
+      if (isOvertaken()) return;
+    }
+    throw new Error('The film took too long to get ready');
+  } catch (error) {
+    if (isOvertaken()) return;
+    await stop();
+    throw error;
+  }
+}
+function play(playlist) {
+  video.src = playlist;
+  $('watch-note').textContent = '';
+  $('player').scrollIntoView({ block: 'nearest' });
+  // Keeps a paused film from being cleared away.
+  keepalive = setInterval(() => { fetch(playlist).catch(() => {}); }, 60000);
+  // Safari may insist on a tap on the video itself.
+  video.play().catch(() => {});
+}
+async function stop() {
+  hlsGen++;
+  clearInterval(keepalive);
+  const old = session;
+  session = wanted = null;
+  video.pause();
+  video.removeAttribute('src');
+  video.load();
+  $('player').hidden = true;
+  if (old) await endSession(old.id);
+}
+video.addEventListener('error', () => {
+  if (!session || !video.getAttribute('src')) return;
+  $('watch-note').textContent = 'The film stopped. Pick a sound setting to go on from here.';
+});
+addEventListener('pagehide', event => { if (!event.persisted) stop(); });
+
+// ---- wiring
+
+for (const button of document.querySelectorAll('.rail button')) button.addEventListener('click', () => show(button.dataset.view));
+$('back').addEventListener('click', attempt(() => order({ action: 'seek', value: -10 })));
+$('ahead').addEventListener('click', attempt(() => order({ action: 'seek', value: 10 })));
+$('toggle').addEventListener('click', attempt(() => order({ action: isPlaying() ? 'pause' : 'play' })));
+$('next').addEventListener('click', attempt(() => order({ action: 'next' })));
+for (const button of $('clarity').children) button.addEventListener('click', attempt(async () => {
+  await order({ action: 'audio_preset', value: button.dataset.preset });
+  choose($('clarity'), button);
+}));
+for (const button of $('here-clarity').children) button.addEventListener('click', attempt(async () => {
+  choose($('here-clarity'), button);
+  if (wanted) await watch(wanted.source, wanted.from + (video.currentTime || 0));
+}));
+for (const button of $('filters').children) button.addEventListener('click', () => button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true')));
+$('open-room').addEventListener('click', attempt(openRoom));
+$('again').addEventListener('click', attempt(openRoom));
+$('join').addEventListener('submit', attempt(async () => { if ($('code').value.trim()) await enter($('code').value.trim()); }));
+$('leave').addEventListener('click', leave);
+$('share').addEventListener('click', invite);
+$('pass').addEventListener('click', () => answer(false));
+$('like').addEventListener('click', () => answer(true));
+$('reveal-play').addEventListener('click', attempt(async () => { const film = found; await playOnMac(film); if (found === film) closeReveal(); }));
+$('reveal-close').addEventListener('click', closeReveal);
+$('stop').addEventListener('click', attempt(stop));
+$('throw').addEventListener('submit', attempt(async () => {
+  const url = $('address').value.trim(), title = $('name').value.trim();
+  await order({ url, ...(title ? { title } : {}) }, 'Sent to the Mac');
+}));
+addEventListener('keydown', event => {
+  if (event.target.closest('input, video') || !room || !$('reveal').hidden || $('view-match').hidden) return;
+  if (event.key === 'ArrowLeft') answer(false);
+  if (event.key === 'ArrowRight') answer(true);
+});
+swipeable($('card'));
+setInterval(drawNow, 1000);
+
+// Read before `show` writes the address anew.
+const invited = new URLSearchParams(location.search).get('room');
+show(location.pathname === '/remote/match' ? 'match' : 'remote');
+connect();
+(async () => {
+  const gen = roomGen;
+  try {
+    await loadProfiles();
+    await loadHome();
+  } catch (error) { say(error.message); }
+  // Not if a room was opened or joined in the meantime.
+  if (invited && gen === roomGen) await enter(invited).catch(error => say(error.status === 404 ? 'That room has ended' : error.message));
+})();
+// Only offered over https and on this machine itself.
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/remote/sw.js', { scope: '/remote' }).catch(() => {});
+"#

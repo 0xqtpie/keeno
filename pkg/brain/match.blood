@@ -1,0 +1,616 @@
+/// `keeno.brain.matchmaker`: Tonight's Pick. Everybody in a room swipes through the same films, and
+/// the first film two people say yes to is the one.
+///
+/// Rooms live in memory. HTTP handlers and WebSockets go through the same [[MatchHub]], so a phone
+/// whose socket won't open still plays along. One thread, [[run]], owns every socket: others leave
+/// frames in the hub's outbox and wake it.
+namespace keeno.brain.matchmaker
+
+/// Rooms at once. A household needs one.
+pub const MAX_ROOMS: u64 = 32
+
+/// People in one room.
+pub const MAX_PARTICIPANTS: u64 = 8
+
+/// How long a room lasts after the last thing anybody did in it: two hours.
+pub const ROOM_TTL_NS: u64 = 7_200_000_000_000
+
+/// Open sockets, in all rooms together.
+priv const MAX_SOCKETS: u64 = 64
+
+/// Longest message accepted from a phone. A swipe takes about a hundred bytes.
+priv const MAX_MESSAGE: u64 = 4_096
+
+/// Unsent bytes at which a phone counts as gone.
+priv const MAX_UNSENT: u64 = 262_144
+
+/// How often a phone is pinged, and how long one may stay silent.
+priv const PING_NS: u64 = 20_000_000_000
+priv const SILENCE_NS: u64 = 60_000_000_000
+
+/// How long an accepted upgrade may take to become a socket.
+priv const UPGRADE_NS: u64 = 30_000_000_000
+
+/// Letters and digits that can't be mistaken for each other when one phone reads a code to another.
+priv const CODE_LETTERS: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+priv const CODE_LEN: u64 = 6
+
+/// A film to swipe on.
+@derive(std.Json)
+pub struct Candidate {
+    pub media_id: str
+    pub title: str
+    /// Set only when it differs from `title`.
+    pub original_title: Option<str>
+    pub year: Option<i64>
+    pub runtime_min: Option<i64>
+    /// Width over height, such as `2.39`.
+    pub aspect_ratio: Option<f64>
+    pub director: Option<str>
+    pub overview: Option<str>
+    pub genres: Vec<str>
+    pub palette: keeno.core.color_world.ColorWorld
+    /// Whether it can start in 4K at once.
+    pub in_4k: bool
+}
+
+priv struct Participant {
+    priv id: str
+    /// Positions in the deck, and whether the answer was yes.
+    priv votes: Vec<(u64, bool)>
+    /// How many sockets this person has open.
+    priv sockets: u64
+}
+
+priv struct Room {
+    priv id: str
+    priv deck: Vec<Candidate>
+    priv people: Vec<Participant>
+    /// Position in the deck.
+    priv matched: Option<u64>
+    priv used_ns: u64
+}
+
+/// One person, as everybody in the room sees them. What they voted stays secret until it's a match.
+@derive(std.Eq, std.Json, std.Show)
+pub struct ParticipantView {
+    pub participant_id: str
+    pub connected: bool
+    /// Films answered so far.
+    pub swiped: u64
+}
+
+@derive(std.Json)
+pub struct RoomView {
+    pub room_id: str
+    /// `waiting` for a second person, `swiping` or `matched`.
+    pub status: str
+    pub participants: Vec<ParticipantView>
+    pub candidates: Vec<Candidate>
+    pub matched_media_id: Option<str>
+}
+
+/// A message to a phone.
+@derive(std.Json)
+priv struct Notice {
+    /// `welcome`, `joined`, `left`, `swipe`, `match` or `error`.
+    @std.Json(rename: "type")
+    kind: str
+    room_id: str
+    /// Whom it is about. In `welcome`, whoever reads it.
+    @std.Json(omit_empty: true)
+    participant_id: Option<str> = .None
+    @std.Json(omit_empty: true)
+    media_id: Option<str> = .None
+    @std.Json(omit_empty: true)
+    title: Option<str> = .None
+    @std.Json(omit_empty: true)
+    status: Option<str> = .None
+    @std.Json(omit_empty: true)
+    participants: Option<Vec<ParticipantView>> = .None
+    @std.Json(omit_empty: true)
+    message: Option<str> = .None
+}
+
+/// A message from a phone.
+@derive(std.Json)
+priv struct Said {
+    /// `swipe`, or `ping`, which needs no answer.
+    @std.Json(rename: "type")
+    kind: str
+    media_id: Option<str>
+    vote: Option<str>
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Error {
+    /// The room ended, or never was.
+    NoRoom
+    /// The film isn't in the room's deck.
+    NoFilm
+    /// [[MAX_ROOMS]] or [[MAX_PARTICIPANTS]].
+    Full
+}
+
+/// The film a room agreed on.
+@derive(std.Eq, std.Show)
+pub struct Found { pub media_id: str, pub title: str }
+
+/// What one swipe led to.
+@derive(std.Eq, std.Show)
+pub struct Swiped {
+    /// The room's film, whether this swipe or an earlier one found it.
+    pub found: Option<Found>
+    /// Whether it was this one.
+    pub is_new: bool
+}
+
+/// An upgrade that has been accepted but whose socket hasn't arrived.
+priv struct Expected { priv flight: u64, priv room_id: str, priv person: str, priv since_ns: u64 }
+
+/// A socket that has arrived, for [[run]] to pick up.
+priv struct Arrival { priv socket: http.DetachedConn, priv room_id: str, priv person: str }
+
+/// A frame for everybody in a room.
+priv struct Outgoing { priv room_id: str, priv text: str }
+
+priv struct Lobby {
+    priv rooms: Vec<Room>
+    priv outbox: Vec<Outgoing>
+    priv expected: Vec<Expected>
+    priv next_flight: u64
+    priv arrivals: Vec<Arrival>
+    /// Set while [[run]] is there to take sockets.
+    priv waker: Vec<std.sys.Waker>
+}
+
+/// Every room of the daemon. Has to be closed.
+pub struct MatchHub { priv lobby: std.sync.Mutex<Lobby> }
+
+pub fn MatchHub.new() -> MatchHub {
+    MatchHub { lobby: std.sync.Mutex.new(Lobby {
+        rooms: [], outbox: [], expected: [], next_flight: 1, arrivals: Vec.new_linear<Arrival>(), waker: Vec.new_linear<std.sys.Waker>()
+    }) }
+}
+
+pub fn MatchHub.close(move hub: MatchHub) needs { std.sys.Net } {
+    let MatchHub { lobby } = move hub
+    let Lobby { arrivals, waker, .. } = std.sync.Mutex.into_inner(move lobby)
+    arrivals.drain_with { move a => let Arrival { socket, .. } = move a; socket.close() }
+    waker.drain_with { move w => w.release() }
+}
+
+/// Has [[run]] look at the outbox, the arrivals and its stop flag.
+pub fn MatchHub.wake(hub: MatchHub) {
+    hub.lobby.with { l => for i in 0..l.waker.len_linear() { l.waker[i].wake() } }
+}
+
+// ---------------------------------------------------------------- rooms
+
+/// Whether `id` can name a person: 1 to 64 letters, digits, `-` and `_`.
+pub fn is_participant_id(id: str) -> bool {
+    !id.is_empty() && id.len() <= 64 && std.bytes.of_str(id).all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' })
+}
+
+/// Opens a room for `deck` and returns its code.
+pub fn MatchHub.create(hub: MatchHub, deck: Vec<Candidate>, now_ns: u64) -> str needs { std.sys.Random } fails { Error } {
+    let random = std.sys.Random.bytes(CODE_LEN * 8) catch { _ => fail .Full }
+    let code: Option<str> = hub.lobby.with { mut l =>
+        drop_old(mut l.rooms, now_ns)
+        if l.rooms.len() >= MAX_ROOMS { return .None }
+        // Codes hardly ever repeat, so eight tries are plenty.
+        for attempt in 0..8u64 {
+            let code = ""
+            for i in 0..CODE_LEN { code.push_byte(CODE_LETTERS.byte((random[attempt * CODE_LEN + i] & 31).to_u64()) & 127) }
+            if find_room(l.rooms, code) is .Some(_) { continue }
+            l.rooms.push(Room { id: code.clone(), deck: deck.clone(), people: [], matched: .None, used_ns: now_ns })
+            return .Some(code)
+        }
+        .None
+    }
+    code ?? fail .Full
+}
+
+priv fn drop_old(mut rooms: Vec<Room>, now_ns: u64) {
+    rooms.retain { r => r.used_ns + ROOM_TTL_NS > now_ns || r.people.any({ p => p.sockets > 0 }) }
+}
+
+/// Where the room is. Codes may be typed in lower case.
+priv fn find_room(rooms: Vec<Room>, id: str) -> Option<u64> {
+    for i in 0..rooms.len() { if std.text.eq_ignore_ascii_case(rooms[i].id, id) { return .Some(i) } }
+    .None
+}
+
+priv fn room_status(r: Room) -> str {
+    if r.matched is .Some(_) { "matched" } else if r.people.len() < 2 { "waiting" } else { "swiping" }
+}
+
+priv fn people_of(r: Room) -> Vec<ParticipantView> {
+    [ParticipantView { participant_id: p.id.clone(), connected: p.sockets > 0, swiped: p.votes.len() } for p in r.people]
+}
+
+priv fn found_in(r: Room) -> Option<Found> {
+    let film = r.deck.get_view(r.matched ?? return .None) ?? return .None
+    .Some(Found { media_id: film.media_id.clone(), title: film.title.clone() })
+}
+
+/// The room as it is now.
+pub fn MatchHub.view(hub: MatchHub, room_id: str, now_ns: u64) -> RoomView fails { Error } {
+    let view: Option<RoomView> = hub.lobby.with { mut l =>
+        drop_old(mut l.rooms, now_ns)
+        let at = find_room(l.rooms, room_id) ?? return .None
+        let r = l.rooms[at]
+        let matched: Option<str> = if found_in(r) is .Some(film) { .Some(film.media_id.clone()) } else { .None }
+        .Some(RoomView { room_id: r.id.clone(), status: room_status(r), participants: people_of(r), candidates: r.deck.clone(), matched_media_id: matched })
+    }
+    view ?? fail .NoRoom
+}
+
+/// The person's position in the room, adding them if they are new. `.None` when the room is full.
+priv fn seat(mut r: Room, person: str) -> Option<u64> {
+    for i in 0..r.people.len() { if r.people[i].id == person { return .Some(i) } }
+    if r.people.len() >= MAX_PARTICIPANTS { return .None }
+    r.people.push(Participant { id: person.clone(), votes: [], sockets: 0 })
+    .Some(r.people.len() - 1)
+}
+
+/// Records an answer, tells the room, and says whether it made a match. Once a room has its film,
+/// further answers change nothing.
+pub fn MatchHub.swipe(hub: MatchHub, room_id: str, person: str, media_id: str, yes: bool, now_ns: u64) -> Swiped fails { Error } {
+    let result: Result<Swiped, Error> = hub.lobby.with { mut l => try swipe_in(mut l, room_id, person, media_id, yes, now_ns) }
+    hub.wake()
+    result?
+}
+
+priv fn swipe_in(mut l: Lobby, room_id: str, person: str, media_id: str, yes: bool, now_ns: u64) -> Swiped fails { Error } {
+    drop_old(mut l.rooms, now_ns)
+    let at = find_room(l.rooms, room_id) ?? fail .NoRoom
+    let film = l.rooms[at].deck.find_index({ c => c.media_id == media_id }) ?? fail .NoFilm
+    if l.rooms[at].matched is .Some(_) { return Swiped { found: found_in(l.rooms[at]), is_new: false } }
+    let known = l.rooms[at].people.len()
+    let who = seat(mut l.rooms[at], person) ?? fail .Full
+    l.rooms[at].used_ns = now_ns
+    // A second answer about the same film replaces the first.
+    l.rooms[at].people[who].votes.retain { v => v.0 != film }
+    l.rooms[at].people[who].votes.push((film, yes))
+    let agreed: u64 = 0
+    for p in l.rooms[at].people { if p.votes.any({ v => v.0 == film && v.1 }) { agreed += 1 } }
+    if agreed >= 2 { l.rooms[at].matched = .Some(film) }
+
+    let id = l.rooms[at].id.clone()
+    if l.rooms[at].people.len() > known {
+        l.outbox.push(tell(id, Notice {
+            kind: "joined", room_id: id.clone(), participant_id: .Some(person.clone()), status: .Some(room_status(l.rooms[at])), participants: .Some(people_of(l.rooms[at]))
+        }))
+    }
+    l.outbox.push(tell(id, Notice {
+        kind: "swipe", room_id: id.clone(), participant_id: .Some(person.clone()), media_id: .Some(media_id.clone()), participants: .Some(people_of(l.rooms[at]))
+    }))
+    let found = found_in(l.rooms[at])
+    if found is .Some(f) { l.outbox.push(tell(id, match_notice(id, f))) }
+    Swiped { is_new: found is .Some(_), found }
+}
+
+priv fn tell(room_id: str, notice: Notice) -> Outgoing { Outgoing { room_id: room_id.clone(), text: std.json.encode(notice) } }
+
+priv fn match_notice(room_id: str, f: Found) -> Notice {
+    Notice { kind: "match", room_id: room_id.clone(), media_id: .Some(f.media_id.clone()), title: .Some(f.title.clone()), status: .Some("matched") }
+}
+
+/// Tells the rest of the household about a match over the event feed.
+pub fn announce(room_id: str, swiped: Swiped) needs { http.SseHub } {
+    if !swiped.is_new { return }
+    if swiped.found is .Some(f) {
+        let _ = keeno.brain.sse.publish(.MatchFound(keeno.brain.sse.MatchFound { room_id: std.text.ascii_upper_str(room_id), media_id: f.media_id.clone(), title: f.title.clone() }))
+    }
+}
+
+// ---------------------------------------------------------------- sockets
+
+/// Sockets for [[MatchHub]], in front of an exchange that answers everything else. `route` is the id
+/// of the route that upgrades.
+pub layer Sockets(hub: MatchHub, route: u32): http.Exchange needs { http.Exchange, std.sys.Clock, std.sys.Random } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == route && meta.match_status == 200 { accept(hub, req) } else { http.Exchange.handle(meta, mut req, body) }
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        arrive(hub, flight.raw(), move detached)
+    }
+
+    ..
+}
+
+/// Whether the page that opened the socket came from this daemon. Browsers let any website open a
+/// socket to any address, but always say which site asks.
+priv fn is_own_page(req: http.Request) -> bool {
+    let origin = req.header("origin") ?? return true
+    let host = req.header("host") ?? return false
+    std.text.eq_ignore_ascii_case(origin, "http://$host") || std.text.eq_ignore_ascii_case(origin, "https://$host")
+}
+
+priv fn accept(hub: MatchHub, req: http.Request) -> http.Outcome needs { std.sys.Clock, std.sys.Random } {
+    if (req.head().upgrade_protocol(req.rx.view_of()) ?? "") != "websocket" { return refuse(426, "open this address as a WebSocket") }
+    if !is_own_page(req) { return refuse(403, "that page can't join") }
+    let key = http.websocket_accept_key(req.header("sec-websocket-key") ?? "")
+    if key.is_empty() || (req.header("sec-websocket-version") ?? "") != "13" { return refuse(400, "the WebSocket handshake is not valid") }
+    let query = http.Form.parse(http.query_text(req.rx.view_of(), req.head()))
+    let person = http.Form.get_cloned(query, "participant_id") ?? ""
+    if person.is_empty() {
+        let random = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => return refuse(503, "try again") }
+        person = "guest-${std.text.to_hex(random)}"
+    }
+    if !is_participant_id(person) { return refuse(400, "`participant_id` takes 1 to 64 letters, digits, - and _") }
+    let head = http.ResponseHead.new(101)
+        .with_header("Upgrade", "websocket")
+        ?? return refuse(500, "try again")
+    head.headers.set("Connection", "Upgrade") ?? return refuse(500, "try again")
+    head.headers.set("Sec-WebSocket-Accept", key) ?? return refuse(500, "try again")
+    let flight = expect(hub, req.param(0) ?? "", person, std.sys.Clock.now()) catch {
+        Error.NoRoom | Error.NoFilm => return refuse(404, "no such room")
+        Error.Full => return refuse(503, "too many phones")
+    }
+    .Upgrade { head, flight: http.FlightId.new(flight) }
+}
+
+priv fn refuse(status: u16, message: str) -> http.Outcome { .Reply(keeno.brain.api.error_reply(status, message)) }
+
+/// Notes that a socket for `person` is on its way.
+priv fn expect(hub: MatchHub, room_id: str, person: str, now_ns: u64) -> u64 fails { Error } {
+    let flight: Result<u64, Error> = hub.lobby.with { mut l => try {
+        l.expected.retain { e => e.since_ns + UPGRADE_NS > now_ns }
+        let at = find_room(l.rooms, room_id) ?? fail Error.NoRoom
+        let is_seated = l.rooms[at].people.any({ p => p.id == person })
+        if (!is_seated && l.rooms[at].people.len() >= MAX_PARTICIPANTS) || l.expected.len() >= MAX_SOCKETS { fail Error.Full }
+        let flight = l.next_flight
+        l.next_flight += 1
+        l.expected.push(Expected { flight, room_id: l.rooms[at].id.clone(), person: person.clone(), since_ns: now_ns })
+        flight
+    } }
+    flight?
+}
+
+/// Takes over a socket whose handshake is done. Gives it back, to be closed, if nobody waits for it.
+priv fn arrive(hub: MatchHub, flight: u64, move socket: http.DetachedConn) -> Option<http.DetachedConn> {
+    let declined = hub.lobby.with { mut l =>
+        let at = l.expected.find_index({ e => e.flight == flight }) ?? return Option.Some(move socket)
+        if l.waker.is_empty_linear() { return .Some(move socket) }
+        let Expected { room_id, person, .. } = l.expected[at].clone()
+        l.expected.retain { e => e.flight != flight }
+        l.arrivals.push_linear(Arrival { socket: move socket, room_id, person })
+        Option.None
+    }
+    hub.wake()
+    move declined
+}
+
+/// One phone's socket.
+priv struct Line {
+    priv fd: std.os.Fd
+    priv token: u64
+    priv room_id: str
+    priv person: str
+    priv rx: std.bytes.Bytes
+    priv tx: std.bytes.Bytes
+    /// How much of `tx` has gone out.
+    priv sent: u64
+    priv heard_ns: u64
+    priv pinged_ns: u64
+    priv wants_write: bool
+    /// Say goodbye once `tx` is out, and don't listen any more.
+    priv is_ending: bool
+    priv is_dead: bool
+    /// Whether the room counts this socket.
+    priv is_seated: bool
+}
+
+priv fn Line.open(move a: Arrival, token: u64, now_ns: u64) -> Line {
+    let Arrival { socket, room_id, person } = move a
+    let (fd, rx) = http.DetachedConn.into_fd(move socket)
+    Line {
+        fd, token, room_id, person, rx, tx: std.bytes.Bytes.new(), sent: 0, heard_ns: now_ns, pinged_ns: now_ns
+        wants_write: false, is_ending: false, is_dead: false, is_seated: false
+    }
+}
+
+/// Marks the wake-up call among the events. Sockets count up from 1.
+priv const WAKE_TOKEN: u64 = 0
+
+/// Serves every socket until `stop` is set and the hub woken.
+pub fn run(hub: MatchHub, stop: std.sync.WaitFlag) needs { http.SseHub, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    serve_lines(hub, stop) catch {
+        // Phones fall back to plain requests.
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("keeno-brain: Tonight's Pick has no live connections: $kind")
+    }
+}
+
+priv fn serve_lines(hub: MatchHub, stop: std.sync.WaitFlag) needs { http.SseHub, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let waker = poller.waker(std.sys.Token { raw: WAKE_TOKEN })?
+    hub.lobby.with { mut l => l.waker.push_linear(move waker) }
+    defer retire(hub)
+    let lines = Vec.new_linear<Line>()
+    defer hang_up(move lines)
+    let events: Vec<std.sys.PollEvent> = []
+    let next_token: u64 = 1
+    while !stop.is_set() {
+        let now = std.sys.Clock.now()
+        take_arrivals(hub).drain_with { move a =>
+            let line = Line.open(move a, next_token, now)
+            next_token += 1
+            let watched = try std.sys.Poll.register(mut poller, line.fd.borrow().raw_fd(), std.sys.Token { raw: line.token }, std.sys.Interest.of(.Readable))
+            line.is_seated = watched is .Ok(_) && lines.len_linear() < MAX_SOCKETS && sit_down(hub, mut line, now)
+            line.is_dead = !line.is_seated
+            // A quick phone's first swipe can arrive along with its handshake.
+            if !line.is_dead { listen(hub, mut line, now) }
+            lines.push_linear(move line)
+        }
+        for out in hub.lobby.with({ mut l => std.mem.take(mut l.outbox) }) {
+            for i in 0..lines.len_linear() { if lines[i].room_id == out.room_id && !lines[i].is_ending { say(mut lines[i], out.text) } }
+        }
+        for i in 0..lines.len_linear() { tend(mut poller, mut lines[i], now) }
+        drop_dead(hub, mut poller, mut lines)
+        // Whatever leaving, sitting down or an early swipe put in the outbox goes out first.
+        let wait_ns: u64 = if hub.lobby.with({ l => l.outbox.is_empty() }) { PING_NS / 4 } else { 0 }
+        std.sys.Poll.wait(mut poller, mut events, if lines.is_empty_linear() && wait_ns > 0 { .None } else { .Some(wait_ns) })?
+        let at = std.sys.Clock.now()
+        for event in events {
+            if event.token.raw == WAKE_TOKEN || !(event.readable || event.hangup || event.error) { continue }
+            for i in 0..lines.len_linear() { if lines[i].token == event.token.raw { hear(hub, mut lines[i], at) } }
+        }
+    }
+}
+
+priv fn take_arrivals(hub: MatchHub) -> Vec<Arrival> {
+    hub.lobby.with { mut l => std.mem.replace(mut l.arrivals, Vec.new_linear<Arrival>()) }
+}
+
+/// Stops [[arrive]] from taking sockets nobody would pick up.
+priv fn retire(hub: MatchHub) {
+    let wakers = hub.lobby.with { mut l => std.mem.replace(mut l.waker, Vec.new_linear<std.sys.Waker>()) }
+    wakers.drain_with { move w => w.release() }
+}
+
+priv fn hang_up(move lines: Vec<Line>) needs { std.sys.Net } {
+    lines.drain_with { move line => let Line { fd, .. } = move line; std.sys.Net.close_quiet(move fd) }
+}
+
+/// Adds the phone to its room, greets it, and tells the others. False if the room is gone or full.
+priv fn sit_down(hub: MatchHub, mut line: Line, now_ns: u64) -> bool {
+    let greeting: Vec<str> = hub.lobby.with { mut l =>
+        let at = find_room(l.rooms, line.room_id) ?? return []
+        let who = seat(mut l.rooms[at], line.person) ?? return []
+        l.rooms[at].people[who].sockets += 1
+        l.rooms[at].used_ns = now_ns
+        let r = l.rooms[at]
+        l.outbox.push(tell(r.id, Notice {
+            kind: "joined", room_id: r.id.clone(), participant_id: .Some(line.person.clone()), status: .Some(room_status(r)), participants: .Some(people_of(r))
+        }))
+        let hello = [std.json.encode(Notice {
+            kind: "welcome", room_id: r.id.clone(), participant_id: .Some(line.person.clone()), status: .Some(room_status(r)), participants: .Some(people_of(r))
+        })]
+        // Whoever comes back after a match should still see it.
+        if found_in(r) is .Some(f) { hello.push(std.json.encode(match_notice(r.id, f))) }
+        hello
+    }
+    for text in greeting { say(mut line, text) }
+    !greeting.is_empty()
+}
+
+priv fn stand_up(hub: MatchHub, room_id: str, person: str) {
+    hub.lobby.with { mut l =>
+        let at = find_room(l.rooms, room_id) ?? return
+        let who = l.rooms[at].people.find_index({ p => p.id == person }) ?? return
+        if l.rooms[at].people[who].sockets == 0 { return }
+        l.rooms[at].people[who].sockets -= 1
+        if l.rooms[at].people[who].sockets > 0 { return }
+        let r = l.rooms[at]
+        l.outbox.push(tell(r.id, Notice { kind: "left", room_id: r.id.clone(), participant_id: .Some(person.clone()), participants: .Some(people_of(r)) }))
+    }
+}
+
+priv fn say(mut line: Line, text: str) { http.ws_encode_frame_into(mut line.tx, true, http.WS_OPCODE_TEXT, std.bytes.of_str(text), .None) }
+
+/// Sends a close frame with `code`, after which the line ends.
+priv fn dismiss(mut line: Line, code: u16) {
+    if line.is_ending { return }
+    let payload = std.bytes.Bytes.new()
+    payload.push_u16_be(code)
+    http.ws_encode_frame_into(mut line.tx, true, http.WS_OPCODE_CLOSE, payload.view_of(), .None)
+    line.is_ending = true
+}
+
+/// Whether a socket that failed with `kind` is only busy.
+priv fn is_passing(kind: std.sys.IoKind) -> bool { kind is .WouldBlock || kind == .Other { code: std.os.EINTR } }
+
+/// Reads what the phone sent and acts on it.
+priv fn hear(hub: MatchHub, mut line: Line, now_ns: u64) needs { http.SseHub, std.sys.Net } {
+    if line.is_dead { return }
+    let got: u64 = std.sys.Net.recv_upto(line.fd, mut line.rx, 16_384) catch {
+        std.sys.IoError { kind, .. } => { if !(is_passing(kind)) { line.is_dead = true }; return }
+    }
+    if got == 0 { line.is_dead = true; return }
+    line.heard_ns = now_ns
+    listen(hub, mut line, now_ns)
+}
+
+/// Acts on every whole frame in `line.rx`.
+priv fn listen(hub: MatchHub, mut line: Line, now_ns: u64) needs { http.SseHub } {
+    while !line.is_ending {
+        match http.ws_decode_frame(line.rx.view_of(), MAX_MESSAGE) {
+            .Incomplete => return
+            .TooLarge { .. } => dismiss(mut line, http.WS_CLOSE_MESSAGE_TOO_BIG)
+            .Malformed => dismiss(mut line, http.WS_CLOSE_PROTOCOL_ERROR)
+            .Frame { frame, consumed } => {
+                line.rx.consume(consumed)
+                // Clients have to mask, and nothing here is long enough to come in pieces.
+                if !frame.masked { dismiss(mut line, http.WS_CLOSE_PROTOCOL_ERROR); return }
+                if frame.opcode == http.WS_OPCODE_CLOSE { dismiss(mut line, http.WS_CLOSE_NORMAL); return }
+                if frame.opcode == http.WS_OPCODE_PING { http.ws_encode_frame_into(mut line.tx, true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None); continue }
+                if frame.opcode == http.WS_OPCODE_PONG { continue }
+                if frame.opcode != http.WS_OPCODE_TEXT || !frame.fin { dismiss(mut line, http.WS_CLOSE_UNSUPPORTED_DATA); return }
+                obey(hub, mut line, frame.payload, now_ns)
+            }
+        }
+    }
+}
+
+priv fn obey(hub: MatchHub, mut line: Line, payload: Vec<u8>, now_ns: u64) needs { http.SseHub } {
+    let said = std.json.decode_bytes<Said>(payload) catch { std.json.Bad { .. } => return complain(mut line, "that is not a message this room knows") }
+    if said.kind == "ping" { return }
+    let is_vote = said.vote is .Some(v) && (v == "yes" || v == "no")
+    if said.kind != "swipe" || !is_vote || said.media_id is .None { return complain(mut line, "send {\"type\":\"swipe\",\"media_id\":\"..\",\"vote\":\"yes\"} or \"no\"") }
+    let swiped = hub.swipe(line.room_id, line.person, said.media_id ?? "", (said.vote ?? "") == "yes", now_ns) catch {
+        Error.NoFilm => return complain(mut line, "that film isn't in this room")
+        Error.NoRoom | Error.Full => return complain(mut line, "this room has ended")
+    }
+    announce(line.room_id, swiped)
+}
+
+priv fn complain(mut line: Line, message: str) {
+    say(mut line, std.json.encode(Notice { kind: "error", room_id: line.room_id.clone(), message: .Some(message.clone()) }))
+}
+
+/// Keeps a line alive and sends what is waiting.
+priv fn tend(mut poller: std.sys.Poller, mut line: Line, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+    if line.is_dead { return }
+    if now_ns > line.heard_ns && now_ns - line.heard_ns > SILENCE_NS { line.is_dead = true; return }
+    if !line.is_ending && now_ns > line.pinged_ns && now_ns - line.pinged_ns > PING_NS {
+        http.ws_encode_frame_into(mut line.tx, true, http.WS_OPCODE_PING, "", .None)
+        line.pinged_ns = now_ns
+    }
+    while line.sent < line.tx.len() {
+        let n: u64 = std.sys.Net.send_from(line.fd, line.tx, line.sent) catch {
+            std.sys.IoError { kind, .. } => { if !(is_passing(kind)) { line.is_dead = true }; break }
+        }
+        if n == 0 { break }
+        line.sent += n
+    }
+    if line.sent >= line.tx.len() {
+        line.tx.clear()
+        line.sent = 0
+        if line.is_ending { line.is_dead = true }
+    }
+    if line.tx.len() - line.sent > MAX_UNSENT { line.is_dead = true }
+    let wants_write = line.sent < line.tx.len()
+    if !line.is_dead && wants_write != line.wants_write {
+        let interest = if wants_write { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+        let changed = try std.sys.Poll.modify(mut poller, line.fd.borrow().raw_fd(), std.sys.Token { raw: line.token }, interest)
+        if changed is .Err(_) { line.is_dead = true }
+        line.wants_write = wants_write
+    }
+}
+
+/// Closes the lines that ended and tells their rooms.
+priv fn drop_dead(hub: MatchHub, mut poller: std.sys.Poller, mut lines: Vec<Line>) needs { std.sys.Net, std.sys.Poll } {
+    let i: u64 = 0
+    while i < lines.len_linear() {
+        if !lines[i].is_dead { i += 1; continue }
+        let .Some(line) = lines.try_remove(i) else { return }
+        let Line { fd, room_id, person, is_seated, .. } = move line
+        std.sys.Poll.deregister(mut poller, fd.borrow().raw_fd()) ?? ()
+        std.sys.Net.close_quiet(move fd)
+        if is_seated { stand_up(hub, room_id, person) }
+    }
+}

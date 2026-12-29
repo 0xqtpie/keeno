@@ -1,0 +1,128 @@
+/// `keeno.brain.m3u`: reads the playlists that list live channels. Pure, and never traps: a playlist
+/// comes from a stranger's server.
+namespace keeno.brain.m3u
+
+/// Most channels read from one playlist. Some providers list tens of thousands, films included.
+pub const MAX_CHANNELS: u64 = 2_000
+
+/// Longest address accepted, in bytes.
+priv const MAX_ADDRESS: u64 = 4_096
+
+/// Longest channel or group name kept, in bytes.
+priv const MAX_NAME: u64 = 200
+
+@derive(std.Eq, std.Show)
+pub struct Channel {
+    pub name: str
+    /// Empty when the playlist gives none.
+    pub group: str
+    /// A web address.
+    pub logo: Option<str>
+    /// A web address, which often holds the viewer's account.
+    pub url: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct Playlist {
+    pub channels: Vec<Channel>
+    /// Whether the playlist had more than [[MAX_CHANNELS]].
+    pub truncated: bool
+}
+
+/// The text doesn't start with `#EXTM3U`.
+@derive(Copy, std.Eq, std.Show)
+pub struct NotAPlaylist {}
+
+/// The channels of a playlist, in its order. Entries without a name or a web address are left out.
+pub fn parse(text: str) -> Playlist fails { NotAPlaylist } {
+    let body = (text.strip_prefix("\u{feff}") ?? text.clone()).trim()
+    if !starts_with_tag(body, "#EXTM3U") { fail NotAPlaylist {} }
+    let found = Playlist { channels: [], truncated: false }
+    let pending: Option<Channel> = .None
+    let group = ""
+    for raw in body.lines() {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        if starts_with_tag(line, "#EXTINF:") {
+            pending = .Some(describe(line[8..].clone()))
+            group = ""
+            continue
+        }
+        if starts_with_tag(line, "#EXTGRP:") { group = clean(line[8..].clone()); continue }
+        if line.starts_with("#") { continue }
+        // Kodi appends its own request headers after a bar.
+        let address = line[..line.find("|") ?? line.len()].trim()
+        if pending is .Some(entry) && !entry.name.is_empty() && is_web_address(address) {
+            if found.channels.len() >= MAX_CHANNELS { found.truncated = true; break }
+            found.channels.push(Channel {
+                name: entry.name.clone(), group: if entry.group.is_empty() { group.clone() } else { entry.group.clone() }
+                logo: entry.logo.clone(), url: address
+            })
+        }
+        pending = .None
+        group = ""
+    }
+    found
+}
+
+/// Whether `address` is an absolute `http` or `https` address with a host, and nothing that could
+/// end a line, a quoted string or an argument early.
+pub fn is_web_address(address: str) -> bool {
+    if address.len() > MAX_ADDRESS { return false }
+    for b in std.bytes.of_str(address) { if b <= 32 || b == 127 || b == '"' || b == '<' || b == '>' || b == '\\' { return false } }
+    let rest = if starts_with_tag(address, "https://") { address[8..].clone() } else if starts_with_tag(address, "http://") { address[7..].clone() } else { return false }
+    let host_len: u64 = 0
+    for b in std.bytes.of_str(rest) { if b == '/' || b == '?' || b == '#' { break }; host_len += 1 }
+    let host = rest[..host_len].clone()
+    !host.is_empty() && !host.ends_with("@") && !host.starts_with(":")
+}
+
+/// `text.starts_with(tag)`, whatever the case of ASCII letters. Never cuts inside a character.
+priv fn starts_with_tag(text: str, tag: str) -> bool {
+    text.len() >= tag.len() && text.is_char_boundary(tag.len()) && std.text.eq_ignore_ascii_case(text[..tag.len()], tag)
+}
+
+/// What an `#EXTINF` line says, after its colon: `-1 tvg-logo=".." group-title="..",Name`.
+priv fn describe(info: str) -> Channel {
+    let entry = Channel { name: "", group: "", logo: .None, url: "" }
+    let fallback = ""
+    let rest = info.clone()
+    while true {
+        let comma = rest.find(",") ?? rest.len()
+        let open = rest.find("=\"") ?? rest.len()
+        if open >= comma {
+            // No quoted value before the comma, so the name follows it.
+            if comma < rest.len() { entry.name = clean(rest[comma + 1..].clone()) }
+            break
+        }
+        let before = rest[..open].trim()
+        let key = std.text.ascii_lower_str(before[last_space(before)..].trim())
+        let after = rest[open + 2..].clone()
+        let close = after.find("\"") ?? break
+        let value = clean(after[..close].clone())
+        match key {
+            "tvg-logo" => { entry.logo = if is_web_address(value) { .Some(value) } else { .None } }
+            "group-title" => { entry.group = value }
+            "tvg-name" => { fallback = value }
+            _ => {}
+        }
+        rest = after[close + 1..].clone()
+    }
+    if entry.name.is_empty() { entry.name = fallback }
+    entry
+}
+
+/// Where the last word of `text` begins.
+priv fn last_space(text: str) -> u64 {
+    let (at, i) = (0u64, 0u64)
+    for b in std.bytes.of_str(text) { if b == ' ' || b == '\t' { at = i }; i += 1 }
+    at
+}
+
+/// One line of readable text, cut to [[MAX_NAME]].
+priv fn clean(text: str) -> str {
+    let kept = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) { kept.push_byte(if b < 32 || b == 127 { ' ' } else { b }) }
+    let line = (kept.to_str() ?? "").trim()
+    line[..line.floor_char_boundary(std.num.min(line.len(), MAX_NAME))].trim()
+}

@@ -1,0 +1,307 @@
+namespace keeno.brain.api
+
+// The phone as a remote: orders for the player, addresses thrown at it, and live channels.
+
+// ---------------------------------------------------------------- live channels
+
+/// How long a playlist is kept before it is fetched again: ten minutes.
+priv const PLAYLIST_NS: u64 = 600_000_000_000
+
+/// Largest playlist read. Providers that list films as well run to several megabytes.
+priv const MAX_PLAYLIST_BYTES: u64 = 16_777_216
+
+/// Playlists remembered at once.
+priv const MAX_PLAYLISTS: u64 = 16
+
+/// A playlist as it was last read. Channels' addresses never leave the daemon.
+priv struct Playlist {
+    source_id: str
+    /// Where it came from, so that an edited source is read again.
+    address: std.Redacted<str>
+    fetched_ns: u64
+    /// Each with the id clients know it by.
+    channels: Vec<(str, keeno.brain.m3u.Channel)>
+    truncated: bool
+}
+
+@derive(std.Json)
+priv struct LiveChannelView {
+    /// Names the channel to `/api/v1/remote/throw`. Changes when the daemon restarts.
+    id: str
+    source_id: str
+    name: str
+    group: str
+    /// Null when the picture's address may hold an account.
+    logo: Option<str>
+}
+
+@derive(std.Json)
+priv struct LiveChannels {
+    channels: Vec<LiveChannelView>
+    /// Whether a playlist had more channels than Keeno reads.
+    truncated: bool
+    source_errors: Vec<SourceProblem>
+}
+
+priv fn list_live_channels(config: Config, state: State, mut store: keeno.store.Store) -> http.Response needs {
+    keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs
+} fails { keeno.store.Error } {
+    let reply = LiveChannels { channels: [], truncated: false, source_errors: [] }
+    let used: Set<str> = []
+    for source in store.list_sources()? {
+        if !source.enabled || source.kind != .Live || used.len() >= MAX_PLAYLISTS { continue }
+        let .Some(address) = stored_setting(source) else {
+            reply.source_errors.push(SourceProblem { source_id: source.id.clone(), reason: "not_configured" })
+            continue
+        }
+        let _ = used.insert(source.id.clone())
+        match move (try read_playlist(config, state, source.id, address)) {
+            .Err(problem) => reply.source_errors.push(SourceProblem { source_id: source.id.clone(), reason: problem.reason })
+            .Ok(playlist) => {
+                let secrets = secrets_in(address)
+                reply.truncated = reply.truncated || playlist.truncated
+                for (id, channel) in playlist.channels {
+                    let logo: Option<str> = if channel.logo is .Some(l) && is_public_picture(l, channel.url, secrets) { .Some(l.clone()) } else { .None }
+                    reply.channels.push(LiveChannelView {
+                        id: id.clone(), source_id: source.id.clone(), name: channel.name.clone(), group: channel.group.clone(), logo
+                    })
+                }
+            }
+        }
+    }
+    // Channels of a source that was removed or switched off can't be thrown any more.
+    state.playlists.with { mut kept => kept.retain { p => used.contains(p.source_id) } }
+    http.Response.json(200, reply)
+}
+
+priv struct PlaylistProblem { reason: str }
+
+/// The playlist at `address`, from memory if it was read lately.
+priv fn read_playlist(config: Config, state: State, source_id: str, address: str) -> Playlist needs { keeno.net.HttpsClient, std.sys.Clock } fails { PlaylistProblem } {
+    let now = std.sys.Clock.now()
+    let known: Option<Playlist> = state.playlists.with { kept =>
+        kept.find { p => p.source_id == source_id && std.Redacted.eq_str(p.address, address) && now < p.fetched_ns + PLAYLIST_NS }
+    }
+    if known is .Some(playlist) { return playlist.clone() }
+    let answer = keeno.net.HttpsClient.send(keeno.net.Request { max_bytes: MAX_PLAYLIST_BYTES, ..keeno.net.Request.get(address) }) catch {
+        keeno.net.HttpsError.TimedOut => fail PlaylistProblem { reason: "timed_out" }
+        keeno.net.HttpsError.InvalidUrl | keeno.net.HttpsError.InvalidHeader => fail PlaylistProblem { reason: "bad_address" }
+        keeno.net.HttpsError.BodyTooLarge => fail PlaylistProblem { reason: "too_large" }
+        keeno.net.HttpsError.Unreachable => fail PlaylistProblem { reason: "unreachable" }
+    }
+    if answer.status != 200 { fail PlaylistProblem { reason: "refused" } }
+    let parsed = keeno.brain.m3u.parse(std.text.from_utf8_lossy(answer.body)) catch { keeno.brain.m3u.NotAPlaylist {} => fail PlaylistProblem { reason: "unexpected_answer" } }
+    let playlist = Playlist {
+        source_id: source_id.clone(), address: std.Redacted.new(address.clone()), fetched_ns: now
+        channels: [(channel_token(config, source_id, c), readable(c)) for c in parsed.channels], truncated: parsed.truncated
+    }
+    state.playlists.with { mut kept =>
+        kept.retain { p => p.source_id != source_id }
+        kept.push(playlist.clone())
+    }
+    playlist
+}
+
+/// The channel with a name fit to show. Some playlists put the address in place of the name.
+priv fn readable(channel: keeno.brain.m3u.Channel) -> keeno.brain.m3u.Channel {
+    keeno.brain.m3u.Channel {
+        name: if channel.name.contains("://") { "Unnamed channel" } else { channel.name.clone() }
+        group: if channel.group.contains("://") { "" } else { channel.group.clone() }
+        logo: channel.logo.clone(), url: channel.url.clone()
+    }
+}
+
+/// Forgets what was read from a source that has changed.
+priv fn forget_playlist(state: State, source_id: str) {
+    state.playlists.with { mut kept => kept.retain { p => p.source_id != source_id } }
+}
+
+priv fn channel_token(config: Config, source_id: str, channel: keeno.brain.m3u.Channel) -> str {
+    let digest = std.hash.blake3_keyed(config.token_key, std.bytes.of_str("channel\n$source_id\n${channel.name}\n${channel.url}"))
+    std.text.to_hex(digest[..16].to_vec())
+}
+
+/// Parts of a playlist's address that say nothing about whose it is.
+priv const PUBLIC_PARTS: [str; 18] = [
+    "iptv", "live", "playlist", "playlists", "lists", "channels", "streams", "public", "api", "get", "m3u", "m3u8", "m3u_plus", "tv", "ts", "hls", "mpegts", "master"
+]
+
+/// Whatever in a playlist's address may be an account, a password or a key: its user info, its
+/// folders and the values of its query, as written and decoded.
+priv fn secrets_in(address: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let rest = if (try address.split_once("://")) is .Ok(parts) { parts.after.clone() } else { address.clone() }
+    let (path, query) = if (try rest.split_once("?")) is .Ok(parts) { (parts.before.clone(), parts.after.clone()) } else { (rest.clone(), "") }
+    let folders = path.split("/")
+    for i in 0..folders.len() {
+        let part = folders.get_cloned(i) ?? ""
+        if i == 0 {
+            if (try part.split_once("@")) is .Ok(user) { for p in user.before.split(":") { found.push(p.clone()) } }
+        } else if i + 1 < folders.len() || !part.contains(".") { found.push(part) }
+    }
+    for pair in query.split("&") { found.push(if (try pair.split_once("=")) is .Ok(p) { p.after.clone() } else { pair.clone() }) }
+    for part in found.clone() { found.push(decoded(part)) }
+    found.retain { part => !part.is_empty() && !PUBLIC_PARTS.any({ p => std.text.eq_ignore_ascii_case(p, part) }) }
+    found
+}
+
+/// Whether a logo's address can be shown: it carries no settings of its own, and repeats nothing from
+/// the playlist's address or its channel's.
+priv fn is_public_picture(logo: str, channel_url: str, playlist_secrets: Vec<str>) -> bool {
+    !logo.contains("?") && !logo.contains("@") && !repeats_any(logo, playlist_secrets) && !repeats_any(logo, secrets_in(channel_url))
+}
+
+priv fn repeats_any(address: str, secrets: Vec<str>) -> bool {
+    let plain = decoded(address)
+    secrets.any({ s => address.contains(s) || plain.contains(s) })
+}
+
+priv fn decoded(text: str) -> str {
+    let plain = ""
+    std.enc.push_percent_decode_lossy(mut plain, text)
+    plain
+}
+
+// ---------------------------------------------------------------- throw
+
+/// Something to play, or an order for what is playing. Exactly one of `url`, `media_id`,
+/// `channel_id` and `action`, though `play` may come with something to play.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ThrowRequest {
+    /// The player that is meant, such as `mac`. Left out, whichever is there.
+    target: Option<str>
+    /// A stream's `http` or `https` address.
+    url: Option<str>
+    media_id: Option<str>
+    /// With `media_id`, for a series.
+    episode_id: Option<str>
+    /// An `id` from `/api/v1/live/channels`.
+    channel_id: Option<str>
+    /// What to call a `url` on screen.
+    title: Option<str>
+    /// `play`, `pause`, `seek`, `audio_preset` or `next`.
+    action: Option<str>
+    /// For `seek`, seconds to jump, back if negative. For `audio_preset`, the preset's name.
+    value: Option<std.json.Value>
+    /// Whose history it counts towards.
+    profile_id: Option<str>
+}
+
+@derive(std.Json)
+priv struct ThrowReply {
+    command: str
+    /// How many clients heard it, this phone included if it listens. 0 means no player is there.
+    listeners: u64
+}
+
+/// Furthest jump: a day.
+priv const MAX_JUMP_SEC: f64 = 86_400.0
+
+/// Passes an order on to whoever listens to the event feed.
+priv fn throw_to_player(state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { http.SseHub, std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let body = read_json<ThrowRequest>(req)?
+    let order = keeno.brain.sse.RemoteCommand { command: "throw", target: checked_target(body.target)? }
+    if body.profile_id is .Some(id) { order.profile_id = .Some(find_profile(mut store, id)?.id) }
+    let given: u64 = 0
+    for part in [body.url is .Some(_), body.media_id is .Some(_), body.channel_id is .Some(_)] { if part { given += 1 } }
+    if given > 1 { fail bad("throw one thing at a time: a `url`, a `media_id` or a `channel_id`") }
+    let action = (body.action ?? "").clone()
+    if given == 0 {
+        if body.episode_id is .Some(_) || body.title is .Some(_) { fail bad("say what to play with `url`, `media_id` or `channel_id`") }
+        give_order(mut order, action, body.value)?
+    } else {
+        if body.action is .Some(_) && action != "play" { fail bad("only `play` goes with something to play") }
+        if body.value is .Some(_) { fail bad("`value` goes with `seek` and `audio_preset`") }
+        if body.title is .Some(title) { order.title = .Some(checked_title(title)?) }
+        if body.media_id is .Some(id) { pick_title(mut store, mut order, id, body.episode_id)? }
+        else if body.episode_id is .Some(_) { fail bad("`episode_id` goes with `media_id`") }
+        if body.url is .Some(url) {
+            let address = url.trim()
+            if !keeno.brain.m3u.is_web_address(address) { fail bad("a stream's address starts with http:// or https://") }
+            order.url = .Some(address)
+        }
+        if body.channel_id is .Some(id) { pick_channel(state, mut store, mut order, id)? }
+    }
+    let command = order.command.clone()
+    let listeners = keeno.brain.sse.publish(.RemoteCommand(order))
+    http.Response.json(200, ThrowReply { command, listeners })
+}
+
+priv fn give_order(mut order: keeno.brain.sse.RemoteCommand, action: str, value: Option<std.json.Value>) fails { Refusal } {
+    match action {
+        "play" | "pause" | "next" => if value is .Some(_) { fail bad("`value` goes with `seek` and `audio_preset`") }
+        "seek" => {
+            let seconds: Option<f64> = if value is .Some(v) { v.as_f64() } else { .None }
+            let by = seconds ?? fail bad("`seek` needs a `value`: seconds to jump, back if negative")
+            // Written so that a number that isn't one fails too.
+            if !(by >= 0.0 - MAX_JUMP_SEC && by <= MAX_JUMP_SEC) { fail bad("`seek` jumps a day at most") }
+            order.seek_by_sec = .Some(by.to_i64())
+        }
+        "audio_preset" => {
+            let name = if value is .Some(v) { v.as_str() ?? "" } else { "" }
+            order.audio_preset = .Some(preset_name(checked_preset(name)?))
+        }
+        "" => fail bad("say what to do: `url`, `media_id`, `channel_id` or `action`")
+        _ => fail bad("`action` should be `play`, `pause`, `seek`, `audio_preset` or `next`")
+    }
+    order.command = action.clone()
+}
+
+priv fn pick_title(mut store: keeno.store.Store, mut order: keeno.brain.sse.RemoteCommand, id: str, episode_id: Option<str>) needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let media = store.get_media(id)? ?? fail missing("title")
+    if episode_id is .Some(e) {
+        let episode = store.get_episode(e)? ?? fail missing("episode")
+        if episode.series_id != media.id { fail bad("that episode doesn't belong to that series") }
+        order.episode_id = .Some(episode.id)
+    }
+    order.media_id = .Some(media.id)
+    if order.title is .None { order.title = .Some(media.title) }
+}
+
+/// Everybody hears an order, so it names the channel by its id and never by its address. The source
+/// is looked up again, since it may have been switched off or changed after its channels were listed.
+priv fn pick_channel(state: State, mut store: keeno.store.Store, mut order: keeno.brain.sse.RemoteCommand, id: str) needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let gone = Refusal { status: 404, message: "no such channel, load the list again" }
+    // The source, where its playlist came from, and the channel's name.
+    let found: Option<(str, std.Redacted<str>, str)> = state.playlists.with { kept =>
+        for p in kept { if p.channels.find({ c => c.0 == id }) is .Some(c) { return .Some((p.source_id.clone(), p.address.clone(), c.1.name.clone())) } }
+        .None
+    }
+    let .Some((source_id, address, name)) = found else { fail gone }
+    let is_current = store.list_sources()?.any { s =>
+        s.id == source_id && s.enabled && s.kind == .Live && std.Redacted.eq_str(address, stored_setting(s) ?? "")
+    }
+    if !is_current { forget_playlist(state, source_id); fail gone }
+    order.channel_id = .Some(id.clone())
+    if order.title is .None { order.title = .Some(name) }
+}
+
+priv fn checked_target(target: Option<str>) -> Option<str> fails { Refusal } {
+    let name = target ?? return .None
+    if name.is_empty() || name.len() > 64 || !std.bytes.of_str(name).all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' }) {
+        fail bad("a player's name takes 1 to 64 letters, digits, - and _")
+    }
+    .Some(name.clone())
+}
+
+/// A title to show on screen.
+priv fn checked_title(title: str) -> str fails { Refusal } {
+    let trimmed = title.trim()
+    if trimmed.is_empty() || trimmed.len() > 300 || has_control(trimmed) { fail bad("a title is one line of 1 to 300 bytes") }
+    trimmed
+}
+
+/// The preset a client names.
+priv fn checked_preset(name: str) -> keeno.core.models.AudioPreset fails { Refusal } {
+    match name {
+        "flat" => .Flat
+        "dialogue_boost" => .DialogueBoost
+        "night_mode" => .NightMode
+        _ => fail bad("an audio preset is `flat`, `dialogue_boost` or `night_mode`")
+    }
+}
+
+priv fn preset_name(preset: keeno.core.models.AudioPreset) -> str {
+    match preset { .Flat => "flat", .DialogueBoost => "dialogue_boost", .NightMode => "night_mode" }
+}
