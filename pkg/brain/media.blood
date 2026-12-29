@@ -1,0 +1,228 @@
+/// `keeno.brain.media`: sends film files to players, which read them in ranges and seek all over.
+///
+/// A small range is read whole and sent with its `Content-Length`. A film is too big for that, so a
+/// long range is read as fast as the player takes it. `pkg/http` sends such an answer in chunks,
+/// without a `Content-Length`; `Content-Range` still tells the player how long the file is.
+namespace keeno.brain.media
+
+/// Largest answer that is read into memory: 8 MiB.
+pub const MAX_WHOLE: u64 = 8_388_608
+
+/// Bytes read at a time for a longer one.
+priv const CHUNK: u64 = 65_536
+
+/// Files being sent at once.
+priv const MAX_READERS: u64 = 64
+
+/// A file nobody has read from for this long is closed: five minutes. The server hangs up on a player
+/// that stops reading well before that, so this only finds players that left before the first byte.
+priv const ABANDONED_NS: u64 = 300_000_000_000
+
+/// How long a file counts as playing after it was last read: half an hour, for a film that is paused.
+priv const PLAYING_NS: u64 = 1_800_000_000_000
+
+/// How often [[watch]] looks for abandoned files: 30 seconds.
+priv const SWEEP_NS: u64 = 30_000_000_000
+
+/// One open file and what is left to send of it.
+priv struct Reader {
+    /// The request it answers.
+    priv request_id: u64
+    priv path: str
+    priv file: std.os.Fd
+    priv at: u64
+    priv end: u64
+    priv used_ns: u64
+}
+
+priv struct Desk {
+    priv readers: Vec<Reader>
+    /// When each file was last asked for or closed, by path.
+    priv last_used: Map<str, u64>
+}
+
+/// Every file being sent. Has to be closed.
+pub struct Readers { priv desk: std.sync.Mutex<Desk> }
+
+pub fn Readers.new() -> Readers {
+    Readers { desk: std.sync.Mutex.new(Desk { readers: Vec.new_linear<Reader>(), last_used: [] }) }
+}
+
+pub fn Readers.close(move readers: Readers) needs { std.sys.Fs } {
+    let Readers { desk } = move readers
+    let Desk { readers: open, last_used: _ } = std.sync.Mutex.into_inner(move desk)
+    close_all(move open)
+}
+
+priv fn close_all(move readers: Vec<Reader>) needs { std.sys.Fs } { readers.drain_with { move r => close_one(move r) } }
+
+priv fn close_one(move reader: Reader) needs { std.sys.Fs } {
+    let Reader { request_id: _, path: _, file, at: _, end: _, used_ns: _ } = move reader
+    std.sys.Fs.close_quiet(move file)
+}
+
+/// How many files are open.
+pub fn Readers.count(readers: Readers) -> u64 { readers.desk.with { d => d.readers.len_linear() } }
+
+/// Whether somebody is watching the file at `path`, or paused it a while ago.
+pub fn Readers.is_playing(readers: Readers, path: str, now_ns: u64) -> bool {
+    readers.desk.with { d =>
+        for i in 0..d.readers.len_linear() { if d.readers[i].path == path { return true } }
+        (d.last_used.get_cloned(path) ?? return false) + PLAYING_NS > now_ns
+    }
+}
+
+/// What a request asks for.
+@derive(Copy)
+priv struct Wanted { status: u16, start: u64, end: u64 }
+
+priv fn wanted(req: http.Request, size: u64) -> Option<Wanted> {
+    let whole = Wanted { status: 200, start: 0, end: size }
+    // Keeno gives files no version, so a range that depends on one gets the whole file.
+    if req.header("if-range") is .Some(_) { return .Some(whole) }
+    match http.parse_byte_range(req.header("range") ?? "", size) {
+        .Satisfied(r) => .Some(Wanted { status: 206, start: r.start, end: r.end })
+        .Unsatisfiable => .None
+        .None | .Ignore => .Some(whole)
+    }
+}
+
+/// Sends the file at `path`, or the range of it that `req` asks for. `.None` if it can't be read.
+/// `path` must have been checked already.
+pub fn Readers.answer(readers: Readers, meta: http.RequestMeta, req: http.Request, path: str) -> Option<http.Outcome> needs { std.sys.Clock, std.sys.Fs } {
+    // Opened here, on a worker's thread, because a drive that is asleep takes seconds.
+    let file = std.sys.Fs.open(path, .ReadNonBlock) catch { std.sys.IoError { .. } => return .None }
+    let size: u64 = match (try std.sys.Fs.stat_fd(file)) {
+        .Ok(found) if found.kind == .File => found.len
+        _ => { std.sys.Fs.close_quiet(move file); return .None }
+    }
+    let now = std.sys.Clock.now()
+    readers.desk.with { mut d => d.last_used.insert(path.clone(), now) }
+    let kind = content_type(path)
+    let .Some(range) = wanted(req, size) else {
+        std.sys.Fs.close_quiet(move file)
+        return .Some(.Reply(http.Response.status(416).with_header("Accept-Ranges", "bytes").with_header("Content-Range", "bytes */$size")))
+    }
+    let len = range.end - range.start
+    let content_range = if range.status == 206 { "bytes ${range.start}-${range.end - 1}/$size" } else { "" }
+
+    if req.method() == .Head || len <= MAX_WHOLE {
+        let body: http.Body = if req.method() == .Head { .SizedEmpty(len) } else {
+            match move (try std.sys.Fs.read_exact_at(file, range.start, len)) {
+                .Ok(bytes) => .Bytes(bytes)
+                .Err(_) => { std.sys.Fs.close_quiet(move file); return .None }
+            }
+        }
+        std.sys.Fs.close_quiet(move file)
+        let reply = http.Response.status(range.status)
+        reply.body = move body
+        reply = (move reply).with_content_type(kind).with_header("Accept-Ranges", "bytes")
+            .with_header("Cache-Control", "no-store").with_header("X-Content-Type-Options", "nosniff")
+        return .Some(.Reply(if content_range.is_empty() { move reply } else { (move reply).with_header("Content-Range", content_range) }))
+    }
+
+    // Wakes a drive that is asleep before the server's only network thread reads from it.
+    let first = std.bytes.Bytes.new()
+    let is_readable = (try std.sys.Fs.read_at(file, range.start, CHUNK, mut first)) is .Ok(_)
+    let head = long_head(range.status, kind, content_range)
+    if !is_readable || head is .None { std.sys.Fs.close_quiet(move file); return .None }
+    let is_open = readers.desk.with { mut d =>
+        if d.readers.len_linear() >= MAX_READERS { std.sys.Fs.close_quiet(move file); return false }
+        d.readers.push_linear(Reader { request_id: meta.request_id, path: path.clone(), file: move file, at: range.start, end: range.end, used_ns: now })
+        true
+    }
+    if !is_open { return .Some(.Reply(http.Response.status(503).with_header("Retry-After", "1"))) }
+    .Some(.Pull { head: head ?? http.ResponseHead.new(range.status), flight: http.FlightId.new(meta.request_id) })
+}
+
+priv fn long_head(status: u16, kind: str, content_range: str) -> Option<http.ResponseHead> {
+    let head: Option<http.ResponseHead> = try {
+        http.ResponseHead.new(status).with_content_type(kind)?.with_header("Accept-Ranges", "bytes")?
+            .with_header("Cache-Control", "no-store")?.with_header("X-Content-Type-Options", "nosniff")?
+    }
+    if content_range.is_empty() { return head }
+    try { (head ?? return .None).with_header("Content-Range", content_range)? }
+}
+
+priv fn content_type(path: str) -> str {
+    match std.text.ascii_lower_str(std.path.extension(path) ?? "") {
+        "mp4" | "m4v" => "video/mp4"
+        "mkv" => "video/x-matroska"
+        "mov" => "video/quicktime"
+        "webm" => "video/webm"
+        "ts" => "video/mp2t"
+        "avi" => "video/x-msvideo"
+        _ => "application/octet-stream"
+    }
+}
+
+/// Puts the next bytes of a request's file into `out`.
+priv fn next_chunk(readers: Readers, request_id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    readers.desk.with { mut d =>
+        let at = position(d.readers, request_id) ?? return .Abort
+        let want = std.num.min(CHUNK, d.readers[at].end - d.readers[at].at)
+        let got: u64 = std.sys.Fs.read_at(d.readers[at].file, d.readers[at].at, want, mut out) catch { std.sys.IoError { .. } => return .Abort }
+        // The file became shorter than promised. Ending cleanly would pass that off as the whole of it.
+        if got == 0 && want > 0 { return .Abort }
+        d.readers[at].at += got
+        d.readers[at].used_ns = now
+        if d.readers[at].at >= d.readers[at].end { .Done } else { .More }
+    }
+}
+
+priv fn position(readers: Vec<Reader>, request_id: u64) -> Option<u64> {
+    for i in 0..readers.len_linear() { if readers[i].request_id == request_id { return .Some(i) } }
+    .None
+}
+
+priv fn finish(readers: Readers, request_id: u64) needs { std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    let taken: Option<Reader> = readers.desk.with { mut d =>
+        let at = position(d.readers, request_id) ?? return .None
+        d.last_used.insert(d.readers[at].path.clone(), now)
+        d.readers.try_remove(at)
+    }
+    match move taken { .Some(reader) => close_one(move reader), .None => () }
+}
+
+/// Closes files whose player left before the first byte. Returns how many.
+priv fn Readers.close_abandoned(readers: Readers, now_ns: u64) -> u64 needs { std.sys.Fs } {
+    let gone = readers.desk.with { mut d =>
+        d.last_used.retain { _path, used => used + PLAYING_NS > now_ns }
+        let taken = Vec.new_linear<Reader>()
+        let i: u64 = 0
+        while i < d.readers.len_linear() {
+            if d.readers[i].used_ns + ABANDONED_NS <= now_ns {
+                let .Some(reader) = d.readers.try_remove(i) else { break }
+                taken.push_linear(move reader)
+            } else { i += 1 }
+        }
+        move taken
+    }
+    let count = gone.len_linear()
+    close_all(move gone)
+    count
+}
+
+/// Closes abandoned files until `stop` is set.
+pub fn watch(readers: Readers, stop: std.sync.WaitFlag) needs { std.sys.Clock, std.sys.Fs } {
+    while !stop.is_set() {
+        let _ = readers.close_abandoned(std.sys.Clock.now())
+        let _ = stop.wait_timeout(SWEEP_NS)
+    }
+}
+
+/// The network thread's side of [[Readers.answer]], in front of an exchange that does everything else.
+pub layer Files(readers: Readers): http.Exchange needs { http.Exchange, std.sys.Clock, std.sys.Fs } {
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        next_chunk(readers, flight.raw(), mut out)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        finish(readers, meta.request_id)
+        http.Exchange.on_close(meta, reason)
+    }
+
+    ..
+}

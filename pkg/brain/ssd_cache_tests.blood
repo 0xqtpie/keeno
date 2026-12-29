@@ -1,0 +1,90 @@
+namespace keeno.brain.ssd_cache
+
+priv const ADDRESS: str = "https://cdn.test/film.mkv"
+
+/// A server for one file that understands ranges, and loses every `drop`th request.
+priv layer RangeHttps(move film: Vec<u8>, drop: u64, move sent: std.sync.Shared<std.sync.Atomic<u64>>): keeno.net.HttpsClient {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        let n = sent.with { s => s.fetch_add(1, .Relaxed) } + 1
+        if drop > 0 && n % drop == 0 { fail .TimedOut }
+        if !std.Redacted.eq_str(req.url, ADDRESS) { return keeno.net.Response { status: 403, body: [] } }
+        let range = ""
+        for h in req.headers { if h.name == "Range" { range = "${h.value.expose()}" } }
+        match http.parse_byte_range(range, film.len()) {
+            .Satisfied(r) => keeno.net.Response { status: 206, body: film.slice(r.start, r.end) }
+            .Unsatisfiable => keeno.net.Response { status: 416, body: [] }
+            .None | .Ignore => keeno.net.Response { status: 200, body: film.clone() }
+        }
+    }
+}
+
+priv fn a_job(id: str, move origin: Origin) -> Job {
+    Job { id: id.clone(), stream_key: "key $id", media_id: .None, episode_id: .None, pinned: false, origin, expected_bytes: 0, details: Details { title: "Film", width: 1920 } }
+}
+
+/// An id made of one digit.
+priv fn id_of(digit: str) -> str { let id = ""; for _ in 0..32 { id.push(digit) }; id }
+
+/// Makes one copy the way [[run]] does.
+priv fn copy(dir: str, readers: keeno.brain.media.Readers, quota: u64, move job: Job) -> std.Result<u64, Failure> needs { keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs } {
+    let copier = Copier.new()
+    defer Copier.close(move copier)
+    let stop = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move stop)
+    try { copy_one(copier, readers, dir, quota, stop, job)? }
+}
+
+/// Names of the files in the cache's folder.
+priv fn files_in(dir: str) -> Vec<str> needs { std.sys.Fs } { [f.name.clone() for f in std.sys.Fs.list(folder(dir)) ?? []] }
+
+test "a download arrives in steps, survives a lost request and stays within the quota" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    // One whole step more than fits in one request, so that only the next request finds the end.
+    let film: Vec<u8> = [(i % 251).to_u8() for i in 0..STEP * 2]
+    provide { std.sys.Host, RangeHttps(film.clone(), 2, sent.share()) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-ssd")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let readers = keeno.brain.media.Readers.new()
+        defer keeno.brain.media.Readers.close(move readers)
+        assert copy(temp.path(), readers, STEP * 2 - 1, a_job(id_of("a"), Origin.Address(std.Redacted.new(ADDRESS.clone())))) == .Err(.NoRoom)
+        assert files_in(temp.path()) == []
+        assert copy(temp.path(), readers, STEP * 2, a_job(id_of("b"), Origin.Address(std.Redacted.new(ADDRESS.clone())))) == .Ok(STEP * 2)
+        assert files_in(temp.path()) == ["${id_of("b")}.json", "${id_of("b")}.media"]
+        assert std.sys.Fs.read(media_path(temp.path(), id_of("b")) ?? "")? == film
+        assert read_details(temp.path(), id_of("b")) == Details { title: "Film", width: 1920 }
+        // A page that says the link has expired is not the film.
+        let expired = Job { expected_bytes: 1_000, ..a_job(id_of("c"), Origin.Address(std.Redacted.new("https://cdn.test/other"))) }
+        assert copy(temp.path(), readers, STEP * 4, move expired) == .Err(.Unreachable)
+        assert files_in(temp.path()).len() == 2
+    }
+}
+
+test "starting up clears away what a crash left, and keeps to a smaller quota" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-ssd")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.make_dir_all(folder(temp.path()))?
+        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+        defer keeno.store.Store.close(move store)
+        for (digit, at, pinned, has_file) in [("1", 1i64, true, true), ("2", 2i64, false, true), ("3", 3i64, false, true), ("4", 4i64, false, false)] {
+            let id = id_of(digit)
+            store.upsert_cache_entry(keeno.store.CacheEntry {
+                id: id.clone(), stream_key: id.clone(), media_id: .None, episode_id: .None, file_path: id.clone(), size_bytes: 100, pinned, last_accessed_at: at
+            })?
+            if has_file { std.sys.Fs.write(file_of(temp.path(), id, "media"), film_of(100))? }
+        }
+        for name in ["${id_of("5")}.part", "${id_of("6")}.media", "notes.txt"] { std.sys.Fs.write(std.path.join(folder(temp.path()), name), b"x")? }
+        tidy(mut store, temp.path(), 0)?
+        assert files_in(temp.path()) == ["${id_of("1")}.media", "${id_of("2")}.media", "${id_of("3")}.media", "notes.txt"]
+        assert store.total_cache_bytes()? == 300
+        tidy(mut store, temp.path(), 200)?
+        assert files_in(temp.path()) == ["${id_of("1")}.media", "${id_of("3")}.media", "notes.txt"]
+        // A film that is playing stays, whatever its age.
+        assert !make_room(mut store, temp.path(), 200, 50, { path => path.contains(id_of("3")) })?
+        assert make_room(mut store, temp.path(), 200, 50, { _path => false })?
+        assert files_in(temp.path()) == ["${id_of("1")}.media", "notes.txt"]
+    }
+}
+
+priv fn film_of(size: u64) -> Vec<u8> { [7u8 for _ in 0..size] }
