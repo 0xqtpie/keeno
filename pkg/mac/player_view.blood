@@ -1,0 +1,287 @@
+/// The player screen: its state, what each input does to it, and the loop that runs it.
+///
+/// Nothing here polls. The screen sleeps until input, an event from `libmpv` through
+/// `Player.event_fd`, or a timer, and timers exist only while the controls are up. Once they have
+/// faded, `pkg/ui` has no reason to draw and `libmpv` plays on alone.
+namespace keeno.mac
+
+/// How long the controls stay after the last input.
+const OSD_LINGER_NS: u64 = 2_000_000_000
+
+/// How long after hiding one more frame is drawn. The fade itself takes about 200 ms.
+const OSD_SWEEP_NS: u64 = 500_000_000
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Msg {
+    /// The pointer moved, or a key without a meaning of its own was pressed.
+    Stir
+    HideOsd
+    /// The controls have faded and one more frame is due.
+    Sweep
+    /// The clock on the controls is due.
+    Tick
+    /// `libmpv` has unread events.
+    News
+    PlayPause
+    Skip { seconds: f64 }
+    /// The scrub handle is held at this fraction of the film.
+    Drag { at: f32 }
+    Drop { at: f32 }
+    DragCancel
+    CycleAudio
+    CycleSubtitles
+    ToggleMini
+}
+
+pub struct Screen {
+    pub title: str
+    pub original_title: Option<str> = .None
+    pub play: keeno.player.Playback
+    pub codec: str = ""
+    pub hwdec: str = ""
+    /// Ids of the film's subtitle tracks.
+    pub subtitles: Vec<i64> = []
+    /// Subtitle size, `.None` while they are off.
+    pub sub_scale: Option<f64> = .None
+    pub audio: keeno.core.models.AudioPreset = .Flat
+    pub mini: bool = false
+    pub osd: bool = true
+    /// Input arrived since the hide timer was last set.
+    pub stirred: bool = true
+    pub hide_at_ns: u64 = 0
+    /// The controls are fading. macOS can leave the last frame of the fade off screen, and the
+    /// faint one before it would stay over the film, so a frame is drawn again once it is over.
+    pub fading: bool = false
+    pub drag: Option<f32> = .None
+    /// Where a seek under way will land, in seconds.
+    pub seeking_to: Option<f64> = .None
+    /// When the film ends, as `HH:MM`.
+    pub ends: str = ""
+    pub problem: str = ""
+    pub window: ui.Size = ui.Size { w: 1280.0, h: 800.0 }
+    /// Draws a stand-in picture, for previews without a player.
+    pub still: bool = false
+    pub player: Option<keeno.player.Player> = .None
+    priv tracks_rev: u64 = 0
+    priv placed: Option<keeno.player.VideoFrame> = .None
+    priv frosted: Option<keeno.player.VideoFrame> = .None
+}
+
+pub fn Screen.new(title: str) -> Screen { Screen { title: title.clone(), play: keeno.player.Playback.nothing() } }
+
+/// Width over height of the film, once known.
+pub fn Screen.aspect(s: Screen) -> Option<f64> {
+    if s.play.video_w > 0 && s.play.video_h > 0 { .Some(s.play.video_w.to_f64() / s.play.video_h.to_f64()) } else { .None }
+}
+
+pub fn Screen.mini_frame(s: Screen) -> keeno.player.VideoFrame {
+    mini_frame(s.window.w.to_f64(), s.window.h.to_f64(), s.aspect(), .BottomRight)
+}
+
+/// The position to show: where the handle is held, where a seek will land, or where the film is.
+pub fn Screen.position(s: Screen) -> f64 {
+    let length = s.play.duration ?? 0.0
+    if s.drag is .Some(at) { return at.to_f64() * length }
+    s.seeking_to ?? s.play.time_pos ?? 0.0
+}
+
+/// Whether the clock on the controls is moving, and so needs a timer.
+pub fn Screen.ticking(s: Screen) -> bool { s.osd && !s.mini && !s.play.paused && s.play.time_pos.is_some() }
+
+/// Declares the window and the timers this state needs: none without controls on screen.
+pub fn Screen.shell(s: Screen, mut sh: ui.app.Shell<ui.app.Main, Msg>, event_fd: Option<i32>) {
+    sh.window(ui.app.MAIN, keeno.core.brand(), 1280.0, 800.0)
+    if event_fd is .Some(fd) { sh.fd(fd, .News) }
+    if s.ticking() { sh.every("clock", std.time.millis(250), .Tick) }
+    // Until `stirred` is taken, `hide_at_ns` is from an earlier appearance.
+    if s.osd && !s.mini && !s.stirred && s.drag.is_none() { sh.at("hide", s.hide_at_ns, .HideOsd) }
+    if s.fading { sh.at("sweep", s.hide_at_ns + OSD_SWEEP_NS, .Sweep) }
+}
+
+/// Brings the controls up, or keeps them up.
+fn Screen.stir(mut s: Screen) {
+    s.osd = true
+    s.fading = false
+    s.stirred = true
+}
+
+pub fn Screen.on(mut s: Screen, msg: Msg) -> () needs { keeno.player.Mpv, std.sys.Clock } {
+    match msg {
+        .Tick => { s.refresh(); return }
+        .News => { s.read_events(); return }
+        .HideOsd => { s.osd = false; s.fading = true; return }
+        .Sweep => { s.fading = false; return }
+        .Stir => {}
+        .PlayPause => s.play_pause()
+        .Skip { seconds } => s.seek_to(s.position() + seconds)
+        .Drag { at } => s.drag = .Some(at)
+        .Drop { at } => {
+            s.drag = .None
+            s.seek_to(at.to_f64() * (s.play.duration ?? 0.0))
+        }
+        .DragCancel => s.drag = .None
+        .CycleAudio => {
+            s.audio = match s.audio {
+                .Flat => .DialogueBoost
+                .DialogueBoost => .NightMode
+                .NightMode => .Flat
+            }
+            if s.player is .Some(p) { let r = try p.set_audio_preset(s.audio); s.note(r) }
+        }
+        .CycleSubtitles => s.cycle_subtitles()
+        .ToggleMini => s.mini = !s.mini
+    }
+    let hidden = !s.osd
+    s.stir()
+    if hidden { s.refresh() }
+}
+
+/// Shows why a request failed.
+priv fn Screen.note(mut s: Screen, r: Result<(), keeno.player.Error>) -> () needs { keeno.player.Mpv } {
+    if r is .Err(e) { s.problem = e.message() }
+}
+
+priv fn Screen.play_pause(mut s: Screen) -> () needs { keeno.player.Mpv } {
+    let .Some(p) = s.player else { return }
+    // A finished film waits on its last frame: play means play it again.
+    if s.play.ended { let r = try p.seek_abs(0.0); s.note(r); let r2 = try p.play(); s.note(r2); return }
+    let r = try p.toggle_pause()
+    s.note(r)
+}
+
+priv fn Screen.seek_to(mut s: Screen, seconds: f64) -> () needs { keeno.player.Mpv } {
+    let .Some(length) = s.play.duration else { return }
+    let to = std.num.clamp(seconds, 0.0, length)
+    if s.player is .Some(p) {
+        s.seeking_to = .Some(to)
+        let r = try p.seek_abs(to)
+        s.note(r)
+    }
+}
+
+/// Off, then the script's own size, then two larger ones.
+priv fn Screen.cycle_subtitles(mut s: Screen) -> () needs { keeno.player.Mpv } {
+    let .Some(first) = s.subtitles.get_cloned(0) else { return }
+    let next: Option<f64> = match s.sub_scale {
+        .None => .Some(1.0)
+        .Some(x) => if x < 1.2 { .Some(1.25) } else if x < 1.4 { .Some(1.5) } else { .None }
+    }
+    let was_off = s.sub_scale.is_none()
+    s.sub_scale = next
+    let .Some(p) = s.player else { return }
+    if was_off { let r = try p.set_subtitle_track(first); s.note(r) }
+    if next is .Some(scale) { let r = try p.set_sub_scale(scale); s.note(r) }
+    else { let r = try p.set_subtitle_track(0); s.note(r) }
+}
+
+priv fn Screen.read_events(mut s: Screen) -> () needs { keeno.player.Mpv, std.sys.Clock } {
+    let .Some(p) = s.player else { return }
+    let had_ended = s.play.ended
+    let show = false
+    loop {
+        let event = (try p.next_event()).ok() ?? .None
+        let .Some(e) = event else { break }
+        match e {
+            .FileLoaded => { s.problem = ""; show = true }
+            .PlaybackRestart => s.seeking_to = .None
+            .EndFile { reason: .Failed, .. } => { s.problem = "This film can't be played."; show = true }
+            .RequestFailed { error } => { s.problem = error.message(); s.seeking_to = .None; show = true }
+            _ => {}
+        }
+    }
+    s.refresh()
+    if show || (s.play.ended && !had_ended) { s.stir() }
+}
+
+/// Reads the player's cached state.
+priv fn Screen.refresh(mut s: Screen) -> () needs { keeno.player.Mpv, std.sys.Clock } {
+    let .Some(p) = s.player else { return }
+    if (try p.playback()) is .Ok(now) { s.play = now }
+    s.hwdec = (try p.hwdec_current()).ok() ?? ""
+    if s.play.tracks_rev != s.tracks_rev {
+        s.tracks_rev = s.play.tracks_rev
+        let tracks: Vec<keeno.player.Track> = (try p.list_tracks()).ok() ?? []
+        s.subtitles = []
+        s.codec = ""
+        for t in tracks {
+            if t.kind is .Subtitle { s.subtitles.push(t.id) }
+            if t.kind is .Video && t.selected { s.codec = t.codec.clone() ?? "" }
+        }
+    }
+    if s.play.sub_track == 0 { s.sub_scale = .None } else if s.sub_scale.is_none() { s.sub_scale = .Some(s.play.sub_scale) }
+    s.ends = ends_at((s.play.duration ?? 0.0) - s.position())
+}
+
+/// The local time `seconds` from now as `HH:MM`, or nothing when the zone is unknown.
+priv fn ends_at(seconds: f64) -> str needs { std.sys.Clock } {
+    let left = std.time.seconds(std.num.clamp(seconds, 0.0, 360_000.0).to_i64())
+    let at = try std.time.add(std.sys.Clock.wall(), left)
+    let .Ok(t) = at else { return "" }
+    let local = try std.time.local(t)
+    if local is .Ok(dt) { std.time.format_civil(dt, "%H:%M") } else { "" }
+}
+
+/// Puts the video, and the blur behind the controls, where this state wants them.
+priv fn Screen.arrange(mut s: Screen) -> () needs { keeno.player.Mpv } {
+    let .Some(p) = s.player else { return }
+    let want = if s.mini { s.mini_frame() } else { keeno.player.VideoFrame.fill() }
+    if s.placed != .Some(want) {
+        // Only `P` animates. A resize must keep up with the window.
+        let was_mini = if s.placed is .Some(f) { f.w > 0.0 } else { s.mini }
+        s.placed = .Some(want)
+        let r = try p.set_frame(want, was_mini != s.mini)
+        s.note(r)
+    }
+    let bar = osd_bar(s.window.w.to_f64(), s.window.h.to_f64())
+    let frost: Option<keeno.player.VideoFrame> = if s.osd && !s.mini { .Some(bar) } else { .None }
+    if s.frosted != frost {
+        s.frosted = frost
+        let r = try p.set_frost(bar, frost.is_some())
+        s.note(r)
+    }
+}
+
+/// Plays `film`, a path or URL, until the window closes. Returns the exit code.
+pub fn play_film(film: str) -> u8 needs { ui.WindowHost, keeno.player.Mpv, std.sys.Clock, std.sys.Stdio } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let s = Screen.new(film_title(film))
+    let wake: Option<i32> = .None
+    let was_fading = false
+    defer { if s.player is .Some(p) { p.close() } }
+    while r.next(mut s, { s, mut sh => s.shell(mut sh, wake) }, { _id, s, mut v => draw_player(s, mut v) }, { mut s, move m, mut _c => s.on(m) }) {
+        if s.player.is_none() {
+            let opened = try start(film)
+            match opened {
+                .Ok((p, fd)) => { s.player = .Some(p); wake = .Some(fd) }
+                .Err(e) => { std.sys.Stdio.eprintln("keeno-mac: ${e.message()}"); return 1 }
+            }
+        }
+        if was_fading && !s.fading { r.invalidate(ui.app.MAIN) }
+        was_fading = s.fading
+        if r.window(ui.app.MAIN) is .Some(w) && (w.w != s.window.w || w.h != s.window.h) {
+            s.window = ui.Size { w: w.w, h: w.h }
+            r.invalidate(ui.app.MAIN)
+        }
+        if s.stirred {
+            s.stirred = false
+            s.hide_at_ns = r.now_ns() + OSD_LINGER_NS
+        }
+        s.arrange()
+    }
+    if s.player.is_none() { 2 } else { 0 }
+}
+
+priv fn start(film: str) -> (keeno.player.Player, i32) needs { keeno.player.Mpv } fails { keeno.player.Error } {
+    let p = keeno.player.Player.attach(.On)?
+    p.load_url(film)?
+    (p, p.event_fd()?)
+}
+
+/// A title from a file name. A URL can hold an account token, so none of it is shown.
+pub fn film_title(film: str) -> str {
+    if film.contains("://") { return keeno.core.brand() }
+    let name = (try std.path.file_name(film)).ok() ?? film
+    let dot = (try name.rfind(".")).ok() ?? 0
+    if dot > 0 { name[..dot].clone() } else { name }
+}

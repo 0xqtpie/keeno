@@ -7,3 +7,162 @@ test "the home window draws and settles" {
     let _ = w.step_with(home, mut sh, ui.OutlineText {}, draw)
     assert w.a11y_count() > 0
 }
+
+test "the Mini-Player keeps the film's shape inside any window, in every corner" {
+    for w in [320.0f64, 640.0, 1280.0, 2560.0, 5120.0] {
+        for h in [240.0f64, 800.0, 1440.0] {
+            for aspect in [1.33f64, 16.0 / 9.0, 2.39] {
+                for corner in [Corner.TopLeft, .TopRight, .BottomLeft, .BottomRight] {
+                    let f = mini_frame(w, h, .Some(aspect), corner)
+                    assert f.x >= 0.0 && f.y >= 0.0 && f.x + f.w <= w && f.y + f.h + MINI_CAPTION <= h
+                    // Whole points, so off by at most half a point of height.
+                    let off = f.w / aspect - f.h
+                    assert off <= 0.5 && off >= -0.5
+                    assert f.corner_radius == 10.0
+                }
+            }
+        }
+    }
+}
+
+test "the Mini-Player keeps its distance to its corner as the window grows" {
+    let small = mini_frame(1280.0, 800.0, .None, .BottomRight)
+    let large = mini_frame(1920.0, 1080.0, .None, .BottomRight)
+    assert 1280.0 - small.x - small.w == 1920.0 - large.x - large.w
+    assert 800.0 - small.y - small.h == 1080.0 - large.y - large.h
+    assert small.w == 358.0 && small.h == 201.0
+}
+
+test "a film without a usable shape, or a window without room, still gets a frame" {
+    let zero: f64 = 0.0
+    for aspect in [zero / zero, 1.0 / zero, zero, -2.0, 900.0] {
+        assert mini_frame(1280.0, 800.0, .Some(aspect), .BottomRight) == mini_frame(1280.0, 800.0, .None, .BottomRight)
+    }
+    let f = mini_frame(0.0, 0.0, .None, .BottomRight)
+    assert f.w >= 1.0 && f.h >= 1.0
+    assert osd_bar(0.0, 0.0).w >= 1.0
+}
+
+test "clock and telemetry text" {
+    let zero: f64 = 0.0
+    assert clock_text(0.0) == "00:00" && clock_text(127.9) == "02:07" && clock_text(3727.0) == "1:02:07"
+    assert clock_text(-5.0) == "00:00" && clock_text(zero / zero) == "00:00"
+    assert telemetry(preview_screen(false)) == "3840×2076 · HEVC · 23.976 FPS · VIDEOTOOLBOX"
+    let s = Screen.new("x")
+    assert telemetry(s) == ""
+    s.play.fps = .Some(24.0)
+    s.hwdec = "no"
+    assert telemetry(s) == "24 FPS · SOFTWARE"
+}
+
+test "a title comes from the file name, and a URL's secrets never show" {
+    assert film_title("/films/Harakiri (1962).mkv") == "Harakiri (1962)"
+    assert film_title("noext") == "noext" && film_title(".hidden") == ".hidden"
+    assert film_title("https://cdn.example/abc123/film.mkv?token=t") == keeno.core.brand()
+}
+
+priv fn luminance(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+test "text on the controls passes WCAG AA over a white frame" {
+    let p = Palette.nocturne()
+    let worst = ui.Color.over_srgb(ui.Color.from_rgb(0xffffff, 1.0), p.ground, OSD_GROUND_ALPHA)
+    for ink in [p.ink, ui.Color.from_rgb(OSD_MUTED, 1.0)] {
+        assert (luminance(ink) + 0.05) / (luminance(worst) + 0.05) >= 4.5
+    }
+}
+
+/// Whether this state declares a repeating timer, and a one-shot one.
+priv fn wakes(s: Screen) -> (bool, bool) {
+    let sh = ui.app.Shell.new<ui.app.Main, Msg>()
+    s.shell(mut sh, .None)
+    (sh.everies.len() > 0, sh.ats.len() > 0)
+}
+
+@target(os: "macos")
+test "without controls on screen there are no timers" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let s = preview_screen(false)
+        assert wakes(s) == (true, false)
+        s.stirred = false
+        assert wakes(s) == (true, true)
+        s.play.paused = true
+        assert wakes(s) == (false, true)
+        s.play.paused = false
+        s.on(.Drag { at: 0.5 })
+        s.stirred = false
+        assert wakes(s) == (true, false)
+        s.on(.DragCancel)
+        s.stirred = false
+        s.on(.HideOsd)
+        // One last frame after the fade, then nothing.
+        assert !s.osd && wakes(s) == (false, true)
+        s.on(.Sweep)
+        assert !s.osd && wakes(s) == (false, false)
+        s.on(.Stir)
+        assert s.osd && s.stirred
+        s.on(.ToggleMini)
+        s.stirred = false
+        assert s.mini && wakes(s) == (false, false)
+    }
+}
+
+@target(os: "macos")
+test "pointer and keys bring the controls back, and hidden controls settle" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let inputs = [
+            ui.Input.Move { x: 600.0, y: 300.0 }, .Down { x: 600.0, y: 300.0 }, .Key { key: .Space }, .Key { key: .Tab },
+            .Key { key: .Char { ch: 'a' } }, .Key { key: .Char { ch: 's' } }, .Key { key: .Left },
+        ]
+        for input in inputs {
+            let s = preview_screen(false)
+            s.on(.HideOsd)
+            let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_player)
+            assert w.step_with(s, mut sh, ui.OutlineText {}, draw_player) == ui.engine.FrameKind.Idle
+            w.input_with(mut s, input, draw_player, { mut s, move m, move c => s.on(m); c })
+            assert s.osd
+        }
+    }
+}
+
+@target(os: "macos")
+test "the controls play, seek, and switch audio, subtitles and size" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let s = preview_screen(false)
+        s.on(.CycleAudio)
+        assert s.audio is .NightMode
+        s.on(.CycleAudio)
+        assert s.audio is .Flat
+        for want in [Option<f64>.Some(1.25), .Some(1.5), .None, .Some(1.0)] {
+            s.on(.CycleSubtitles)
+            assert s.sub_scale == want
+        }
+        s.subtitles = []
+        s.on(.CycleSubtitles)
+        assert s.sub_scale == .Some(1.0)
+        s.on(.Drag { at: 0.25 })
+        assert s.position() == 1846.0
+        s.on(.DragCancel)
+        assert s.position() == 2527.0
+    }
+}
+
+@target(os: "macos")
+test "dragging the scrub bar holds the controls up and shows where it will land" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let s = preview_screen(false)
+        let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_player)
+        let y = 706.0f32
+        w.input_with(mut s, .Down { x: 500.0, y }, draw_player, { mut s, move m, move c => s.on(m); c })
+        let start = s.position()
+        w.input_with(mut s, .Move { x: 700.0, y }, draw_player, { mut s, move m, move c => s.on(m); c })
+        assert s.position() > start && s.drag.is_some()
+        s.stirred = false
+        assert wakes(s) == (true, false)
+        w.input_with(mut s, .Up { x: 700.0, y }, draw_player, { mut s, move m, move c => s.on(m); c })
+        assert s.drag.is_none() && s.osd
+    }
+}

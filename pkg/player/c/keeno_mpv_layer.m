@@ -19,7 +19,9 @@
 #include <math.h>
 #include <client.h> // libmpv
 #include <objc/runtime.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <unistd.h>
 
 #define MAX_PLAYERS 8
 #define MAX_EVENTS 64
@@ -76,6 +78,7 @@ static NSWindow *find_host_window(void) {
     __weak NSWindow *_host;
     __weak NSWindow *_previousKey;
     KeenoVideoView *_container;
+    NSVisualEffectView *_frost; // behind the app's controls, over the video
     NSWindow *_mpvWindow;
     __weak NSWindow *_stray; // hidden, and not adopted yet
     NSView *_video; // mpv's view, backed by its Metal layer
@@ -83,6 +86,7 @@ static NSWindow *find_host_window(void) {
     NSMutableArray *_observers;
     NSUInteger _animation; // of the newest move still running, else 0
     NSUInteger _moves;
+    NSUInteger _frostChanges;
     NSSize _moveSize;
     CGFloat _aspect;
     BOOL _closed;
@@ -155,6 +159,51 @@ static NSWindow *find_host_window(void) {
 
 - (void)setPlaying:(BOOL)playing { _container.hidden = !playing; }
 
+- (NSRect)fromTopLeft:(NSRect)r {
+    NSView *root = _host.contentView;
+    if (!root.isFlipped) r.origin.y = root.bounds.size.height - r.origin.y - r.size.height;
+    return r;
+}
+
+// Keeps a view's distance to the window edges it is nearest to.
+- (NSAutoresizingMaskOptions)holdNearestCorner:(NSRect)frame {
+    NSRect all = _host.contentView.bounds;
+    return (NSMidX(frame) > NSMidX(all) ? NSViewMinXMargin : NSViewMaxXMargin) |
+           (NSMidY(frame) > NSMidY(all) ? NSViewMinYMargin : NSViewMaxYMargin);
+}
+
+// pkg/ui can only blur what it drew itself, so AppKit blurs the video for it.
+- (void)frost:(NSRect)topLeft radius:(CGFloat)radius shown:(BOOL)shown {
+    NSView *root = _host.contentView;
+    if (!root || _closed || (!shown && !_frost)) return;
+    if (!_frost) {
+        _frost = [[NSVisualEffectView alloc] initWithFrame:NSZeroRect];
+        _frost.material = NSVisualEffectMaterialHUDWindow;
+        _frost.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+        _frost.state = NSVisualEffectStateActive;
+        _frost.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+        _frost.autoresizingMask = NSViewWidthSizable | (root.isFlipped ? NSViewMinYMargin : NSViewMaxYMargin);
+        _frost.wantsLayer = YES;
+        _frost.layer.cornerCurve = kCACornerCurveContinuous;
+        _frost.layer.masksToBounds = YES;
+        _frost.alphaValue = 0;
+        [root addSubview:_frost positioned:NSWindowAbove relativeTo:_container];
+    }
+    if (shown) {
+        _frost.frame = [self fromTopLeft:topLeft];
+        _frost.layer.cornerRadius = radius;
+        _frost.hidden = NO;
+    }
+    NSUInteger change = ++_frostChanges;
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = shown ? 0.12 : 0.2;
+        self->_frost.animator.alphaValue = shown ? 1 : 0;
+    } completionHandler:^{
+        // A hidden view costs the window server nothing; a transparent one still blurs.
+        if (!shown && self->_frostChanges == change) self->_frost.hidden = YES;
+    }];
+}
+
 // At rest, video and swapchain are exactly the container's size. While the container moves they stay
 // at `_moveSize` and are scaled instead: changing the layer's size under a running swapchain shows
 // cropped frames. Scaling follows the picture inside the black bars, so neither end jumps.
@@ -194,13 +243,10 @@ static NSWindow *find_host_window(void) {
     if (!root || _closed) return;
     BOOL fills = topLeft.size.width <= 0 || topLeft.size.height <= 0;
     NSRect to = root.bounds;
-    if (!fills) {
-        to = topLeft;
-        if (!root.isFlipped) to.origin.y = root.bounds.size.height - topLeft.origin.y - topLeft.size.height;
-    }
-    _container.autoresizingMask = fills ? NSViewWidthSizable | NSViewHeightSizable
-                                         : (root.isFlipped ? NSViewMaxYMargin : NSViewMinYMargin);
+    if (!fills) to = [self fromTopLeft:topLeft];
+    _container.autoresizingMask = fills ? NSViewWidthSizable | NSViewHeightSizable : [self holdNearestCorner:to];
     CALayer *layer = _container.layer;
+    layer.zPosition = fills ? 0 : 1; // a Mini-Player floats over the UI, which still gets its clicks
     NSUInteger move = ++_moves;
     if (!animated || _container.hidden) {
         _animation = 0;
@@ -244,6 +290,8 @@ static NSWindow *find_host_window(void) {
 - (void)detach {
     _closed = YES;
     [_container removeFromSuperview];
+    [_frost removeFromSuperview];
+    _frost = nil;
     if (_mpvWindow) [_host removeChildWindow:_mpvWindow];
 }
 
@@ -293,6 +341,7 @@ static NSWindow *find_host_window(void) {
     char *text[KEENO_MPV_TEXT_COUNT];
     keeno_mpv_event_t events[MAX_EVENTS];
     unsigned event_head, event_n;
+    int wake[2]; // a pipe that holds one byte while events are unread
     double sub_scale;
     bool ass_override;
     char *audio;      // the filter graph asked for, NULL when none
@@ -307,6 +356,11 @@ static NSWindow *find_host_window(void) {
     if (!(self = [super init])) return nil;
     pthread_mutex_init(&mu, NULL);
     pthread_cond_init(&idle, NULL);
+    if (pipe(wake) != 0) return nil;
+    for (int i = 0; i < 2; i++) {
+        fcntl(wake[i], F_SETFD, FD_CLOEXEC);
+        fcntl(wake[i], F_SETFL, O_NONBLOCK);
+    }
     sub_scale = 1.0;
     state = (keeno_mpv_snapshot_t){.time_pos = NAN, .duration = NAN, .fps = NAN, .volume = NAN,
                                    .sub_delay = 0, .sub_scale = 1, .cache_percent = 100, .flags = KEENO_MPV_IDLE};
@@ -317,6 +371,7 @@ static NSWindow *find_host_window(void) {
     free(audio);
     free(look_ahead);
     free(chain);
+    for (int i = 0; i < 2; i++) if (wake[i] > 0) close(wake[i]);
     pthread_cond_destroy(&idle);
     pthread_mutex_destroy(&mu);
 }
@@ -438,6 +493,7 @@ static void push_event_locked(KeenoPlayer *p, uint32_t kind, int32_t detail, int
         p->event_n--;
         p->state.events_dropped++;
     }
+    if (p->event_n == 0) (void)write(p->wake[1], "", 1);
     p->events[(p->event_head + p->event_n++) % MAX_EVENTS] = (keeno_mpv_event_t){kind, detail, error};
 }
 
@@ -586,6 +642,7 @@ int32_t keeno_mpv_create(uint32_t mode, uint64_t *id) {
     *id = 0;
     @autoreleasepool {
         KeenoPlayer *p = [KeenoPlayer new];
+        if (!p) return KEENO_MPV_E_CREATE;
         if (mode & KEENO_MPV_ATTACHED) {
             if (!pthread_main_np()) return KEENO_MPV_E_MAIN_THREAD;
             NSWindow *host = NSApp ? find_host_window() : nil;
@@ -855,10 +912,16 @@ int32_t keeno_mpv_next_event(keeno_mpv_t id, keeno_mpv_event_t *out) {
     if (some) {
         *out = p->events[p->event_head];
         p->event_head = (p->event_head + 1) % MAX_EVENTS;
-        p->event_n--;
+        char byte;
+        if (--p->event_n == 0) (void)read(p->wake[0], &byte, 1);
     }
     pthread_mutex_unlock(&p->mu);
     return some;
+}
+
+int32_t keeno_mpv_event_fd(keeno_mpv_t id) {
+    KeenoPlayer *p = lookup(id, false);
+    return p ? p->wake[0] : KEENO_MPV_E_HANDLE;
 }
 
 static int64_t copy_text(const char *s, uint8_t *buf, size_t cap) {
@@ -901,5 +964,15 @@ int32_t keeno_mpv_set_frame(keeno_mpv_t id, double x, double y, double w, double
     double aspect = p->state.height > 0 ? (double)p->state.width / (double)p->state.height : 0;
     pthread_mutex_unlock(&p->mu);
     on_main(^{ [stage moveTo:NSMakeRect(x, y, w, h) radius:MAX(corner_radius, 0) aspect:aspect animated:animated != 0]; });
+    return 0;
+}
+
+int32_t keeno_mpv_set_frost(keeno_mpv_t id, double x, double y, double w, double h, double corner_radius, uint32_t shown) {
+    if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || !isfinite(corner_radius)) return KEENO_MPV_E_ARGUMENT;
+    KeenoPlayer *p = lookup(id, false);
+    if (!p) return KEENO_MPV_E_HANDLE;
+    KeenoStage *stage = p->stage;
+    if (!stage) return KEENO_MPV_E_NO_WINDOW;
+    on_main(^{ [stage frost:NSMakeRect(x, y, MAX(w, 0), MAX(h, 0)) radius:MAX(corner_radius, 0) shown:shown != 0]; });
     return 0;
 }

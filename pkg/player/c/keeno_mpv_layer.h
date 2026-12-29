@@ -84,7 +84,15 @@ int32_t keeno_mpv_next_event(keeno_mpv_t id, keeno_mpv_event_t *out); // 1 = wro
 int64_t keeno_mpv_text(keeno_mpv_t id, uint32_t which, uint8_t *buf, size_t cap);
 int64_t keeno_mpv_error_text(int32_t code, uint8_t *buf, size_t cap);
 
-// Points from the top left of the window's content; a width or height <= 0 fills the window.
+// Readable while keeno_mpv_next_event has something to return, so an app can sleep until then. It
+// belongs to the player: only wait on it.
+int32_t keeno_mpv_event_fd(keeno_mpv_t id);
+
+// Points from the top left of the window's content. A width or height <= 0 fills the window, behind
+// the UI. Any other frame floats over the UI and keeps its distance to the nearest corner.
 int32_t keeno_mpv_set_frame(keeno_mpv_t id, double x, double y, double w, double h, double corner_radius, uint32_t animated);
+// Fades a blur of the video in or out inside one rectangle, behind the UI. When the window resizes it
+// keeps its distance to the left, right and bottom edges.
+int32_t keeno_mpv_set_frost(keeno_mpv_t id, double x, double y, double w, double h, double corner_radius, uint32_t shown);
 
 #endif

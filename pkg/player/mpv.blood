@@ -23,11 +23,12 @@ pub extern service Mpv {
     fn player_text(id: u64, which: u32, mut buf: [u8]) -> i64 = "keeno_mpv_text"
     fn player_error_text(code: i32, mut buf: [u8]) -> i64 = "keeno_mpv_error_text"
     fn player_set_frame(id: u64, x: f64, y: f64, w: f64, h: f64, corner_radius: f64, animated: u32) -> i32 = "keeno_mpv_set_frame"
+    fn player_set_frost(id: u64, x: f64, y: f64, w: f64, h: f64, corner_radius: f64, shown: u32) -> i32 = "keeno_mpv_set_frost"
+    fn player_event_fd(id: u64) -> i32 = "keeno_mpv_event_fd"
 }
 
 /// `keeno_mpv_snapshot_t`.
 @repr(C)
-@derive(Copy)
 pub struct RawSnapshot {
     time_pos: f64 = 0.0
     duration: f64 = 0.0
@@ -167,7 +168,7 @@ fn Event.from_raw(raw: RawEvent) -> Option<Event> {
 }
 
 /// What the player is doing now. Times are in seconds, and `.None` until known.
-@derive(Copy, std.Eq, std.Show)
+@derive(std.Eq, std.Show)
 pub struct Playback {
     pub time_pos: Option<f64>
     pub duration: Option<f64>
@@ -201,6 +202,12 @@ pub struct Playback {
 }
 
 priv fn known(x: f64) -> Option<f64> { if x == x { .Some(x) } else { .None } }
+
+/// The state of a player before anything is loaded.
+pub fn Playback.nothing() -> Playback {
+    let raw = RawSnapshot { flags: 16, cache_percent: 100 }
+    Playback { time_pos: .None, duration: .None, fps: .None, volume: .None, ..Playback.from_raw(raw) }
+}
 
 fn Playback.from_raw(raw: RawSnapshot) -> Playback {
     Playback {
@@ -402,10 +409,16 @@ pub struct VideoFrame {
 pub fn VideoFrame.fill() -> VideoFrame { VideoFrame { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
 
 /// Moves the video, as the Mini-Player does, without interrupting playback. A frame without a width
-/// or height fills the window. Any other keeps its distance from the top left when the window
-/// resizes, so send a new one to follow another corner.
+/// or height fills the window, behind the UI. Any other floats over the UI, which still receives its
+/// clicks, and keeps its distance to the nearest corner when the window resizes.
 pub fn Player.set_frame(p: Player, frame: VideoFrame, animated: bool) -> () needs { Mpv } fails { Error } {
     check(Mpv.player_set_frame(p.id, frame.x, frame.y, frame.w, frame.h, frame.corner_radius, if animated { 1 } else { 0 }))?
+}
+
+/// Blurs the video inside `area`, behind the UI, or fades that blur out. `pkg/ui` can only blur what
+/// it drew itself. The area keeps its distance to the window's left, right and bottom edges.
+pub fn Player.set_frost(p: Player, area: VideoFrame, shown: bool) -> () needs { Mpv } fails { Error } {
+    check(Mpv.player_set_frost(p.id, area.x, area.y, area.w, area.h, area.corner_radius, if shown { 1 } else { 0 }))?
 }
 
 /// The player's state, from a cache that `libmpv` keeps current. Cheap enough for every frame.
@@ -421,6 +434,14 @@ pub fn Player.next_event(p: Player) -> Option<Event> needs { Mpv } fails { Error
     let n = Mpv.player_next_event(p.id, mut raw)
     check(n)?
     if n == 0 { .None } else { Event.from_raw(raw) }
+}
+
+/// A descriptor that is readable while `Player.next_event` has something to return, so the app can
+/// sleep until then. It belongs to the player: only wait on it.
+pub fn Player.event_fd(p: Player) -> i32 needs { Mpv } fails { Error } {
+    let fd = Mpv.player_event_fd(p.id)
+    check(fd)?
+    fd
 }
 
 priv fn cached_text(p: Player, which: u32) -> str needs { Mpv } fails { Error } {
