@@ -10,8 +10,18 @@ priv fn screen_on(p: keeno.player.Player) -> Screen {
     s
 }
 
-/// Presses and lets go within the time of a click.
-priv fn click(mut s: Screen, clicks: u32) -> () needs { keeno.player.Mpv, std.sys.Clock } { s.on(.Press { clicks }); s.on(.Release) }
+/// Milliseconds as the window's clock counts them.
+priv fn ms(n: u64) -> u64 { n * 1_000_000 }
+
+priv fn press(at_ms: u64) -> Msg { .Press { at_ns: ms(at_ms), x: 600.0, y: 300.0 } }
+
+priv fn release(at_ms: u64) -> Msg { .Release { at_ns: ms(at_ms) } }
+
+/// Presses at `at_ms` and lets go within the time of a click.
+priv fn click(mut s: Screen, at_ms: u64) -> () needs { keeno.player.Mpv, std.sys.Clock } { s.on(press(at_ms)); s.on(release(at_ms + 60)) }
+
+/// Holds the picture from `at_ms` for 275 ms.
+priv fn hold(mut s: Screen, at_ms: u64) -> () needs { keeno.player.Mpv, std.sys.Clock } { s.on(press(at_ms)); s.on(.HoldDue); s.on(release(at_ms + 275)) }
 
 /// Waits up to 5s for `p` to play at `want` times its speed.
 priv fn runs_at(p: keeno.player.Player, want: f64) -> bool needs { keeno.player.Mpv, std.sys.Clock } fails { keeno.player.Error } {
@@ -30,24 +40,88 @@ test "a click pauses and plays, and the second of a double click takes the first
         let _ = load(p, tone(60))?
         assert pauses(p, false)?
         let s = screen_on(p)
-        click(mut s, 1)
+        click(mut s, 1000)
         assert pauses(p, true)?
         s.on(.Tick)
-        click(mut s, 1)
+        click(mut s, 2000)
         assert pauses(p, false)?
         // Full screen is for the window: the film goes on as it was, playing or paused.
         for was in [false, true] {
             if was { p.pause()? } else { p.play()? }
             assert pauses(p, was)?
             s.on(.Tick)
-            click(mut s, 1)
-            assert pauses(p, !was)?
-            click(mut s, 2)
-            assert pauses(p, was)? && s.problem.is_empty()
+            let at: u64 = if was { 5000 } else { 3000 }
+            click(mut s, at)
+            assert pauses(p, !was)? && s.last_short_click_ns == .Some(ms(at + 60))
+            click(mut s, at + 200)
+            assert pauses(p, was)? && s.problem.is_empty() && s.last_short_click_ns.is_none() && s.pre_click_paused.is_none()
             // A third press in a row is a click of its own.
-            click(mut s, 3)
-            assert pauses(p, !was)?
+            s.on(.Tick)
+            click(mut s, at + 400)
+            assert pauses(p, !was)? && s.last_short_click_ns == .Some(ms(at + 460))
         }
+        // Too late or too far away, the next click is a first one as well.
+        s.on(.Tick)
+        click(mut s, 7000)
+        assert pauses(p, true)?
+        s.on(.Tick)
+        s.on(.Press { at_ns: ms(7200), x: 700.0, y: 300.0 })
+        assert !s.second
+        s.on(release(7260))
+        assert pauses(p, false)?
+        s.on(.Tick)
+        s.on(.Press { at_ns: ms(7661), x: 700.0, y: 300.0 })
+        assert !s.second
+        s.on(release(7700))
+        assert pauses(p, true)?
+        // Space in between is a wish of its own, and stays.
+        s.on(.PlayPause)
+        assert pauses(p, false)? && s.last_short_click_ns.is_none() && s.pre_click_paused.is_none()
+    }
+}
+
+@target(os: "macos")
+test "a tap right after a hold is a single click, and holds never bring back an older pause" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let p = keeno.player.Player.headless()?
+        defer p.close()
+        let _ = load(p, tone(60))?
+        assert pauses(p, false)?
+        let s = screen_on(p)
+        // A hold, and a tap within 100 ms: it pauses, and the film stays paused.
+        hold(mut s, 1000)
+        assert runs_at(p, 1.0)? && !p.playback()?.paused
+        assert s.last_short_click_ns.is_none() && s.pre_click_paused.is_none()
+        s.on(press(1350))
+        assert !s.second
+        s.on(release(1400))
+        assert pauses(p, true)? && s.last_short_click_ns == .Some(ms(1400)) && s.pre_click_paused == .Some(false)
+        // A hold right after that takes the tap back, once.
+        hold(mut s, 1500)
+        assert pauses(p, false)? && runs_at(p, 1.0)?
+        assert s.last_short_click_ns.is_none() && s.pre_click_paused.is_none()
+        // Paused by a phone meanwhile, the next rapid hold leaves it so.
+        s.on(.Pause)
+        assert pauses(p, true)?
+        s.on(.Tick)
+        hold(mut s, 1850)
+        hold(mut s, 2200)
+        assert runs_at(p, 1.0)? && p.playback()?.paused && !s.second
+        // A press that was lost is no click either.
+        s.on(.Resume)
+        assert pauses(p, false)?
+        s.on(.Tick)
+        click(mut s, 3000)
+        assert pauses(p, true)?
+        s.on(press(3150))
+        assert s.second
+        s.on(.PressLost)
+        assert s.last_short_click_ns.is_none() && s.pre_click_paused.is_none()
+        s.on(.Tick)
+        s.on(press(3250))
+        assert !s.second
+        s.on(release(3300))
+        assert pauses(p, false)? && s.problem.is_empty()
     }
 }
 
@@ -61,14 +135,14 @@ test "holding the picture doubles the speed, and letting go neither pauses nor s
         let s = screen_on(p)
         s.osd = false
         assert wakes(s) == (false, false)
-        s.on(.Press { clicks: 1 })
+        s.on(press(1000))
         // The timer is set by the window's next turn, and is the only one.
         assert s.pressed && !s.osd && wakes(s) == (false, false)
         s.arming = false
         assert wakes(s) == (false, true)
         s.on(.HoldDue)
         assert s.holding_2x && !s.osd && wakes(s) == (false, false) && runs_at(p, 2.0)?
-        s.on(.Release)
+        s.on(release(1300))
         assert !s.holding_2x && !s.pressed && !s.osd && runs_at(p, 1.0)? && !p.playback()?.paused
         // The 2× goes in one more frame, then nothing wakes the app.
         assert wakes(s) == (false, true)
@@ -76,20 +150,20 @@ test "holding the picture doubles the speed, and letting go neither pauses nor s
         assert wakes(s) == (false, false)
 
         // Losing the pointer ends it as well, and before it began it is nothing at all.
-        s.on(.Press { clicks: 1 })
+        s.on(press(2000))
         s.on(.HoldDue)
         s.on(.PressLost)
         assert !s.holding_2x && runs_at(p, 1.0)?
         s.on(.Sweep)
-        s.on(.Press { clicks: 1 })
+        s.on(press(3000))
         s.on(.PressLost)
-        s.on(.Release)
+        s.on(release(3100))
         s.on(.HoldDue)
         assert !s.holding_2x && !s.osd && wakes(s) == (false, false) && !p.playback()?.paused && p.playback()?.speed == 1.0
         // A click, then a hold: the film isn't left paused.
-        click(mut s, 1)
+        click(mut s, 4000)
         assert pauses(p, true)?
-        s.on(.Press { clicks: 2 })
+        s.on(press(4200))
         s.on(.HoldDue)
         assert pauses(p, false)? && runs_at(p, 2.0)?
         // Going to the Mini-Player lets go.
@@ -122,29 +196,29 @@ test "only the picture takes presses, and the controls keep theirs" {
     provide { std.sys.Host, keeno.player.Mpv } {
         let s = preview_screen(false)
         point(mut s, [.Down { x: 600.0, y: 300.0 }])
-        assert s.pressed && s.arming && s.clicks == 1
+        assert s.pressed && s.arming && !s.second
         // A hand that trembles still holds, and one that wanders onto the controls lets go there.
         point(mut s, [.Move { x: 602.0, y: 301.0 }])
         assert s.pressed
         s = preview_screen(false)
         point(mut s, [.Down { x: 600.0, y: 300.0 }, .Move { x: 600.0, y: 750.0 }, .Up { x: 600.0, y: 750.0 }])
-        assert !s.pressed && !s.picker && !s.mini && s.was_paused == .Some(false)
+        assert !s.pressed && !s.picker && !s.mini && s.pre_click_paused == .Some(false)
         // The window lost the keyboard.
         s = preview_screen(false)
         point(mut s, [.Down { x: 600.0, y: 300.0 }, .Cancel])
-        assert !s.pressed && s.was_paused.is_none()
+        assert !s.pressed && s.pre_click_paused.is_none()
         // The title strip and the bar around its controls.
         for (x, y) in [(600.0f32, 20.0f32), (400.0, 755.0)] {
             s = preview_screen(false)
             point(mut s, tap(x, y))
-            assert !s.pressed && s.was_paused.is_none()
+            assert !s.pressed && s.pre_click_paused.is_none()
         }
         // Without controls there, the same places are picture.
         for (x, y) in [(600.0f32, 20.0f32), (400.0, 755.0)] {
             s = preview_screen(false)
             s.osd = false
             point(mut s, tap(x, y))
-            assert s.was_paused == .Some(false) && s.osd
+            assert s.pre_click_paused == .Some(false) && s.osd
         }
         let list = ui.Rect.new(700.0, 460.0, 560.0, 200.0)
         assert on_stage(600.0, 500.0, 800.0, true, .Some(list)) && !on_stage(800.0, 500.0, 800.0, true, .Some(list))
@@ -173,7 +247,7 @@ test "the list of tracks opens from the bar, picks, stays up, and closes" {
         assert s.subs_on() && s.sub_now() == 2 && s.sub_scale == 1.0
         // Beside it a click only closes it, as Esc and T do.
         point(mut s, tap(300.0, 300.0))
-        assert !s.picker && s.was_paused.is_none()
+        assert !s.picker && s.pre_click_paused.is_none()
         for key in [ui.KeyIn.Escape, .Char { ch: 't' }] {
             s.picker = true
             s.embedded = true
@@ -451,5 +525,88 @@ test "a closed floating window ends the film, and says how far it got" {
         a.stop()
         let .Some(BrainAsk.Progress { position_sec, .. }) = asked(mut a.state).get_cloned(0) else { fail std.NotFound {} }
         assert a.film.is_none() && position_sec == 40
+    }
+}
+
+@target(os: "macos")
+test "a tap after a hold is one click on a window that counts two" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let p = keeno.player.Player.headless()?
+        defer p.close()
+        let _ = load(p, tone(60))?
+        assert pauses(p, false)?
+        let h = Heard { s: screen_on(p) }
+        let w = ui.Scene.open<Msg>(512, 1280.0, 800.0)
+        let sh = ui.FakeShell {}
+        let (x, y) = (600.0f32, 300.0f32)
+        let does: Vec<ui.Input> = [.Tick { now_ns: ms(1000) }, .Down { x, y }, .Tick { now_ns: ms(1275) }, .Up { x, y }, .Tick { now_ns: ms(1350) }, .Down { x, y }, .Up { x, y }]
+        for i in 0..does.len() {
+            let _ = w.step_with(h, mut sh, ui.OutlineText {}, draw_heard)
+            w.input_with(mut h, does[i], draw_heard, { mut h, move m, move c => h.said.push(m); c })
+            for m in std.mem.take(mut h.said) { h.s.on(m) }
+            // The window's timer.
+            if i == 2 { h.s.on(.HoldDue); assert h.s.holding_2x }
+        }
+        assert pauses(p, true)? && runs_at(p, 1.0)?
+        assert !h.s.second && h.s.last_short_click_ns == .Some(ms(1350)) && h.s.pre_click_paused == .Some(false)
+    }
+}
+
+/// Writes `episode.mkv` into `dir`: English sound first, then Japanese, and English subtitles.
+priv fn make_episode(dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let subs = std.path.join(dir, "e.srt")
+    std.sys.write_text(subs, "1\n00:00:00,000 --> 00:00:08,000\nKeeno\n")?
+    let out = std.path.join(dir, "episode.mkv")
+    let cmd = std.sys.command("/opt/homebrew/bin/ffmpeg")
+    cmd.args = [
+        "-v", "error", "-f", "lavfi", "-i", "sine=f=440:d=8", "-f", "lavfi", "-i", "sine=f=880:d=8", "-i", subs, "-map", "0:a", "-map", "1:a", "-map", "2:s", "-c:a", "aac", "-c:s", "srt",
+        "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=jpn", "-metadata:s:s:0", "language=eng", out.clone(),
+    ]
+    let _ = std.sys.Process.run_status(cmd)?
+    out
+}
+
+/// Waits up to 5s for `p` to play audio track `audio` and draw subtitle track `subs`.
+priv fn speaks(p: keeno.player.Player, audio: i64, subs: i64) -> bool needs { keeno.player.Mpv, std.sys.Clock } fails { keeno.player.Error } {
+    for _i in 0..500 {
+        let now = p.playback()?
+        if now.audio_track == audio && now.sub_track == subs && now.sub_visible { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+@target(os: "macos")
+test "a Japanese series on a Comfort Channel is heard in Japanese, with English subtitles" {
+    let world = std.json.encode(keeno.core.color_world.default_world())
+    let list = "{\"items\":[{\"media_id\":\"s1\",\"title\":\"Show\",\"original_title\":null,\"original_language\":\"ja\",\"kind\":\"series\",\"runtime_min\":null,\"palette\":$world}]}"
+    // An older brain's list doesn't say. Then Home's word counts.
+    let silent = std.text.replace(list, "\"original_language\":\"ja\",", "")
+    for (body, home_says) in [(list, ""), (silent, "ja")] {
+        provide { std.sys.Host, keeno.player.Mpv, keeno.net.FakeHttps([canned("library?profile_id=p2", 200, body)]) } {
+            let s = at_home([FilmCard { language: home_says.clone(), ..show("s1") }])
+            assert s.people[2].audio_pref == ORIGINAL_AUDIO && s.people[2].sub_pref == AUTO_SUBTITLES
+            send(mut s, [.Brain { reply: ask_brain(BRAIN, .Library { profile_id: "p2" }) }])
+            assert (s.find("s1") ?? fail std.NotFound {}).language == "ja"
+            s.channels = [ChannelItem { id: "c1", name: "Comfort", shows: [ShowMix { series_id: "s1", title: "Show" }] }]
+            // Nothing is on yet: the brain picks an episode, then finds a version of it.
+            send(mut s, [.TuneIn { ix: 0 }])
+            send(mut s, [.Brain { reply: .OnAir { channel_id: "c1", on_air: airing(1), up_next: [], gen: s.tune_gen } }])
+            send(mut s, [.Brain { reply: .Streams { media_id: "s1", episode_id: .Some("e1"), streams: [on_disk("e1")], quick: true, gen: s.play_gen } }])
+            let film: Option<Playable> = .None
+            for e in s.outbox { if e is .Play { film: on } { film = .Some(on.clone()) } }
+            let speech = s.speech_of(film ?? fail std.NotFound {})
+            assert speech == Speech { audio: "jpn,ja,eng,en", subs: "eng,en", subs_shown: true }
+
+            // What the player makes of it, in a file whose own first choice is English.
+            let dir = std.r#test.TempDir.with_prefix("keeno-mac")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let file = make_episode(dir.path())?
+            let p = keeno.player.Player.headless()?
+            defer p.close()
+            prefer(p, speech)
+            let _ = load(p, file)?
+            assert speaks(p, 2, 1)?
+        }
     }
 }

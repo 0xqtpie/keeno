@@ -9,11 +9,6 @@ const ANSWER_POLL_MS: i64 = 40
 const CLOCK_POLL_S: i64 = 15
 /// How often to look while only a sync is under way, which can take minutes.
 const SYNC_POLL_S: i64 = 1
-/// Textures to keep beyond those on screen, which always stay. A Retina hero takes about 8 MB, a
-/// shelf still under 1 MB.
-const MAX_WIDE: u64 = 10
-const MAX_CARDS: u64 = 160
-const MAX_POSTERS: u64 = 120
 
 /// Browsing, and the film on top of it if one plays.
 pub struct App {
@@ -115,73 +110,43 @@ pub fn show_sample(move s: AppState, film: Option<Screen>, art_dir: Option<str>)
     while r.next(mut a, { a, mut sh => a.shell(mut sh) }, { _id, a, mut v => draw_app(a, mut v) }, { mut a, move m, mut c => a.update(move m, mut c) }) {
         a.state.outbox = []
         let .Some(dir) = art_dir else { continue }
+        look_at(mut a.state, mut r)
         let fresh = false
         for want in wanted_art(a.state) {
             let found = art_from_dir(dir, want)
             // A film without a picture is not asked for again.
-            hang(mut a.state, mut r, want, found)
             if found.is_some() { fresh = true }
+            hang(mut a.state, mut r, want, move found)
         }
         if fresh { r.invalidate(ui.app.MAIN) }
     }
     0
 }
 
-/// Uploads a picture and remembers it. The oldest go once there are too many.
-fn hang(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, AppMsg>, want: ArtWant, found: Option<Pixels>) -> () needs { ui.WindowHost } {
-    let id: Option<ui.ImageId> = .None
-    if found is .Some(p) {
+/// Puts a picture into the window.
+fn hang(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, AppMsg>, want: ArtWant, move found: Option<Pixels>) -> () needs { ui.WindowHost } {
+    s.hang(want, move found) { call =>
         let up = ui.ImageId.none()
-        let _ = r.with_window(ui.app.MAIN, |mut w| { up = w.upload_image(p.rgba, p.w, p.h) })
-        if !up.is_none() { id = .Some(up) }
+        let _ = r.with_window(ui.app.MAIN) { mut w =>
+            match call {
+                .Upload { picture } => up = w.upload_image(picture.rgba, picture.w, picture.h)
+                .Release { id } => w.release_image(id)
+            }
+        }
+        up
     }
-    for old in s.keep_art(want, id) { let _ = r.with_window(ui.app.MAIN) { mut w => w.release_image(old) } }
 }
 
-/// Remembers a picture as the newest, or that there is none, and returns those to release.
-fn AppState.keep_art(mut s: AppState, want: ArtWant, id: Option<ui.ImageId>) -> Vec<ui.ImageId> {
-    let art = s.artwork(want.id)
-    // One asked for twice, as after a sync, replaces the first, unless the second try found nothing.
-    let old = if want.poster { art.poster } else if want.wide { art.wide } else { art.card }
-    if id.is_none() && old.is_some() { return [] }
-    if want.poster { art.poster = id; art.asked_poster = true } else if want.wide { art.wide = id; art.asked_wide = true } else { art.card = id; art.asked_card = true }
-    s.art = [e.clone() for e in s.art if e.id != want.id]
-    s.art.push(ArtEntry { id: want.id.clone(), art })
-    let out = s.shed_art()
-    if old is .Some(gone) { out.push(gone) }
-    out
-}
-
-/// Forgets the oldest pictures over the limits and returns them, to release. What is on screen
-/// stays, and so does the open channel's picture, to be there on the way back from a dossier.
-fn AppState.shed_art(mut s: AppState) -> Vec<ui.ImageId> {
-    let out: Vec<ui.ImageId> = []
-    let wide: u64 = 0
-    let cards: u64 = 0
-    let posters: u64 = 0
-    let shown = shown_art(s)
-    let on_air = if s.film_on_air() is .Some(f) { f.id } else { "" }
-    let n = s.art.len()
-    for k in 0..n {
-        // Newest first.
-        let i = n - 1 - k
-        if s.art[i].art.wide is .Some(id) {
-            wide += 1
-            let id_here = s.art[i].id.clone()
-            if wide > MAX_WIDE && id_here != on_air && !shown.any({ w => w.wide && w.id == id_here }) { out.push(id); s.art[i].art.wide = .None; s.art[i].art.asked_wide = false }
-        }
-        if s.art[i].art.card is .Some(id) {
-            cards += 1
-            let id_here = s.art[i].id.clone()
-            if cards > MAX_CARDS && !shown.any({ w => !w.wide && !w.poster && w.id == id_here }) { out.push(id); s.art[i].art.card = .None; s.art[i].art.asked_card = false }
-        }
-        if s.art[i].art.poster is .Some(id) {
-            posters += 1
-            let id_here = s.art[i].id.clone()
-            if posters > MAX_POSTERS && !shown.any({ w => w.poster && w.id == id_here }) { out.push(id); s.art[i].art.poster = .None; s.art[i].art.asked_poster = false }
-        }
+/// Notes the window's size and how far its lists are scrolled, which says what pictures are in view.
+fn look_at(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, AppMsg>) -> () needs { ui.WindowHost } {
+    if r.window(ui.app.MAIN) is .Some(w) { s.window_w = w.w; s.window_h = w.h }
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+    let slot = r.take_slot(ix)
+    if move slot is .Some(lw) {
+        s.wall_scroll = lw.session.scene.scroll_of(wall_id(s.discover.gen))
+        s.rows_scroll = lw.session.scene.scroll_of(library_id())
+        r.restore_slot(ix, move lw)
     }
-    out
 }
 
 // ---------------------------------------------------------------- live
@@ -297,7 +262,7 @@ priv fn browse(
         opened = true
         // The window may have moved to another screen.
         a.state.caps = keeno.player.screen_caps()
-        if r.window(ui.app.MAIN) is .Some(w) { a.state.window_h = w.h }
+        look_at(mut a.state, mut r)
         loop {
             let .Ok(result) = done.try_recv() else { break }
             a.due -= 1
@@ -306,7 +271,7 @@ priv fn browse(
                     if reply is .Synced || (reply is .Failed { topic, .. } && topic is .Sync) { a.syncs -= 1 }
                     let _ = r.send(mut a, ui.app.MAIN, AppMsg.Brain { reply }, { mut a, move m, mut c => a.update(move m, mut c) })
                 }
-                .Art { want, found } => hang(mut a.state, mut r, want, found)
+                .Art { want, found } => hang(mut a.state, mut r, want, move found)
             }
             r.invalidate(ui.app.MAIN)
         }

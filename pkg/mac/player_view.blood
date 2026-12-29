@@ -15,6 +15,10 @@ const OSD_SWEEP_NS: u64 = 500_000_000
 const HOLD_NS: u64 = 250_000_000
 const HOLD_SPEED: f64 = 2.0
 
+/// How soon after a click, and how near to it in points, a press is the second of a double click.
+const DOUBLE_NS: u64 = 400_000_000
+const DOUBLE_REACH: f32 = 4.0
+
 @derive(Copy, std.Eq, std.Show)
 pub enum Msg {
     /// The pointer moved, or a key without a meaning of its own was pressed.
@@ -44,9 +48,10 @@ pub enum Msg {
     PickAudio { id: i64 }
     /// 0 for no subtitles.
     PickSubtitles { id: i64 }
-    /// The picture is pressed. `clicks` counts presses in quick succession.
-    Press { clicks: u32 }
-    Release
+    /// The picture is pressed, at a moment and a place in the window. Whether that is the second press
+    /// of a double click is for `Screen` to say: `pkg/ui` counts a hold as a click.
+    Press { at_ns: u64, x: f32, y: f32 }
+    Release { at_ns: u64 }
     /// The press ended elsewhere, as when the window lost the keyboard.
     PressLost
     /// The press has lasted `HOLD_NS`.
@@ -71,16 +76,23 @@ pub struct Screen {
     pub sub_scale: f64 = 1.0
     /// The list of tracks is open.
     pub picker: bool = false
-    /// The picture is held down with the pointer, for the `clicks`th time in a row.
+    /// The picture is held down with the pointer.
     pub pressed: bool = false
-    pub clicks: u32 = 0
+    /// Where it was pressed last.
+    pub pressed_x: f32 = 0.0
+    pub pressed_y: f32 = 0.0
+    /// The press followed a click closely enough to make it a double click.
+    pub second: bool = false
     /// The hold's timer is to be set.
     pub arming: bool = false
     pub hold_at_ns: u64 = 0
     /// The film runs at twice its speed until the pointer is let go.
     pub holding_2x: bool = false
-    /// Whether the film was paused before the last click, for a second click to put back.
-    pub was_paused: Option<bool> = .None
+    /// When the last click ended, while a second one may still follow it. A hold is no click, and
+    /// clears this, as do a press that was lost and the second click itself.
+    pub last_short_click_ns: Option<u64> = .None
+    /// Whether the film was paused before that click, for the second one to put back.
+    pub pre_click_paused: Option<bool> = .None
     pub audio: keeno.core.models.AudioPreset = .Flat
     /// The film leaves the window to the browsing screens.
     pub mini: bool = false
@@ -178,14 +190,16 @@ pub fn Screen.on(mut s: Screen, msg: Msg) -> () needs { keeno.player.Mpv, std.sy
         .Sweep => { s.fading = false; return }
         .Leave => { s.left = true; return }
         // A press says nothing until it ends or lasts, and a hold leaves hidden controls hidden.
-        .Press { clicks } => { s.pressed = true; s.arming = true; s.clicks = clicks; return }
+        .Press { at_ns, x, y } => { s.press(at_ns, x, y); return }
         .HoldDue => { s.hold(); return }
-        .PressLost => { s.let_go(); return }
-        .Release => {
+        .PressLost => { s.let_go(); s.forget_click(); return }
+        .Release { .. } => {
             let click = s.pressed && !s.holding_2x
             s.let_go()
             if !click { return }
         }
+        // The film was paused or started some other way, which a second click must not undo.
+        .PlayPause | .Resume | .Pause => s.forget_click()
         _ => {}
     }
     // Nothing reads the player while the controls are hidden, so what the screen knows is old.
@@ -212,7 +226,7 @@ pub fn Screen.on(mut s: Screen, msg: Msg) -> () needs { keeno.player.Mpv, std.sy
         .TogglePicker => s.picker = !s.picker
         .PickAudio { id } => s.pick_audio(id)
         .PickSubtitles { id } => s.pick_subtitles(id)
-        .Release => s.click()
+        .Release { at_ns } => s.click(at_ns)
         .ToggleMini => s.toggle_mini()
         _ => {}
     }
@@ -295,12 +309,31 @@ priv fn Screen.pick_audio(mut s: Screen, id: i64) -> () needs { keeno.player.Mpv
     if s.player is .Some(p) { let r = try p.set_audio_track(id); s.note(r) }
 }
 
+/// The pointer went down on the picture.
+priv fn Screen.press(mut s: Screen, at_ns: u64, x: f32, y: f32) {
+    let near = std.num.max(std.f32.abs(x - s.pressed_x), std.f32.abs(y - s.pressed_y)) <= DOUBLE_REACH
+    s.second = near && s.last_short_click_ns is .Some(last) && at_ns >= last && at_ns - last <= DOUBLE_NS
+    if !s.second { s.forget_click() }
+    s.pressed = true
+    s.arming = true
+    s.pressed_x = x
+    s.pressed_y = y
+}
+
+/// The next press is a first one.
+priv fn Screen.forget_click(mut s: Screen) {
+    s.second = false
+    s.last_short_click_ns = .None
+    s.pre_click_paused = .None
+}
+
 /// The press lasted: the film runs until it ends.
 priv fn Screen.hold(mut s: Screen) -> () needs { keeno.player.Mpv } {
     if !s.pressed || s.holding_2x { return }
     s.holding_2x = true
     // The click just before was the start of this, and not a wish to pause.
-    if s.clicks > 1 { s.undo_click() }
+    if s.second { s.undo_click() }
+    s.forget_click()
     if s.player is .Some(p) { let r = try p.set_speed(HOLD_SPEED); s.note(r) }
 }
 
@@ -317,20 +350,21 @@ priv fn Screen.let_go(mut s: Screen) -> () needs { keeno.player.Mpv } {
 
 /// A click pauses or plays at once. If a second one follows, it was for full screen, and the film goes
 /// on as it was.
-priv fn Screen.click(mut s: Screen) -> () needs { keeno.player.Mpv } {
-    if s.clicks > 1 && s.clicks % 2 == 0 {
+priv fn Screen.click(mut s: Screen, at_ns: u64) -> () needs { keeno.player.Mpv } {
+    if s.second {
         s.undo_click()
+        s.forget_click()
         if s.player is .Some(p) { let r = try p.toggle_fullscreen(); s.note(r) }
         return
     }
     // A film that has ended starts over, which a second click can't take back.
-    s.was_paused = if s.play.ended { .None } else { .Some(s.play.paused) }
+    s.pre_click_paused = if s.play.ended { .None } else { .Some(s.play.paused) }
+    s.last_short_click_ns = .Some(at_ns)
     s.play_pause()
 }
 
 priv fn Screen.undo_click(mut s: Screen) -> () needs { keeno.player.Mpv } {
-    let .Some(paused) = s.was_paused else { return }
-    s.was_paused = .None
+    let .Some(paused) = s.pre_click_paused else { return }
     s.play.paused = paused
     if s.player is .Some(p) { let r = if paused { try p.pause() } else { try p.play() }; s.note(r) }
 }
@@ -338,6 +372,7 @@ priv fn Screen.undo_click(mut s: Screen) -> () needs { keeno.player.Mpv } {
 /// Out of the window and back. Without a window to float, as in a preview, the film shrinks into the corner.
 fn Screen.toggle_mini(mut s: Screen) -> () needs { keeno.player.Mpv } {
     s.let_go()
+    s.forget_click()
     s.picker = false
     if s.mini { s.come_back(); return }
     s.mini = true

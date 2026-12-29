@@ -16,7 +16,12 @@ priv const PAGE_LEN: u64 = 40
 priv const FULL_PAGE: u64 = 30
 
 /// One page as Cinemeta told it. What the library knows is added to each answer.
-priv struct DiscoverPage { titles: Vec<keeno.net.cinemeta.CinemetaMeta>, has_more: bool }
+priv struct DiscoverPage {
+    titles: Vec<keeno.net.cinemeta.CinemetaMeta>
+    has_more: bool
+    /// How many of Cinemeta's titles were gone through for it, repeats included.
+    consumed: u64
+}
 
 @derive(std.Json)
 priv struct DiscoverReply {
@@ -24,8 +29,11 @@ priv struct DiscoverReply {
     catalog: str
     genre: Option<str>
     skip: u64
-    /// Whether to ask again with `skip` raised by `limit`.
+    /// Whether to ask again, with `next_skip` as `skip`.
     has_more: bool
+    /// Where the next page starts. A page that came only in part ends before `skip + limit`, and
+    /// nothing between the two may be passed over. The same as `skip` if the catalog didn't answer.
+    next_skip: u32
     items: Vec<Card>
     /// Why something may be missing, ready to show.
     note: Option<str>
@@ -76,12 +84,14 @@ priv fn get_discover(config: Config, state: State, mut store: keeno.store.Store,
     let page = find_page(config, state, kind, catalog, genre, skip, limit)
     let items: Vec<Card> = []
     let has_more = false
+    let next_skip = skip
     let note: Option<str> = .None
     if page is .Some(p) {
         // Again for a page from the cache, since its pictures may be forgotten by now.
         state.catalog.remember(p.titles)
         items = catalog_cards(p.titles, library)
         has_more = p.has_more
+        next_skip = std.num.min(skip + p.consumed, std.u32.MAX.to_u64())
     } else {
         if skip == 0 && genre is .None {
             for m in library { if m.kind == kind && items.len() < limit { items.push(card(m, .None, .None)) } }
@@ -90,7 +100,7 @@ priv fn get_discover(config: Config, state: State, mut store: keeno.store.Store,
         note = .Some(if items.is_empty() { why.clone() } else { "$why These titles are from your library." })
     }
     if viewer is .Some(id) { add_progress(mut store, id, mut items)? }
-    http.Response.json(200, DiscoverReply { kind: media_kind_name(kind), catalog, genre, skip, has_more, items, note })
+    http.Response.json(200, DiscoverReply { kind: media_kind_name(kind), catalog, genre, skip, has_more, next_skip: next_skip.to_u32(), items, note })
 }
 
 /// The latest the profile watched of each title. Those outside the library have none.
@@ -112,19 +122,24 @@ priv fn find_page(
     if state.catalog.kept_page(key, std.sys.Clock.now()) is .Some(page) { return .Some(page) }
     let titles = match try keeno.net.cinemeta.fetch_catalog_page(config.cinemeta, kind, catalog, genre, skip.to_u32(), limit) { .Ok(found) => found.clone(), .Err(_) => return .None }
     let is_whole = true
-    let next = skip + titles.len()
+    let consumed = titles.len()
+    let next = skip + consumed
     if titles.len() >= FULL_PAGE && titles.len() < limit && next <= std.u32.MAX.to_u64() {
         // One answer is shorter than the page asked for, and the client goes on after the whole page.
         match try keeno.net.cinemeta.fetch_catalog_page(config.cinemeta, kind, catalog, genre, next.to_u32(), limit) {
             .Ok(more) => {
                 let seen: Set<str> = []
                 for t in titles { seen.insert(t.imdb_id.clone()) }
-                for t in more { if titles.len() < limit && seen.insert(t.imdb_id.clone()) { titles.push(t.clone()) } }
+                for t in more {
+                    if titles.len() >= limit { break }
+                    consumed += 1
+                    if seen.insert(t.imdb_id.clone()) { titles.push(t.clone()) }
+                }
             }
             .Err(_) => { is_whole = false }
         }
     }
-    let page = DiscoverPage { has_more: titles.len() >= limit || !is_whole, titles }
+    let page = DiscoverPage { has_more: titles.len() >= limit || !is_whole, titles, consumed }
     if is_whole { state.catalog.keep_page(key, page, std.sys.Clock.now()) }
     .Some(page)
 }

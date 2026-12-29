@@ -147,6 +147,7 @@ fn HomeData.relist(mut h: HomeData) {
         if !(m.place is .Unknown) { all[at].place = m.place }
         if m.progress > 0.0 { all[at].progress = m.progress; all[at].left_min = m.left_min }
         if all[at].reason.is_empty() { all[at].reason = m.reason.clone() }
+        if all[at].language.is_empty() { all[at].language = m.language.clone() }
     }
     h.library = all
 }
@@ -408,7 +409,9 @@ pub struct DiscoverState {
     pub genre: str = ""
     pub query: str = ""
     pub items: Vec<FilmCard> = []
-    /// How many titles of the catalog were asked for so far, some of which may have been repeats.
+    /// The id of the profile whose place in them `items` say, empty if nobody's.
+    pub whose: str = ""
+    /// Where the catalog's next page starts. Some titles before it may have been repeats.
     pub skip: u64 = 0
     pub more: bool = false
     pub loading: bool = false
@@ -632,9 +635,17 @@ pub struct AppState {
     pub warmed: Vec<Warmed> = []
     /// Library rows shown.
     pub rows: u64 = LIBRARY_PAGE
-    /// The window's height, for lists that are scrolled from here.
+    /// The window's size, for lists that are scrolled from here and for which pictures are in view.
+    pub window_w: f32 = 1280.0
     pub window_h: f32 = 800.0
+    /// How far Discover's wall and the Library's rows are scrolled, in points.
+    pub wall_scroll: f32 = 0.0
+    pub rows_scroll: f32 = 0.0
+    /// Pictures here, the one least recently on screen first.
     pub art: Vec<ArtEntry> = []
+    /// Pictures the graphics card had no room for, by `ArtWant.slot`. They are asked for again once
+    /// there may be some.
+    pub no_room: Vec<str> = []
     pub outbox: Vec<Effect> = []
 }
 
@@ -784,14 +795,19 @@ fn HomeData.mark_local(mut h: HomeData, id: str, local: bool) {
 /// Looks a title up in everything the current profile has on screen.
 pub fn AppState.find(s: AppState, id: str) -> Option<FilmCard> { s.find_for(s.profile.index(), id) }
 
-/// Looks a title up in everything known for one profile, by `ProfileTab.index`.
+/// Looks a title up in everything known for one profile, by `ProfileTab.index`. Discover may still
+/// list what it asked for on somebody else's evening. Of that, only what is true for everybody counts.
 fn AppState.find_for(s: AppState, who: u64, id: str) -> Option<FilmCard> {
     for f in s.homes[who].library { if f.id == id { return .Some(f.clone()) } }
     for f in s.homes[who].heroes { if f.id == id { return .Some(f.clone()) } }
     for shelf in s.homes[who].shelves { for f in shelf.items { if f.id == id { return .Some(f.clone()) } } }
-    for f in s.discover.items { if f.id == id { return .Some(f.clone()) } }
+    let theirs = !s.discover.whose.is_empty() && s.discover.whose == s.people[who].id
+    for f in s.discover.items { if f.id == id { return .Some(if theirs { f.clone() } else { f.for_anybody() }) } }
     .None
 }
+
+/// The title without what one profile did with it.
+fn FilmCard.for_anybody(f: FilmCard) -> FilmCard { FilmCard { progress: 0.0, left_min: 0, episode: "", reason: "", wished: false, ..f.clone() } }
 
 /// How far into a film somebody is, from 0 to 1. 0 if this Mac doesn't know.
 fn AppState.progress_of(s: AppState, profile_id: str, id: str) -> f64 {
@@ -1044,7 +1060,10 @@ pub fn update(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
             if s.brain is .Online { s.close_room() }
         }
         .CloseRoom => s.close_room()
-        .PlayMatch => { if s.match_night.found.clone() is .Some(f) { s.play_title(f, .Flat, mut c) } }
+        .PlayMatch => {
+            // It was found on somebody's evening, maybe not this one's.
+            if s.match_night.found.clone() is .Some(f) { s.play_title(s.find(f.id) ?? f.for_anybody(), .Flat, mut c) }
+        }
         .StartMatch => {
             if s.brain is .Online { s.open_room(); return }
             if s.deck().is_empty() { s.tell("No film passes all of these filters. Turn one off.", mut c); return }
@@ -1146,6 +1165,7 @@ pub fn update(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
         .Minute { now_min, now_sec } => {
             s.now_min = now_min
             s.now_sec = now_sec
+            s.no_room = []
             // A brain that starts later is found within a minute.
             if s.brain is .Offline && s.setup.is_none() { s.outbox.push(.Ask { ask: .Profiles }) }
             if s.dossier.clone() is .Some(d) && d.cache is .Copying { s.ask(.CheckCache { media_id: d.film.id.clone(), gen: s.dossier_gen }) }
@@ -1343,7 +1363,7 @@ pub fn AppState.discover_years(s: AppState) -> Vec<u32> {
 /// Fills the grid from the top with what its filters say.
 fn AppState.load_grid(mut s: AppState) {
     let d = s.discover.clone()
-    s.discover = DiscoverState { kind: d.kind, catalog_kind: d.catalog_kind, list: d.list, genre: d.genre.clone(), query: d.query.clone(), begun: true, gen: d.gen + 1 }
+    s.discover = DiscoverState { kind: d.kind, catalog_kind: d.catalog_kind, list: d.list, genre: d.genre.clone(), query: d.query.clone(), whose: s.who(), begun: true, gen: d.gen + 1 }
     if d.query.is_empty() { s.ask_page() } else { s.ask_grid() }
 }
 
@@ -1404,7 +1424,7 @@ fn AppState.expand_search(mut s: AppState) {
     s.dossier = .None
     s.tab = .Discover
     let d = s.discover.clone()
-    s.discover = DiscoverState { kind: .All, catalog_kind: d.catalog_kind, list: d.list, genre: d.genre.clone(), query: std.text.trim(o.query), items: films, begun: true, gen: d.gen + 1 }
+    s.discover = DiscoverState { kind: .All, catalog_kind: d.catalog_kind, list: d.list, genre: d.genre.clone(), query: std.text.trim(o.query), items: films, whose: s.who(), begun: true, gen: d.gen + 1 }
     s.ask_grid()
 }
 
@@ -1421,14 +1441,16 @@ fn AppState.type_in_grid(mut s: AppState, text: str, mut c: ui.Cmds<AppMsg>) {
     if s.can_ask() { c.after(std.time.millis(SEARCH_PAUSE_MS), .GridAsk { gen: s.discover.gen }) }
 }
 
-/// A page of the catalog is here.
-fn AppState.heard_page(mut s: AppState, films: Vec<FilmCard>, more: bool, note: str, skip: u64, gen: u64) {
+/// A page of the catalog is here. The one after it starts at `next`, 0 from a brain that doesn't say.
+fn AppState.heard_page(mut s: AppState, films: Vec<FilmCard>, more: bool, note: str, skip: u64, next: u64, gen: u64) {
     if gen != s.discover.gen || skip != s.discover.skip || !s.discover.loading { return }
     s.discover.add(films)
     s.discover.loading = false
     // The catalog didn't answer: the same page can be asked for again.
     let missed = films.is_empty() && !note.is_empty()
-    if !missed { s.discover.skip = skip + DISCOVER_PAGE }
+    // A page can end early. Going on a whole page further would pass titles over.
+    let came = if films.is_empty() { DISCOVER_PAGE } else { std.num.min(films.len(), DISCOVER_PAGE) }
+    if !missed { s.discover.skip = if next > skip { next } else { skip + came } }
     s.discover.more = more || (missed && skip > 0)
     s.discover.note = note.clone()
 }

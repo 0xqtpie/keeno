@@ -25,7 +25,7 @@ test "Discover goes through a catalog page by page, and asks for each page once"
                 let server = http.TestServer.new(keeno.brain.server.http_config())?
                 let first = discover(server, "?kind=movie&catalog=top")?
                 assert first.kind == "movie" && first.catalog == "top" && first.genre is .None && first.skip == 0 && first.note is .None
-                assert first.items.len() == 40 && first.has_more && first.items[0].id == "imdb:tt1000" && !first.items[0].in_library
+                assert first.next_skip == 40 && first.items.len() == 40 && first.has_more && first.items[0].id == "imdb:tt1000" && !first.items[0].in_library
                 let last = discover(server, "?kind=movie&catalog=top&skip=40")?
                 assert last.skip == 40 && last.items.len() == 12 && !last.has_more && last.items[0].id == "imdb:tt1040"
                 assert count_of(sent) == 2
@@ -78,6 +78,49 @@ test "a page longer than Cinemeta's own goes on where that one ends" {
                 // Unusable titles don't end the catalog early.
                 let war = discover(server, "?genre=War")?
                 assert war.items.len() == 40 && war.has_more
+            }
+        }
+    }
+}
+
+test "a page that came only in part goes on where it ended, and no title is passed over" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    let replies = [
+        // What follows the first 38 films is damaged.
+        list_page("movie/top", many_metas("Film", 1_000, 38)), Timed { url: "$CINEMETA/catalog/movie/top/skip=38.json", body: std.bytes.of_str("<html>") }
+        // The second list starts with two titles that were in the first.
+        list_page("series/top", many_metas("Show", 2_000, 38)), list_page("series/top/skip=38", many_metas("Show", 2_036, 50))
+    ].to_vec()
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-discover")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { Api(online(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let part = discover(server, "?limit=48")?
+                assert part.items.len() == 38 && part.has_more && part.next_skip == 38
+                // Nothing at all is no step ahead.
+                let none = discover(server, "?skip=38&limit=48")?
+                assert none.items.is_empty() && none.note is .Some(_) && none.next_skip == 38
+                // Repeats were gone through as well: 48 shows are 50 of Cinemeta's.
+                let shows = discover(server, "?kind=series&limit=48")?
+                assert ids_of(shows.items) == ["imdb:tt${2_000 + i}" for i in 0..48u64] && shows.next_skip == 50
+            }
+        }
+    }
+    // When it answers again, Load More has everything from the 39th on.
+    let later = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move later)
+    let rest = [list_page("movie/top/skip=38", many_metas("Film", 1_038, 50))].to_vec()
+    provide { Bench, TimedHttps(move rest, later.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-discover")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { Api(online(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let more = discover(server, "?skip=38&limit=48")?
+                assert ids_of(more.items) == ["imdb:tt${1_038 + i}" for i in 0..48u64] && more.next_skip == 86 && more.has_more
             }
         }
     }
@@ -174,7 +217,7 @@ test "Discover refuses what it can't make an address of" {
 test "pages are kept for 15 minutes, 64 at a time" {
     let catalog = Catalog.new()
     defer Catalog.close(move catalog)
-    let page = DiscoverPage { titles: [], has_more: true }
+    let page = DiscoverPage { titles: [], has_more: true, consumed: 0 }
     for i in 0..65u64 { catalog.keep_page("page $i", page, 1_000 + i) }
     assert catalog.kept_page("page 0", 2_000) is .None && catalog.kept_page("page 1", 2_000) is .Some(_)
     assert catalog.kept_page("page 64", 1_064 + PAGE_NS - 1) is .Some(_) && catalog.kept_page("page 64", 1_064 + PAGE_NS) is .None

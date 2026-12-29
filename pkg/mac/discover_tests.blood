@@ -244,16 +244,172 @@ test "posters fill the width at any size, and are cut upright" {
     assert !s.artwork(want.id).asked_card
 }
 
-test "posters out of sight make room, and those on screen stay" {
+/// A grid of `n` titles, all pages of it read.
+priv fn long_wall(n: u64) -> AppState {
+    let s = household([title("m1", "Heat")])
+    let _ = act(mut s, [.Go { tab: .Discover }])
+    let _ = act(mut s, [page(batch(0, n), true, 0, s.discover.gen)])
+    s.outbox = []
+    s
+}
+
+test "hundreds of posters share one budget: those in view stay, the oldest go, and a dossier still gets its picture" {
+    let s = long_wall(336)
+    let g = FakeGpu {}
+    let (n, poster_w) = poster_columns(1280.0 - COLUMN - MARGIN)
+    let row = poster_row_height(poster_w)
+    let rows = (336 + n - 1) / n
+    for at in 0..rows {
+        s.wall_scroll = at.to_f32() * row
+        assert load_onto(mut s, mut g) <= MAX_PINNED
+        // What the window shows from here, which is less than three rows and a half.
+        let top = std.num.min(at, rows - 4)
+        for i in top * n..std.num.min((top + 4) * n, 336) { assert s.artwork("imdb:tt$i").poster.is_some() }
+        assert g.live == s.live_art(false) && g.live <= MAX_LIVE_TEXTURES
+    }
+    assert g.peak <= MAX_LIVE_TEXTURES && g.refused == 0
+    // The top of the wall is long out of sight, and what was seen last is still there.
+    assert s.artwork("imdb:tt0").poster.is_none() && !s.artwork("imdb:tt0").asked_poster && s.artwork("imdb:tt335").poster.is_some()
+    // With the budget spent, a dossier's picture comes in all the same.
+    assert g.live == MAX_LIVE_TEXTURES
+    let _ = act(mut s, [.OpenFilm { id: "imdb:tt330" }])
+    assert load_onto(mut s, mut g) == 1 && s.artwork("imdb:tt330").wide.is_some() && g.live <= MAX_LIVE_TEXTURES
+    // Back at the top, the first posters are fetched again.
+    let _ = act(mut s, [.Back])
+    s.wall_scroll = 0.0
+    assert load_onto(mut s, mut g) > 0 && s.artwork("imdb:tt0").poster.is_some() && g.peak <= MAX_LIVE_TEXTURES
+}
+
+test "posters, stills and backdrops count together, and a window of any size settles" {
+    let s = long_wall(336)
+    s.homes[s.profile.index()].shelves = [Shelf { kind: .Other, title: "A", items: [title("a$i", "A $i") for i in 0..20u64] }, Shelf { kind: .Other, title: "B", items: [title("b$i", "B $i") for i in 0..20u64] }]
+    s.homes[s.profile.index()].library = [title("l$i", "L $i") for i in 0..LIBRARY_PAGE]
+    let g = FakeGpu {}
+    for (w, h) in [(1280.0f32, 800.0f32), (3840.0, 2160.0), (400.0, 300.0), (0.0, 0.0), (2560.0, 1440.0)] {
+        s.window_w = w
+        s.window_h = h
+        for tab in [Tab.Home, .Discover, .Library, .Match, .Channels, .Discover] {
+            let _ = act(mut s, [.Go { tab }])
+            s.outbox = []
+            assert shown_art(s).len() <= MAX_PINNED && load_onto(mut s, mut g) <= MAX_PINNED
+            assert wanted_art(s).is_empty() && g.live == s.live_art(false) && g.peak <= MAX_LIVE_TEXTURES
+        }
+    }
+    assert g.refused == 0
+}
+
+test "a picture the graphics card has no place for is asked for again, not given up" {
+    // A card that is full long before the budget is spent: older pictures go, and the new one comes in.
+    let s = long_wall(336)
+    let g = FakeGpu { room: 60 }
+    let _ = load_onto(mut s, mut g)
+    s.wall_scroll = 4000.0
+    let _ = load_onto(mut s, mut g)
+    assert g.refused > 0 && g.peak == 60 && g.live == s.live_art(false)
+    let (n, poster_w) = poster_columns(1280.0 - COLUMN - MARGIN)
+    let first = (4000.0f32 / poster_row_height(poster_w)).to_u64() * n
+    for i in first..first + 3 * n { assert s.artwork("imdb:tt$i").poster.is_some() }
+
+    // One without any place at all. The picture isn't marked as there, or as one that doesn't exist.
+    let other = long_wall(3)
+    let none_free = FakeGpu { room: 0 }
+    let wants = wanted_art(other)
+    let want = wants.find({ w => w.poster }) ?? fail std.NotFound {}
+    for w in wants { other.mark_asked(w); other.hang(w, dot()) { call => none_free.answer(call) } }
+    assert other.live_art(false) == 0 && !other.artwork(want.id).asked_poster && none_free.live == 0
+    // It isn't fetched over and over meanwhile: asking waits for a minute, or for room.
+    assert wanted_art(other).is_empty()
+    none_free.room = 256
+    let _ = act(mut other, [.Minute { now_min: 1301, now_sec: other.now_sec + 60 }])
+    assert wanted_art(other).len() == wants.len() && load_onto(mut other, mut none_free) == wants.len()
+    assert other.artwork(want.id).poster.is_some()
+    // Throwing something away is room as well.
+    other.no_room = ["poster imdb:tt77"]
+    let _ = act(mut other, [.Go { tab: .Home }])
+    for i in 0..MAX_LIVE_TEXTURES { other.hang(ArtWant { id: "x$i", key: "x", aspect: 1.85, wide: false }, dot()) { call => none_free.answer(call) } }
+    assert other.no_room.is_empty() && none_free.peak <= MAX_LIVE_TEXTURES
+    // A title that has no picture is another matter, and isn't asked for again.
+    let none = long_wall(3)
+    for w in wanted_art(none) { none.mark_asked(w); none.hang(w, .None) { _call => ui.ImageId.none() } }
+    assert wanted_art(none).is_empty() && none.no_room.is_empty()
+}
+
+test "the pictures in view follow the wheel, on the wall and in the Library" {
+    let s = long_wall(200)
+    s.homes[s.profile.index()].library = [title("l$i", "L $i") for i in 0..LIBRARY_PAGE]
+    let sh = ui.FakeShell {}
+    for (tab, id) in [(Tab.Discover, wall_id(s.discover.gen)), (.Library, library_id())] {
+        let _ = act(mut s, [.Go { tab }])
+        let w = ui.Scene.open<AppMsg>(8192, 1280.0, 800.0)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_browse)
+        assert w.scroll_of(id) == 0.0
+        w.input_with(mut s, .Wheel { x: 700.0, y: 500.0, dy: 900.0, dx: 0.0, phase: .None, momentum_phase: .None, precise: true }, draw_browse, { mut s, move m, move c => update(mut s, move m, mut c); c })
+        assert w.scroll_of(id) == 900.0
+    }
+}
+
+/// A page with more to come, which starts at `next`.
+priv fn short_page(films: Vec<FilmCard>, skip: u64, next: u64, gen: u64) -> AppMsg { .Brain { reply: .Page { films: films.clone(), more: true, note: "", skip, gen, next } } }
+
+test "LOAD MORE goes on where a page that came only in part ended" {
     let s = household([])
     let _ = act(mut s, [.Go { tab: .Discover }])
-    let _ = act(mut s, [page(batch(0, MAX_POSTERS + 20), true, 0, s.discover.gen)])
-    assert load_art(mut s) == MAX_POSTERS + 20
-    let _ = act(mut s, [.DiscoverKindTo { to: .Series }])
-    let _ = act(mut s, [page(batch(1000, 48), true, 0, s.discover.gen)])
-    assert load_art(mut s) == 48
-    assert [e.id.clone() for e in s.art if e.art.poster.is_some()].len() == MAX_POSTERS
-    for f in s.discover.items { assert s.artwork(f.id).poster.is_some() }
+    let gen = s.discover.gen
+    let _ = pages(mut s)
+    // 38 of the 48 asked for.
+    let _ = act(mut s, [short_page(batch(0, 38), 0, 38, gen), .DiscoverMore])
+    assert s.discover.items.len() == 38 && pages(mut s) == ["movie top [] 38 p2"]
+    let _ = act(mut s, [short_page(batch(38, 48), 38, 86, gen)])
+    assert ids(s.discover.items) == ids(batch(0, 86)) && s.discover.skip == 86
+    // Repeats the brain left out count as read.
+    let _ = act(mut s, [.DiscoverMore, short_page(batch(90, 44), 86, 134, gen), .DiscoverMore])
+    assert pages(mut s) == ["movie top [] 86 p2", "movie top [] 134 p2"]
+    // A brain that doesn't say where it ended: no title is passed over.
+    let _ = act(mut s, [short_page(batch(200, 30), 134, 0, gen), .DiscoverMore])
+    assert pages(mut s) == ["movie top [] 164 p2"]
+    // The brain says so in its answer.
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let body: fn(str) -> str = { more => "{\"items\":[${card_json("m", "")}],\"has_more\":true$more}" }
+    for (more, want) in [(",\"next_skip\":38", 38u64), ("", 0), (",\"next_skip\":null", 0)] {
+        provide { std.sys.Host, Recorder(log, [canned("discover?kind=movie&catalog=top&skip=0&limit=48", 200, body(more))]) } {
+            assert ask_brain(BRAIN, .Discover { kind: "movie", catalog: "top", genre: "", skip: 0, gen: 1, profile_id: "" }) is .Page { next, .. } && next == want
+        }
+    }
+}
+
+test "one person's place in a film is never another's, wherever the title is still listed" {
+    let s = household([])
+    let _ = act(mut s, [.SwitchProfile { to: .You }, .Go { tab: .Discover }])
+    // Ada is 40 minutes into a film of 100 that only the catalog lists.
+    let half = FilmCard { progress: 0.4, left_min: 60, language: "ja", ..far("imdb:tt1", "Heat") }
+    let _ = act(mut s, [page([half], false, 0, s.discover.gen)])
+    s.outbox = []
+    let resumes: fn(AppState) -> Option<(str, f64, str)> = { s => if s.pending_play is .Some(p) { .Some((p.profile_id.clone(), p.resume_at, p.language.clone())) } else { .None } }
+    let _ = act(mut s, [.PlayFilm { id: "imdb:tt1" }])
+    let hers = resumes(s) ?? fail std.NotFound {}
+    assert hers.0 == "p0" && hers.1 > 0.39 && s.progress_of("p0", "imdb:tt1") > 0.39
+    // Bo's evening, with Ada's page still in Discover: the title is known, and starts at the beginning.
+    let _ = act(mut s, [.Go { tab: .Home }, .SwitchProfile { to: .Partner }])
+    assert s.discover.items.len() == 1
+    let seen = s.find("imdb:tt1") ?? fail std.NotFound {}
+    assert seen.title == "Heat" && seen.language == "ja" && seen.progress == 0.0 && seen.left_min == 0
+    assert s.progress_of("p1", "imdb:tt1") == 0.0 && s.progress_of("p2", "imdb:tt1") == 0.0 && s.progress_of("p0", "imdb:tt1") > 0.39
+    let _ = act(mut s, [.PlayFilm { id: "imdb:tt1" }])
+    assert resumes(s) == .Some(("p1", 0.0, "ja"))
+    // Nor when a phone throws it for Bo while Ada is chosen.
+    let _ = act(mut s, [.SwitchProfile { to: .You }, .Feed { event: .ThrowTitle { media_id: "imdb:tt1", episode_id: .None, title: "", profile_id: "p1" } }])
+    assert resumes(s) == .Some(("p1", 0.0, "ja"))
+    // Bo's own Home says where Bo is.
+    let own = FilmCard { progress: 0.7, ..title("imdb:tt1", "Heat") }
+    let _ = act(mut s, [.Brain { reply: .Home { profile_id: "p1", data: HomeData { library: [own], loaded: true } } }])
+    assert s.progress_of("p1", "imdb:tt1") > 0.69
+    // A film Match Night found on Ada's evening, played on Bo's.
+    let _ = act(mut s, [.Go { tab: .Match }])
+    s.match_night.found = .Some(FilmCard { progress: 0.4, ..title("m9", "Found") })
+    let _ = act(mut s, [.SwitchProfile { to: .Partner }, .PlayMatch])
+    let match_at = resumes(s) ?? fail std.NotFound {}
+    assert match_at.0 == "p1" && match_at.1 == 0.0
 }
 
 test "the wheel scrolls ⌘K's results, and the arrows keep the selected one in view" {

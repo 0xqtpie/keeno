@@ -130,6 +130,46 @@ test "streams found ahead of time are kept apart by language, not by who asked f
     assert screen.max_width == 1920 && screen.preferred_audio_lang is .None
 }
 
+test "streams looked for ahead of time keep the language they were lined up for" {
+    provide { Bench, keeno.net.FakeHttps(language_replies()) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-lang")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_languages(temp.path())?
+        let config = config_for(temp.path())
+        let state = State.new()
+        defer State.close(move state)
+        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+        defer keeno.store.Store.close(move store)
+        store.upsert_source(keeno.store.Source {
+            id: "addon", kind: .StremioAddon, name: "Addon", config_json: std.Redacted.new("{\"manifest_url\":\"https://addon.test/s3cret-config/manifest.json\"}")
+            enabled: true, priority: 1, created_at: 1
+        })?
+        let ada = keeno.store.Profile { id: "ada", name: "Ada", kind: .Solo, letterboxd_handle: .None, avatar_color: "#c8a45c", created_at: 1, audio_pref: "en" }
+        store.upsert_profile(ada)?
+        let body = ResolveRequest {
+            media_id: "car", episode_id: .None, imdb_id: .None, kind: .None, season: .None, episode: .None, profile_id: .Some("ada")
+        }
+        let english = what_to_find(mut store, body)?
+        assert english.language.code() == "en" && state.warmer.queue(english, body, std.sys.Clock.now())
+        // The profile gets another language while the job waits for its turn.
+        store.upsert_profile(keeno.store.Profile { audio_pref: "ja", ..ada })?
+        let japanese = what_to_find(mut store, body)?
+        assert japanese.language.code() == "ja"
+        let .Ok(job) = state.warmer.jobs.try_recv() else { fail std.NotFound {} }
+        assert (try { warm(config, state, job)? }) is .Ok(_)
+        let now = std.sys.Clock.now()
+        let kept = find_warm(state.warmer, warm_key(english, body.client_caps), now) ?? fail std.NotFound {}
+        assert kept.streams[0].candidate.languages == ["en"]
+        assert find_warm(state.warmer, warm_key(japanese, body.client_caps), now) is .None
+
+        // A job whose title turned out to be another one leaves nothing behind.
+        forget_warm(state.warmer)
+        store.upsert_media(keeno.store.MediaItem { imdb_id: .Some("tt0182577"), original_language: .Some("ja"), ..film("car", "Drive My Car") })?
+        assert (try { warm(config, state, job)? }) is .Ok(_)
+        assert state.warmer.shelf.with { shelf => shelf.entries.is_empty() }
+    }
+}
+
 test "a profile's preferences are checked, changed and shown" {
     provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
         let temp = std.r#test.TempDir.with_prefix("keeno-lang")?
