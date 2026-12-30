@@ -218,7 +218,8 @@ pub struct Screen {
     pub count: Option<u32> = .None
     /// The viewer asked for it by skipping the credits, wherever the film is.
     priv count_asked: bool = false
-    /// The film stopped to load, or looks for another place: the seconds wait, and are counted anew after that.
+    /// The film stopped to load, or went to another place: the seconds wait, and are counted anew after that.
+    /// Set along with the seek, which may be over before the screen looks again.
     priv count_held: bool = false
     /// The viewer wants to stay with this one.
     pub count_off: bool = false
@@ -539,10 +540,12 @@ fn Screen.near_end(mut s: Screen) -> () needs { keeno.player.Mpv } {
 }
 
 /// Whether the film is getting nearer to its end: it plays, and neither loads nor looks for another place.
-fn Screen.nears_end(s: Screen) -> bool { s.runs() && !s.play.buffering && s.seeking_to.is_none() }
+/// Of two seeks in a row the first one's arrival clears `seeking_to`, and only the player knows of the second.
+fn Screen.nears_end(s: Screen) -> bool { s.runs() && !s.play.buffering && !s.play.seeking && s.seeking_to.is_none() }
 
-/// Whether the seconds until the next episode go by. At the end of the film they do as well.
-fn Screen.counts(s: Screen) -> bool { s.fault.is_empty() && !s.moving_on && (s.nears_end() || s.finished()) }
+/// Whether the seconds until the next episode go by. At the end of the film they do as well, unless it is
+/// on its way back from there.
+fn Screen.counts(s: Screen) -> bool { s.fault.is_empty() && !s.moving_on && (s.nears_end() || (s.finished() && !s.play.seeking)) }
 
 /// Gives the sound back that the fade took, for a film with `left` seconds to go: all of it before its last
 /// seconds, and within them as much as they had there.
@@ -625,6 +628,7 @@ priv fn Screen.seek_to(mut s: Screen, seconds: f64) -> () needs { keeno.player.M
         s.seeking_to = .Some(to)
         let r = try p.scrub_to(to)
         s.note(r)
+        if r.is_ok() { s.count_held = true }
     }
 }
 
@@ -633,7 +637,9 @@ priv fn Screen.skip(mut s: Screen, seconds: f64) -> () needs { keeno.player.Mpv 
     let .Some(p) = s.player else { return }
     let r = try p.seek_rel(seconds)
     s.note(r)
-    if r.is_ok() && s.play.duration is .Some(length) { s.seeking_to = .Some(std.num.clamp(s.position() + seconds, 0.0, length)) }
+    if r.is_err() { return }
+    s.count_held = true
+    if s.play.duration is .Some(length) { s.seeking_to = .Some(std.num.clamp(s.position() + seconds, 0.0, length)) }
 }
 
 /// Off, then the script's own size, then two larger ones.
@@ -757,7 +763,7 @@ priv fn Screen.read_events(mut s: Screen) -> () needs { keeno.player.Mpv, std.sy
         let .Some(e) = event else { break }
         match e {
             .FileLoaded => { s.problem = ""; show = true }
-            .PlaybackRestart => { s.seeking_to = .None; s.began = true; s.version_note = "" }
+            .PlaybackRestart => { s.seeking_to = .None; s.count_held = true; s.began = true; s.version_note = "" }
             // `refresh` finds out why.
             .EndFile { reason: .Failed, .. } => show = true
             .RequestFailed { error } => { s.problem = error.message(); s.seeking_to = .None; s.asked_audio = .None; s.asked_sub = .None; show = true }

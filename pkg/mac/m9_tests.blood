@@ -1004,15 +1004,14 @@ test "reports say in which order they were taken, a second try says the same, an
     a.reporter = "run-1"
     provide { std.sys.Host, Library(log, 1) } {
         let beat = Beat { reporter: "run-1", ..beat_at(600.0, true) }
-        let earlier = std.sys.Clock.now()
         a.note_place(a.progress())
         look_at_place(mut a, 480.0)
         a.note_place(a.progress())
         // Only the pause is still to be sent, and not where the film was before it.
         let asks = questions_of(mut a.state)
-        assert asks.len() == 1 && asks[0] is .Progress { position_sec: 480, seq, at_ms, reporter, .. } && seq > earlier.to_i64() && at_ms > 1_600_000_000_000 && reporter == "run-1"
+        assert asks.len() == 1 && asks[0] is .Progress { position_sec: 480, seq, at_ms, reporter, .. } && seq > seq_of(beat.rev, 1) && at_ms > 1_600_000_000_000 && reporter == "run-1"
         assert ask_brain(BASE, asks[0]) is .Noted { .. }
-        assert beat.report(earlier, 5)
+        assert beat.report(beat.read_at, 5)
         // No two reports are the same age, however close together.
         a.note_place(a.progress())
         let .Some(.Ask { ask: .Progress { seq: one, .. } }) = a.state.outbox.get_cloned(0) else { fail std.NotFound {} }
@@ -1022,6 +1021,106 @@ test "reports say in which order they were taken, a second try says the same, an
     let sent: Vec<str> = []
     let _ = log.drain(mut sent)
     assert sent.len() == 3 && sent[0] == sent[1] && sent[0].contains("\"reporter\":\"run-1\"") && sent[0].contains("\"watched_at\":") && sent[2].contains("\"position_sec\":")
+}
+
+/// An episode of 1320 seconds of a series the brain knows, and three who may watch it.
+priv fn stock(dir: str) needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+    let store = keeno.store.Store.open(keeno.store.db_path(dir))?
+    defer keeno.store.Store.close(move store)
+    store.upsert_media(keeno.store.MediaItem {
+        id: "s1", kind: .Series, tmdb_id: .None, imdb_id: .None, title: "Show", original_title: .None, year: .Some(1995), runtime_min: .Some(22), aspect_ratio: .None
+        director: .None, cinematographer: .None, overview: .None, genres_json: "[]", poster_path: .None, backdrop_path: .None, palette_json: .None, updated_at: 1
+    })?
+    store.upsert_episode(keeno.store.Episode { id: "s2e1", series_id: "s1", season: 2, episode: 1, title: "T21", air_date: .None, runtime_min: .Some(22), overview: .None, still_path: .None })?
+    for id in ["p2", "p3", "p4"] { store.upsert_profile(keeno.store.Profile { id: id.clone(), name: "Couch", kind: .Solo, letterboxd_handle: .None, avatar_color: "#c8a45c", created_at: 1 })? }
+}
+
+/// A brain with state of its own.
+priv layer WholeBrain(config: keeno.brain.api.Config): http.WorkerHandler needs { keeno.brain.api.Services } {
+    let state: keeno.brain.api.State = keeno.brain.api.State.new()
+    defer keeno.brain.api.State.close(move state)
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        keeno.brain.server.reply_to(config, state, meta, req)
+    }
+}
+
+/// What the brain at `server` has of that episode after it heard `bodies` in this order about `who`, who hasn't
+/// begun it: the second, and whether it is seen.
+priv fn remembered(server: http.TestServer, dir: str, who: str, bodies: Vec<str>) -> (i64, bool) needs { http.Exchange, std.sys.Clock, std.sys.Fs } fails { keeno.store.Error, std.NotFound } {
+    for body in bodies {
+        let theirs = std.text.replace(body, "\"profile_id\":\"p2\"", "\"profile_id\":\"$who\"")
+        if server.call(http.TestReq.post("/api/v1/watch/progress").body_json(theirs)).status != 200 { return (-1, false) }
+    }
+    let store = keeno.store.Store.open(keeno.store.db_path(dir))?
+    defer keeno.store.Store.close(move store)
+    let kept = store.get_watch_state(who, "s1", .Some("s2e1"))? ?? fail std.NotFound {}
+    (kept.position_sec, kept.completed)
+}
+
+@target(os: "macos")
+test "what the worker still says of an old place never outranks the window's last word" {
+    provide { Machine, keeno.player.Mpv } {
+        let log = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move log)
+        let p = keeno.player.Player.headless()?
+        defer p.close()
+        let a = watching(1319.0)
+        a.reporter = "run-1"
+        look(mut a) { mut s => s.next = .None; s.sleep = .Min15; s.fade_step = FADE_STEPS - 1; s.player = .Some(p); s.read_at = std.sys.Clock.now() }
+        let kept: Option<Beat> = .None
+        assert a.beat_is_news(mut kept) && !a.beat_is_news(mut kept)
+        // The worker is about to report from this one when the sleep timer runs out.
+        let held = kept.clone() ?? fail std.NotFound {}
+        assert held.runs && held.rev == a.snapshot_rev
+        look(mut a) { mut s => s.player = .None }
+        film_says(mut a, .FadeStep)
+        let asks = questions_of(mut a.state)
+        let .Some(.Progress { position_sec: 1199, interrupted: true, seq: last, .. }) = asks.get_cloned(0) else { fail std.NotFound {} }
+        // However late it is, and however many it has sent.
+        for tick in [1u64, 2, TICKS_PER_REV - 1, TICKS_PER_REV, std.u64.MAX] { assert seq_of(held.rev, tick) < last && seq_of(held.rev, tick) > seq_of(held.rev) }
+        provide { Library(log, 0) } {
+            assert ask_brain(BASE, asks[0]) is .Noted { .. }
+            assert held.report(held.read_at + 500_000_000, std.sys.Clock.wall().ns / 1_000_000 + 500, 7)
+        }
+        let sent: Vec<str> = []
+        assert log.drain(mut sent) == 2 && sent[0].contains("\"position_sec\":1199,") && sent[1].contains("\"position_sec\":1319,") && sent[1].contains("\"interrupted\":false")
+        let temp = std.r#test.TempDir.with_prefix("keeno-late")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        stock(dir)?
+        let config = keeno.brain.api.Config { data_dir: dir.clone(), started_ns: std.sys.Clock.now(), token_key: [7; 32], tmdb: .None, ffmpeg: "ffmpeg", cache_bytes: 0, enable_cinemeta: false }
+        provide { keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([9; 16]), http.SseHubConfig {}) } {
+            provide { WholeBrain(config) } {
+                provide { keeno.brain.server.ApiExchange } {
+                    let server = http.TestServer.new(keeno.brain.server.http_config())?
+                    // By itself the worker's would mean that the episode is seen.
+                    assert remembered(server, dir, "p2", [sent[1].clone()])? == (1319, true)
+                    assert remembered(server, dir, "p3", [sent[0].clone(), sent[1].clone()])? == (1199, false)
+                    assert remembered(server, dir, "p4", [sent[1].clone(), sent[0].clone()])? == (1199, false)
+                }
+            }
+        }
+    }
+}
+
+@target(os: "macos")
+test "the worker is told anew after each report of the window, so that what it says next counts" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let p = keeno.player.Player.headless()?
+        defer p.close()
+        let a = watching(600.0)
+        look(mut a) { mut s => s.player = .Some(p); s.read_at = std.sys.Clock.now() }
+        let kept: Option<Beat> = .None
+        assert a.beat_is_news(mut kept)
+        // Paused and on again before the window's loop came round: the film is where the clock says.
+        a.note_place(a.progress())
+        let .Some(.Ask { ask: .Progress { seq: said, .. } }) = a.state.outbox.get_cloned(0) else { fail std.NotFound {} }
+        assert kept is .Some(old) && seq_of(old.rev, 9) < said
+        assert a.beat_is_news(mut kept) && kept is .Some(new) && seq_of(new.rev, 1) > said
+        assert !a.beat_is_news(mut kept)
+        a.film = .None
+        assert a.beat_is_news(mut kept) && kept.is_none() && !a.beat_is_news(mut kept)
+    }
 }
 
 priv fn look_at_place(mut a: App, seconds: f64) { if a.film.clone() is .Some(f) { let next = f.clone(); next.play.time_pos = .Some(seconds); a.film = .Some(next) } }
@@ -1046,6 +1145,98 @@ test "the count to the next episode stands still while the film loads or looks f
         let a = watching(1318.0)
         look(mut a) { mut s => s.play.buffering = true }
         assert screen(a)?.count.is_none()
+    }
+}
+
+/// An episode of 60 seconds at `at`, playing in the player itself, with one after it.
+priv fn near_its_end(p: keeno.player.Player, at: f64) -> Screen needs { keeno.player.Mpv, std.sys.Clock } fails { keeno.player.Error, std.NotFound } {
+    let _ = load(p, tone(60))?
+    let s = preview_screen(false)
+    s.still = false
+    s.osd = false
+    s.player = .Some(p)
+    s.next = .Some(ep(2, 2))
+    if !shows_so(mut s, { s => s.began && s.play.duration.is_some() }) { fail std.NotFound {} }
+    s.on(.SeekTo { seconds: at })
+    if !shows_so(mut s, { s => s.seeking_to.is_none() && !s.play.seeking && (s.play.time_pos ?? 0.0) > at - 2.5 }) { fail std.NotFound {} }
+    s
+}
+
+@target(os: "macos")
+test "going back within the last seconds counts anew, even if the player is there before the screen looks" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        for relative in [true, false] {
+            let p = keeno.player.Player.headless()?
+            defer p.close()
+            let s = near_its_end(p, 57.9)?
+            assert shows_so(mut s, { s => s.count is .Some(n) && n <= 3 })
+            let at = s.position()
+            s.on(if relative { .Skip { seconds: 51.0 - at } } else { .SeekTo { seconds: 51.0 } })
+            // Nobody looks until it is over.
+            assert plays_so(p, { now => !now.seeking && (now.time_pos ?? 60.0) < 53.0 })?
+            assert shows_so(mut s, { s => s.seeking_to.is_none() && !s.play.seeking })
+            assert s.count is .Some(n) && n >= 6 && n <= COUNT_S && !s.wants_next
+        }
+    }
+}
+
+/// Has the count and the fade tick for as long as `s` is on its way, 5s at most. False if either moved
+/// meanwhile, or if it never got there.
+priv fn holds_until_there(mut s: Screen) -> bool needs { keeno.player.Mpv, std.sys.Clock } {
+    for _i in 0..500 {
+        let (count, step) = (s.count, s.fade_step)
+        s.on(.Count)
+        s.on(.FadeStep)
+        if s.count != count || s.fade_step != step || s.wants_next { return false }
+        std.sys.Clock.sleep(std.time.millis(10))
+        s.on(.News)
+        if s.seeking_to.is_none() && !s.play.seeking { return !s.wants_next }
+    }
+    false
+}
+
+@target(os: "macos")
+test "of two seeks in a row the second holds the count and the fade as well" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        for sleep in [Sleep.Off, .Episode] {
+            for ended in [false, true] {
+                let a = watching(1319.0)
+                look(mut a) { mut s => s.sleep = sleep }
+                // The first one's arrival took `seeking_to` away.
+                look(mut a) { mut s =>
+                    s.osd = false
+                    s.play.seeking = true
+                    s.play.ended = ended
+                    s.play.ended_cleanly = ended
+                    if sleep is .Episode { s.fade_step = 38 } else { s.count = .Some(1) }
+                }
+                let s = screen(a)?
+                assert !s.play.buffering && s.seeking_to.is_none() && !s.nears_end() && !s.counts() && clocks(a).0 == 0
+                let was = s.fade_step
+                for _i in 0..5 { film_says(mut a, .Count); film_says(mut a, .FadeStep) }
+                assert screen(a)?.fade_step == was && !screen(a)?.wants_next && !screen(a)?.moving_on && a.state.pending_play.is_none()
+                if sleep is .Off { assert screen(a)?.count == .Some(1) }
+            }
+        }
+        // In the player: one after the other, with ticks until it is there.
+        for sleep in [Sleep.Off, .Episode] {
+            let p = keeno.player.Player.headless()?
+            defer p.close()
+            let s = near_its_end(p, 56.0)?
+            s.set_sleep(sleep)
+            assert shows_so(mut s, { s => if sleep is .Episode { s.fade_step > 0 } else { s.count.is_some() } })
+            s.on(.SeekTo { seconds: 53.0 })
+            s.on(.SeekTo { seconds: 52.0 })
+            assert holds_until_there(mut s)
+            // It ends all the same, also for somebody who drags to the very end.
+            if sleep is .Off {
+                assert s.count is .Some(n) && n >= 6
+                s.on(.SeekTo { seconds: 60.0 })
+                assert shows_so(mut s, { s => s.finished() && s.counts() })
+                for _i in 0..COUNT_S { s.on(.Count) }
+                assert s.wants_next
+            }
+        }
     }
 }
 

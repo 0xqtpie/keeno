@@ -42,9 +42,11 @@ pub struct App {
     sleep: Sleep = .Off
     sleep_at_ns: u64 = 0
     sleep_of: str = ""
-    /// Names this run of the app in its reports of progress, and the number of the latest one.
+    /// Names this run of the app in its reports of progress.
     reporter: str = ""
-    reported_seq: u64 = 0
+    /// Counts what the window learned or did about the place in a film: each report of its own, and each
+    /// `Beat` it handed to the worker. See `seq_of`.
+    snapshot_rev: u64 = 0
 }
 
 pub fn draw_app(a: App, mut v: ui.View<AppMsg>) {
@@ -199,14 +201,22 @@ fn App.note_place(mut a: App, place: Option<BrainAsk>) -> () needs { std.sys.Clo
     if place is .Some(report) { a.state.note_progress(a.stamped(report)) }
 }
 
-/// A report of progress with the moment it was taken, which keeps the brain from putting an earlier one in
-/// its place, however late that arrives. No two have the same number.
+/// How many reports may follow from one snapshot. At one every 20 s that is most of a year.
+const TICKS_PER_REV: u64 = 1_000_000
+
+/// The number of a report, by which the brain tells the later one. What counts is the snapshot it was taken
+/// from, and not when it was sent: whatever the worker still makes of an old one stays below everything the
+/// window says after that. `tick` counts the worker's reports from one snapshot, and is 0 for the window's own.
+fn seq_of(rev: u64, tick: u64 = 0) -> i64 { (rev * TICKS_PER_REV + std.num.min(tick, TICKS_PER_REV - 1)).to_i64() }
+
+/// A report of progress with its number, which keeps the brain from putting an earlier one in its place,
+/// however late that arrives. No two have the same number.
 fn App.stamped(mut a: App, report: BrainAsk) -> BrainAsk needs { std.sys.Clock } {
     let .Progress { profile_id, media_id, episode_id, position_sec, duration_sec, interrupted, .. } = report else { return report.clone() }
-    a.reported_seq = std.num.max(std.sys.Clock.now(), a.reported_seq + 1)
+    a.snapshot_rev += 1
     .Progress {
         profile_id: profile_id.clone(), media_id: media_id.clone(), episode_id: episode_id.clone(), position_sec, duration_sec, interrupted
-        reporter: a.reporter.clone(), seq: a.reported_seq.to_i64(), at_ms: std.sys.Clock.wall().ns / 1_000_000
+        reporter: a.reporter.clone(), seq: seq_of(a.snapshot_rev), at_ms: std.sys.Clock.wall().ns / 1_000_000
     }
 }
 
@@ -423,15 +433,27 @@ const BEAT_NS: u64 = 20_000_000_000
 const BEAT_AGAIN_NS: u64 = 1_500_000_000
 
 /// How far a film was when the window last looked, and whether it went on from there. Pauses, seeks and
-/// stalls all reach the window as events, so in between its place follows from the clock.
-struct Beat { base: str, on: Playable, play: keeno.player.Playback, read_at: u64, runs: bool, reporter: str = "" }
+/// stalls all reach the window as events, so in between its place follows from the clock. `rev` is its
+/// `App.snapshot_rev`.
+struct Beat { base: str, on: Playable, play: keeno.player.Playback, read_at: u64, runs: bool, reporter: str = "", rev: u64 = 0 }
 
 /// The film that is up, as the window knows it.
 fn App.beat(a: App) -> Option<Beat> {
     let .Some(f) = a.film else { return .None }
     let .Some(on) = a.playing else { return .None }
     if f.player.is_none() || f.read_at == 0 { return .None }
-    .Some(Beat { base: a.state.brain_url.clone(), on: on.clone(), play: f.play.clone(), read_at: f.read_at, runs: f.runs() && f.began, reporter: a.reporter.clone() })
+    .Some(Beat { base: a.state.brain_url.clone(), on: on.clone(), play: f.play.clone(), read_at: f.read_at, runs: f.runs() && f.began, reporter: a.reporter.clone(), rev: a.snapshot_rev })
+}
+
+/// Whether the worker has to hear of the film anew, which `kept` then is what to tell it. After a report from
+/// the window it does in any case: what it made of the snapshot before would count for nothing.
+fn App.beat_is_news(mut a: App, mut kept: Option<Beat>) -> bool {
+    let beat = a.beat()
+    let is_news = match (kept, beat) { (.None, .None) => false, (.Some(was), .Some(b)) => !was.foretells(b), _ => true }
+    if !is_news { return false }
+    a.snapshot_rev += 1
+    kept = if beat is .Some(b) { .Some(Beat { rev: a.snapshot_rev, ..b.clone() }) } else { .None }
+    true
 }
 
 /// Where the film is at `now`, in seconds.
@@ -443,7 +465,7 @@ fn Beat.place(b: Beat, now: u64) -> f64 {
 
 /// Whether `later` says nothing that wouldn't follow from `b`.
 fn Beat.foretells(b: Beat, later: Beat) -> bool {
-    b.on.gen == later.on.gen && b.on.tried == later.on.tried && b.on.episode_id == later.on.episode_id && b.runs == later.runs && b.play.speed == later.play.speed
+    b.rev == later.rev && b.on.gen == later.on.gen && b.on.tried == later.on.tried && b.on.episode_id == later.on.episode_id && b.runs == later.runs && b.play.speed == later.play.speed
         && b.play.duration == later.play.duration && std.f64.abs(b.place(later.read_at) - (later.play.time_pos ?? 0.0)) < 2.0
 }
 
@@ -453,6 +475,8 @@ fn keep_place(films: std.sync.Channel<Option<Beat>>) -> () needs { keeno.net.Htt
     let film: Option<Beat> = .None
     let due: u64 = 0
     let again = false
+    // Reports made from `film`.
+    let told: u64 = 0
     loop {
         let runs = film is .Some(b) && b.runs
         let next: Option<Beat> = .None
@@ -465,7 +489,8 @@ fn keep_place(films: std.sync.Channel<Option<Beat>>) -> () needs { keeno.net.Htt
                 .Ok(heard) => next = heard.clone()
                 .Err(.Closed) => return
                 .Err(.Timeout) => {
-                    let heard = if film is .Some(b) { b.report(std.sys.Clock.now(), std.sys.Clock.wall().ns / 1_000_000) } else { true }
+                    told += 1
+                    let heard = if film is .Some(b) { b.report(std.sys.Clock.now(), std.sys.Clock.wall().ns / 1_000_000, told) } else { true }
                     again = !heard && !again
                     due = std.sys.Clock.now() + if again { BEAT_AGAIN_NS } else { BEAT_NS }
                     continue
@@ -475,17 +500,18 @@ fn keep_place(films: std.sync.Channel<Option<Beat>>) -> () needs { keeno.net.Htt
         // A seek doesn't put off the next report, and a new film or one that goes on starts anew.
         if !(runs && film is .Some(was) && next is .Some(b) && b.on.gen == was.on.gen) { due = std.sys.Clock.now() + BEAT_NS; again = false }
         film = next
+        told = 0
     }
 }
 
 /// Reports the place of a film that plays. False if the brain was too busy to hear it. `at_ms` is `now` in
-/// Unix milliseconds.
-fn Beat.report(b: Beat, now: u64, at_ms: i64 = 0) -> bool needs { keeno.net.HttpsClient } {
+/// Unix milliseconds, and `tick` counts the reports from this snapshot, from 1.
+fn Beat.report(b: Beat, now: u64, at_ms: i64 = 0, tick: u64 = 1) -> bool needs { keeno.net.HttpsClient } {
     if !b.runs { return true }
     let play = b.play.clone()
     play.time_pos = .Some(b.place(now))
     let .Some(.Progress { profile_id, media_id, episode_id, position_sec, duration_sec, interrupted, .. }) = place_of(b.on, play) else { return true }
-    let place = BrainAsk.Progress { profile_id, media_id, episode_id, position_sec, duration_sec, interrupted, reporter: b.reporter.clone(), seq: now.to_i64(), at_ms }
+    let place = BrainAsk.Progress { profile_id, media_id, episode_id, position_sec, duration_sec, interrupted, reporter: b.reporter.clone(), seq: seq_of(b.rev, tick), at_ms }
     !((try note_place(b.base, place)) is .Err(.Busy { .. }))
 }
 
@@ -684,12 +710,7 @@ priv fn browse(
             }
         }
         // Before anything is sent: the place of a film that was closed is final, and no beat comes after it.
-        let beat = a.beat()
-        let is_news = match (kept, beat) { (.None, .None) => false, (.Some(was), .Some(b)) => !was.foretells(b), _ => true }
-        if is_news {
-            kept = beat.clone()
-            let _ = films.send(beat.clone())
-        }
+        if a.beat_is_news(mut kept) { let _ = films.send(kept.clone()) }
         let due = a.due
         a.send(jobs, slow, asks)
         if a.state.brain is .Online || (a.state.brain is .Offline && art_dir.is_some()) {
