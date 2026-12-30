@@ -7,6 +7,8 @@ priv const POSTER_MIN: f32 = 142.0
 priv const POSTER_GAP: f32 = 18.0
 /// The two lines under a poster, and the air under those.
 priv const POSTER_CAPTION: f32 = 62.0
+/// The two lines alone.
+priv const CAPTION_H: f32 = 41.0
 
 /// How many posters fit across `w`, and how wide each is.
 pub fn poster_columns(w: f32) -> (u64, f32) {
@@ -16,6 +18,36 @@ pub fn poster_columns(w: f32) -> (u64, f32) {
 
 /// From the top of one row of posters to the next.
 fn poster_row_height(poster_w: f32) -> f32 { std.f32.round(poster_w * 1.5) + POSTER_CAPTION }
+
+/// Up to this many posters are all drawn, which takes less than half a frame.
+priv const WALL_ALL: u64 = 240
+/// A longer wall is drawn anew when it has been scrolled by this many rows.
+priv const WALL_STEP: u64 = 4
+
+/// The window's size as last seen.
+fn AppState.window(s: AppState) -> ui.Size { ui.Size { w: s.window_w, h: s.window_h } }
+
+/// Which rows of a long wall to draw in a window of this size, from one up to another: those in view, a
+/// window's worth above and below, and at least a screen's worth. While a window is dragged taller
+/// nothing is drawn anew, and it can get as tall as the screen. None for all of them: there are few,
+/// or the screen isn't known.
+fn AppState.wall_rows(s: AppState, window: ui.Size) -> Option<(u64, u64)> {
+    let films: u64 = 0
+    for f in s.discover.items { if s.discover.shows(f) { films += 1 } }
+    if films <= WALL_ALL || !(s.screen_h > 0.0) { return .None }
+    let (n, poster_w) = poster_columns(window.w - COLUMN - MARGIN)
+    let row_h = poster_row_height(poster_w)
+    let rows = (films + n - 1) / n
+    let (from, first, near) = rows_near(rows, row_h, s.wall_scroll, window.h)
+    // A row can be cut at both ends.
+    let reach = (s.screen_h / row_h).to_u64() + 2
+    // Anywhere in the same few rows the same are drawn.
+    let step = first / WALL_STEP * WALL_STEP
+    let up = step - std.num.min(step, first - from)
+    let down = step + WALL_STEP + std.num.max(near - first, reach)
+    // At its end the wall comes down as the window grows, and shows what is above.
+    .Some((std.num.min(up, rows - std.num.min(rows, reach)), std.num.min(down, rows)))
+}
 
 /// The wall's scroll view, for `ui.Scene.scroll_of`.
 fn wall_id(gen: u64) -> ui.Id { ui.key("app").child("page").child("discover").child("wall").child("posters-$gen") }
@@ -31,7 +63,7 @@ fn draw_discover(s: AppState, t: Theme, mut v: ui.View<AppMsg>) {
             masthead(d, films.len(), t, w, mut v)
             rule(mut v, "line", t)
             // Another list starts at its top.
-            v.scroll("posters-${d.gen}", ui.Box { h: .Fill }) { mut v => wall(s, d, films, t, w, mut v) }
+            v.scroll("posters-${d.gen}", ui.Box { h: .Fill }) { mut v => wall(s, d, films, t, vp, mut v) }
         }
     }
 }
@@ -110,16 +142,21 @@ priv fn kind_row(mut v: ui.View<AppMsg>, t: Theme, ix: u64, d: DiscoverState, ki
     side_row(mut v, t, ix, kind.label(), count, ui.FACE_MEDIUM, d.kind == kind, .DiscoverKindTo { to: kind })
 }
 
-priv fn wall(s: AppState, d: DiscoverState, films: Vec<FilmCard>, t: Theme, w: f32, mut v: ui.View<AppMsg>) {
+priv fn wall(s: AppState, d: DiscoverState, films: Vec<FilmCard>, t: Theme, vp: ui.Size, mut v: ui.View<AppMsg>) {
+    let w = vp.w - COLUMN - MARGIN
     let (n, poster_w) = poster_columns(w)
     let poster_h = std.f32.round(poster_w * 1.5)
     // The last poster of a full row ends where the line above it does.
     let gap = if n > 1 { (w - n.to_f32() * poster_w) / (n - 1).to_f32() } else { 0.0 }
     v.spacer("head", .Fill, .Fixed { pt: 20.0 })
+    let (from, end) = s.wall_rows(vp) ?? (0, films.len())
+    let blank = v.style(ui.Style { bg: .Some(t.surface) })
     let row: u64 = 0
     while row * n < films.len() {
         v.row_ix(row, ui.Box { h: .Fixed { pt: poster_row_height(poster_w) }, gap }) { mut v =>
-            for i in row * n..std.num.min((row + 1) * n, films.len()) { poster_card(s, films[i], t, poster_w, poster_h, mut v) }
+            for i in row * n..std.num.min((row + 1) * n, films.len()) {
+                if from <= row && row < end { poster_card(s, films[i], t, poster_w, poster_h, mut v) } else { poster_stub(films[i], blank, poster_w, poster_h, mut v) }
+            }
         }
         row += 1
     }
@@ -137,15 +174,29 @@ priv fn wall(s: AppState, d: DiscoverState, films: Vec<FilmCard>, t: Theme, w: f
     v.spacer("foot", .Fill, .Fixed { pt: 32.0 })
 }
 
+/// The year, if it is known.
+priv fn year_of(f: FilmCard) -> str { if f.year > 0 { "${f.year}" } else { "" } }
+
+/// Makes the poster open its title, and says its name to VoiceOver.
+priv fn poster_button(f: FilmCard, mut v: ui.View<AppMsg>) {
+    v.on_click(.OpenFilm { id: f.id.clone() })
+    v.describe_label(dotted([f.title.clone(), year_of(f)]))
+}
+
+/// A poster far out of view. It costs one node, and to the keyboard and VoiceOver it is the poster:
+/// it has the same id, name and place.
+priv fn poster_stub(f: FilmCard, blank: ui.StyleId, w: f32, h: f32, mut v: ui.View<AppMsg>) {
+    v.col(f.id, ui.Box { style: blank, w: .Fixed { pt: w }, h: .Fixed { pt: h + CAPTION_H } }) { mut v => poster_button(f, mut v) }
+}
+
 /// An upright poster in a hairline frame, its title and year beneath.
 priv fn poster_card(s: AppState, f: FilmCard, t: Theme, w: f32, h: f32, mut v: ui.View<AppMsg>) {
     let own = Theme.from_world(f.world)
     let frame = v.style(ui.Style { bg: .Some(own.surface), border: .Some(t.hairline), border_w: 1.0, clip_children: true, snap_children: true })
     let edge = v.style(ui.Style { border: .Some(ui.Color.clear()), hover_border: .Some(t.accent), pressed_border: .Some(t.accent), border_w: 1.0, inherit_hover: true })
-    let year = if f.year > 0 { "${f.year}" } else { "" }
+    let year = year_of(f)
     v.col(f.id, ui.Box { w: .Fixed { pt: w }, gap: 3.0 }) { mut v =>
-        v.on_click(.OpenFilm { id: f.id.clone() })
-        v.describe_label(dotted([f.title.clone(), year.clone()]))
+        poster_button(f, mut v)
         v.stack("picture", ui.Box.fixed(w, h)) { mut v =>
             v.stack("poster", ui.Box.fixed(w, h).with_style(frame)) { mut v =>
                 if s.artwork(f.id).poster is .Some(id) { v.image("image", ui.Size { w, h }, id) } else { dark_screen(mut v, own, w, h) }

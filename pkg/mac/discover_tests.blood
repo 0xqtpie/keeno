@@ -348,6 +348,340 @@ test "the pictures in view follow the wheel, on the wall and in the Library" {
     }
 }
 
+/// The wall in a window on a screen this tall, as the running app draws it: input, a look at where
+/// things are, the next frame.
+/// Without a height the screen isn't known.
+priv struct Wall { s: AppState, w: ui.Scene<AppMsg>, sh: ui.FakeShell, screen: f32 = 1440.0 }
+
+/// A screen so tall that every poster is drawn, as if there were no stubs.
+priv const ENDLESS: f32 = 10_000_000.0
+
+priv fn Wall.open(n: u64, width: f32, height: f32) -> Wall { Wall.on_screen(n, width, height, 1440.0) }
+
+priv fn Wall.on_screen(n: u64, width: f32, height: f32, screen: f32) -> Wall {
+    let s = long_wall(n)
+    s.window_w = width
+    s.window_h = height
+    s.screen_h = screen
+    let l = Wall { s, w: ui.Scene.open<AppMsg>(8192, width, height), sh: ui.FakeShell {}, screen }
+    l.draw()
+    l
+}
+
+/// Whether the app would draw anew.
+priv fn Wall.look(mut l: Wall) -> bool {
+    let screen = ui.DisplayMetrics { frame: std.simd.f32x4.from_array([-300.0, 40.0, 3000.0, l.screen]), ..ui.DisplayMetrics.zero() }
+    l.s.look(l.w, l.w.vp(), if l.screen > 0.0 { .Some(screen) } else { .None })
+}
+
+/// A frame without that look, as when a window's edge is dragged.
+priv fn Wall.step(mut l: Wall) { let _ = l.w.step_with(l.s, mut l.sh, ui.OutlineText {}, draw_browse) }
+
+priv fn Wall.draw(mut l: Wall) {
+    if l.look() { l.w.invalidate() }
+    l.step()
+}
+
+priv fn Wall.input(mut l: Wall, input: ui.Input) {
+    l.w.input_with(mut l.s, input, draw_browse, { mut s, move m, move c => update(mut s, move m, mut c); c })
+}
+
+priv fn Wall.wheel(mut l: Wall, dy: f32) { l.input(.Wheel { x: 700.0, y: 300.0, dy, dx: 0.0, phase: .None, momentum_phase: .None, precise: true }) }
+
+priv fn Wall.roll(mut l: Wall, dy: f32) { l.wheel(dy); l.draw() }
+
+/// Closes the dossier, if one is open.
+priv fn Wall.leave(mut l: Wall) { if l.s.dossier.is_some() { let _ = act(mut l.s, [.Back]); l.w.invalidate(); l.draw() } }
+
+/// How many posters are across in what is drawn, and the height of a row. Like any wall that is drawn
+/// whole, a short one keeps its columns when the window changes, until something else draws it anew.
+priv fn Wall.grid(l: Wall) -> (u64, f32) {
+    let decl = l.w.slab.v.decl
+    let .Some(at) = decl.find(wall_id(l.s.discover.gen).index(0)) else { return (1, 1.0) }
+    let n: u64 = 0
+    let next = at.to_u64() + 1
+    while next < decl.end[at.to_u64()].to_u64() { n += 1; next = decl.end[next].to_u64() }
+    (n, l.w.slab.shown.presented[at.to_u64()].h)
+}
+
+/// The id of the poster of title `i`.
+priv fn Wall.id(l: Wall, i: u64) -> ui.Id { wall_id(l.s.discover.gen).index(i / l.grid().0).child(l.s.discover.items[i].id) }
+
+/// Where the poster of title `i` is on screen, if it is drawn and not a stub.
+priv fn Wall.poster(l: Wall, i: u64) -> Option<ui.Rect> {
+    let .Some(at) = l.w.slab.v.decl.find(l.id(i)) else { return .None }
+    let ix = at.to_u64()
+    if l.w.slab.v.decl.end[ix].to_u64() == ix + 1 { return .None }
+    .Some(l.w.slab.shown.presented[ix])
+}
+
+/// Whether every poster and stub opens its own title and says its name, and every poster has its picture.
+priv fn Wall.own(l: Wall) -> bool {
+    let decl = l.w.slab.v.decl
+    let .Some(block) = l.w.routing.displayed.block else { return false }
+    for i in 0..l.s.discover.items.len() {
+        let film = l.s.discover.items[i].clone()
+        let .Some(at) = decl.find(l.id(i)) else { return false }
+        let ix = at.to_u64()
+        let .Some(msg) = decl.msg[ix] else { return false }
+        if !(l.w.bindings[block].msgs[msg.to_u64()] is .OpenFilm { id } && id == film.id) { return false }
+        if !l.w.a11y.speak(l.id(i)).starts_with("${film.title}, button") { return false }
+        let seen = [p.image for p in decl.images if p.node > at && p.node < decl.end[ix]]
+        if l.poster(i).is_some() && !(seen.len() == 1 && l.s.artwork(film.id).poster is .Some(own) && own == seen[0]) { return false }
+    }
+    true
+}
+
+/// How many posters are drawn.
+priv fn Wall.drawn(l: Wall) -> u64 {
+    let count: u64 = 0
+    for i in 0..l.s.discover.items.len() { if l.poster(i).is_some() { count += 1 } }
+    count
+}
+
+/// Whether every poster that belongs in view is drawn, in its place.
+priv fn Wall.whole(l: Wall) -> bool {
+    let id = wall_id(l.s.discover.gen)
+    let .Some(at) = l.w.slab.v.decl.find(id) else { return false }
+    let view = l.w.slab.shown.presented[at.to_u64()]
+    let (n, row_h) = l.grid()
+    let seen: u64 = 0
+    for i in 0..l.s.discover.items.len() {
+        let y = view.y + 20.0 + (i / n).to_f32() * row_h - l.w.scroll_of(id)
+        if y >= view.y + view.h || y + row_h <= view.y { continue }
+        let .Some(r) = l.poster(i) else { return false }
+        if std.f32.abs(r.y - y) > 0.51 { return false }
+        seen += 1
+    }
+    seen > 0
+}
+
+/// What VoiceOver gets of each poster: its name, what it is, what holds it, its place there, and its height.
+priv fn Wall.spoken(l: Wall) -> Vec<(str, f32)> {
+    let out: Vec<(str, f32)> = []
+    for i in 0..l.s.discover.items.len() {
+        let id = l.id(i)
+        out.push(if l.w.a11y.node(id) is .Some(n) { ("${l.w.a11y.speak(id)} ${n.role} ${n.flags} ${n.parent.bits} ${n.bounds.x} ${n.bounds.y} ${n.bounds.w}", n.bounds.h) } else { ("nothing", 0.0) })
+    }
+    out
+}
+
+test "the wall draws only the posters near the view, and every one that belongs there" {
+    let l = Wall.open(4000, 1280.0, 800.0)
+    assert l.whole() && l.drawn() < 120 && l.w.node_count() < 9000 && l.poster(3999).is_none()
+    // By small steps, by jumps past all that is drawn, and past both ends.
+    for dy in [90.0f32, 260.0, 260.0, 260.0, -40.0, 1700.0, 60_000.0, -31_000.0, 900_000.0, -260.0, -260.0, -3_000.0, -900_000.0] {
+        l.roll(dy)
+        assert l.whole() && l.drawn() < 120
+    }
+    // At its end the last poster is on screen.
+    l.roll(900_000.0)
+    let last = l.poster(3999) ?? fail std.NotFound {}
+    assert last.y > 0.0 && last.y + last.h < 800.0
+    // A step within the rows that are drawn draws nothing anew.
+    l.roll(-900_000.0)
+    l.wheel(30.0)
+    assert !l.look()
+    // Walls of every length, down to a last row of one.
+    for n in [1u64, 5, 6, 7, 13, 48, 49, 481] {
+        let short = Wall.open(n, 1280.0, 800.0)
+        assert short.whole()
+        short.roll(90_000.0)
+        assert short.whole() && short.poster(n - 1).is_some()
+    }
+}
+
+test "VoiceOver finds every poster of a long wall, with the name and the place it has when all are drawn" {
+    let l = Wall.open(1000, 1280.0, 800.0)
+    let all = Wall.on_screen(1000, 1280.0, 800.0, ENDLESS)
+    assert l.drawn() < 120 && all.drawn() == 1000
+    for dy in [0.0f32, 40_000.0, 900_000.0] {
+        l.roll(dy)
+        all.roll(dy)
+        let (some, every) = (l.spoken(), all.spoken())
+        assert some.len() == 1000 && some[999].0.starts_with("Title 999, button")
+        for i in 0..1000u64 { assert some[i].0 == every[i].0 && std.f32.abs(some[i].1 - every[i].1) < 2.0 }
+    }
+    // What it asks of a poster comes to the same: far away, next to the last one drawn, and in view.
+    for i in [0u64, 300, 990, 999] {
+        for input in [ui.Input.Focus { id: l.id(i) }, .Activate { id: l.id(i) }] {
+            l.input(input.clone())
+            all.input(input)
+            l.draw()
+            all.draw()
+            assert l.w.focused() == all.w.focused() && l.s.dossier.is_some() == all.s.dossier.is_some()
+            l.leave()
+            all.leave()
+        }
+    }
+}
+
+test "every poster and stub opens its own title, and every poster shows its own picture" {
+    for n in [48u64, 600] {
+        let l = Wall.open(n, 1280.0, 800.0)
+        for i in 0..n { l.s.art.push(ArtEntry { id: "imdb:tt$i", art: Artwork { poster: .Some(ui.ImageId { raw: i.to_u32() + 1 }) } }) }
+        for dy in [0.0f32, 9_000.0, 900_000.0] {
+            l.wheel(dy)
+            l.w.invalidate()
+            l.draw()
+            assert l.own() && l.whole()
+        }
+    }
+}
+
+test "a short wall is drawn whole, and neither the wheel nor a new size draws it anew" {
+    for (n, screen) in [(48u64, 1440.0f32), (WALL_ALL, 1440.0), (WALL_ALL + 60, 0.0)] {
+        for width in [810.0f32, 960.0, 1280.0] {
+            let l = Wall.on_screen(n, width, 800.0, screen)
+            assert l.drawn() == n && !l.look()
+            for i in 0..100u64 { l.wheel(if i < 60 { 120.0 } else { -170.0 }); assert !l.look() }
+            l.input(.Resize { width: width + 400.0, height: 1300.0 })
+            assert !l.look()
+        }
+    }
+    // One more, and only what is near is drawn, anew every few rows.
+    for width in [810.0f32, 1280.0] {
+        let l = Wall.open(WALL_ALL + 1, width, 800.0)
+        assert l.drawn() < 120 && l.whole()
+        let anew: u64 = 0
+        for i in 0..100u64 { l.wheel(if i < 50 { 120.0 } else { -120.0 }); if l.look() { anew += 1; l.w.invalidate() }; l.step(); assert l.whole() }
+        assert l.s.wall_scroll == 0.0 && anew > 0 && anew <= 14
+    }
+}
+
+test "a window that changes size keeps its wall whole, even before it is drawn anew" {
+    for (screen, tall) in [(1440.0f32, 1440.0f32), (2160.0, 2160.0), (5120.0, 5120.0), (0.0, 3600.0)] {
+        for scroll in [0.0f32, 9_000.0, 9_333.0, 900_000.0] {
+            // Dragged taller, a window only moves what is drawn until the button is let go.
+            let l = Wall.on_screen(500, 1280.0, 480.0, screen)
+            l.roll(scroll)
+            l.input(.Resize { width: 1280.0, height: tall })
+            l.step()
+            assert l.whole()
+            // More posters across, then fewer.
+            for (width, height) in [(2300.0f32, 1300.0f32), (700.0, 460.0), (1280.0, 800.0)] {
+                l.input(.Resize { width, height })
+                l.draw()
+                assert l.whole() && (l.drawn() < 400 || screen == 0.0)
+            }
+        }
+    }
+    // Twice as wide, a window has twice as many across, also where the rows to draw stay the same.
+    for screen in [1440.0f32, 5120.0] {
+        let l = Wall.on_screen(1000, 1280.0, 1300.0, screen)
+        l.input(.Resize { width: 2300.0, height: 1300.0 })
+        assert l.look()
+    }
+    // On another screen, which is taller, the same window needs more.
+    let l = Wall.open(1000, 1280.0, 800.0)
+    assert !l.look()
+    l.screen = 5120.0
+    assert l.look()
+}
+
+test "a poster keeps the keyboard while it is scrolled away" {
+    let l = Wall.open(1000, 1280.0, 800.0)
+    let id = l.id(8)
+    l.input(.Focus { id })
+    l.draw()
+    for dy in [30_000.0f32, 5_000.0, 900_000.0] {
+        l.roll(dy)
+        assert l.w.focused() == id && l.whole() && l.poster(8).is_none()
+    }
+    // Back there, Enter opens it.
+    l.roll(-900_000.0)
+    assert l.w.focused() == id && l.whole()
+    l.input(.Key { key: .Enter, mods: ui.Mods {} })
+    assert sheet(l.s)?.film.id == "imdb:tt8"
+}
+
+/// The next of a row of numbers that look random and are the same every time.
+priv fn roll_of(mut x: u64, sides: u64) -> u64 { x = x * 48271 % 2147483647; x / 7 % sides }
+
+test "whatever is done to the wall, in any order, no poster is missing from any frame" {
+    for seed in 1..4u64 {
+        let x = seed * 7919
+        let l = Wall.open(400, 1280.0, 800.0)
+        for turn in 0..50u64 {
+            // Up to three things between two frames, as when the app is busy.
+            for _k in 0..1 + roll_of(mut x, 3) {
+                let some = roll_of(mut x, 10_000).to_f32()
+                match roll_of(mut x, 16) {
+                    0 | 1 | 2 | 3 => l.wheel(some / 10.0 - 400.0)
+                    4 | 5 => l.wheel(some - 5_000.0)
+                    6 => l.wheel(some * 40.0 - 200_000.0)
+                    7 => l.input(.Resize { width: 500.0 + some / 4.0, height: 300.0 + some / 8.0 })
+                    8 | 9 => l.input(.Focus { id: l.id(roll_of(mut x, l.s.discover.items.len())) })
+                    10 => l.input(.Key { key: .Tab, mods: ui.Mods {} })
+                    11 => l.screen = [0.0f32, 900.0, 1440.0, 2880.0][roll_of(mut x, 4)]
+                    12 => {
+                        // More titles, or fewer.
+                        if some < 5_000.0 { for f in batch(10_000 + turn * 50, 24) { l.s.discover.items.push(f.clone()) } }
+                        else { l.s.discover.items = l.s.discover.items.slice(0, 1 + roll_of(mut x, l.s.discover.items.len())) }
+                        l.w.invalidate()
+                    }
+                    13 => {
+                        let _ = act(mut l.s, [.DiscoverGenre { to: "G${turn}" }])
+                        let _ = act(mut l.s, [page(batch(0, 1 + roll_of(mut x, 700)), true, 0, l.s.discover.gen)])
+                        l.w.invalidate()
+                    }
+                    _ => { let _ = act(mut l.s, [.OpenFilm { id: l.s.discover.items[0].id.clone() }]); l.w.invalidate(); l.draw(); let _ = act(mut l.s, [.Back]); l.w.invalidate() }
+                }
+            }
+            l.draw()
+            let at = "seed $seed turn $turn"
+            assert l.whole() && at.len() > 0 && l.s.screen_h > 0.0
+            // The edge of the window is dragged as far as the screen goes, and back.
+            if turn % 8 == 0 {
+                let was = l.w.vp()
+                l.input(.Resize { width: was.w, height: std.num.max(l.s.screen_h, was.h) })
+                l.step()
+                assert l.whole() && at.len() > 0
+                l.input(.Resize { width: was.w, height: was.h })
+                l.draw()
+                assert l.whole()
+            }
+        }
+    }
+}
+
+test "far down the wall a poster opens, the place is kept, and more titles or another list come in whole" {
+    let l = Wall.open(1000, 1280.0, 800.0)
+    l.roll(30_000.0)
+    let wall = wall_id(l.s.discover.gen)
+    // A click finds the poster that is seen there.
+    for input in tap(480.0, 300.0) { l.input(input) }
+    let opened = sheet(l.s)?.film.id
+    let i = std.text.parse_u64(opened["imdb:tt".len()..])?
+    let r = l.poster(i) ?? fail std.NotFound {}
+    assert i > 500 && r.x <= 480.0 && 480.0 < r.x + r.w && r.y <= 300.0 && 300.0 < r.y + r.h
+    l.draw()
+    let _ = act(mut l.s, [.Back])
+    l.w.invalidate()
+    l.draw()
+    assert l.w.scroll_of(wall) == 30_000.0 && l.whole()
+    // The next page arrives at the end of this one.
+    l.roll(900_000.0)
+    let gen = l.s.discover.gen
+    let _ = act(mut l.s, [.DiscoverMore, page(batch(1000, 48), true, l.s.discover.skip, gen)])
+    assert l.s.discover.items.len() == 1048
+    l.w.invalidate()
+    l.draw()
+    l.roll(900_000.0)
+    assert l.whole() && l.poster(1047).is_some()
+    // A list that got shorter ends higher up, and the first frame of it is whole.
+    l.s.discover.items = l.s.discover.items.slice(0, 400)
+    l.w.invalidate()
+    l.step()
+    assert l.whole() && l.poster(399).is_some()
+    // Another list starts at its top, from its first frame on.
+    let _ = act(mut l.s, [.DiscoverGenre { to: "Horror" }])
+    let _ = act(mut l.s, [page(batch(0, 400), true, 0, l.s.discover.gen)])
+    l.w.invalidate()
+    l.step()
+    assert l.w.scroll_of(wall_id(l.s.discover.gen)) == 0.0 && l.whole()
+}
+
 /// A page with more to come, which starts at `next`.
 priv fn short_page(films: Vec<FilmCard>, skip: u64, next: u64, gen: u64) -> AppMsg { .Brain { reply: .Page { films: films.clone(), more: true, note: "", skip, gen, next } } }
 
@@ -461,5 +795,47 @@ test "the grid's requests say what is wanted, and nothing from outside can bend 
         let .FoundAll { films: found, gen: of, .. } = ask_brain(BRAIN, .SearchAll { query: "a&b c", gen: 9 }) else { fail std.NotFound {} }
         assert ids(found) == ["imdb:tt1"] && of == 9
         assert wire(log).len() == 3
+    }
+}
+
+/// Whether a stub is seen in the frame that was painted last.
+priv fn shows_stub(s: AppState, w: ui.Scene<AppMsg>) -> bool {
+    let .Some(at) = w.slab.v.decl.find(wall_id(s.discover.gen)) else { return true }
+    let view = w.slab.shown.presented[at.to_u64()]
+    let (n, _) = poster_columns(s.window_w - COLUMN - MARGIN)
+    for i in 0..s.discover.items.len() {
+        let .Some(at) = w.slab.v.decl.find(wall_id(s.discover.gen).index(i / n).child(s.discover.items[i].id)) else { return true }
+        let r = w.slab.shown.presented[at.to_u64()]
+        if w.slab.v.decl.end[at.to_u64()].to_u64() == at.to_u64() + 1 && r.y < view.y + view.h && r.y + r.h > view.y { return true }
+    }
+    false
+}
+
+test "in the app's own loop no frame shows a stub, however far the wheel turns" {
+    provide { std.sys.Host, ui.WindowHost, keeno.player.Mpv } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, AppMsg>(.Scale1x)
+        defer r.close()
+        // Without a window there is no screen to ask for its height.
+        let a = App { state: AppState { screen_h: 1440.0, ..long_wall(1000) } }
+        let far: f32 = 0.0
+        for dy in [0i32, 300, 40_000, -20_000, 100_000, -100_000, 9_000, 0, 0] {
+            assert r.next(mut a, { a, mut sh => a.shell(mut sh) }, { _id, a, mut v => draw_app(a, mut v) }, { mut a, move m, mut c => a.update(move m, mut c) })
+            // No graphics here at all, not even without a window.
+            if !r.is_open(ui.app.MAIN) { return }
+            let ix = r.find_slot(ui.app.MAIN) ?? fail std.NotFound {}
+            if r.take_slot(ix) is .Some(lw) {
+                assert !shows_stub(a.state, lw.session.scene)
+                r.restore_slot(ix, move lw)
+            }
+            a.state.outbox = []
+            look_at(mut a.state, mut r)
+            far = std.num.max(far, a.state.wall_scroll)
+            let _ = r.with_window(ui.app.MAIN) { mut w =>
+                let _ = w.post_event(ui.engine.EV_MOVE, 0, 700 * 16, 300 * 16)
+                let _ = w.post_event(ui.engine.EV_SCROLL, 0, 0, 0 - dy * 16)
+            }
+            r.wake_now()
+        }
+        assert far > 40_000.0 && a.state.wall_scroll == 9_000.0
     }
 }
