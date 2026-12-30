@@ -130,7 +130,9 @@ test "StremThru Torz streams keep their release facts" {
     let streams = read(STREMTHRU)
     assert streams.len() == 1
     let stream = streams[0].candidate.clone()
-    assert stream.cached
+    // It names only a torrent. Whether the user's TorBox has that, the addon can't know.
+    assert !stream.cached && !streams[0].has_url()
+    assert stream.binge_group == .Some("torz:1080p") && streams[0].binge_group == .Some("torz:1080p")
     assert stream.height == 1080
     assert stream.video_codec == .Av1
     assert stream.audio_codec == .Opus
@@ -293,6 +295,50 @@ test "cache badges are read in every style, and waiting ones are not" {
     for badge in ["[TB download] Torrentio", "[TB⏳] AIOStreams", "[TB⬇️] Comet", "Uncached TB", "⚡ Not Cached", "Torrentio"] {
         assert !describe_release(badge, "", "").cached
     }
+}
+
+test "what an addon says about the cache is told from what it says about the film" {
+    let cases: Vec<(str, str, CacheClaim)> = [
+        ("[RD+] Torrentio\n4k", "", .Cached), ("[AD+] Torrentio", "", .Cached), ("[Putio+] Torrentio", "", .Cached), ("Instant", "", .Cached), ("[RD] Instant", "Dune 2021", .Cached)
+        ("[RD download] Torrentio", "", .Uncached), ("[AD download] Torrentio", "", .Uncached), ("⏳ 1080p", "", .Uncached), ("[TB+]", "uncached", .Uncached), ("[TB⚡⬇️]", "", .Uncached)
+        ("AIOStreams", "⏳ 1080p", .Uncached), ("AIOStreams", "⬇️ TorBox", .Uncached), ("AIOStreams", "Download to debrid", .Uncached), ("Comet", "RD download", .Uncached), ("Comet", "⚡ TorBox", .Cached)
+        // A running time and a speed beside a badge that is clear.
+        ("[TB+] AIOStreams", "⏳ 2h 46m ⬇️ 12 MB/s", .Cached), ("[TB⚡] AIOStreams", "The.Download.2023.1080p", .Cached)
+        // A badge that only names the service, a film, and a release that ends in a plus.
+        ("[TB] StremThru", "", .Unsaid), ("Instant.Family.2018.1080p", "", .Unsaid), ("Torrentio\n1080p", "Instant Family 👤 9", .Unsaid), ("WEB-DL+", "HDR10+", .Unsaid), ("", "", .Unsaid)
+    ]
+    for (badge, details, wanted) in cases { assert read_cache_claim(badge, details) == wanted }
+}
+
+test "a public list of torrents has nothing instant, whatever it claims" {
+    let hash = "0123456789abcdef0123456789abcdef0123456"
+    let streams = read("{\"streams\":[{\"name\":\"Torrentio\\n4k\",\"title\":\"Dune.2021.2160p.REMUX\\n👤 900 💾 70 GB\",\"infoHash\":\"${hash}1\"},{\"name\":\"⚡ Instant [TB+]\",\"title\":\"Dune 1080p\",\"infoHash\":\"${hash}2\"},{\"name\":\"Cached\",\"infoHash\":\"${hash}3\",\"url\":\"magnet:?xt=urn:btih:${hash}3\"}]}")
+    assert streams.len() == 3
+    assert streams.all({ s => !s.candidate.cached && !s.candidate.is_instant() && !s.has_url() })
+}
+
+test "a link to a debrid service's own file is instant unless the addon denies it" {
+    let one: fn(str, str) -> bool = { badge, url => read("{\"streams\":[{\"name\":\"$badge\",\"url\":\"$url\"}]}")[0].candidate.is_instant() }
+    for url in ["https://nexus-087.enam.tb-cdn.io/dld/x?token=1", "https://TB-CDN.io:443/x", "https://45.download.real-debrid.com/d/X/a.mkv", "https://abc.debrid.it/dl/x"] {
+        assert one("1080p", url)
+        assert !one("[TB download] 1080p", url) && !one("⏳ 1080p", url)
+    }
+    for url in [
+        "https://torrentio.test/resolve/torbox/s3cret/a.mkv", "https://a.test/tb-cdn.io/x", "https://a.test?u=.tb-cdn.io", "https://nottb-cdn.io/x", "https://tb-cdn.io.a.test/x"
+        "https://tb-cdn.io@a.test/x", "https://tb-cdn.io:x@a.test/x", "https://api.torbox.app/v1/x", "https://", "http:///x", "https://é/x"
+    ] { assert !one("1080p", url) }
+}
+
+test "nothing that has to download first is ranked above what plays at once" {
+    let ranked: fn(str) -> Vec<keeno.core.models.RankedStream> = { body =>
+        keeno.core.ranker.rank_streams([s.candidate.clone() for s in read(body)], keeno.core.models.ClientCaps.macbook_xdr())
+    }
+    let torrentio = ranked("{\"streams\":[{\"name\":\"[TB download] Torrentio\",\"title\":\"Dune.2021.2160p.REMUX.DV.HDR.TrueHD.7.1.HEVC 👤 900 💾 80 GB\",\"url\":\"https://a.test/1\"},{\"name\":\"Torrentio\",\"title\":\"Dune.2021.2160p.REMUX.HDR.HEVC 👤 900\",\"infoHash\":\"0123456789abcdef0123456789abcdef01234567\"},{\"name\":\"[TB+] Torrentio\",\"title\":\"Dune.2021.720p.WEBRip.x264\",\"url\":\"https://a.test/2\"}]}")
+    assert torrentio[0].candidate.height == 720
+    assert [r.candidate.is_instant() for r in torrentio] == [true, false, false]
+    assert torrentio[0].reason.ends_with("Instant") && torrentio[1].reason.ends_with("Not cached")
+    let aio = ranked(AIOSTREAMS)
+    assert [r.candidate.is_instant() for r in aio] == [true, false]
 }
 
 test "huge and odd numbers don't trap" {

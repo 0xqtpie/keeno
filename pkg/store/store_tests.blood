@@ -105,7 +105,7 @@ test "a fresh open creates every table, and opening again keeps the data" {
             let s = Store.open(path)?
             defer Store.close(move s)
             assert s.schema_version()? == SCHEMA_VERSION
-            assert number(mut s, "SELECT count(*) FROM sqlite_schema WHERE type = 'table'")? == 16
+            assert number(mut s, "SELECT count(*) FROM sqlite_schema WHERE type = 'table'")? == 18
             s.upsert_profile(a_profile("you", .Solo, 1))?
             applied_at = number(mut s, "SELECT max(applied_at) FROM schema_migrations")?
             assert applied_at > 1_700_000_000_000
@@ -178,12 +178,41 @@ test "a library from before languages gets them, keeps what it has, and is looke
         for _ in 0..2 {
             let s = Store.open(path)?
             defer Store.close(move s)
-            assert s.schema_version()? == 4
+            assert s.schema_version()? == SCHEMA_VERSION
             let you = s.get_profile("you")? ?? fail Error.File
             assert you == a_profile("you", .Solo, 1) && you.audio_pref == "original" && you.sub_pref == "auto_en"
             assert s.get_media("heat")? == .Some(a_film("heat", "Heat", 949)) && a_film("heat", "Heat", 949).original_language is .None
             // What TMDb didn't know waits its turn as before.
             assert [m.id.clone() for m in s.list_unenriched_media(5)?] == ["heat"]
+        }
+    }
+}
+
+test "a library from before paired devices keeps its cached copies and progress" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.path())
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            for script in [V1, V2, V3, V4] { run_script(mut db, script)? }
+            run_script(mut db, "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)")?
+            run_script(mut db, "INSERT INTO schema_migrations VALUES (1, 1), (2, 1), (3, 1), (4, 1)")?
+            run_script(mut db, "INSERT INTO profiles (id, name, kind, avatar_color, created_at) VALUES ('you', 'Name of you', 'solo', '#c8a45c', 1)")?
+            run_script(mut db, "INSERT INTO media_items (id, kind, tmdb_id, title, genres_json, updated_at) VALUES ('heat', 'movie', 949, 'Heat', '[]', 1)")?
+            run_script(mut db, "INSERT INTO watch_state VALUES ('you', 'heat', '', 60, 7200, 0, 1, 5)")?
+            run_script(mut db, "INSERT INTO ssd_cache VALUES ('old', 'stream-old', NULL, NULL, '/cache/old.mkv', 100, 1, 10), ('new', 'stream-new', NULL, NULL, '/cache/new.mkv', 100, 0, 20)")?
+        }
+        // The second open finds nothing left to do.
+        for _ in 0..2 {
+            let s = Store.open(path)?
+            defer Store.close(move s)
+            assert s.schema_version()? == 5 && number(mut s, "SELECT count(*) FROM schema_migrations")? == 5
+            assert s.list_cache_entries()? == [a_cached("new", 100, false, 20), a_cached("old", 100, true, 10)]
+            assert s.list_cache_entries()?.all({ c => c.audio_lang == "" })
+            assert s.list_continue_watching("you", 5)? == [a_watch("heat", 60, false, 5)]
+            assert s.get_skip_segments("heat", .None)? is .None && s.list_paired_devices()?.is_empty()
         }
     }
 }
@@ -475,6 +504,7 @@ test "two rows of one series become one, with everything that hung on either" {
         s.upsert_cache_entry(CacheEntry { id: "k", stream_key: "k", media_id: .Some("series:rome"), episode_id: .Some("series:rome:s1e2"), file_path: "/k", size_bytes: 1, pinned: false, last_accessed_at: 1 })?
         s.record_enrichment("series:rome", true, 1)?
         s.add_media_alias("series:roma", "series:rome")?
+        s.replace_skip_segments("series:rome", .Some("series:rome:s1e2"), [a_skip(.Intro, 1, 2)], 1)?
 
         assert s.unite_split_titles()? == 1 && s.unite_split_titles()? == 0
         assert s.list_media()?.len() == 1
@@ -497,6 +527,8 @@ test "two rows of one series become one, with everything that hung on either" {
         assert s.list_channel_history("c", 5)?[0].episode_id == "imdb:tt0384766:s1e2"
         let copy = s.get_cache_entry("k")? ?? fail Error.File
         assert copy.media_id == .Some("imdb:tt0384766") && copy.episode_id == .Some("imdb:tt0384766:s1e2")
+        // Parts to skip are looked up again.
+        assert number(mut s, "SELECT count(*) FROM skip_segments")? == 0
     }
 }
 
@@ -702,6 +734,195 @@ test "continue watching lists unfinished titles, latest first" {
     }
 }
 
+/// Series `show`: a special, then two seasons of two episodes, a week apart from 2026-01-01. The last has
+/// no air date.
+priv fn seed_show(mut s: Store) needs { std.sys.Fs } fails { Error } {
+    seed(mut s)?
+    s.upsert_media(a_series("show", "Show", 7))?
+    s.upsert_episode(Episode { air_date: .Some("2025-12-01"), ..an_episode("s0e1", "show", 0, 1) })?
+    s.upsert_episode(Episode { air_date: .Some("2026-01-01"), ..an_episode("s1e1", "show", 1, 1) })?
+    s.upsert_episode(Episode { air_date: .Some("2026-01-08"), ..an_episode("s1e2", "show", 1, 2) })?
+    s.upsert_episode(Episode { air_date: .Some("2026-01-15T20:00:00Z"), ..an_episode("s2e1", "show", 2, 1) })?
+    s.upsert_episode(an_episode("s2e2", "show", 2, 2))?
+}
+
+/// `you` got `position_sec` into an episode of `show` that lasts 1000 seconds.
+priv fn watch(mut s: Store, episode_id: str, position_sec: i64, at: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = s.record_progress(Progress {
+        profile_id: "you", media_id: "show", episode_id: .Some(episode_id.clone()), position_sec, duration_sec: 1000
+        completed: position_sec == 1000, watched_at: at
+    })?
+}
+
+priv fn next_id(mut s: Store, today: Option<str>) -> str needs { std.sys.Fs } fails { Error } {
+    if s.next_up_episode("you", "show", today)? is .Some(e) { e.id } else { "nothing" }
+}
+
+/// What Continue Watching holds on 2026-12-30, as `title episode position`.
+priv fn resume_list(mut s: Store) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    [ "${w.media_id} ${w.episode_id ?? "-"} ${w.position_sec}" for w in s.list_continue_watching_on("you", 10, .Some("2026-12-30"))? ]
+}
+
+test "next up is the unfinished episode, or else the one after the last finished" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed_show(mut s)?
+        assert next_id(mut s, .None)? == "s1e1" && s.watched_episode_ids("you", "show")?.is_empty()
+        watch(mut s, "s0e1", 1000, 1)?
+        assert next_id(mut s, .None)? == "s1e1"
+        watch(mut s, "s1e1", 1000, 2)?
+        assert next_id(mut s, .None)? == "s1e2"
+        // Across the end of a season, after an episode that was skipped.
+        watch(mut s, "s2e1", 1000, 3)?
+        assert next_id(mut s, .None)? == "s2e2"
+        // Whatever was left unfinished comes first, the latest of several, but never a special.
+        watch(mut s, "s1e2", 300, 4)?
+        watch(mut s, "s2e2", 200, 5)?
+        watch(mut s, "s0e1", 100, 6)?
+        assert next_id(mut s, .None)? == "s2e2"
+        watch(mut s, "s2e2", 1000, 7)?
+        assert next_id(mut s, .None)? == "s1e2"
+        // The credits count as the end even if the player didn't say so.
+        watch(mut s, "s1e2", 899, 8)?
+        assert s.watched_episode_ids("you", "show")? == ["s1e1", "s2e1", "s2e2"]
+        watch(mut s, "s1e2", 900, 9)?
+        assert s.watched_episode_ids("you", "show")? == ["s1e1", "s1e2", "s2e1", "s2e2"]
+        assert next_id(mut s, .None)? == "nothing"
+        // A mark that is taken back.
+        watch(mut s, "s2e2", 0, 10)?
+        assert next_id(mut s, .None)? == "s2e2"
+        assert s.next_up_episode("partner", "show", .None)? == s.get_episode("s1e1")? && s.next_up_episode("you", "nothing", .None)? is .None
+    }
+}
+
+test "next up goes on from the latest episode, and from the last of several marked at once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed_show(mut s)?
+        watch(mut s, "s2e1", 1000, 1)?
+        watch(mut s, "s1e1", 1000, 2)?
+        assert next_id(mut s, .None)? == "s1e2"
+        for id in ["s1e2", "s2e1", "s1e1"] { watch(mut s, id, 1000, 3)? }
+        assert next_id(mut s, .None)? == "s2e2"
+    }
+}
+
+test "next up waits for an episode to air" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed_show(mut s)?
+        run_script(mut s.db, "DELETE FROM episodes WHERE id = 's2e2'")?
+        assert next_id(mut s, .Some("2025-12-31"))? == "nothing" && next_id(mut s, .Some("2026-01-01"))? == "s1e1"
+        watch(mut s, "s1e1", 1000, 1)?
+        watch(mut s, "s1e2", 1000, 2)?
+        assert next_id(mut s, .Some("2026-01-14"))? == "nothing" && next_id(mut s, .None)? == "s2e1"
+        // On the day itself, however either date is written.
+        assert next_id(mut s, .Some("2026-01-15"))? == "s2e1" && next_id(mut s, .Some("2026-01-15T01:00:00Z"))? == "s2e1"
+        assert s.list_continue_watching_on("you", 10, .Some("2026-01-14"))?.is_empty()
+        assert s.list_continue_watching_on("you", 10, .Some("2026-01-15"))?.len() == 1 && s.list_continue_watching("you", 10)?.len() == 1
+        // No date at all counts as aired, and odd text never traps.
+        s.upsert_episode(an_episode("s2e1", "show", 2, 1))?
+        assert next_id(mut s, .Some("2026-01-14"))? == "s2e1" && next_id(mut s, .Some("二〇二六年"))? == "s2e1" && next_id(mut s, .Some(""))? == "s2e1"
+    }
+}
+
+test "a series stays in Continue Watching with its next episode, and a finished film leaves" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed_show(mut s)?
+        s.upsert_watch_state(a_watch("rome", 60, false, 10))?
+        s.upsert_watch_state(a_watch("heat", 60, false, 30))?
+        watch(mut s, "s1e1", 500, 20)?
+        assert resume_list(mut s)? == ["heat - 60", "show s1e1 500", "rome - 60"]
+        watch(mut s, "s1e1", 1000, 25)?
+        assert resume_list(mut s)? == ["heat - 60", "show s1e2 0", "rome - 60"]
+        assert s.list_continue_watching("you", 10)?[1] == WatchState {
+            profile_id: "you", media_id: "show", episode_id: .Some("s1e2"), position_sec: 0, duration_sec: 0
+            completed: false, play_count: 0, last_watched_at: 25
+        }
+        s.upsert_watch_state(a_watch("heat", 7200, true, 40))?
+        assert resume_list(mut s)? == ["show s1e2 0", "rome - 60"]
+        // One entry per series, and a special that was left unfinished is one too.
+        watch(mut s, "s1e2", 100, 50)?
+        watch(mut s, "s0e1", 200, 60)?
+        assert resume_list(mut s)? == ["show s0e1 200", "rome - 60"]
+        assert s.list_continue_watching("you", 1)?.len() == 1 && s.list_continue_watching("you", 0)?.is_empty()
+        for id in ["s0e1", "s1e2", "s2e1", "s2e2"] { watch(mut s, id, 1000, 70)? }
+        assert resume_list(mut s)? == ["rome - 60"]
+        // A new episode brings the series back.
+        s.upsert_episode(an_episode("s2e3", "show", 2, 3))?
+        assert resume_list(mut s)? == ["show s2e3 0", "rome - 60"]
+        assert s.list_continue_watching("partner", 10)?.is_empty()
+    }
+}
+
+priv fn a_skip(kind: SkipKind, start_ms: i64, end_ms: i64) -> SkipSegment { SkipSegment { kind, start_ms, end_ms, source: "introdb" } }
+
+test "parts to skip are replaced together, and finding none is remembered" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        let pilot: Option<str> = .Some("tng-1-1")
+        assert s.get_skip_segments("tng", pilot)? is .None
+        s.replace_skip_segments("tng", pilot, [], 5)?
+        assert s.get_skip_segments("tng", pilot)? == .Some(SkipLookup { segments: [], fetched_at: 5 })
+        s.replace_skip_segments("tng", pilot, [a_skip(.Credits, 9000, 9900), a_skip(.Recap, 0, 100), a_skip(.Intro, 100, 200)], 6)?
+        let found = SkipLookup { segments: [a_skip(.Recap, 0, 100), a_skip(.Intro, 100, 200), a_skip(.Credits, 9000, 9900)], fetched_at: 6 }
+        assert s.get_skip_segments("tng", pilot)? == .Some(found.clone())
+        // Another episode, and a film, have their own.
+        s.replace_skip_segments("heat", .None, [a_skip(.Credits, 1, 2)], 7)?
+        assert s.get_skip_segments("tng", .Some("tng-1-2"))? is .None && (s.get_skip_segments("heat", .None)? ?? fail Error.File).segments.len() == 1
+
+        // A bad part leaves everything as it was.
+        for bad in [a_skip(.Intro, 5, 5), a_skip(.Intro, -1, 5)] {
+            assert (try s.replace_skip_segments("tng", pilot, [a_skip(.Intro, 1, 2), bad.clone()], 8)) == breaks(.Check)
+            assert !s.db.is_in_transaction() && s.get_skip_segments("tng", pilot)? == .Some(found.clone())
+        }
+        assert (try s.replace_skip_segments("nothing", .None, [], 8)) == breaks(.ForeignKey)
+        s.replace_skip_segments("tng", pilot, [], 9)?
+        assert s.get_skip_segments("tng", pilot)? == .Some(SkipLookup { segments: [], fetched_at: 9 })
+        run_script(mut s.db, "DELETE FROM media_items WHERE id IN ('tng', 'heat')")?
+        assert number(mut s, "SELECT count(*) FROM skip_segments")? == 0
+    }
+}
+
+priv fn a_device(id: str, digit: str, created_at: i64) -> PairedDevice {
+    PairedDevice { id: id.clone(), name: "Phone $id", token_hash: std.text.join([digit.clone() for _ in 0..64u64], ""), created_at, last_seen_at: created_at }
+}
+
+test "a paired device is found by its hash until it is revoked" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let phone = a_device("phone", "a", 2)
+        let tablet = a_device("tablet", "7", 1)
+        s.insert_paired_device(phone)?
+        s.insert_paired_device(tablet)?
+        assert s.list_paired_devices()? == [tablet.clone(), phone.clone()]
+        assert s.find_active_paired_device_by_hash(phone.token_hash)? == .Some(phone.clone())
+        assert s.find_active_paired_device_by_hash("")? is .None
+        assert s.touch_paired_device("phone", 9)? && !s.touch_paired_device("nothing", 9)?
+        assert (s.find_active_paired_device_by_hash(phone.token_hash)? ?? fail Error.File).last_seen_at == 9
+
+        assert s.revoke_paired_device("phone", 10)? && !s.revoke_paired_device("phone", 11)? && !s.revoke_paired_device("nothing", 11)?
+        assert s.find_active_paired_device_by_hash(phone.token_hash)? is .None && !s.touch_paired_device("phone", 12)?
+        assert s.list_paired_devices()? == [tablet.clone(), PairedDevice { last_seen_at: 9, revoked_at: .Some(10), ..phone.clone() }]
+        assert s.find_active_paired_device_by_hash(tablet.token_hash)? == .Some(tablet.clone())
+
+        // A revoked token never comes back, and what isn't a hash is refused.
+        assert (try s.insert_paired_device(PairedDevice { id: "again", ..phone.clone() })) == breaks(.Unique)
+        for bad in ["", "my-secret-token", std.text.replace(phone.token_hash, "a", "A"), std.text.replace(phone.token_hash, "a", "g")] {
+            assert (try s.insert_paired_device(PairedDevice { id: "bad", token_hash: bad.clone(), ..phone.clone() })) == breaks(.Check)
+        }
+        assert s.list_paired_devices()?.len() == 2
+    }
+}
+
 test "letterboxd entries round-trip" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let s = Store.open_memory()?
@@ -869,6 +1090,25 @@ test "an entry that was pinned meanwhile is not evicted" {
         assert !s.evict_unpinned_cache_entry("film")?
         assert s.evict_unpinned_cache_entry("newer")? && !s.evict_unpinned_cache_entry("newer")?
         assert [c.id.clone() for c in s.list_cache_entries()?] == ["film"]
+    }
+}
+
+test "a cached copy is unpinned unless told otherwise, and knows its language" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let film = CacheEntry { id: "film", stream_key: "k", media_id: .None, episode_id: .None, file_path: "/film", size_bytes: 1, last_accessed_at: 5 }
+        assert !film.pinned && film.audio_lang == ""
+        s.upsert_cache_entry(a_cached("kept", 1, true, 1))?
+        s.upsert_cache_entry(a_cached("newer", 1, false, 9))?
+        s.upsert_cache_entry(film)?
+        assert s.list_lru_eviction_candidates(1)? == [film.clone()]
+        film.audio_lang = "ja"
+        s.upsert_cache_entry(film)?
+        // Using it or pinning it leaves the language alone.
+        assert s.touch_cache_entry("film", 20)? && s.pin_cache_entry("film", true)?
+        assert s.get_cache_entry("k")? == .Some(CacheEntry { pinned: true, last_accessed_at: 20, ..film.clone() })
+        assert [c.id.clone() for c in s.list_lru_eviction_candidates(9)?] == ["newer"]
     }
 }
 

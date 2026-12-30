@@ -30,6 +30,10 @@ pub enum Error {
     Rejected
     /// The answer was cut short, was not JSON, or lacks a required field.
     BadJson
+    /// TorBox doesn't hold the torrent, so it could only be downloaded first.
+    NotCached
+    /// TorBox holds the torrent, but none of its files is the wanted one.
+    NoSuchFile
 }
 
 /// One file of a cloud torrent. `id` is what `request_download_link` takes.
@@ -87,24 +91,112 @@ pub fn check_cached(config: TorBoxConfig, hashes: Vec<str>) -> std.SecureMap<str
 /// The user's cloud library. Entries without an id are left out.
 pub fn list_cloud(config: TorBoxConfig) -> Vec<CloudTorrent>
     needs { keeno.net.HttpsClient } fails { Error } {
-    let body = fetch(config, "torrents/mylist")?
+    read_library(fetch(config, "torrents/mylist")?)?
+}
+
+priv fn read_library(body: [u8]) -> Vec<CloudTorrent> fails { Error } {
     let doc = read_json(body)?
     let torrents: Vec<CloudTorrent> = []
     // `data` is null when the library is empty.
     let .Some(data) = doc.root().get("data") else { return torrents }
     let it = data.elems()
     while it.next(data) is .Some(entry) {
-        let .Some(id) = number_field(entry, "id") else { continue }
-        torrents.push(CloudTorrent {
-            id
-            name: text_field(entry, "name")
-            info_hash: std.text.ascii_lower_str(text_field(entry, "hash"))
-            size_bytes: number_field(entry, "size") ?? 0
-            ready: flag_field(entry, "download_finished") && flag_field(entry, "download_present")
-            files: read_files(entry)
-        })
+        match move read_torrent(entry) {
+            .Some(torrent) => torrents.push(torrent)
+            .None => {}
+        }
     }
     torrents
+}
+
+/// One torrent of the library, or `.None` without an id.
+priv fn read_torrent(entry: std.json.DocNode) -> Option<CloudTorrent> {
+    let .Some(id) = number_field(entry, "id") else { return .None }
+    .Some(CloudTorrent {
+        id
+        name: text_field(entry, "name")
+        info_hash: std.text.ascii_lower_str(text_field(entry, "hash"))
+        size_bytes: number_field(entry, "size") ?? 0
+        ready: flag_field(entry, "download_finished") && flag_field(entry, "download_present")
+        files: read_files(entry)
+    })
+}
+
+/// Adds a torrent that TorBox already holds to the user's library and gives its id there. Never
+/// starts a download from peers: what TorBox doesn't hold fails `NotCached`, as does an invalid hash.
+pub fn create_torrent(config: TorBoxConfig, info_hash: str) -> u64
+    needs { keeno.net.HttpsClient } fails { Error } { add_cached(config, info_hash)?.id }
+
+/// A direct link to one file of the torrent `info_hash`. Uses the user's library if the torrent is in
+/// it, and else adds it if TorBox holds it, which takes seconds and downloads nothing.
+///
+/// `choose` gets the torrent's files and gives the `id` of the one to play. Fails `NotCached` if
+/// TorBox doesn't hold the torrent, and `NoSuchFile` if `choose` finds nothing.
+pub fn resolve_cached_hash(config: TorBoxConfig, info_hash: str, choose: Vec<CloudFile> -> Option<u64>) -> std.Redacted<str>
+    needs { keeno.net.HttpsClient } fails { Error } {
+    let .Some(hash) = keeno.net.stremio.normal_hash(info_hash) else { fail .NotCached }
+    for torrent in list_cloud(config)? {
+        if torrent.info_hash != hash || !torrent.ready { continue }
+        let .Some(file_id) = choose(torrent.files) else { fail .NoSuchFile }
+        return request_download_link(config, torrent.id, file_id)?
+    }
+    if check_cached(config, [hash.clone()])?.get_cloned_str(hash) != .Some(true) { fail .NotCached }
+    let added = add_cached(config, hash)?
+    // TorBox keeps the plain list for ten minutes, so it wouldn't have the new torrent yet.
+    if added.files.is_empty() {
+        for torrent in read_library(fetch(config, "torrents/mylist?bypass_cache=true")?)? {
+            if torrent.id == added.id { added.files = torrent.files.clone() }
+        }
+    }
+    let .Some(file_id) = choose(added.files) else { fail .NoSuchFile }
+    request_download_link(config, added.id, file_id)?
+}
+
+const FORM_BOUNDARY: str = "keeno-form-7d1c5a90"
+
+/// The added torrent. Has only an id and a hash if TorBox didn't describe it.
+priv fn add_cached(config: TorBoxConfig, info_hash: str) -> CloudTorrent
+    needs { keeno.net.HttpsClient } fails { Error } {
+    let .Some(hash) = keeno.net.stremio.normal_hash(info_hash) else { fail .NotCached }
+    let response = send(config, move keeno.net.Request {
+        method: .Post
+        headers: [keeno.net.Header { name: "Content-Type", value: std.Redacted.new("multipart/form-data; boundary=$FORM_BOUNDARY") }]
+        body: std.bytes.of_str(form([
+            ("magnet", "magnet:?xt=urn:btih:$hash")
+            ("add_only_if_cached", "true")
+            // A zipped season can't be played.
+            ("allow_zip", "false")
+            ("details", "true")
+        ]))
+        ..keeno.net.Request.get("")
+    }, "torrents/createtorrent")?
+    if response.status == 404 && is_not_cached(response.body) { fail .NotCached }
+    let doc = read_json(body_of(move response)?)?
+    let .Some(data) = doc.root().get("data") else { fail .BadJson }
+    let .Some(id) = number_field(data, "torrent_id") else { fail .BadJson }
+    let bare = CloudTorrent { id, name: "", info_hash: hash, size_bytes: 0, ready: false, files: [] }
+    let .Some(details) = data.get("details") else { return bare }
+    match move read_torrent(details) {
+        .Some(torrent) => CloudTorrent { id, ..torrent }
+        .None => bare
+    }
+}
+
+/// Whether TorBox refused to add a torrent because it doesn't hold it.
+priv fn is_not_cached(body: [u8]) -> bool {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return false }
+    text_field(doc.root(), "error") == "DOWNLOAD_NOT_CACHED"
+}
+
+/// `fields` as `multipart/form-data`, the only form that TorBox takes. No name or value may have a
+/// line break in it.
+priv fn form(fields: Vec<(str, str)>) -> str {
+    let text = ""
+    for (name, value) in fields {
+        text.push("--$FORM_BOUNDARY\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n")
+    }
+    text.push("--$FORM_BOUNDARY--\r\n")
+    text
 }
 
 /// A direct link to one file. The link itself grants access, so it is redacted too.
@@ -133,21 +225,25 @@ pub fn keyed_map<V>(secret: str) -> std.SecureMap<str, V> {
 
 /// Sends an authorized GET for `resource`, a path under `/v1/api/`.
 priv fn fetch(config: TorBoxConfig, resource: str) -> Vec<u8>
+    needs { keeno.net.HttpsClient } fails { Error } { body_of(move send(config, move keeno.net.Request.get(""), resource)?)? }
+
+/// Sends `request` to `resource`, a path under `/v1/api/`, with the key.
+priv fn send(config: TorBoxConfig, move request: keeno.net.Request, resource: str) -> keeno.net.Response
     needs { keeno.net.HttpsClient } fails { Error } {
     let base = config.base_url.strip_suffix("/") ?? config.base_url.clone()
     if !base.starts_with("https://") { fail .BadBaseUrl }
-    let bearer = "Bearer ${config.api_key.expose()}"
-    let request = keeno.net.Request {
-        headers: [keeno.net.Header { name: "Authorization", value: std.Redacted.new(bearer) }]
-        ..keeno.net.Request.get("$base/v1/api/$resource")
-    }
-    let response = keeno.net.HttpsClient.send(request) catch {
+    let headers = request.headers.clone()
+    headers.push(keeno.net.Header { name: "Authorization", value: std.Redacted.new("Bearer ${config.api_key.expose()}") })
+    keeno.net.HttpsClient.send(keeno.net.Request { url: std.Redacted.new("$base/v1/api/$resource"), headers, ..request }) catch {
         keeno.net.HttpsError.Unreachable => fail .Unreachable
         keeno.net.HttpsError.TimedOut => fail .TimedOut
         keeno.net.HttpsError.InvalidUrl => fail .BadBaseUrl
         keeno.net.HttpsError.InvalidHeader => fail .BadApiKey
         keeno.net.HttpsError.BodyTooLarge => fail .BadJson
     }
+}
+
+priv fn body_of(move response: keeno.net.Response) -> Vec<u8> fails { Error } {
     if response.status < 200 || response.status > 299 { fail .Status { code: response.status } }
     response.body
 }
