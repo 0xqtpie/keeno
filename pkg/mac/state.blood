@@ -65,7 +65,7 @@ pub struct FilmCard {
     pub on_theirs: bool = false
     /// On the watchlist of the profile whose Library this is, or of anybody in it.
     pub wished: bool = false
-    /// In the brain's SSD cache.
+    /// In the brain's local cache.
     pub kept: bool = false
     /// Letterboxd ratings in half stars, 0 when not rated.
     pub your_stars: u8 = 0
@@ -96,7 +96,7 @@ pub fn FilmCard.pairing(f: FilmCard) -> Option<str> {
 pub fn FilmCard.remaining(f: FilmCard) -> u32 { if f.progress > 0.0 && f.left_min > 0 { f.left_min } else { f.runtime_min } }
 
 pub fn Place.label(p: Place) -> str {
-    match p { .Unknown => "", .Ssd => "LOCAL SSD", .TorBox => "TORBOX CACHED", .Live => "LIVE" }
+    match p { .Unknown => "", .Ssd => "LOCAL", .TorBox => "TORBOX CACHED", .Live => "LIVE" }
 }
 
 /// `1.66:1 · 2000 · 98 MIN · ENDS 23:18 · 4K HDR · TORBOX CACHED`, leaving out what is unknown.
@@ -198,6 +198,8 @@ pub struct ChannelItem {
     pub shows: Vec<ShowMix> = []
     pub audio: keeno.core.models.AudioPreset = .Flat
     pub sleep_min: u32 = 0
+    /// Stop when the episode ends. Only this Mac knows: the brain keeps minutes.
+    pub sleep_at_end: bool = false
     pub on_air: Option<Airing> = .None
     pub up_next: Vec<Airing> = []
     /// Plays so far, for the shuffle that runs here while there is no brain.
@@ -241,7 +243,13 @@ pub struct StreamOption {
     pub multi_audio: bool = false
     /// A recording of a cinema screen.
     pub cam: bool = false
+    /// Which release an episode belongs to, by its source. The next episode of the same one looks and
+    /// sounds alike. Empty if unknown.
+    pub binge_group: str = ""
 }
+
+/// Whether both are the same version.
+fn StreamOption.is_same(a: StreamOption, b: StreamOption) -> bool { a.token == b.token && a.path == b.path }
 
 /// `ENG`, `ITA+ENG` or `MULTI`, or nothing if the source names no language.
 pub fn StreamOption.voices(o: StreamOption) -> str {
@@ -268,7 +276,7 @@ pub fn StreamOption.size_label(o: StreamOption) -> str {
 /// Whether there is an address to play it from.
 pub fn StreamOption.can_start(o: StreamOption) -> bool { o.playable && (o.path.is_some() || !o.token.is_empty()) }
 
-/// How far `CACHE TO SSD` is with the film.
+/// How far `CACHE LOCALLY` is with the film.
 @derive(Copy, std.Eq, std.Show)
 pub enum CacheStep {
     No
@@ -280,7 +288,7 @@ pub enum CacheStep {
 }
 
 pub fn CacheStep.label(c: CacheStep) -> str {
-    match c { .No => "CACHE TO SSD", .Saving | .Copying => "CACHING TO SSD", .Saved => "CACHED TO SSD" }
+    match c { .No => "CACHE LOCALLY", .Saving | .Copying => "CACHING LOCALLY", .Saved => "CACHED LOCALLY" }
 }
 
 /// An episode in a series' dossier.
@@ -295,6 +303,8 @@ pub struct EpisodeItem {
     /// The part already seen, 0 to 1. 0 when not started.
     pub progress: f32 = 0.0
     pub left_min: u32 = 0
+    /// Whoever is chosen has seen all of it.
+    pub watched: bool = false
 }
 
 /// `S01E04`
@@ -302,6 +312,9 @@ pub fn EpisodeItem.code(e: EpisodeItem) -> str { episode_code(e.season, e.episod
 
 /// Where it comes in its series, for comparing two.
 fn EpisodeItem.place(e: EpisodeItem) -> u64 { (e.season.to_u64() << 32) | e.episode.to_u64() }
+
+/// `S02E13 — The Secret`
+pub fn EpisodeItem.name(e: EpisodeItem) -> str { if e.title.is_empty() { e.code() } else { "${e.code()} — ${e.title}" } }
 
 /// Episodes to show at first, and to add each time more are asked for.
 const EPISODE_PAGE: u64 = 60
@@ -329,6 +342,9 @@ pub struct DossierState {
     pub detailed: bool = false
     pub problem: str = ""
     pub cache: CacheStep = .No
+    /// The episode the brain says to go on with, empty if it doesn't, and how far into it.
+    pub next_up_id: str = ""
+    pub next_up_ms: i64 = 0
 }
 
 /// The seasons that have episodes, in order, with specials last.
@@ -354,9 +370,10 @@ fn DossierState.first_of(d: DossierState, season: u32) -> Option<EpisodeItem> {
     first
 }
 
-/// Where to go on with a series: the episode under way, or else the first of the first season.
-/// Specials count only for a series that has nothing else.
+/// Where to go on with a series: where the brain says, or else the episode under way, or the first of
+/// the first season. Specials count only for a series that has nothing else.
 fn DossierState.next_up(d: DossierState) -> Option<EpisodeItem> {
+    for e in d.episodes { if !d.next_up_id.is_empty() && e.id == d.next_up_id { return .Some(e.clone()) } }
     let start = d.seasons().get_cloned(0) ?? return .None
     let regular = [e.clone() for e in d.episodes if e.season > 0 || start == 0]
     for e in regular { if !d.film.episode.is_empty() && d.film.episode.starts_with(e.code()) { return .Some(e.clone()) } }
@@ -364,15 +381,14 @@ fn DossierState.next_up(d: DossierState) -> Option<EpisodeItem> {
     d.first_of(start)
 }
 
-/// The id of the episode after `e`: the season's next, or else the first of the season after it.
-/// Specials only follow specials.
-fn DossierState.after(d: DossierState, e: EpisodeItem) -> Option<str> {
-    let next: Option<EpisodeItem> = .None
-    for x in d.episodes {
-        if (x.season == 0) != (e.season == 0) || x.place() <= e.place() { continue }
-        if next is .None || (next is .Some(n) && x.place() < n.place()) { next = .Some(x.clone()) }
-    }
-    if next is .Some(n) { .Some(n.id.clone()) } else { .None }
+/// The episodes after `e`, in order: the rest of its season, and then the seasons after it. Specials
+/// only follow specials.
+fn DossierState.following(d: DossierState, e: EpisodeItem) -> Vec<EpisodeItem> { episodes_after(d.episodes, e) }
+
+fn episodes_after(all: Vec<EpisodeItem>, e: EpisodeItem) -> Vec<EpisodeItem> {
+    let rest = [x.clone() for x in all if (x.season == 0) == (e.season == 0) && x.place() > e.place()]
+    rest.sort_by { a, b => a.place().cmp(b.place()) }
+    rest
 }
 
 /// Opens an episode's season, far enough down to see the episode.
@@ -510,7 +526,7 @@ pub enum LibraryFilter { All, Watchlist, Overlap, LocalSsd, TorBox, Live }
 pub fn LibraryFilter.label(f: LibraryFilter) -> str {
     match f {
         .All => "ALL", .Watchlist => "WATCHLIST", .Overlap => "OVERLAP"
-        .LocalSsd => "LOCAL SSD", .TorBox => "TORBOX", .Live => "LIVE/M3U"
+        .LocalSsd => "LOCAL", .TorBox => "TORBOX", .Live => "LIVE/M3U"
     }
 }
 
@@ -570,6 +586,8 @@ pub enum Effect {
     Play { film: Playable }
     /// Fire and forget.
     Prewarm { want: Prewarm }
+    /// Asked beside a film. The answer rings instead of being waited for, so nothing wakes meanwhile.
+    Aside { ask: BrainAsk }
 }
 
 /// Something to play, and what the app has to remember about it.
@@ -587,10 +605,23 @@ pub struct Playable {
     pub mini: bool = false
     /// Where to start, 0 to 1.
     pub resume_at: f64 = 0.0
+    /// Where to start in milliseconds, when that is known. It counts before `resume_at`.
+    pub resume_ms: i64 = 0
     /// The channel it came from, which goes on when it ends. Empty for a film.
     pub channel: str = ""
-    /// The episode after this one, for one played from its series' dossier. A channel knows its own.
+    /// The episode after this one. A channel knows its own.
     pub next_episode: Option<str> = .None
+    /// That episode and all that follow it, in order.
+    pub upcoming: Vec<EpisodeItem> = []
+    /// The series' own title, for an episode.
+    pub series: str = ""
+    /// A series whose episode is still to be found out.
+    pub awaits_episode: bool = false
+    /// The release this version belongs to, by its source: the next episode should be of the same.
+    pub binge_group: str = ""
+    /// The best versions, this one among them, for when one doesn't start. `tried` says which this is.
+    pub versions: Vec<StreamOption> = []
+    pub tried: u64 = 0
     /// Whose evening it was when Play was pressed. Progress goes to them, whoever is chosen later.
     pub profile_id: str = ""
     /// The language the film was made in, empty if unknown.
@@ -607,6 +638,41 @@ pub struct Playable {
 
 /// Whether this waits for its channel to pick an episode.
 fn Playable.awaits_channel(p: Playable) -> bool { p.path.is_empty() && p.media_id.is_empty() }
+
+/// How many versions of a title are tried, one after the other, before it counts as unplayable.
+const MOST_VERSIONS: u64 = 5
+
+/// A device that asks to be let into the household.
+@derive(std.Eq, std.Show)
+pub struct PairAsk { pub request_id: str, pub code: str, pub name: str }
+
+/// How long such a question stays up. The device has given up by then.
+const PAIR_ASK_S: i64 = 120
+const MOST_PAIRING: u64 = 4
+
+/// When to stop playing.
+@derive(Copy, std.Eq, std.Show)
+pub enum Sleep { Off, Min15, Min30, Min45, Min60, Episode }
+
+pub fn Sleep.label(z: Sleep) -> str {
+    match z { .Off => "OFF", .Min15 => "15M", .Min30 => "30M", .Min45 => "45M", .Min60 => "60M", .Episode => "END OF EPISODE" }
+}
+
+fn sleeps() -> [Sleep; 6] { [.Off, .Min15, .Min30, .Min45, .Min60, .Episode] }
+
+/// 0 for the two that don't count minutes.
+fn Sleep.minutes(z: Sleep) -> u32 { match z { .Off | .Episode => 0, .Min15 => 15, .Min30 => 30, .Min45 => 45, .Min60 => 60 } }
+
+/// The one after it, around.
+fn Sleep.following(z: Sleep) -> Sleep { match z { .Off => .Min15, .Min15 => .Min30, .Min30 => .Min45, .Min45 => .Min60, .Min60 => .Episode, .Episode => .Off } }
+
+/// The sleep timer of a channel. One stored elsewhere can have any number of minutes, and gets the
+/// nearest choice.
+pub fn ChannelItem.sleep(c: ChannelItem) -> Sleep {
+    if c.sleep_at_end { return .Episode }
+    let m = c.sleep_min
+    if m == 0 { .Off } else if m < 23 { .Min15 } else if m < 38 { .Min30 } else if m < 53 { .Min45 } else { .Min60 }
+}
 
 /// A series a phone threw for somebody who wasn't chosen. `gen` is `AppState.play_gen` at that moment.
 pub struct ThrownSeries { pub series: FilmCard, pub profile_id: str, pub gen: u64 }
@@ -683,6 +749,10 @@ pub struct AppState {
     pub unsaved: Vec<UnsavedChannel> = []
     /// Channels being deleted, in the order the brain is asked. They stay listed until it is done.
     pub leaving: Vec<str> = []
+    /// The channel whose `DELETE CHANNEL` was pressed, and has yet to be confirmed.
+    pub confirming: Option<str> = .None
+    /// Devices that ask to be paired, the first one on screen.
+    pub pairing: Vec<PairAsk> = []
     /// Titles the brain was asked to have ready lately.
     pub warmed: Vec<Warmed> = []
     /// Library rows shown.
@@ -741,7 +811,12 @@ pub enum AppMsg {
     RemoveShow { show: u64 }
     NewChannel
     RenameChannel { name: str }
+    /// `DELETE CHANNEL`: asks to confirm. `DeleteChannel` is the answer.
+    AskDelete
+    KeepChannel
     DeleteChannel
+    /// The open channel's sleep timer.
+    SetSleep { to: Sleep }
 
     Filter { to: LibraryFilter }
     MoreRows
@@ -788,6 +863,12 @@ pub enum AppMsg {
 
     Minute { now_min: u32, now_sec: i64 }
     ClearNotice { seq: u64 }
+    /// Stops looking for what Play was pressed for.
+    CancelPlay
+    /// Lets the device in that is asked about, or doesn't.
+    AnswerPair { approve: bool }
+    /// That question has been up long enough.
+    PairGone { request_id: str }
     /// A film has waited in its dossier for a while: says so.
     PlayWaits { gen: u64 }
     /// `WHOLE_LIST_MS` have passed since a film's dossier opened.
@@ -1030,6 +1111,8 @@ pub fn update(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
     let sheet = s.dossier_gen
     apply(mut s, move msg, mut c)
     s.drop_left_sheet()
+    // A question about a channel is about the one on screen.
+    if s.confirming is .Some(id) && !(s.tab is .Channels && s.channel < s.channels.len() && s.channels[s.channel].id == id) { s.confirming = .None }
     if s.pending_play.clone() is .Some(p) && p.held is .Some(o) && s.starts_now(p, o) { s.start(p, o) }
     if s.dossier_gen != sheet && s.dossier is .Some(d) && d.seeking_streams && !d.film.series { c.after(std.time.millis(WHOLE_LIST_MS), .ListLate { gen: s.dossier_gen }) }
 }
@@ -1140,7 +1223,16 @@ priv fn apply(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
                 s.save_channel(s.channel)
             }
         }
-        .DeleteChannel => s.delete_channel(mut c)
+        .AskDelete => { if s.channel < s.channels.len() { s.confirming = .Some(s.channels[s.channel].id.clone()) } }
+        .KeepChannel => s.confirming = .None
+        .DeleteChannel => { s.confirming = .None; s.delete_channel(mut c) }
+        .SetSleep { to } => {
+            if s.channel >= s.channels.len() { return }
+            let stored = s.channels[s.channel].sleep_min
+            s.channels[s.channel].sleep_min = to.minutes()
+            s.channels[s.channel].sleep_at_end = to is .Episode
+            if stored != to.minutes() { s.save_channel(s.channel) }
+        }
 
         .Filter { to } => { s.filter = to; s.rows = LIBRARY_PAGE }
         .MoreRows => { if s.count(s.filter) > s.rows { s.rows += LIBRARY_PAGE } }
@@ -1267,6 +1359,12 @@ priv fn apply(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
         }
         .FindBrain => s.look_for_brain()
         .ClearNotice { seq } => { if seq == s.notice_seq { s.notice = "" } }
+        .CancelPlay => s.cancel_play()
+        .AnswerPair { approve } => {
+            let .Some(asks) = s.pairing.try_remove(0) else { return }
+            s.ask(.Pair { request_id: asks.request_id, approve })
+        }
+        .PairGone { request_id } => s.pairing = [p.clone() for p in s.pairing if p.request_id != request_id]
         .PlayWaits { gen } => { if s.pending_play is .Some(p) && p.gen == gen { s.tell(still_looking(p.title), mut c) } }
         .ListLate { gen } => {
             let .Some(d) = s.dossier.clone() else { return }
@@ -1302,7 +1400,7 @@ fn AppState.ask(mut s: AppState, move ask: BrainAsk) {
 /// always count: asking for them is what adds it to the library.
 fn AppState.is_past(s: AppState, ask: BrainAsk) -> bool {
     match ask {
-        .Streams { quick: true, gen, .. } => !(s.pending_play is .Some(p) && p.gen == gen)
+        .Streams { quick: true, gen, .. } | .Series { gen, .. } => !(s.pending_play is .Some(p) && p.gen == gen)
         .Streams { gen, .. } => s.dossier.is_none() || gen != s.dossier_gen
         .Search { gen, .. } => s.search.is_none() || gen != s.search_gen
         .SearchAll { gen, .. } => gen != s.discover.gen
@@ -1315,7 +1413,7 @@ fn AppState.is_past(s: AppState, ask: BrainAsk) -> bool {
 /// without, and lists. Last are details that no open page waits for.
 fn AppState.turn_of(s: AppState, ask: BrainAsk) -> u64 {
     match ask {
-        .Streams { quick: true, .. } => 0
+        .Streams { quick: true, .. } | .Series { .. } => 0
         .Media { gen, .. } => if s.dossier.is_some() && gen == s.dossier_gen { 1 } else { 3 }
         .Search { .. } | .SearchAll { .. } | .Discover { .. } => 1
         _ => 2
@@ -1362,7 +1460,7 @@ fn AppState.warm_up_next(mut s: AppState, ix: u64) {
 /// Has what follows `on` ready, shortly before `on` ends.
 fn AppState.warm_after(mut s: AppState, on: Playable) {
     if on.channel.is_empty() {
-        if on.next_episode is .Some(id) { s.warm_next(on.media_id, id, on.profile_id) }
+        if on.next_episode is .Some(id) { s.warm_next(on.media_id, id, on.profile_id, on.binge_group) }
         return
     }
     for i in 0..s.channels.len() { if s.channels[i].id == on.channel { s.warm_up_next(i); return } }
@@ -1370,14 +1468,17 @@ fn AppState.warm_after(mut s: AppState, on: Playable) {
 
 /// Asks even if it did so lately: only the brain knows whether what it found is still good, and the
 /// clock here stands still during a film.
-fn AppState.warm_next(mut s: AppState, series_id: str, episode_id: str, who: str) {
+fn AppState.warm_next(mut s: AppState, series_id: str, episode_id: str, who: str, binge_group: str = "") {
     if !(s.brain is .Online) { return }
-    s.outbox.push(.Prewarm { want: Prewarm { media_id: series_id.clone(), episode_id: .Some(episode_id.clone()), series: true, imdb_id: "", caps: s.caps, profile_id: who.clone() } })
+    s.outbox.push(.Prewarm { want: Prewarm { media_id: series_id.clone(), episode_id: .Some(episode_id.clone()), series: true, imdb_id: "", caps: s.caps, profile_id: who.clone(), binge_group: binge_group.clone() } })
 }
 
-/// Esc: closes the topmost layer, and otherwise returns Home.
+/// Esc: gives up a film that is still being looked for, or else closes the topmost layer, and
+/// otherwise returns Home.
 fn AppState.back(mut s: AppState) {
-    if s.search.is_some() { s.search = .None }
+    if s.pending_play.is_some() && s.search.is_none() && s.setup.is_none() { s.cancel_play() }
+    else if s.confirming.is_some() && s.search.is_none() && s.setup.is_none() { s.confirming = .None }
+    else if s.search.is_some() { s.search = .None }
     else if s.setup is .Some(f) { if !f.saving { s.setup = .None } }
     else if s.dossier.is_some() { s.dossier = .None }
     else if s.tab is .Discover && !s.discover.query.is_empty() { s.browse_catalog() }
@@ -1407,6 +1508,14 @@ fn AppState.await_play(mut s: AppState, p: Playable) -> u64 {
 fn AppState.supersede_play(mut s: AppState) {
     s.play_gen += 1
     s.pending_play = .None
+}
+
+/// Nothing that was asked for may start any more, however late its answer comes.
+fn AppState.cancel_play(mut s: AppState) {
+    if s.pending_play is .Some(p) && s.notice == still_looking(p.title) { s.notice = "" }
+    for i in 0..s.channels.len() { s.channels[i].play_once_stored = 0 }
+    s.thrown_series = .None
+    s.supersede_play()
 }
 
 /// Stops waiting in a dossier that was left: its film must not start over whatever is on screen now.
@@ -1444,7 +1553,7 @@ fn AppState.open_film(mut s: AppState, f: FilmCard) {
         // Those of a series are asked for once its episodes are known, and one is chosen.
         if !f.series { s.ask(.Streams { media_id: id, episode_id: .None, quick: false, gen: s.dossier_gen, kind: f.kind(), caps: s.caps, profile_id: s.who() }) }
     } else if f.series {
-        s.list_episodes([e.item() for e in sample_episodes() if e.series_id == id])
+        s.list_episodes(sample_run(f))
     }
 }
 
@@ -1486,7 +1595,65 @@ fn AppState.play_episode(mut s: AppState, id: str, mut c: ui.Cmds<AppMsg>) {
 
 /// `e` as something to play, still without a version.
 fn episode_to_play(d: DossierState, e: EpisodeItem, who: str) -> Playable {
-    Playable { path: "", media_id: d.film.id.clone(), episode_id: .Some(e.id.clone()), title: "${d.film.title} ${e.code()}", audio: d.audio, resume_at: e.progress.to_f64(), next_episode: d.after(e), profile_id: who.clone(), language: d.film.language.clone() }
+    let upcoming = d.following(e)
+    Playable {
+        path: "", media_id: d.film.id.clone(), episode_id: .Some(e.id.clone()), title: "${d.film.title} ${e.code()}", series: d.film.title.clone(), audio: d.audio
+        resume_at: e.progress.to_f64(), resume_ms: if e.id == d.next_up_id { d.next_up_ms } else { 0 }
+        next_episode: first_id(upcoming), upcoming, profile_id: who.clone(), language: d.film.language.clone()
+    }
+}
+
+fn first_id(episodes: Vec<EpisodeItem>) -> Option<str> { if episodes.get_view(0) is .Some(e) { .Some(e.id.clone()) } else { .None } }
+
+/// The episode after `on` as something to play, still without a version.
+fn Playable.following(on: Playable) -> Option<Playable> {
+    let e = on.upcoming.get_cloned(0) ?? return .None
+    let rest = [x.clone() for x in on.upcoming[1..]]
+    .Some(Playable {
+        path: "", media_id: on.media_id.clone(), episode_id: .Some(e.id.clone()), title: "${on.series} ${e.code()}", series: on.series.clone(), audio: on.audio, mini: on.mini
+        next_episode: first_id(rest), upcoming: rest, profile_id: on.profile_id.clone(), language: on.language.clone(), binge_group: on.binge_group.clone()
+    })
+}
+
+/// Goes on with the episode after `on`, for whoever watched that. `on` stays up until it starts.
+fn AppState.play_following(mut s: AppState, on: Playable, mini: bool, audio: keeno.core.models.AudioPreset) -> bool {
+    let next = on.following() ?? return false
+    next.mini = mini
+    next.audio = audio
+    s.look_for(next)
+    true
+}
+
+/// Has the brain find what can start right now for `p`, which then plays.
+fn AppState.look_for(mut s: AppState, p: Playable) {
+    let gen = s.await_play(p)
+    s.ask(.Streams { media_id: p.media_id.clone(), episode_id: p.episode_id.clone(), quick: true, gen, kind: if p.episode_id.is_some() { "series" } else { "movie" }, caps: s.caps, profile_id: p.profile_id.clone(), binge_group: p.binge_group.clone() })
+}
+
+/// Goes on with a series, at the episode its viewer is at: only the brain knows which.
+fn AppState.play_series(mut s: AppState, f: FilmCard, audio: keeno.core.models.AudioPreset) {
+    let gen = s.await_play(Playable { path: "", media_id: f.id.clone(), title: f.title.clone(), series: f.title.clone(), awaits_episode: true, audio, profile_id: s.who(), language: f.language.clone() })
+    s.ask(.Series { media_id: f.id.clone(), profile_id: s.who(), gen })
+}
+
+/// A series' episodes, for a Play that waits for the one to go on with.
+fn AppState.heard_series(mut s: AppState, film: FilmCard, episodes: Vec<EpisodeItem>, next_up: str, next_up_ms: i64, gen: u64, mut c: ui.Cmds<AppMsg>) {
+    let .Some(p) = s.pending_play.clone() else { return }
+    if p.gen != gen || !p.awaits_episode { return }
+    // Home says which episode is under way, for a brain that doesn't.
+    let known = if s.find(p.media_id) is .Some(f) { f.episode.clone() } else { "" }
+    let d = DossierState { film: FilmCard { id: p.media_id.clone(), title: p.title.clone(), episode: known, ..film.clone() }, episodes: episodes.clone(), next_up_id: next_up.clone(), next_up_ms, audio: p.audio }
+    let .Some(e) = d.next_up() else {
+        s.pending_play = .None
+        s.tell("No episodes of ${p.title} are known yet.", mut c)
+        return
+    }
+    let one = episode_to_play(d, e, p.profile_id)
+    if one.language.is_empty() { one.language = p.language.clone() }
+    one.gen = gen
+    one.mini = p.mini
+    s.pending_play = .Some(one.clone())
+    s.ask(.Streams { media_id: one.media_id.clone(), episode_id: one.episode_id.clone(), quick: true, gen, kind: "series", caps: s.caps, profile_id: one.profile_id.clone() })
 }
 
 /// Lists what matches `text` here at once, and has the online catalog asked once typing pauses.
@@ -1648,9 +1815,9 @@ fn AppState.heard_all(mut s: AppState, films: Vec<FilmCard>, note: str, gen: u64
 /// Plays a title from Home: its best version.
 fn AppState.play_title(mut s: AppState, f: FilmCard, audio: keeno.core.models.AudioPreset, mut c: ui.Cmds<AppMsg>) {
     if !(s.brain is .Online) { s.tell("${f.title} is part of the sample library. Start keeno-brain to play your own films.", mut c); return }
-    // A channel needs a series the brain has stored. Its dossier sees to that, and lists the episodes.
+    // The brain first has to store a series nobody added. Its dossier sees to that, and lists the episodes.
     if f.series && !f.in_library { s.open_film(f); return }
-    if f.series { s.shuffle_series(f.id, mut c); return }
+    if f.series { s.play_series(f, audio); return }
     let gen = s.await_play(Playable { path: "", media_id: f.id.clone(), title: f.title.clone(), original: f.pairing(), audio, resume_at: f.progress.to_f64(), profile_id: s.who(), language: f.language.clone() })
     s.ask(.Streams { media_id: f.id.clone(), episode_id: .None, quick: true, gen, kind: f.kind(), caps: s.caps, profile_id: s.who() })
 }
@@ -1674,7 +1841,7 @@ fn AppState.play_selected(mut s: AppState, mut c: ui.Cmds<AppMsg>) {
     if !o.can_start() { s.tell("This version can't play on this Mac. Pick another.", mut c); return }
     let p = if chosen is .Some(e) { episode_to_play(d, e, s.who()) } else { film_to_play(d, s.who()) }
     p.gen = s.play_gen
-    s.outbox.push(.Play { film: s.from_stream(p, o) })
+    s.outbox.push(.Play { film: s.from_stream(p, o, d.streams) })
 }
 
 /// A dossier's film as something to play, still without a version.
@@ -1706,7 +1873,7 @@ fn AppState.awaits_list(s: AppState, p: Playable) -> bool { p.sheet > 0 && s.dos
 /// Whether `p` starts from this version without waiting for the list: the list has had its time, and
 /// nothing in it could be better but for the finer points. Anything less waits for the list to end.
 fn AppState.starts_now(s: AppState, p: Playable, o: StreamOption) -> bool {
-    // The list has a copy on the SSD first as well.
+    // The list has a local copy first as well.
     if o.source == SSD_SOURCE { return true }
     s.dossier is .Some(d) && d.list_late && o.instant && !o.cam && s.is_spoken(d, o) && sharpness(o.resolution) >= sharpness(resolution_label(s.caps.max_width, s.caps.max_height))
 }
@@ -1721,18 +1888,23 @@ fn AppState.is_spoken(s: AppState, d: DossierState, o: StreamOption) -> bool {
 }
 
 /// Ends the wait for `p` by playing this version.
-fn AppState.start(mut s: AppState, p: Playable, o: StreamOption) {
+/// `all` is the list `o` is from, whose others stand in should it not start.
+fn AppState.start(mut s: AppState, p: Playable, o: StreamOption, all: Vec<StreamOption> = []) {
     s.pending_play = .None
     let film = p.clone()
     // The dossier may have learned more since Play was pressed: how far the film was seen, or another sound.
     if p.sheet > 0 && s.dossier is .Some(d) { film = Playable { gen: p.gen, ..film_to_play(d, p.profile_id) } }
-    s.outbox.push(.Play { film: s.from_stream(film, o) })
+    // What the list has by now counts as well.
+    let others = all.clone()
+    others.append_cloned(p.versions)
+    if p.sheet > 0 && s.dossier is .Some(d) { others.append_cloned(d.streams) }
+    s.outbox.push(.Play { film: s.from_stream(film, o, others) })
 }
 
 /// The list of the dossier `p` waits in is here, or `why` not. It has the last word, unless it has
 /// nothing: then what the brain can start right now still counts, whatever it is.
 fn AppState.end_list(mut s: AppState, p: Playable, streams: Vec<StreamOption>, why: str, mut c: ui.Cmds<AppMsg>) {
-    if streams.find({ o => o.can_start() }) is .Some(o) { s.start(p, o); return }
+    if streams.find({ o => o.can_start() }) is .Some(o) { s.start(p, o, streams); return }
     if p.held is .Some(o) { s.start(p, o); return }
     if p.quick_due { return }
     s.pending_play = .None
@@ -1745,8 +1917,31 @@ fn none_plays(title: str, streams: Vec<StreamOption>) -> str {
 }
 
 /// `p`, to be played from this version: from the file if it is one, and otherwise through the brain.
-fn AppState.from_stream(s: AppState, p: Playable, o: StreamOption) -> Playable {
+fn AppState.from_stream(s: AppState, p: Playable, o: StreamOption, all: Vec<StreamOption> = []) -> Playable {
     let film = p.clone()
+    film.versions = [o.clone()]
+    film.tried = 0
+    for x in all { if film.versions.len() < MOST_VERSIONS && x.can_start() && !film.versions.any({ y => y.is_same(x) }) { film.versions.push(x.clone()) } }
+    s.addressed(film, o)
+}
+
+/// `p` with the version after the one that failed, or nothing if that was the last.
+fn AppState.next_version(s: AppState, p: Playable) -> Option<Playable> {
+    let o = p.versions.get_cloned(p.tried + 1) ?? return .None
+    .Some(s.addressed(Playable { tried: p.tried + 1, ..p.clone() }, o))
+}
+
+/// `p` from its best version again.
+fn AppState.first_version(s: AppState, p: Playable) -> Option<Playable> {
+    let o = p.versions.get_cloned(0) ?? return .Some(p.clone())
+    .Some(s.addressed(Playable { tried: 0, ..p.clone() }, o))
+}
+
+fn AppState.addressed(s: AppState, p: Playable, o: StreamOption) -> Playable {
+    let film = p.clone()
+    film.path = ""
+    film.fallback = ""
+    film.binge_group = o.binge_group.clone()
     let url = if o.token.is_empty() { "" } else { play_url(s.brain_url, o.token) }
     if o.path is .Some(path) { film.path = path.clone(); film.fallback = url } else { film.path = url }
     film
@@ -1755,7 +1950,7 @@ fn AppState.from_stream(s: AppState, p: Playable, o: StreamOption) -> Playable {
 fn AppState.cache_to_ssd(mut s: AppState, mut c: ui.Cmds<AppMsg>) {
     let .Some(d) = s.dossier.clone() else { return }
     let picked = d.streams.get_cloned(d.selected)
-    if d.cache is .Saved { s.tell("${d.film.title} is already in the SSD cache.", mut c); return }
+    if d.cache is .Saved { s.tell("${d.film.title} is already cached locally.", mut c); return }
     if d.film.place is .Ssd || (picked is .Some(o) && o.path.is_some()) { s.tell("${d.film.title} is already on this Mac.", mut c); return }
     if !(s.brain is .Online) { s.tell("${d.film.title} is part of the sample library. Start keeno-brain to save your own films.", mut c); return }
     if !(d.cache is .No) { return }
@@ -1848,6 +2043,13 @@ fn AppState.told(mut s: AppState, event: FeedEvent, mut c: ui.Cmds<AppMsg>) {
             if s.tab is .Match { s.tell("You both want ${f.title}. Press Space to play it.", mut c) }
         }
         .LibraryChanged => s.see_synced()
+        .PairRequest { request_id, code, name } => {
+            if s.pairing.any({ p => p.request_id == request_id }) { return }
+            s.pairing.push(PairAsk { request_id: request_id.clone(), code: code.clone(), name: name.clone() })
+            // Whoever sends dozens gets no further than this.
+            while s.pairing.len() > MOST_PAIRING { let _ = s.pairing.try_remove(0) }
+            c.after(std.time.seconds(PAIR_ASK_S), .PairGone { request_id: request_id.clone() })
+        }
         // For the film that plays, if one does.
         .Play | .Pause | .TogglePause | .SeekBy { .. } | .SeekTo { .. } | .Audio { .. } | .Next => {}
     }
