@@ -13,8 +13,9 @@ priv const MAX_WARM_WAITING: u64 = 32
 /// How long streams stay good: five minutes. The links in them expire, so they are not kept for longer.
 priv const WARM_NS: u64 = 300_000_000_000
 
-/// How long a full list stays good when a source failed, or when nothing in it starts at once: thirty
-/// seconds. The source may be back by then, or TorBox may have finished the film.
+/// How long a full list stays good when a source failed, or when nothing in it both starts at once and
+/// plays on the client that asked: thirty seconds. The source may be back by then, or TorBox may have
+/// finished the film.
 priv const PARTIAL_LIST_NS: u64 = 30_000_000_000
 
 /// Memory for full lists: 16 MB. One addon alone may send 1,000 streams. The oldest go first.
@@ -234,9 +235,9 @@ priv fn find_list(warmer: Warmer, key: str, now_ns: u64) -> Option<Warm> {
     .Some(Warm { key: list.key.clone(), streams, source_errors: list.source_errors.clone(), since_ns: list.since_ns })
 }
 
-/// Keeps what every source said. `generation` is the shelf's from before the sources were read. Handing
-/// a list out doesn't make it last longer.
-priv fn keep_list(warmer: Warmer, key: str, result: keeno.net.racer.RaceResult, generation: u64, now_ns: u64) {
+/// Keeps what every source said to a client with `caps`. `generation` is the shelf's from before the
+/// sources were read. Handing a list out doesn't make it last longer.
+priv fn keep_list(warmer: Warmer, key: str, result: keeno.net.racer.RaceResult, caps: keeno.core.models.ClientCaps, generation: u64, now_ns: u64) {
     // Files and copies are looked up when they are needed.
     let kept = [KeptStream {
         candidate: s.candidate.clone(), url: s.url.expose().to_owned(), info_hash: s.info_hash.clone(), addon_id: s.addon_id.clone()
@@ -244,7 +245,7 @@ priv fn keep_list(warmer: Warmer, key: str, result: keeno.net.racer.RaceResult, 
     } for s in result.streams if !(s.candidate.source_kind is .Local | .CachedLocal)]
     // Whoever finds nothing and looks again wants the sources to be asked again.
     if kept.is_empty() { return }
-    let is_whole = result.source_errors.is_empty() && kept.any({ k => k.candidate.is_instant() })
+    let is_whole = result.source_errors.is_empty() && kept.any({ k => k.candidate.is_instant() && keeno.core.ranker.pick_best([k.candidate.clone()], caps) is .Some(_) })
     let text = std.json.encode(kept)
     if text.len() > MAX_LIST_BYTES { return }
     let room = MAX_LIST_BYTES - text.len()
@@ -262,8 +263,25 @@ priv fn keep_list(warmer: Warmer, key: str, result: keeno.net.racer.RaceResult, 
     }
 }
 
-/// Forgets the full lists with a torrent that TorBox wouldn't play: what it has changed since then.
-priv fn forget_torrent(warmer: Warmer, hash: str) {
-    // A hash is hex digits, which look the same in the text.
-    warmer.shelf.with { mut shelf => shelf.lists.retain { l => !l.streams.expose().contains(hash) } }
+/// Forgets what was kept under any of `keys`, for a client that wants to hear it again.
+priv fn forget_keys(warmer: Warmer, keys: Vec<str>) {
+    warmer.shelf.with { mut shelf =>
+        shelf.entries.retain { e => !keys.contains(e.key) }
+        shelf.lists.retain { l => !keys.contains(l.key) }
+    }
+}
+
+/// Forgets everything kept that has a stream its source won't give any more, by its address or by its
+/// torrent's hash. The next look then finds new links.
+priv fn forget_refused(state: State, named: std.Redacted<str>) {
+    let what = named.expose().to_owned()
+    if what.is_empty() { return }
+    // As it stands in the text of a list, quotes and all, so that no longer address matches.
+    let quoted = std.json.encode(what)
+    state.warmer.shelf.with { mut shelf =>
+        shelf.lists.retain { l => !l.streams.expose().contains(quoted) }
+        shelf.entries.retain { e => !e.streams.any({ s => std.Redacted.eq_str(s.url, what) || (s.info_hash ?? "") == what }) }
+    }
+    // TorBox's link to a torrent is used for a while, and this may be what was refused.
+    state.offers.with { mut offers => for o in mut offers { if (o.stream.info_hash ?? "") == what { o.link = .None } } }
 }

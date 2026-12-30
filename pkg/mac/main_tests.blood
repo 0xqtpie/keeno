@@ -2062,3 +2062,79 @@ test "the feed rings only for what matters, and ends with the app" {
     }
     assert feed_of("http://b:1") == "http://b:1" && feed_of("https://b") == ""
 }
+
+// ---------------------------------------------------------------- asking again
+
+/// `fresh` of every question for versions since the last look.
+priv fn freshness(mut s: AppState) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for a in asked(mut s) { if a is .Streams { fresh, .. } { out.push(fresh) } }
+    out
+}
+
+/// A brain from before `fresh`, which refuses fields it doesn't know.
+priv layer OldBrain(log: std.sync.Channel<str>): keeno.net.HttpsClient {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        let body = std.text.from_utf8_lossy(req.body.view_of())
+        let _ = log.send(body.clone())
+        if body.contains("\"fresh\"") { return keeno.net.Response { status: 400, body: std.bytes.of_str("{\"error\":\"the body is not valid: `fresh` should be a known field\"}") } }
+        keeno.net.Response { status: 200, body: std.bytes.of_str("{\"streams\":[],\"source_errors\":[]}") }
+    }
+}
+
+test "clicking an episode again to retry has the sources asked anew, and opening it doesn't" {
+    let s = at_home([show("s1"), card("m")])
+    let episodes = [EpisodeItem { id: "e$n", season: 1, episode: n, title: "T$n" } for n in 1..3u32]
+    send(mut s, [.OpenFilm { id: "m" }, .OpenFilm { id: "s1" }])
+    send(mut s, [.Brain { reply: .Media { film: show("s1"), seasons: [1], ratings: [], gen: s.dossier_gen, episodes } }, .PickEpisode { id: "e2" }])
+    assert freshness(mut s) == [false, false, false]
+    // Still looking.
+    send(mut s, [.PickEpisode { id: "e2" }])
+    assert freshness(mut s) == []
+    send(mut s, [.Brain { reply: .Streams { media_id: "s1", episode_id: .Some("e2"), streams: [], quick: false, gen: s.dossier_gen } }, .PickEpisode { id: "e2" }])
+    assert freshness(mut s) == [true]
+}
+
+test "only a request for fresh versions says so, and an older brain is asked without" {
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    provide { std.sys.Host, OldBrain(log) } {
+        let plain = BrainAsk.Streams { media_id: "m", episode_id: .None, quick: false, gen: 1 }
+        assert ask_brain(BRAIN, plain) is .Streams { .. }
+        let bodies = wire(log)
+        assert bodies.len() == 1 && !bodies[0].contains("fresh")
+        assert ask_brain(BRAIN, plain.renewed()) is .Streams { gen: 1, .. }
+        let again = wire(log)
+        assert again.len() == 2 && again[0].contains("\"fresh\":true") && again[1] == bodies[0]
+    }
+}
+
+/// Waits up to 5s for the film to open or fail, and returns whether it failed.
+priv fn gives_up(mut a: App) -> Option<bool> needs { keeno.player.Mpv, std.sys.Clock } {
+    let c = ui.Cmds.new<AppMsg>()
+    for _ in 0..500 {
+        a.update(.Player { msg: .News }, mut c)
+        if a.film is .Some(f) && (f.failed || f.play.duration.is_some()) { return .Some(f.failed) }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+@target(os: "macos")
+test "a film that wouldn't play is looked for anew the next time, once" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        for (path, is_bad) in [("/nowhere/film.mkv", true), (tone(60), false)] {
+            let p = keeno.player.Player.headless()?
+            let film = Screen.new("Film m")
+            film.player = .Some(p)
+            let a = App { state: at_home([card("m"), card("n")]), film: .Some(film), playing: .Some(Playable { path: "x", media_id: "m", title: "Film m", profile_id: "p2" }) }
+            p.load_url(path)?
+            assert gives_up(mut a) == .Some(is_bad)
+            a.stop()
+            a.state.outbox = []
+            // Another title's links are nobody's worry.
+            send(mut a.state, [.OpenFilm { id: "n" }, .OpenFilm { id: "m" }, .OpenFilm { id: "m" }])
+            assert freshness(mut a.state) == [false, is_bad, false]
+        }
+    }
+}

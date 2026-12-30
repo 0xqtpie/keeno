@@ -97,10 +97,15 @@ priv fn add_to_cache(config: Config, state: State, mut store: keeno.store.Store,
         .Torrent(hash) => keeno.brain.ssd_cache.Origin.Address(torrent_link(config, state, offer, hash)?)
         .Cached(_) | .Nowhere => fail missing("stream")
     }
+    let named = match offered(offer.stream) {
+        .Address(address) => address
+        .Torrent(hash) => std.Redacted.new(hash)
+        _ => std.Redacted.new("")
+    }
     let random = std.sys.Random.bytes(16) catch { _ => fail Refusal { status: 500, message: "the system gave no random bytes" } }
     let id = state.copier.add(keeno.brain.ssd_cache.Job {
         id: std.text.to_hex(random), stream_key: key.clone(), media_id: offer.title.media_id.clone(), episode_id: offer.title.episode_id.clone()
-        pinned: body.pinned ?? false, origin, expected_bytes: c.size_bytes, details: details_of(c)
+        pinned: body.pinned ?? false, origin, named, expected_bytes: c.size_bytes, details: details_of(c)
     }) ?? fail Refusal { status: 503, message: "too many films are waiting to be cached" }
 
     let deadline = std.sys.Clock.now() + COPY_WAIT_NS
@@ -120,10 +125,15 @@ priv fn add_to_cache(config: Config, state: State, mut store: keeno.store.Store,
     }
 }
 
+/// Makes the copies that were asked for until `stop` is set.
+pub fn run_copier(config: Config, state: State, stop: std.sync.WaitFlag) needs { keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    keeno.brain.ssd_cache.run(state.copier, state.readers, config.data_dir, config.cache_bytes, stop, { named => forget_refused(state, named) })
+}
+
 priv fn copy_refusal(why: keeno.brain.ssd_cache.Failure) -> Refusal {
     match why {
         .NoRoom => Refusal { status: 507, message: "it doesn't fit in the cache next to what is pinned or playing" }
-        .Unreachable => Refusal { status: 502, message: "its source didn't give the file" }
+        .Unreachable | .Refused => Refusal { status: 502, message: "its source didn't give the file" }
         .Disk => Refusal { status: 507, message: "the cache's disk is full or can't be written to" }
         .Library => Refusal { status: 503, message: "the library is busy, try again" }
         .Cancelled => Refusal { status: 409, message: "caching it was cancelled" }
