@@ -368,7 +368,8 @@ priv fn warm_up(port: u16, sent: std.sync.Shared<std.sync.Atomic<u64>>) -> str n
     std.sys.Clock.sleep(std.time.millis(400))
     let next = quoted_after(ask(port, "POST", "/api/v1/channels/$channel/next", "{}"), "\"id\":\"sf-")
     let before = count_of(sent)
-    if !ask(port, "POST", resolve, "{\"media_id\":\"seinfeld\",\"episode_id\":\"sf-$next\"}").contains("720p") { return "episode $next has no stream" }
+    // In the language of the channel's profile, which isn't the show's.
+    if !ask(port, "POST", resolve, "{\"media_id\":\"seinfeld\",\"episode_id\":\"sf-$next\",\"profile_id\":\"ada\"}").contains("720p") { return "episode $next has no stream" }
     // The second call looked for one more, whose request may arrive at any time.
     if count_of(sent) > before + 1 || before > 5 { return "the episode was looked for again" }
     "ok"
@@ -387,7 +388,7 @@ test "streams looked for ahead of time are there when somebody presses Play" {
             let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
             defer keeno.store.Store.close(move store)
             store.upsert_media(keeno.store.MediaItem { kind: .Series, imdb_id: .Some("tt0098904"), ..film("seinfeld", "Seinfeld") })?
-            store.upsert_profile(keeno.store.Profile { id: "ada", name: "Ada", kind: .Solo, letterboxd_handle: .None, avatar_color: "#c8a45c", created_at: 1 })?
+            store.upsert_profile(keeno.store.Profile { id: "ada", name: "Ada", kind: .Solo, letterboxd_handle: .None, avatar_color: "#c8a45c", created_at: 1, audio_pref: "ja" })?
             store.upsert_source(keeno.store.Source {
                 id: "slow", kind: .StremioAddon, name: "Slow", config_json: std.Redacted.new("{\"manifest_url\":\"https://slow.test/s3cret-config/manifest.json\"}")
                 enabled: true, priority: 1, created_at: 1
@@ -415,6 +416,99 @@ test "streams are forgotten after five minutes, and when the sources changed mea
     assert find_warm(warmer, "k", 100 + WARM_NS) is .None && find_warm(warmer, "other", 100) is .None
     forget_warm(warmer)
     assert find_warm(warmer, "k", 100) is .None && warmer.shelf.with { shelf => shelf.generation } == 1
+}
+
+/// Has the one addon answer from another place.
+priv fn answers_from(mut store: keeno.store.Store, host: str) needs { std.sys.Fs } fails { keeno.store.Error } {
+    store.upsert_source(keeno.store.Source {
+        id: "addon", kind: .StremioAddon, name: "Addon", config_json: std.Redacted.new("{\"manifest_url\":\"https://$host.test/s3cret-config/manifest.json\"}")
+        enabled: true, priority: 1, created_at: 1
+    })?
+}
+
+/// An addon at each of three places: a film this screen plays, one in Dolby Vision that it can't play, and
+/// one that is less sharp.
+priv fn addon_replies() -> Vec<Timed> {
+    let replies: Vec<Timed> = []
+    for (host, name) in [("good", "2160p WEB-DL"), ("dv", "2160p WEB-DL DV P5"), ("small", "720p WEB-DL")] {
+        replies.push(Timed { url: "https://$host.test/s3cret-config/stream/movie/tt0113277.json", body: std.bytes.of_str("{\"streams\":[{\"name\":\"[TB+] $name\",\"url\":\"https://cdn.test/$host\"}]}") })
+    }
+    replies
+}
+
+/// *Heat* on that screen.
+priv fn heat() -> ResolveRequest {
+    ResolveRequest { media_id: "heat", episode_id: .None, imdb_id: .None, kind: .None, season: .None, episode: .None, client_caps: CapsBody {}, profile_id: .None }
+}
+
+/// What Play would find for `body` without asking anybody.
+priv fn on_the_shelf(state: State, mut store: keeno.store.Store, body: ResolveRequest) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let kept = find_warm(state.warmer, warm_key(what_to_find(mut store, body)?, body.client_caps), std.sys.Clock.now())
+    if kept is .Some(w) { [s.candidate.title.clone() for s in w.streams] } else { [] }
+}
+
+/// Lines `body` up and looks for it, if it was lined up at all.
+priv fn look_ahead(dir: str, state: State, mut store: keeno.store.Store, body: ResolveRequest) needs { Services } fails { Refusal, keeno.store.Error, WarmFailure } {
+    let _ = state.warmer.queue(what_to_find(mut store, body)?, body, std.sys.Clock.now())
+    while state.warmer.jobs.try_recv() is .Ok(job) {
+        warm(config_for(dir), state, job)?
+        state.warmer.shelf.with { mut shelf => shelf.pending.remove(job.key) }
+    }
+}
+
+test "streams the screen can't play are not kept, so that Play looks for itself" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    provide { Bench, TimedHttps(addon_replies(), sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-ahead")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let state = State.new()
+        defer State.close(move state)
+        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+        defer keeno.store.Store.close(move store)
+        let body = heat()
+        answers_from(mut store, "dv")?
+        look_ahead(temp.path(), state, mut store, body)?
+        assert count_of(sent) == 1 && state.warmer.shelf.with { shelf => shelf.entries.is_empty() }
+    }
+}
+
+test "streams found ahead of time last five minutes from then, and nothing worse takes their place" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    provide { Bench, TimedHttps(addon_replies(), sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-ahead")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let state = State.new()
+        defer State.close(move state)
+        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+        defer keeno.store.Store.close(move store)
+        let body = heat()
+        answers_from(mut store, "good")?
+        look_ahead(temp.path(), state, mut store, body)?
+        let good = on_the_shelf(state, mut store, body)?
+        assert count_of(sent) == 1 && good.len() == 1
+
+        // Four minutes later the addon has lost that release for a moment, or returns the same link, which
+        // is no younger for that.
+        let found_at = std.sys.Clock.now() - 240_000_000_000
+        for host in ["dv", "small", "good"] {
+            state.warmer.shelf.with { mut shelf => for e in mut shelf.entries { e.since_ns = found_at } }
+            answers_from(mut store, host)?
+            look_ahead(temp.path(), state, mut store, body)?
+            assert on_the_shelf(state, mut store, body)? == good
+            assert state.warmer.shelf.with { shelf => shelf.entries.len() == 1 && shelf.entries[0].since_ns == found_at }
+        }
+        assert count_of(sent) == 1
+
+        // After five they are gone, and looked for afresh.
+        state.warmer.shelf.with { mut shelf => for e in mut shelf.entries { e.since_ns = found_at - 60_000_000_000 } }
+        assert on_the_shelf(state, mut store, body)?.is_empty()
+        look_ahead(temp.path(), state, mut store, body)?
+        assert count_of(sent) == 2 && on_the_shelf(state, mut store, body)? == good
+    }
 }
 
 // ---------------------------------------------------------------- the SSD cache
