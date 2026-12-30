@@ -247,6 +247,52 @@ test "a failed or slow cache check keeps the streams" {
     }
 }
 
+test "a torrent TorBox has told about isn't asked about again" {
+    let both = "{\"streams\":[{\"name\":\"2160p\",\"infoHash\":\"$HASH_A\"},{\"name\":\"1080p\",\"infoHash\":\"$HASH_B\"}]}"
+    let sent = counter()
+    let replies: Vec<Reply> = [
+        film("a", torrent("2160p", HASH_A), 0),
+        film("b", both, 200),
+        film("c", both, 400),
+        cache_check(HASH_A, "{\"success\":true,\"data\":[{\"hash\":\"$HASH_A\"}]}", 50),
+        cache_check(HASH_B, "{\"success\":true,\"data\":null}", 50),
+    ]
+    provide { std.tasks.Tasks.Deterministic, SlowHttps(move replies, sent.share()) } {
+        let query = Query { torbox: .Some(torbox()), ..film_query([addon("a", 0), addon("b", 1), addon("c", 0)]) }
+        let result = race(query, .Everything, DEADLINES)
+        assert result.source_errors.is_empty()
+        // As if each had been asked about for every addon: the first addon's, with TorBox's word.
+        assert [(s.addon_id.clone(), s.candidate.cached) for s in result.streams] == [("b", true), ("b", false)]
+    }
+    // Three addons and two checks.
+    assert sent.with({ n => n.load(.Relaxed) }) == 5
+    std.sync.Shared.release_atomic(move sent)
+}
+
+test "half an answer from TorBox plays, and is still reported" {
+    // 150 torrents make two batches, and the second one fails.
+    let entries: Vec<str> = []
+    let hashes: Vec<str> = []
+    for i in 0..150 {
+        let hash = ""
+        std.text.push_u64_pad_start(mut hash, i, 40, std.text.Char('0'))
+        entries.push("{\"name\":\"1080p\",\"infoHash\":\"$hash\"}")
+        hashes.push(hash)
+    }
+    let replies: Vec<Reply> = [
+        film("a", "{\"streams\":[${std.text.join(entries, ",")}]}", 0),
+        cache_check(std.text.join(hashes.slice(0, 100), ","), "{\"success\":true,\"data\":[{\"hash\":\"${hashes[7]}\"}]}", 50),
+        Reply { status: 429, ..cache_check(std.text.join(hashes.slice(100, 150), ","), "", 10) },
+    ]
+    provide { std.tasks.Tasks.Deterministic, SlowHttps(move replies, counter()) } {
+        let result = race(Query { torbox: .Some(torbox()), ..film_query([addon("a", 0)]) }, .FirstPick, DEADLINES)
+        assert result.streams.len() == 150
+        assert result.streams[0].info_hash == .Some(hashes[7].clone()) && result.streams[0].candidate.is_instant()
+        assert !result.streams[1].candidate.is_instant()
+        assert result.source_errors == [SourceError { addon_id: "a", failure: .TorBox(.Status { code: 429 }) }]
+    }
+}
+
 test "the same file from two addons is listed once, as cached if either says so" {
     let replies: Vec<Reply> = [
         film("a", linked("2160p", "https://cdn.test/same"), 0),

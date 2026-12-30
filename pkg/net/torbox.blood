@@ -8,6 +8,10 @@ namespace keeno.net.torbox
 /// Hashes asked about in one request. TorBox takes them in the URL, which must stay short.
 const HASHES_PER_REQUEST: u64 = 100
 
+/// Cache checks at the same time. Each one keeps a thread of the task pool busy while it waits, and there
+/// are about as many as processors: with more, TorBox being slow would keep everybody else waiting too.
+const CHECKS_AT_ONCE: u64 = 5
+
 @derive(std.Show)
 pub struct TorBoxConfig {
     pub api_key: std.Redacted<str>
@@ -53,35 +57,104 @@ pub struct CloudTorrent {
     pub files: Vec<CloudFile>
 }
 
-/// Which of `hashes` TorBox can play at once. Every valid hash is in the result, in lowercase;
-/// anything that is not 40 hex digits is left out.
-pub fn check_cached(config: TorBoxConfig, hashes: Vec<str>) -> std.SecureMap<str, bool>
-    needs { keeno.net.HttpsClient } fails { Error } {
-    let cached = keyed_map<bool>(config.api_key.expose())
+/// What TorBox said about some torrents.
+pub struct CacheCheck {
+    /// Whether TorBox can play each torrent at once, by its hash in lowercase. Those it gave no answer
+    /// about are missing.
+    pub cached: std.SecureMap<str, bool>
+    /// Why some are missing.
+    pub failure: Option<Error>
+}
+
+/// Shares out the cache checks that may run at once among all who look for streams. Has to be released.
+pub struct Turns { priv free: std.sync.Shared<std.sync.Semaphore>, priv at_once: u64 }
+
+pub fn Turns.new() -> Turns { Turns { free: std.sync.Shared.new(std.sync.Semaphore.new(CHECKS_AT_ONCE)), at_once: CHECKS_AT_ONCE } }
+
+/// One batch after another, for what nobody waits for.
+pub fn Turns.one_by_one() -> Turns { Turns { free: std.sync.Shared.new(std.sync.Semaphore.new(1)), at_once: 1 } }
+
+pub fn Turns.share(turns: Turns) -> Turns { Turns { free: turns.free.share(), at_once: turns.at_once } }
+
+pub fn Turns.release(move turns: Turns) {
+    let Turns { free, at_once: _ } = move turns
+    std.sync.Shared.release(move free)
+}
+
+/// Asks which of `hashes` TorBox can play at once. Anything that is not 40 hex digits is left out.
+/// Never fails: a batch that goes wrong costs only its own hashes.
+pub fn check_cached(config: TorBoxConfig, hashes: Vec<str>, turns: Turns) -> CacheCheck
+    needs { keeno.net.HttpsClient, std.tasks.Tasks } {
+    let asked = keyed_map<bool>(config.api_key.expose())
     let wanted: Vec<str> = []
     for given in hashes {
         let .Some(hash) = keeno.net.stremio.normal_hash(given) else { continue }
-        if cached.contains_str(hash) { continue }
-        cached.insert(hash.clone(), false)
+        if asked.contains_str(hash) { continue }
+        asked.insert(hash.clone(), true)
         wanted.push(hash)
     }
-    let from: u64 = 0
-    while from < wanted.len() {
-        let to = std.num.min(from + HASHES_PER_REQUEST, wanted.len())
-        let batch = std.text.join(wanted.slice(from, to), ",")
-        let body = fetch(config, "torrents/checkcached?hash=$batch&format=list")?
-        let doc = read_json(body)?
-        // `data` is null when nothing is cached.
-        if doc.root().get("data") is .Some(data) {
-            let it = data.elems()
-            while it.next(data) is .Some(entry) {
-                let .Some(hash) = keeno.net.stremio.normal_hash(text_field(entry, "hash")) else { continue }
-                if cached.contains_str(hash) { cached.insert(hash, true) }
-            }
+    let batches = (wanted.len() + HASHES_PER_REQUEST - 1) / HASHES_PER_REQUEST
+    let next = std.sync.Atomic.new<u64>(0)
+    let refused = std.sync.Atomic.new<bool>(false)
+    let check = std.sync.Mutex.new(CacheCheck { cached: keyed_map<bool>(config.api_key.expose()), failure: .None })
+    let _ = std.tasks.for_n_bounded(std.num.min(batches, turns.at_once), CHECKS_AT_ONCE, { worker =>
+        while next.load(.Relaxed) < batches && !refused.load(.Relaxed) {
+            if !check_next(config, wanted, turns, worker == 0, next, refused, check) { break }
         }
-        from = to
+    })
+    std.sync.Mutex.into_inner(move check)
+}
+
+/// Asks about the next batch of `wanted`, if it is this worker's turn. The first worker never waits for
+/// one, so nobody is slower for what others ask. False when the worker should stop: after a failure the
+/// others go on without it, so that TorBox being down costs no more than one round.
+priv fn check_next(
+    config: TorBoxConfig, wanted: Vec<str>, turns: Turns, is_first: bool
+    next: std.sync.Atomic<u64>, refused: std.sync.Atomic<bool>, check: std.sync.Mutex<CacheCheck>
+) -> bool needs { keeno.net.HttpsClient } {
+    let has_turn = turns.free.with { free => if is_first { free.try_acquire(1) } else { free.acquire_timeout(1, std.time.millis(10)) } }
+    if !has_turn && !is_first { return true }
+    defer { if has_turn { turns.free.with { free => free.release(1) } } }
+    let from = next.fetch_add(1, .Relaxed) * HASHES_PER_REQUEST
+    if from >= wanted.len() { return false }
+    let batch = wanted.slice(from, std.num.min(from + HASHES_PER_REQUEST, wanted.len()))
+    let answer = try check_batch(config, batch)
+    if answer is .Err(e) && !is_passing(e) { refused.store(true, .Relaxed) }
+    check.with { mut check =>
+        match answer {
+            .Ok(found) => {
+                for hash in batch { check.cached.insert(hash.clone(), false) }
+                for hash in found { if check.cached.contains_str(hash) { check.cached.insert(hash.clone(), true) } }
+            }
+            .Err(e) => if check.failure is .None { check.failure = .Some(e) }
+        }
     }
-    cached
+    answer.is_ok()
+}
+
+/// Whether the next batch may fare better. After a refusal, such as 429 or a wrong key, TorBox wants
+/// to be left alone, and one that hangs would only be waited for again. A cancelled request times out too.
+priv fn is_passing(error: Error) -> bool {
+    match error {
+        .Status { code } => code >= 500
+        .Unreachable | .BadJson => true
+        _ => false
+    }
+}
+
+/// Those of `hashes` that TorBox has, and any others it names.
+priv fn check_batch(config: TorBoxConfig, hashes: Vec<str>) -> Vec<str>
+    needs { keeno.net.HttpsClient } fails { Error } {
+    let body = fetch(config, "torrents/checkcached?hash=${std.text.join(hashes, ",")}&format=list")?
+    let doc = read_json(body)?
+    let found: Vec<str> = []
+    // `data` is null when nothing is cached.
+    let .Some(data) = doc.root().get("data") else { return found }
+    let it = data.elems()
+    while it.next(data) is .Some(entry) {
+        if keeno.net.stremio.normal_hash(text_field(entry, "hash")) is .Some(hash) { found.push(hash) }
+    }
+    found
 }
 
 /// The user's cloud library. Entries without an id are left out.
