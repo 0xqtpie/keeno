@@ -1,7 +1,8 @@
 /// `keeno.store`: where Keeno keeps profiles, media, and watch state.
 ///
 /// [[Store.open]] returns one SQLite connection in WAL mode. Each thread or process opens its own;
-/// readers never block the writer, and writers queue for up to [[BUSY_TIMEOUT_MS]].
+/// readers never block the writer, and writers queue for up to [[BUSY_TIMEOUT_MS]]. A process checks
+/// the file once with [[Store.open]], then opens further connections with [[Store.reopen]].
 namespace keeno.store
 
 /// How long a write, or a whole [[Store.open]], waits for other connections before failing `Busy`.
@@ -54,6 +55,9 @@ pub fn db_path(data_dir: str) -> str {
 /// Open the database at `path`, creating and migrating it as needed. The database and its sidecar
 /// files are made readable only by their owner, even if they already existed with a looser mode.
 /// Fails `Busy` if other connections keep it from finishing within [[BUSY_TIMEOUT_MS]].
+///
+/// Checks every page first, and every index against its table, so a damaged file fails here and is
+/// not written to. That takes longer the larger the library is: see [[Store.reopen]].
 pub fn Store.open(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     Store.open_with_timeout_ms(path, BUSY_TIMEOUT_MS)?
 }
@@ -61,11 +65,32 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails 
 /// [[Store.open]] with its own limit on the total time spent waiting for other connections. Writes
 /// on the opened store still wait [[BUSY_TIMEOUT_MS]].
 pub fn Store.open_with_timeout_ms(path: str, timeout_ms: i64) -> Store needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    open_within(path, .Everything, timeout_ms)?
+}
+
+/// Another connection to a database that this process has already opened with [[Store.open]]. Takes
+/// the same short time whatever the size of the library, because it checks only the file's header and
+/// schema.
+///
+/// What that gives up, should the file be damaged or replaced while the process runs:
+/// - A damaged page fails the statement that reads it, not the open. Whatever doesn't touch that page
+///   keeps working.
+/// - Indexes are taken to agree with their tables. One that doesn't can hide a row, or let a write
+///   past a `UNIQUE` or foreign key rule, until the next [[Store.open]].
+pub fn Store.reopen(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    open_within(path, .HeaderAndSchema, BUSY_TIMEOUT_MS)?
+}
+
+/// How much of the file an open reads before it trusts it.
+@derive(Copy)
+priv enum Check { Everything, HeaderAndSchema }
+
+priv fn open_within(path: str, check: Check, timeout_ms: i64) -> Store needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let deadline = deadline_after(timeout_ms)
     create_private(path)?
     // Each attempt waits only briefly, then lets go of its locks so that other openers can finish.
     loop {
-        match move (try open_now(path, deadline)) {
+        match move (try open_now(path, check, deadline)) {
             .Ok(s) => return move s,
             .Err(.Busy) => {
                 let left = time_left(deadline)
@@ -96,10 +121,16 @@ pub fn Store.schema_version(mut s: Store) -> u64 needs { std.sys.Fs } fails { Er
     applied_version(mut s.db)?
 }
 
-priv fn open_now(path: str, deadline: u64) -> Store needs { std.sys.Clock, std.sys.Fs } fails { Error } {
-    let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail open_error(e) }
+priv fn open_now(path: str, check: Check, deadline: u64) -> Store needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let db = try {
+        match check {
+            .Everything => bsqlite.Database.open_rw(path)?
+            .HeaderAndSchema => bsqlite.Database.open_rw_trusted(path)?
+        }
+    } catch { e => fail open_error(e) }
     errdefer bsqlite.Database.close(move db)
     enable_wal(mut db, deadline)?
+    if check is .Everything { check_indexes(mut db)? }
     prepare(mut db, deadline)?
     make_private(path)?
     Store { db: move db }
@@ -170,6 +201,14 @@ priv fn enable_wal(mut db: bsqlite.Database, deadline: u64) needs { std.sys.Fs }
     let mode = fetch(mut db, "PRAGMA journal_mode", [])?
     let .Some(row) = mode.get(0) else { fail .WalUnavailable }
     if text_at(row, 0)? != "wal" { fail .WalUnavailable }
+}
+
+/// Fail unless every index agrees with its table. Opening a file checks every page, but doesn't
+/// compare the two.
+priv fn check_indexes(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    let found = fetch(mut db, "PRAGMA integrity_check", [])?
+    let .Some(row) = found.get(0) else { fail .Engine { error: .Corrupt } }
+    if text_at(row, 0)? != "ok" { fail .Engine { error: .Corrupt } }
 }
 
 /// Run SQL that takes no values. Only fixed text from this package belongs here.
