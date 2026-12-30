@@ -1,0 +1,232 @@
+/// The phone as a remote when its connection breaks: it says so, comes back by itself, shows what
+/// happened meanwhile, and never does anything twice.
+namespace keeno.brain.pwa
+
+/// A daemon with one film, and the page open and connected to it for ten seconds. `place` is how far the film was watched, at
+/// `at` by the daemon's clock. `throws` answers orders.
+priv const REMOTE: str = r#"
+let place = 1000, at = 5, throws = () => [200, { command: '', listeners: 2 }], home = () => null, up = true;
+net = (path, options, times) => {
+  if (!up) return 'fail';
+  if (path.endsWith('/profiles')) return [200, { profiles: [{ id: 'ana', name: 'Ana', kind: 'solo', created_at: 1 }] }];
+  if (path.includes('/home')) return home(times) || [200, { hero: [], shelves: [{ items: [{ id: 'film', title: 'Film', progress: { position_sec: place, duration_sec: 8000, episode_id: null, last_watched_at: at } }] }] }];
+  if (path.includes('/remote/throw')) return throws(JSON.parse(options.body), times);
+  return [404, { error: 'no such thing' }];
+};
+const go = id => document.getElementById(id).click();
+const orders = () => asksFor('/remote/throw');
+/** Ten seconds in which a daemon from this version or, without `beats`, an older one is there. */
+function arrive(beats = true) { pass(0); line().open(); if (beats) line().say('beat'); pass(10000); }
+"#
+
+priv fn remote(steps: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError, std.sys.Nonzero } { browse(REMOTE, steps)? }
+
+test "a page whose connection drops connects again by itself, and shows what it missed" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive();
+            check('at first', [text('link'), text('now-at'), asksFor('/home').length], ['Live', '16:40', 1]);
+            line().fail();
+            check('dropped', text('link'), 'Offline');
+            [place, at] = [5000, 9];
+            pass(1300);
+            check('a second one within 1.3 s', sources.length, 2);
+            line().open(); pass(0);
+            check('back', [text('link'), text('now-at'), asksFor('/home').length], ['Live', '1:23:20', 2]);
+            line().say('beat'); pass(5000);
+            check('loaded once', asksFor('/home').length, 2);
+        "#)? == "ok"
+    }
+}
+
+test "phones that lose the daemon together don't come back together" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive();
+            const found = new Set();
+            for (let i = 0; i < 20; i++) { const from = clockMs; line().fail(); while (line().readyState === 2) pass(1); found.add(clockMs - from); check('soon', clockMs - from >= 300 && clockMs - from <= 1301, true); line().open(); pass(6000); }
+            check('at moments of their own', found.size > 10, true);
+            // One that doesn't come back is asked for less often.
+            line().fail(); pass(60000);
+            const before = sources.length;
+            for (let i = 0; i < 60; i++) { line().fail(); pass(1000); }
+            check('tries in a minute', sources.length - before >= 20 && sources.length - before <= 30, true);
+        "#)? == "ok"
+    }
+}
+
+test "silence is noticed while somebody looks, and only from a daemon that beats" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive(); line().say('beat');
+            pass(20000);
+            check('one beat late is no reason', [sources.length, text('link')], [1, 'Live']);
+            pass(1000);
+            check('silent', text('link'), 'Offline');
+            pass(1300); check('another', sources.length, 2);
+            // The browser put the call on a dead connection.
+            pass(4300); pass(1300); check('and another', sources.length, 3);
+            [place, at] = [5000, 9];
+            line().open(); line().say('beat'); pass(0);
+            check('right', [text('link'), text('now-at')], ['Live', '1:23:20']);
+            for (let i = 0; i < 20; i++) { pass(15000); line().say('beat'); }
+            check('nothing more', [sources.length, asksFor('/home').length], [3, 2]);
+            // In a pocket.
+            hidden = true; pass(600000); check('nothing while hidden', sources.length, 3);
+            [place, at] = [6000, 12];
+            hidden = false; heardBy.visibilitychange();
+            check('at once', sources.length, 4);
+            line().open(); pass(0); check('right again', text('now-at'), '1:40:00');
+        "#)? == "ok"
+        assert remote(r#"
+            arrive(false); pass(3600000);
+            check('an older daemon says nothing for an hour', [sources.length, text('link')], [1, 'Live']);
+            hidden = true; pass(60000); hidden = false; heardBy.visibilitychange();
+            check('but a phone that wakes up asks', sources.length, 2);
+        "#)? == "ok"
+    }
+}
+
+test "a connection lost while what was missed is still loading isn't taken for up to date" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive(); line().fail(); pass(1300);
+            home = times => times === 2 ? [200, { hero: [], shelves: [] }, 3000] : null;
+            line().open(); pass(1000);
+            line().fail(); [place, at] = [5000, 9];
+            pass(1300); line().open(); pass(3000);
+            check('loaded again', [asksFor('/home').length, text('now-at')], [3, '1:23:20']);
+        "#)? == "ok"
+    }
+}
+
+test "a phone that wakes up while it waits to connect doesn't connect twice" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive(); line().fail(); heardBy.online();
+            check('at once', sources.length, 2);
+            line().open(); line().say('beat'); pass(10000);
+            check('and that is all', [sources.length, text('link')], [2, 'Live']);
+        "#)? == "ok"
+    }
+}
+
+test "a phone that was away for a moment keeps its connection" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive(); line().say('beat'); hidden = true; pass(10000); hidden = false; heardBy.visibilitychange(); heardBy.online(); pass(1000);
+            check('same', [sources.length, asksFor('/home').length], [1, 1]);
+        "#)? == "ok"
+    }
+}
+
+test "what was missed is loaded even if that fails at first" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive(); line().fail(); pass(1300);
+            home = times => times === 2 ? 'hang' : times === 3 ? [503, { error: 'busy' }] : null;
+            [place, at] = [5000, 9];
+            line().open(); line().say('beat'); pass(4100);
+            check('two tries', [asksFor('/home').length, text('now-at')], [3, '16:40']);
+            pass(11000); line().say('beat'); pass(0);
+            check('the next beat', [asksFor('/home').length, text('now-at')], [4, '1:23:20']);
+        "#)? == "ok"
+        // So is what a page asked for first, when it was opened.
+        assert browse(std.text.replace(REMOTE, "home = () => null", "home = times => times === 1 ? [503, { error: 'busy' }] : null"), r#"
+            pass(0); line().open(); line().say('beat'); pass(0);
+            check('loaded', [asksFor('/home').length, text('now-at')], [2, '16:40']);
+        "#)? == "ok"
+        // A page opened while the daemon was down has nothing at all.
+        assert browse(std.text.replace(REMOTE, "up = true", "up = false"), r#"
+            up = true; pass(100); line().fail(); pass(2300); line().open(); pass(0);
+            check('everything', [document.getElementById('profiles').children.length, document.getElementById('shelf').children.length, text('now-at')], [1, 1, '16:40']);
+        "#)? == "ok"
+    }
+}
+
+test "a place that was heard live isn't undone by an older one, whatever the phone's clock says" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive();
+            line().say('watch_progress', { media_id: 'film', episode_id: null, position_sec: 3000, duration_sec: 8000, completed: false, watched_at: 50 });
+            line().say('remote_command', { command: 'pause' });
+            line().say('remote_command', { command: 'seek', seek_by_sec: 100 });
+            [place, at] = [3000, 50];
+            line().fail(); pass(1300); line().open(); pass(0);
+            check('kept', text('now-at'), '51:40');
+            [place, at] = [4000, 51];
+            line().fail(); pass(2300); line().open(); pass(0);
+            check('news', [text('now-at'), text('now-label')], ['1:06:40', 'Paused']);
+        "#)? == "ok"
+    }
+}
+
+test "an order without an answer goes out once more, by the same number and on a new connection" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive();
+            throws = (order, times) => times === 1 ? 'hang' : [200, { command: 'seek', listeners: 2 }];
+            go('ahead'); pass(2499);
+            check('not yet', orders().length, 1);
+            pass(1); check('a new connection first', [sources.length, orders().length, orders()[0].signal.aborted], [2, 1, true]);
+            line().open(); line().say('beat'); pass(100);
+            const [first, second] = orders();
+            check('twice', [orders().length, second.body, second.headers['Keeno-Order'] === first.headers['Keeno-Order'], first.headers['Keeno-Again'], second.headers['Keeno-Again']], [2, first.body, true, undefined, '1']);
+            pass(60000); check('never three times', orders().length, 2);
+            go('ahead'); pass(0);
+            check('a new number', orders()[2].headers['Keeno-Order'] === first.headers['Keeno-Order'], false);
+        "#)? == "ok"
+        // Without any answer it says so, and buttons work again.
+        assert remote(r#"
+            arrive(); throws = () => 'hang'; go('ahead'); pass(13600);
+            check('given up', [orders().length, orders()[1].signal.aborted, text('toast').startsWith("Keeno isn't answering")], [2, true, true]);
+        "#)? == "ok"
+        // An answer is an answer, also a refusal.
+        assert remote(r#"
+            arrive(); throws = () => [400, { error: 'no' }]; go('ahead'); pass(9000);
+            check('refused', [orders().length, text('toast'), sources.length], [1, 'No.', 1]);
+        "#)? == "ok"
+    }
+}
+
+test "an older daemon, which can't tell a repeated order, never gets one" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive(false); throws = () => 'hang'; go('ahead'); pass(9999);
+            check('one', [orders().length, orders()[0].headers['Keeno-Order'], orders()[0].signal.aborted], [1, undefined, false]);
+            pass(1); check('and a limit', [orders()[0].signal.aborted, text('toast').startsWith("Keeno isn't answering")], [true, true]);
+            pass(60000); check('still one', orders().length, 1);
+        "#)? == "ok"
+        // Nor does one that took the place of a newer one.
+        assert remote(r#"
+            arrive(); line().fail(); pass(1300); line().open(); throws = () => 'hang'; go('ahead'); pass(60000);
+            check('one', orders().length, 1);
+        "#)? == "ok"
+    }
+}
+
+test "the play button says what it wants if the phone knows, and toggles if it can only guess" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive();
+            const last = () => { const all = orders(); return all[all.length - 1].body.action; };
+            go('toggle'); check('knows nothing', last(), 'toggle_pause');
+            line().say('remote_command', { command: 'toggle_pause' });
+            go('toggle'); check('the opposite of a guess', last(), 'toggle_pause');
+            line().say('now_playing', { media_id: 'film', episode_id: null });
+            go('toggle'); check('plays', last(), 'pause');
+            go('toggle'); check('two presses before it is heard', last(), 'pause');
+            line().say('remote_command', { command: 'pause' });
+            go('toggle'); check('paused', last(), 'play');
+            line().say('remote_command', { command: 'play' });
+            line().say('remote_command', { command: 'toggle_pause' });
+            go('toggle'); check('the opposite of a fact', last(), 'play');
+            line().say('remote_command', { command: 'play' });
+            for (let i = 0; i < 6; i++) { pass(15000); line().say('beat'); }
+            go('toggle'); check('somebody may have paused at the Mac since', last(), 'toggle_pause');
+            line().say('remote_command', { command: 'play' });
+            line().fail(); pass(1300); line().open();
+            go('toggle'); check('or while the line was down', last(), 'toggle_pause');
+        "#)? == "ok"
+    }
+}

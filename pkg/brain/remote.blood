@@ -198,6 +198,43 @@ priv struct ThrowReply {
 /// Furthest jump: a day.
 priv const MAX_JUMP_SEC: f64 = 86_400.0
 
+/// The header in which a phone numbers its orders. Sent twice, an order is carried out once.
+priv const ORDER_HEADER: str = "Keeno-Order"
+
+/// The header that says an order was sent before and got no answer.
+priv const AGAIN_HEADER: str = "Keeno-Again"
+
+/// Orders remembered at once.
+priv const MAX_ORDERS: u64 = 256
+
+/// How long after starting a daemon can't know what the one before it did: 15 seconds. A phone sends
+/// an order again after 3.5 at most, and gives up ten later.
+priv const FORGETFUL_NS: u64 = 15_000_000_000
+
+/// The number of an order, if it has one.
+priv fn order_number(req: http.Request) -> Option<str> fails { Refusal } {
+    let number = req.header(ORDER_HEADER) ?? return .None
+    if number.is_empty() || number.len() > 64 || !std.bytes.of_str(number).all({ b => std.text.is_ascii_alnum(b) }) {
+        fail bad("an order's number takes 1 to 64 letters and digits")
+    }
+    .Some(number.clone())
+}
+
+/// Whether the order is a new one, and from then on it isn't.
+priv fn is_new_order(config: Config, state: State, number: str, is_again: bool, now_ns: u64) -> bool fails { Refusal } {
+    let known = state.orders.with { orders => orders.contains(number) }
+    if !known && is_again && now_ns < config.started_ns + FORGETFUL_NS {
+        fail Refusal { status: 409, message: "Keeno has just started again and may have done that already. Press again if not" }
+    }
+    // Looked up again, since the same order may be under way twice.
+    state.orders.with { mut orders =>
+        if orders.contains(number) { return false }
+        if orders.len() >= MAX_ORDERS { let _ = orders.try_remove(0) }
+        orders.push(number.clone())
+        true
+    }
+}
+
 /// Passes an order on to whoever listens to the event feed.
 priv fn throw_to_player(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
     http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
@@ -230,6 +267,10 @@ priv fn throw_to_player(config: Config, state: State, mut store: keeno.store.Sto
         if body.channel_id is .Some(id) { pick_channel(state, mut store, mut order, id)? }
     }
     let command = order.command.clone()
+    // Last, so that an order that is refused above can be sent again.
+    if order_number(req)? is .Some(number) && !is_new_order(config, state, number, req.header(AGAIN_HEADER) is .Some(_), std.sys.Clock.now())? {
+        return http.Response.json(200, ThrowReply { command, listeners: http.SseHub.subscriber_count(keeno.brain.sse.TOPIC) })
+    }
     let listeners = keeno.brain.sse.publish(.RemoteCommand(order))
     http.Response.json(200, ThrowReply { command, listeners })
 }
