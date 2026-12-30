@@ -85,8 +85,9 @@ test "without controls on screen there are no timers" {
         assert wakes(s) == (true, false)
         s.stirred = false
         assert wakes(s) == (true, true)
+        // Over a paused film they stay up, and wait for nothing.
         s.play.paused = true
-        assert wakes(s) == (false, true)
+        assert wakes(s) == (false, false)
         s.play.paused = false
         s.on(.Drag { at: 0.5 })
         s.stirred = false
@@ -227,7 +228,8 @@ test "arrow keys skip from where the film is, not from where the screen last saw
                 assert rests_at(p, want)?
                 assert s.osd
                 // Bringing the controls back reads the player first, so they show the new place.
-                if !osd { assert s.position() == want }
+                // The player may be there already, and says so to the sample.
+                if !osd { assert std.f64.abs(s.position() - want) < 0.01 }
             }
         }
     }
@@ -891,7 +893,7 @@ test "Setup makes a new household" {
 
 test "every screen draws at every size, with and without anything to show" {
     for (w, h) in [(1280.0f32, 800.0f32), (2560.0, 1440.0), (700.0, 460.0)] {
-        for screen in ["home", "dossier", "channels", "library", "match", "search", "setup", "discover", "search-grid"] {
+        for screen in ["home", "dossier", "channels", "library", "match", "search", "setup", "discover", "search-grid", "pair"] {
             for bare in [false, true] {
                 let s = sample_screen(screen, "")
                 if bare {
@@ -1236,6 +1238,7 @@ test "the command line picks a film, a preview, or the app" {
     assert start(["--film", "br2049", "--preview-dossier"]) == .Sample { screen: "dossier", film: "br2049" }
     assert start(["--preview-osd", "--headless-render", "o.png"]) == .Osd { view: .Bar } && start(["--preview-miniplayer"]) == .Osd { view: .Mini }
     assert start(["--preview-osd-tracks"]) == .Osd { view: .Tracks } && start(["--preview-hold"]) == .Osd { view: .Hold } && start(["--preview-osd-waiting"]) == .Osd { view: .Waiting }
+    assert start(["--preview-pair"]) == .Sample { screen: "pair", film: "" }
     assert start(["--preview-discover"]) == .Sample { screen: "discover", film: "" } && start(["--preview-search-grid"]) == .Sample { screen: "search-grid", film: "" }
     for bad in [["--play"].to_vec(), ["--brain", "b:1"], ["--art-dir"]] { assert start(bad) == .Usage }
     assert read_args(["--art-dir", "/art", "--preview-home"]).1 == .Some("/art")
@@ -1818,7 +1821,7 @@ test "a long Library is given its pictures as it is scrolled, within one budget"
     assert g.peak <= MAX_LIVE_TEXTURES
 }
 
-test "titles with files on this Mac are under LOCAL SSD" {
+test "titles with files on this Mac are under LOCAL" {
     let (new, old, away) = (card_json("new", ""), card_json("old", ""), card_json("away", ""))
     let home = "{\"profile_id\":\"p2\",\"hero\":[$new,$old],\"shelves\":[{\"kind\":\"acclaimed\",\"title\":\"A\",\"items\":[$old,$away,$new]},{\"kind\":\"recently_added\",\"title\":\"Recently Added\",\"items\":[$new]}]}"
     let dossier: fn(str, str) -> str = { media, files => "{\"media\":$media,\"cinematographer\":null,\"overview\":null,\"episodes\":[],\"local_files\":[$files],\"letterboxd\":[]}" }
@@ -2033,7 +2036,7 @@ test "the newest title is warmed first, and none is lost" {
     std.sync.Channel.release(move log)
 }
 
-test "CACHE TO SSD keeps the picked version, and says how it went" {
+test "CACHE LOCALLY keeps the picked version, and says how it went" {
     let log = std.sync.Channel.unbounded<str>()
     defer std.sync.Channel.release(move log)
     let step: fn(AppState) -> Option<CacheStep> = { s => if s.dossier is .Some(d) { .Some(d.cache) } else { .None } }
@@ -2055,13 +2058,13 @@ test "CACHE TO SSD keeps the picked version, and says how it went" {
             assert asks.len() == 1 && step(s) == .Some(CacheStep.Saving)
             send(mut s, [.Brain { reply: ask_brain(BRAIN, asks[0]) }])
             assert step(s) == .Some(want) && s.notice.contains(told) && s.notice.is_empty() == told.is_empty()
-            assert wire(log) == ["POST /api/v1/cache {\"stream_token\":\"t2\",\"media_id\":\"m\",\"pinned\":true}"]
+            assert wire(log) == ["POST /api/v1/cache {\"stream_token\":\"t2\",\"media_id\":\"m\",\"pinned\":false}"]
             // A dossier opened since is about another film.
             send(mut s, [.OpenFilm { id: "m" }, .Brain { reply: .Cached { media_id: "m", copy: .UnderWay, gen: 1 } }])
             assert step(s) == .Some(if want is .Saved { CacheStep.Saved } else { .No })
         }
     }
-    assert [c.label() for c in [CacheStep.No, .Saving, .Copying, .Saved]] == ["CACHE TO SSD", "CACHING TO SSD", "CACHING TO SSD", "CACHED TO SSD"]
+    assert [c.label() for c in [CacheStep.No, .Saving, .Copying, .Saved]] == ["CACHE LOCALLY", "CACHING LOCALLY", "CACHING LOCALLY", "CACHED LOCALLY"]
     // A file here needs no copy, and a sample can't have one.
     let s = at_home([card("m")])
     send(mut s, [.OpenFilm { id: "m" }, .Brain { reply: .Streams { media_id: "m", episode_id: .None, streams: [on_disk("m")], quick: false, gen: 1 } }])
@@ -2449,6 +2452,8 @@ test "the feed rings only for what matters, and ends with the app" {
         let port = std.sys.Net.local_port(listener)?
         let bell = open_bell()?
         defer std.sys.Net.close_quiet(move bell)
+        let ring_of_keys = KeyRing.open("")
+        defer KeyRing.close(move ring_of_keys)
         let brains = std.sync.Channel.unbounded<str>()
         let orders = std.sync.Channel.unbounded<FeedEvent>()
         let go = std.sync.Channel.unbounded<bool>()
@@ -2459,7 +2464,7 @@ test "the feed rings only for what matters, and ends with the app" {
         scope {
             let server = fork { serve_feed(listener, "event: progress\ndata: {}\n\n", "event: remote_command\ndata: {\"command\":\"pause\"}\n\n", go) }
             let quit = std.tasks.scope_token()
-            let reader = fork { follow(brains, orders, bell, quit) }
+            let reader = fork { follow(ring_of_keys, brains, orders, bell, quit) }
             let _ = brains.send("http://127.0.0.1:$port")
             // The first ring is about whatever happened before the feed was open.
             let caught_up = rings(bell, 3000)

@@ -24,6 +24,12 @@ priv struct Net {
     ranges: bool = true
     /// From this opening on, counted from 0, it can't any more, and sends the whole film.
     loses_ranges: u64 = 1_000
+    /// Until this opening, counted from 0, it refuses to send what lies between these bytes.
+    gap_until: u64 = 0
+    gap_from: u64 = 0
+    gap_to: u64 = 0
+    /// Hangs up at `stops_at` instead of falling silent.
+    breaks: bool = false
     /// Serves this HLS playlist at the film's address, and the film itself, `part.ts`, next to it.
     playlist: str = ""
 }
@@ -63,6 +69,10 @@ priv fn answer(conn: std.os.Fd, net: Net, seen: Seen) -> () needs { std.sys.Cloc
         std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 ${net.refusal}"))?
         return
     }
+    if turn < net.gap_until && from >= net.gap_from && from < net.gap_to {
+        std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 ${net.refusal}"))?
+        return
+    }
     if turn < net.mute { hold(conn)?; return }
     let ranges = net.ranges && (from > 0 || turn < net.loses_ranges)
     if ranges && request.contains(CHECK) {
@@ -80,6 +90,7 @@ priv fn answer(conn: std.os.Fd, net: Net, seen: Seen) -> () needs { std.sys.Cloc
         std.sys.Net.send(conn, net.film.view_of()[to..])?
         return
     }
+    if bad && net.breaks { return }
     if bad && net.trickle == 0 { hold(conn)?; return }
     while to < size {
         std.sys.Clock.sleep(std.time.millis(40))
@@ -510,5 +521,112 @@ test "patience is a real length of time" {
         for bad in [0.0f64, -1.0, std.f64.NAN] { assert (try p.set_patience(bad)) == Result.Err(Error.BadArgument) }
         p.close()
         assert (try p.set_patience(1.0)) == Result.Err(Error.Closed)
+    }
+}
+
+/// Writes `long.mkv`, a minute with a keyframe every 2 s, into `dir`.
+priv fn make_long_film(dir: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "long.mkv")
+    let cmd = std.sys.command(FFMPEG)
+    cmd.args = ["-v", "error", "-f", "lavfi", "-i", "testsrc=s=320x180:r=24:d=60", "-f", "lavfi", "-i", "sine=f=440:d=60", "-c:v", "libx264", "-preset", "ultrafast", "-g", "48", "-pix_fmt", "yuv420p", "-c:a", "aac", path.clone()]
+    let _ = std.sys.Process.run_status(cmd)?
+    path
+}
+
+priv fn long_film_bytes() -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("keeno-stream")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    std.sys.Fs.read(make_long_film(dir.path())?)?
+}
+
+/// Waits up to 5s for the film to fail at `at`, and checks that it never says it ended, or is elsewhere.
+priv fn fails_at(p: Player, at: f64, slack: f64, status: i32) -> bool needs { Mpv, std.sys.Clock } fails { Error } {
+    let honest = true
+    let failed = settles(p) { s =>
+        if s.ended || s.ended_cleanly || (s.time_pos ?? 0.0) > at + slack { honest = false }
+        s.last_error == .Some(Failure { error: .Mpv { code: -13 }, http_status: status })
+    }?
+    rest(300)
+    let s = p.playback()?
+    honest && failed && !s.ended && !s.ended_cleanly && s.last_error.is_some() && !s.buffering && !s.seeking && near(s.time_pos, at, slack) && near(s.duration, 60.0, 0.2)
+        && sees(p) { e => e is .EndFile { reason: .Failed, error } && error == -13 }? && no_more_ends(p)?
+}
+
+/// One failure is one message.
+priv fn no_more_ends(p: Player) -> bool needs { Mpv } fails { Error } {
+    while p.next_event()? is .Some(e) { if e is .EndFile { .. } { return false } }
+    true
+}
+
+@target(os: "macos")
+test "a film whose server refuses a seek has failed there, not ended, and plays on from there later" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
+        let film = long_film_bytes()?
+        let size = film.len()
+        for (status, reason) in [(403i32, "Forbidden"), (404, "Not Found"), (416, "Range Not Satisfiable"), (503, "Service Unavailable")] {
+            let refusal = "$status $reason\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            // Slow and not silent, or the film would be opened again. Its index, at its end, stays in reach.
+            over<Error>(Net { stops_at: size / 5, stops: 1, trickle: 200, gap_until: 2, gap_from: size / 5, gap_to: size - size / 20, refusal, film: film.clone() }) { p, seen =>
+                assert settles(p) { s => (s.time_pos ?? 0.0) > 0.3 }?
+                match status {
+                    403 => p.seek_abs(40.0)?
+                    404 => p.scrub_to(40.0)?
+                    416 => p.resume_from(40.0)?
+                    _ => { p.pause()?; p.seek_rel(40.0 - (p.playback()?.time_pos ?? 0.0))? }
+                }
+                assert fails_at(p, 40.0, 0.5, status)? && opened(seen) == 1
+                // The app asks for each in its own way.
+                if status == 404 { p.toggle_pause()? } else if status == 416 { p.seek_abs(30.0)?; p.play()? } else { p.play()? }
+                assert goes_on(p, 0.5)? && near(p.playback()?.time_pos, if status == 416 { 31.0 } else { 41.0 }, 2.5)
+                assert p.playback()?.last_error.is_none() && !p.playback()?.paused && opened(seen) == 3
+            }?
+        }
+    }
+}
+
+@target(os: "macos")
+test "a film whose connection breaks for good has failed where it stood" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
+        let film = long_film_bytes()?
+        let size = film.len()
+        over<Error>(Net { stops_at: size / 20, stops: 9, breaks: true, gap_until: 9, gap_from: 1, gap_to: size - size / 20, film: film.clone() }) { p, _seen =>
+            assert fails_at(p, 3.0, 1.5, 403)?
+            // It fails once more, without a word about an end.
+            let stood = p.playback()?.time_pos ?? 0.0
+            p.play()?
+            assert fails_at(p, stood, 1.5, 403)?
+        }?
+    }
+}
+
+@target(os: "macos")
+test "a file that breaks off has failed too, and one played to its end hasn't, however it got there" {
+    provide { std.sys.Host, Mpv } {
+        let dir = std.r#test.TempDir.with_prefix("keeno-stream")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let whole = make_long_film(dir.path())?
+        let film = std.sys.Fs.read(whole)?
+        std.sys.Fs.write(dir.join("part.mkv")?, film.view_of()[..film.len() / 20].to_vec())?
+        let p = Player.headless()?
+        defer p.close()
+        p.load_url(dir.join("part.mkv")?)?
+        assert fails_at(p, 3.0, 1.5, 0)?
+        p.play()?
+        assert sees(p) { e => e is .EndFile { reason: .Failed, .. } }? && !p.playback()?.ended
+        // What there is of it still plays.
+        p.seek_abs(0.5)?
+        p.play()?
+        assert goes_on(p, 0.5)? && (p.playback()?.time_pos ?? 9.0) < 2.5 && p.playback()?.last_error.is_none()
+        while p.next_event()? is .Some(_) {}
+        p.load_url(whole)?
+        assert sees(p) { e => e is .FileLoaded }? && sees(p) { e => e is .PlaybackRestart }? && p.playback()?.last_error.is_none()
+        // Straight to the end, by playing there, and from a scrub beyond it.
+        for to in [60.0f64, 59.0, 99.0] {
+            if to == 59.0 { p.seek_abs(to)?; p.play()? } else { p.scrub_to(to)? }
+            assert settles(p) { s => s.ended && !s.seeking }? && p.playback()?.ended_cleanly && p.playback()?.last_error.is_none()
+            p.seek_abs(20.0)?
+            assert settles(p) { s => !s.ended && !s.seeking && near(s.time_pos, 20.0, 0.2) }?
+        }
+        while p.next_event()? is .Some(e) { assert !(e is .EndFile { .. }) }
     }
 }

@@ -1,0 +1,165 @@
+/// Stream addons that never answer, and what still has to work meanwhile. Also which copy is offered
+/// first to whom. Nothing leaves the machine.
+namespace keeno.brain.api
+
+/// An addon that holds every request until the host is open, and then has no streams.
+priv layer StuckAddon(move host: std.sync.Shared<std.sync.Mutex<Traffic>>): keeno.net.HttpsClient needs { std.tasks.Tasks } {
+    fn send(_req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        std.sync.Shared.with_mutex(host, { mut t => t.now += 1; t.started += 1; t.most = std.num.max(t.most, t.now) })
+        defer std.sync.Shared.with_mutex(host, { mut t => t.now -= 1 })
+        while !traffic_of(host).is_open { std.tasks.sleep(std.time.millis(2)) catch { std.tasks.Cancelled {} => fail .TimedOut } }
+        keeno.net.Response { status: 200, body: b"{\"streams\":[]}" }
+    }
+}
+
+/// Resolves that stall, and one more than there is room for.
+priv const STALLED: u64 = 16
+
+/// Asks for the streams of film number `n`. Each is another film, because equal requests share one search.
+priv fn resolve_request(n: u64) -> str {
+    let body = "{\"media_id\":\"film-$n\",\"imdb_id\":\"tt${9_000_000 + n}\",\"kind\":\"movie\",\"fast\":false}"
+    "POST /api/v1/streams/resolve HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+}
+
+/// The best of three times in milliseconds, so that a busy machine doesn't count, or what went wrong.
+priv fn time_of(port: u16, method: str, target: str, body: str, status: str) -> std.Result<u64, str> needs { std.sys.Clock, std.sys.Net } {
+    let best = std.u64.MAX
+    for _ in 0..3 {
+        let started = std.sys.Clock.now()
+        let answer = ask(port, method, target, body)
+        if !answer.starts_with("HTTP/1.1 $status") { return .Err("$target: $answer") }
+        best = std.num.min(best, (std.sys.Clock.now() - started) / 1_000_000)
+    }
+    .Ok(best)
+}
+
+/// How many of `open` have been answered so far.
+priv fn answered(open: Vec<std.os.Fd>, mut seen: Vec<std.bytes.Bytes>) -> u64 needs { std.sys.Net } {
+    let count: u64 = 0
+    for i in 0..open.len() { let _ = std.sys.Net.recv_upto(open[i], mut seen[i], 65_536) ?? 0; if !seen[i].is_empty() { count += 1 } }
+    count
+}
+
+priv fn use_beside(port: u16, host: std.sync.Shared<std.sync.Mutex<Traffic>>, open: Vec<std.os.Fd>) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    let seen: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new() for _ in 0..open.len()]
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while answered(open, mut seen) < 1 || traffic_of(host).now < 8 {
+        if std.sys.Clock.now() > deadline { return "${answered(open, mut seen)} answers, ${traffic_of(host).now} searches" }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    let progress = "{\"profile_id\":\"ada\",\"media_id\":\"heat\",\"position_sec\":60,\"duration_sec\":10200}"
+    for (method, target, body, status) in [
+        ("GET", "/api/v1/health", "", "200"), ("GET", "/api/v1/home?profile_id=ada", "", "200"), ("GET", "/api/v1/library?profile_id=ada", "", "200")
+        ("POST", "/api/v1/watch/progress", progress, "200"), ("GET", "/api/v1/profiles", "", "200"), ("GET", "/api/v1/channels?profile_id=ada", "", "200")
+        ("POST", "/api/v1/streams/prewarm", "{\"media_id\":\"mood\"}", "202")
+    ] {
+        match time_of(port, method, target, body, status) {
+            .Err(wrong) => return wrong
+            .Ok(ms) => {
+                std.sys.Stdio.eprintln("beside $STALLED stalled resolves: $target took $ms ms")
+                if ms >= 200 { return "$target took $ms ms" }
+            }
+        }
+    }
+    let early = answered(open, mut seen)
+    if early != 1 || traffic_of(host).now != 8 { return "$early answers, ${traffic_of(host).now} searches: they didn't stall all along" }
+
+    // Those that waited get their turn, and the one there was no room for heard so at once.
+    hold(host, false)
+    let (good, busy): (u64, u64) = (0, 0)
+    for i in 0..open.len() {
+        if !read_to_end(open[i], mut seen[i], 20_000) { return "no end" }
+        let text = std.text.from_utf8_lossy(seen[i].view_of())
+        if text.starts_with("HTTP/1.1 200") { good += 1 } else if text.starts_with("HTTP/1.1 503") && text.lower().contains("\r\nretry-after: 1\r\n") { busy += 1 } else { return "answered $text" }
+    }
+    if good != STALLED || busy != 1 { return "$good came, $busy turned away" }
+    if traffic_of(host).most != 8 { return "${traffic_of(host).most} searches at once" }
+    "ok"
+}
+
+priv fn stall(port: u16, host: std.sync.Shared<std.sync.Mutex<Traffic>>) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    let open = Vec.new_linear<std.os.Fd>()
+    for n in 0..=STALLED {
+        let sent = try send_all(port, resolve_request(n))
+        if move sent is .Ok(fd) { open.push_linear(move fd) }
+    }
+    let result = if open.len() == STALLED + 1 { use_beside(port, host, open) } else { "no connection" }
+    hold(host, false)
+    open.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    result
+}
+
+@timeout(ms: 60000)
+test "sixteen stalled stream searches leave Home, the library and saved progress quick" {
+    let host = std.sync.Shared.new_mutex(Traffic {})
+    defer std.sync.Shared.release_mutex(move host)
+    provide { Bench, StuckAddon(host.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-stall")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_channel(temp.path())?
+        {
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            answers_from(mut store, "stuck")?
+        }
+        let signals = std.sys.Signals.open([])?
+        defer { signals.close() ?? () }
+        let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
+        let port = bound.port()
+        let outcome: str = scope {
+            let token = std.tasks.scope_token()
+            let client = fork { let result = stall(port, host); std.tasks.CancelToken.cancel(token); result }
+            let _ = try (move bound).serve(config_for(temp.path()), signals)
+            match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => "the client task died" }
+        }
+        assert outcome == "ok"
+    }
+}
+
+/// A copy of *Heat* called `id`, of a stream that named `languages` in its badge only.
+priv fn keep_copy(dir: str, mut store: keeno.store.Store, id: str, languages: Vec<str>) needs { std.sys.Fs } fails { keeno.store.Error, std.sys.IoError } {
+    let told = keeno.core.models.StreamCandidate {
+        id: "x", source_kind: .StremioAddon, title: "Heat.1995.2160p.WEB-DL.mkv", cached: true, width: 3840, height: 2160, bitrate_kbps: 0, size_bytes: 1
+        video_codec: .Hevc, hdr_format: .Sdr, audio_codec: .Eac3, audio_channels: 6, quality_tag: .WebDl, seeders: 0, has_embedded_subs: false, is_direct_play: true
+        languages: languages.clone()
+    }
+    std.sys.Fs.make_dir_all(keeno.brain.ssd_cache.folder(dir))?
+    std.sys.Fs.write(std.path.join(dir, "cache/$id.media"), b"x")?
+    std.sys.Fs.write(std.path.join(dir, "cache/$id.json"), std.bytes.of_str(std.json.encode(details_of(told))))?
+    store.upsert_cache_entry(keeno.store.CacheEntry {
+        id: id.clone(), stream_key: id.clone(), media_id: .Some("heat"), episode_id: .None, file_path: id.clone(), size_bytes: 1, pinned: false, last_accessed_at: 1
+    })?
+}
+
+/// What a client that wants to hear `code` starts with, given `copies` and a stream that is `online`.
+priv fn first_of(copies: Vec<keeno.core.models.StreamCandidate>, online: keeno.core.models.StreamCandidate, code: str) -> str {
+    let caps = keeno.core.models.ClientCaps { preferred_audio_lang: keeno.core.models.Language.from_code(code) ?? .english(), ..keeno.core.models.ClientCaps.macbook_xdr() }
+    let all = copies.clone()
+    all.push(online.clone())
+    if keeno.core.ranker.pick_best(all, caps) is .Some(first) { first.candidate.id.clone() } else { "nothing" }
+}
+
+test "a copy in another language comes after a stream in the wanted one, and one in the wanted language first" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-voices")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let config = config_for(temp.path())
+        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+        defer keeno.store.Store.close(move store)
+        let heat = TitleRef { media_id: .Some("heat"), episode_id: .None, season: .None, episode: .None }
+        // Sharper than what streams in English, and the title says nothing.
+        let polish = HASH[..32].clone()
+        keep_copy(temp.path(), mut store, polish, ["pl"])?
+        let copies = [s.candidate.clone() for s in cached_streams(config, mut store, heat)?]
+        assert copies.len() == 1 && copies[0].languages == ["pl"] && copies[0].source_kind == .CachedLocal
+        let online = keeno.core.models.StreamCandidate { id: "online", source_kind: .StremioAddon, width: 1920, height: 1080, languages: ["en"], ..copies[0].clone() }
+        assert first_of(copies, online, "en") == "online" && first_of(copies, online, "pl") == polish
+        let english = "b".repeat(32)
+        keep_copy(temp.path(), mut store, english, ["en"])?
+        assert first_of([s.candidate.clone() for s in cached_streams(config, mut store, heat)?], online, "en") == english
+        // A copy from before languages were kept goes by its title.
+        std.sys.Fs.write(std.path.join(temp.path(), "cache/$polish.json"), std.bytes.of_str("{\"title\":\"Heat.1995.iTALiAN.1080p.mkv\"}"))?
+        assert cached_streams(config, mut store, heat)?.any({ s => s.candidate.id == polish && s.candidate.languages == ["it"] })
+    }
+}

@@ -6,8 +6,8 @@ test "a packed version splits into major and minor" {
 
 test "each audio preset maps to its exact filter graph" {
     assert audio_filter(.Flat) == ""
-    assert audio_filter(.DialogueBoost) == "lavfi=[highpass=f=80,equalizer=f=2500:t=q:w=1.2:g=4,acompressor=threshold=-20dB:ratio=2.5:attack=15:release=150]"
-    assert audio_filter(.NightMode) == "lavfi=[highpass=f=60,dynaudnorm=f=150:g=15:p=0.9:m=10:s=12]"
+    assert audio_filter(.DialogueBoost) == "lavfi=[highpass=f=90,equalizer=f=2500:t=q:w=0.7:g=6,acompressor=threshold=-24dB:ratio=3:attack=10:release=200:knee=6:makeup=4dB,alimiter=limit=0.7:attack=5:release=80:level=disabled]"
+    assert audio_filter(.NightMode) == "lavfi=[highpass=f=60,dynaudnorm=f=150:g=15:p=0.16:m=4,alimiter=limit=0.2:attack=5:release=100:level=disabled]"
 }
 
 test "subtitle size stays readable, even for NaN and infinity" {
@@ -60,6 +60,24 @@ test "nothing loaded means normal speed and subtitles on, and each raw flag has 
     let raw = Playback.from_raw(RawSnapshot { flags: 128, speed: 2.0 })
     assert raw.sub_visible && raw.speed == 2.0 && !raw.idle && !raw.paused && !raw.on_screen
     assert !Playback.from_raw(RawSnapshot { flags: 127 }).sub_visible
+    assert Playback.from_raw(RawSnapshot { flags: 256 }).fullscreen && !Playback.from_raw(RawSnapshot { flags: 255 }).fullscreen && !none.fullscreen
+}
+
+test "a film that failed says why, and one that ended says only that" {
+    let ended = Playback.from_raw(RawSnapshot { flags: 2 })
+    assert ended.ended && ended.ended_cleanly && ended.last_error.is_none()
+    let failed = Playback.from_raw(RawSnapshot { end_error: -13, http_status: 403 })
+    assert !failed.ended && !failed.ended_cleanly && failed.last_error == .Some(Failure { error: .Mpv { code: -13 }, http_status: 403 })
+    // A refusal that the stream got over is no failure.
+    assert Playback.from_raw(RawSnapshot { http_status: 503 }).last_error.is_none() && Playback.nothing().last_error.is_none()
+}
+
+test "volume and subtitle delay as whole numbers, even for NaN" {
+    assert Playback.nothing().volume_percent() == 100 && Playback.nothing().sub_delay_ms() == 0
+    let raw = Playback.from_raw(RawSnapshot { volume: 39.6, sub_delay: -0.75 })
+    assert raw.volume_percent() == 40 && raw.sub_delay_ms() == -750
+    assert Playback.from_raw(RawSnapshot { volume: 900.0, sub_delay: 0.1 }).volume_percent() == 100
+    assert Playback.from_raw(RawSnapshot { volume: -3.0, sub_delay: std.f64.NAN }).sub_delay_ms() == 0
 }
 
 test "leaving Picture in Picture by its buttons is an event" {
@@ -283,6 +301,7 @@ test "a film loads, reports its tracks, pauses, seeks, ends and stops" {
         p.seek_abs(7.8)?
         p.play()?
         assert settles(p) { s => s.ended && s.paused }?
+        assert p.playback()?.ended_cleanly && p.playback()?.last_error.is_none() && near(p.playback()?.time_pos, 8.0, 0.2)
         p.stop()?
         assert sees(p) { e => e == Event.EndFile { reason: .Stopped, error: 0 } }?
         assert settles(p) { s => s.idle && s.time_pos.is_none() }?
@@ -567,6 +586,35 @@ test "a film goes on at the keyframe before the saved place, never after it, and
     }
 }
 
+/// Builds one of the programs that check the bridge from the inside, from `c`, into `dir`.
+priv fn build_check(name: str, dir: str) -> () needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let build = std.sys.command("/usr/bin/clang")
+    build.args = [
+        "pkg/player/c/$name.m", "-o", std.path.join(dir, name), "-w", "-fobjc-arc", "-I/opt/homebrew/include/mpv", "-L/opt/homebrew/lib", "-lmpv", "-Wl,-w,-rpath,/opt/homebrew/lib",
+        "-framework", "Cocoa", "-framework", "QuartzCore", "-framework", "Metal", "-framework", "CoreAudio", "-framework", "AVFoundation",
+    ]
+    let _ = std.sys.Process.run(build)?
+}
+
+@target(os: "macos")
+test "the player knows when its window is in full screen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("keeno-player")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        build_check("window_check", dir.path())?
+        let _ = std.sys.Process.run(std.sys.command(dir.join("window_check")?))?
+    }
+}
+
+@target(os: "macos")
+test "the bridge compiles without a warning" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("/usr/bin/clang")
+        cmd.args = ["-fsyntax-only", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-I/opt/homebrew/include/mpv", "pkg/player/c/keeno_mpv_layer.m"]
+        let _ = std.sys.Process.run(cmd)?
+    }
+}
+
 @target(os: "macos")
 test "a request during a scrub wins, and a scrub that goes nowhere ends where the film is" {
     provide { std.sys.Host } {
@@ -574,12 +622,7 @@ test "a request during a scrub wins, and a scrub that goes nowhere ends where th
         defer std.r#test.TempDir.close_quiet(move dir)
         make_film(dir.path())?
         // Both take a player that is stopped at the wrong moment, or a stream from a pipe.
-        let build = std.sys.command("/usr/bin/clang")
-        build.args = [
-            "pkg/player/c/seek_check.m", "-o", dir.join("seek_check")?, "-w", "-fobjc-arc", "-I/opt/homebrew/include/mpv", "-L/opt/homebrew/lib", "-lmpv", "-Wl,-w,-rpath,/opt/homebrew/lib",
-            "-framework", "Cocoa", "-framework", "QuartzCore", "-framework", "Metal", "-framework", "CoreAudio", "-framework", "AVFoundation",
-        ]
-        let _ = std.sys.Process.run(build)?
+        build_check("seek_check", dir.path())?
         let check = std.sys.command(dir.join("seek_check")?)
         check.args = [dir.join("film.mkv")?]
         let _ = std.sys.Process.run(check)?

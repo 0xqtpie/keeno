@@ -17,18 +17,92 @@ const within = async (ms, work) => {
 };
 const sentence = text => text.charAt(0).toUpperCase() + text.slice(1) + (/[.!?]$/.test(text) ? '' : '.');
 
+/** What this phone got when it was paired. The Mac's own browser needs none. */
+let key = memory.get('token') || '';
+const withKey = headers => key ? { ...headers, Authorization: 'Bearer ' + key } : headers;
+/** For whatever a page can't send headers with: pictures, films, events and sockets. */
+const signed = path => key ? path + (path.includes('?') ? '&' : '?') + 'token=' + key : path;
+
 async function api(path, body, signal) {
-  const options = { method: body === undefined ? 'GET' : 'POST', signal };
-  if (body !== undefined) { options.headers = { 'Content-Type': 'application/json' }; options.body = JSON.stringify(body); }
+  const options = { method: body === undefined ? 'GET' : 'POST', headers: withKey({}), signal }, used = key;
+  if (body !== undefined) { options.headers = withKey({ 'Content-Type': 'application/json' }); options.body = JSON.stringify(body); }
   let answer;
   try { answer = await fetch('/api/v1' + path, options); } catch { throw new Error("Keeno isn't answering. Check that this phone is on the home network"); }
   const data = answer.status === 204 ? null : await answer.json().catch(() => null);
+  // Not if this phone was paired while the answer was on its way.
+  if (answer.status === 401 && used === key) pair();
   if (!answer.ok) throw Object.assign(new Error((data && data.error) || 'that did not work'), { status: answer.status });
   return data;
 }
 
+// ---- pairing
+
+/** Whether the code covers the page, and how many were asked for. A wait that finds that moved has been overtaken. */
+let pairing = false, codes = 0;
+const deviceName = () => {
+  const kind = navigator.userAgent || '';
+  if (kind.includes('iPhone')) return 'iPhone';
+  // An iPad says that it is a Mac.
+  if (kind.includes('iPad') || (kind.includes('Macintosh') && navigator.maxTouchPoints > 1)) return 'iPad';
+  return kind.includes('Android') ? 'Android' : kind.includes('Macintosh') ? 'Mac browser' : kind.includes('Windows') ? 'Windows browser' : 'Phone';
+};
+/** The daemon doesn't know this phone, or not any more. */
+function pair() {
+  if (pairing) return;
+  pairing = true;
+  key = '';
+  memory.set('token', '');
+  $('toast').hidden = true;
+  $('pair').hidden = false;
+  hangUp();
+  newCode();
+}
+async function newCode() {
+  const nth = ++codes, ask = (path, body) => within(8000, signal => api(path, body, signal));
+  const end = text => {
+    if (nth !== codes) return;
+    $('pair-code').classList.add('spent');
+    $('pair-note').textContent = sentence(text);
+    $('pair-again').hidden = false;
+    $('pair-again').focus();
+  };
+  $('pair-again').hidden = true;
+  $('pair-code').classList.remove('spent');
+  $('pair-code').textContent = '\u2013\u2013\u2013 \u2013\u2013\u2013';
+  $('pair-note').textContent = 'Asking for a code';
+  let asked;
+  try { asked = await ask('/pair/request', { name: deviceName() }); } catch (error) { return end(error.message); }
+  if (nth !== codes) return;
+  $('pair-code').textContent = asked.code.slice(0, 3) + ' ' + asked.code.slice(3);
+  $('pair-note').textContent = 'Approve on your Mac';
+  const until = Date.now() + asked.expires_in_sec * 1000;
+  while (Date.now() < until) {
+    await wait(1500);
+    // A phone out of reach asks on until the code has run out.
+    const answer = await ask('/pair/status/' + asked.request_id).catch(() => null);
+    if (nth !== codes) return;
+    if (!answer || answer.status === 'pending') continue;
+    if (answer.token) return letIn(answer.token);
+    return end(answer.status === 'denied' ? 'The Mac turned this phone away' : 'This code has run out');
+  }
+  end('This code has run out');
+}
+function letIn(token) {
+  key = token;
+  memory.set('token', token);
+  pairing = behind = false;
+  $('pair').hidden = true;
+  channels = null;
+  if (!$('view-live').hidden) loadChannels();
+  redialing = failures = 0;
+  connect();
+  begin();
+}
+
 let toastTimer;
 function say(text) {
+  // The code says already what is wrong.
+  if (pairing) return;
   $('toast').textContent = sentence(text);
   $('toast').hidden = false;
   clearTimeout(toastTimer);
@@ -57,7 +131,7 @@ function picture(frame, img, film) {
   img.dataset.film = id;
   img.hidden = true;
   img.onload = () => { img.hidden = false; };
-  img.src = '/api/v1/art/' + encodeURIComponent(id) + '/backdrop_hd';
+  img.src = signed('/api/v1/art/' + encodeURIComponent(id) + '/backdrop_hd');
 }
 function tint(element, palette) {
   if (!palette) return;
@@ -140,7 +214,8 @@ async function loadHome(signal) {
     films.set(item.id, item);
     if (!seen.has(item.id)) { seen.add(item.id); items.push(item); }
   }
-  const line = item => item.progress ? clock(item.progress.duration_sec - item.progress.position_sec) + ' left' : about(item);
+  // The next episode of a series has no length yet, as nobody has started it.
+  const line = item => !item.progress ? about(item) : item.progress.duration_sec ? clock(item.progress.duration_sec - item.progress.position_sec) + ' left' : item.progress.episode_id ? 'Next episode' : about(item);
   fill($('shelf'), items.slice(0, 12).map(item => row(item.title, line(item), 'Play', () => playOnMac(item))), 'Your library is empty. Add a folder or an addon in Keeno on the Mac.');
   fill($('library'), items.map(item => row(item.title, about(item), item.kind === 'series' ? 'Series' : '', () => pick(item))), 'Your library is empty. Add a folder or an addon in Keeno on the Mac.');
   const last = items.find(item => item.progress);
@@ -224,23 +299,28 @@ async function order(body, done) {
   if (listeners <= (listening ? 1 : 0)) say('Open Keeno on the Mac first. Nothing there is listening');
   else if (done) say(done);
 }
-const playOnMac = film => order({ media_id: film.id || film.media_id }, 'Sent ' + film.title + ' to the Mac');
+/** A series goes on with the episode that Home says is next. */
+const playOnMac = film => order({ media_id: film.id || film.media_id, ...(film.progress && film.progress.episode_id ? { episode_id: film.progress.episode_id } : {}) }, 'Sent ' + film.title + ' to the Mac');
 
 /**
  * Gives up on the connection and opens another one: at once if somebody is waiting for it, and otherwise at a
  * moment of this phone's own, so that they don't all load Home together from a daemon that has just started.
  */
 function redial(atOnce) {
-  clearTimeout(redialing);
+  if (pairing) return;
   // One that held for a while broke off by chance.
   failures = atOnce || (listening && Date.now() - opened > 5000) ? 0 : failures + 1;
+  hangUp();
+  if (atOnce) connect(); else redialing = setTimeout(connect, (failures > 1 ? 2000 : 300) + Math.random() * 1000);
+}
+function hangUp() {
+  clearTimeout(redialing);
   if (line) line.close();
   line = null;
   listening = beats = false;
   behind = true;
   $('link').textContent = 'Offline';
   $('link').classList.remove('on');
-  if (atOnce) connect(); else redialing = setTimeout(connect, (failures > 1 ? 2000 : 300) + Math.random() * 1000);
 }
 /** Loads what may have changed while nobody told this page. If that fails, the next beat tries again. */
 async function catchUp() {
@@ -272,7 +352,7 @@ function checkLine() {
 function wake() { if (!document.hidden && (!line || Date.now() - heard > 20000)) redial(true); }
 
 function connect() {
-  const events = line = new EventSource('/api/v1/events');
+  const events = line = new EventSource(signed('/api/v1/events'));
   heard = Date.now();
   const on = (name, act) => events.addEventListener(name, event => { heard = Date.now(); try { act(JSON.parse(event.data)); } catch { /* not for this version */ } });
   events.onopen = () => {
@@ -283,7 +363,12 @@ function connect() {
     $('link').classList.add('on');
   };
   // Not left to the browser, which tries again after three seconds, and never if it was refused.
-  events.onerror = () => redial(false);
+  events.onerror = () => {
+    const isRefused = events.readyState === 2;
+    redial(false);
+    // It doesn't say why, but any other answer does if this phone isn't paired any more.
+    if (isRefused) api('/profiles').catch(() => {});
+  };
   on('beat', () => { beats = true; catchUp(); });
   on('watch_progress', e => {
     const moved = e.media_id !== now.media_id || e.position_sec !== now.position_sec;
@@ -357,7 +442,7 @@ function leave() {
 }
 function join(mine) {
   if (room !== mine) return;
-  const line = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api/v1/match/' + mine.room_id + '/ws?participant_id=' + me);
+  const line = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + signed('/api/v1/match/' + mine.room_id + '/ws?participant_id=' + me));
   socket = line;
   line.onopen = () => { if (room === mine) retry = 0; };
   line.onmessage = event => {
@@ -417,7 +502,7 @@ function deal() {
     pair.append(el('dt', name), el('dd', String(value)));
     return pair;
   }));
-  if (deck[1]) new Image().src = '/api/v1/art/' + encodeURIComponent(deck[1].media_id) + '/backdrop_hd';
+  if (deck[1]) new Image().src = signed('/api/v1/art/' + encodeURIComponent(deck[1].media_id) + '/backdrop_hd');
 }
 /**
  * Brings one answer to the daemon. It goes as a request rather than over the socket, because only a
@@ -665,7 +750,7 @@ async function search(here) {
   $('ways-note').textContent = some.length ? '' : 'No stream that a phone can play is ready.';
   if (some.length) $('ways').replaceChildren(...some.map(offer));
 }
-const endSession = id => fetch('/api/v1/hls/' + id, { method: 'DELETE', keepalive: true }).catch(() => {});
+const endSession = id => fetch('/api/v1/hls/' + id, { method: 'DELETE', headers: withKey({}), keepalive: true }).catch(() => {});
 
 async function watch(source, from) {
   if (!canPlay()) throw new Error('This browser can not play HLS. Open the page in Safari');
@@ -683,7 +768,7 @@ async function watch(source, from) {
     session = { id: made.session_id, playlist: made.playlist };
     // The first seconds are usually ready within one or two, so it asks more often at first. 40 s in all.
     for (let tries = 0; tries < 120; tries++) {
-      const reply = await fetch(made.playlist).catch(() => null);
+      const reply = await fetch(made.playlist, { headers: withKey({}) }).catch(() => null);
       if (isOvertaken()) return;
       if (reply && reply.ok) return play(made.playlist);
       if (reply && reply.status !== 503) throw new Error('That film can not be watched here');
@@ -698,11 +783,11 @@ async function watch(source, from) {
   }
 }
 function play(playlist) {
-  video.src = playlist;
+  video.src = signed(playlist);
   $('watch-note').textContent = '';
   $('player').scrollIntoView({ block: 'nearest' });
   // Keeps a paused film from being cleared away.
-  keepalive = setInterval(() => { fetch(playlist).catch(() => {}); }, 60000);
+  keepalive = setInterval(() => { fetch(playlist, { headers: withKey({}) }).catch(() => {}); }, 60000);
   // Safari may insist on a tap on the video itself.
   video.play().catch(() => {});
 }
@@ -748,6 +833,7 @@ $('pass').addEventListener('click', () => answer(false));
 $('like').addEventListener('click', () => answer(true));
 $('reveal-play').addEventListener('click', attempt(async () => { const film = found; await playOnMac(film); if (found === film) closeReveal(); }));
 $('reveal-close').addEventListener('click', closeReveal);
+$('pair-again').addEventListener('click', newCode);
 $('stop').addEventListener('click', attempt(stop));
 $('throw').addEventListener('submit', attempt(async () => {
   const url = $('address').value.trim(), title = $('name').value.trim();
@@ -767,7 +853,9 @@ addEventListener('online', wake);
 const invited = new URLSearchParams(location.search).get('room');
 show(location.pathname === '/remote/match' ? 'match' : 'remote');
 connect();
-(async () => {
+begin();
+/** Loads the page's first films, and the room it was opened for. Again once the phone has been paired. */
+async function begin() {
   const gen = roomGen;
   try {
     await loadProfiles();
@@ -775,7 +863,7 @@ connect();
   } catch (error) { behind = true; say(error.message); }
   // Not if a room was opened or joined in the meantime.
   if (invited && gen === roomGen) await enter(invited).catch(error => say(error.status === 404 ? 'That room has ended' : error.message));
-})();
+}
 // Only offered over https and on this machine itself.
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/remote/sw.js', { scope: '/remote' }).catch(() => {});
 "#

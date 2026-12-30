@@ -1,0 +1,382 @@
+/// A Mac that watches from a brain on another machine: its code, its key, and everything it may do after
+/// that. Nothing leaves this machine, and no key is stored but in a folder of the test's own.
+namespace keeno.mac
+
+priv const TOKEN: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode.to_u32() & 0o777 }
+
+test "a key is stored for one brain, readable by its owner only, and is there after a restart" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-keys")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("Keeno/device_tokens.json")?
+        {
+            let ring = KeyRing.open(path)
+            defer KeyRing.close(move ring)
+            assert ring.key_for("http://mini:7878").is_none()
+            assert ring.keep("HTTP://Mini:7878/", std.Redacted.new(TOKEN.clone())) && ring.keep("http://other", std.Redacted.new("f".repeat(64)))
+            assert mode_of(path)? == 0o600
+            for url in ["http://mini:7878", "http://mini:7878/api/v1/home?profile_id=x"] { assert ring.key_for(url) is .Some(k) && k.expose() == TOKEN }
+            assert ring.key_for("http://other:80/x").is_some()
+            for url in ["https://mini:7878/", "http://mini/", "http://mini:78780/", "http://mini:7878.evil.test/", "http://mini:7878@evil.test/", "mini:7878", ""] { assert ring.key_for(url).is_none() }
+        }
+        // Even a file that was left open to others is replaced by one that isn't.
+        std.sys.Fs.write(path, std.sys.Fs.read(path)?)?
+        let ring = KeyRing.open(path)
+        defer KeyRing.close(move ring)
+        assert ring.key_for("http://mini:7878") is .Some(k) && k.expose() == TOKEN && !"$k".contains(TOKEN)
+        ring.forget("http://mini:7878")
+        assert ring.key_for("http://mini:7878").is_none() && ring.key_for("http://other").is_some() && mode_of(path)? == 0o600
+        let again = KeyRing.open(path)
+        defer KeyRing.close(move again)
+        assert again.key_for("http://mini:7878").is_none() && again.key_for("http://other").is_some()
+        // A damaged file costs the keys in it, and nowhere to write costs only the next start.
+        std.sys.Fs.write(path, std.bytes.of_str("{\"keys\":[{"))?
+        let empty = KeyRing.open(path)
+        defer KeyRing.close(move empty)
+        assert empty.key_for("http://other").is_none()
+        let nowhere = KeyRing.open("")
+        defer KeyRing.close(move nowhere)
+        assert !nowhere.keep("http://mini:7878", std.Redacted.new(TOKEN.clone())) && nowhere.key_for("http://mini:7878").is_some()
+    }
+}
+
+test "the file with the keys can be put elsewhere, and this Mac has a name to be known by" {
+    provide { std.sys.Env.Test } {
+        assert key_file() == ""
+        std.sys.Env.Test.set("HOME", "/home/ada")
+        assert key_file() == "/home/ada/Library/Application Support/Keeno/device_tokens.json"
+        std.sys.Env.Test.set("KEENO_TOKEN_FILE", "/tmp/keys.json")
+        assert key_file() == "/tmp/keys.json"
+    }
+    for (host, want) in [("Living-Room.local", "Living-Room"), ("mini", "mini"), ("localhost", "Mac"), ("", "Mac"), ("a b", "Mac")] { assert device_name_of(host) == want }
+}
+
+/// Notes who sends what: the address and the key, if any.
+priv layer Gatekeeper(log: std.sync.Channel<str>): keeno.net.HttpsClient {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        let shown = std.text.join(["${h.value.expose()}" for h in req.headers if h.name == "Authorization"], ",")
+        let _ = log.send("${req.url.expose()} $shown")
+        keeno.net.Response { status: 401, body: std.bytes.of_str("{\"error\":\"pairing_required\"}") }
+    }
+}
+
+priv fn knock(ring: KeyRing) needs { keeno.net.HttpsClient, std.sys.Random } {
+    provide { WithKeys(ring) } {
+        assert ask_brain("http://mini:7878", .Profiles { gen: 3 }) is .Failed { topic: .Profiles, gen: 3, locked: true, .. }
+        assert ask_brain("http://elsewhere:7878", .Home { profile_id: "p" }) is .Failed { locked: true, .. }
+        prewarm("http://mini:7878", Prewarm { media_id: "m", series: false, imdb_id: "" })
+        assert art_from_brain("http://mini:7878", ArtWant { id: "m", key: "m", aspect: 1.78, wide: true }).is_none()
+    }
+}
+
+test "only the brain that gave out a key is shown it, in a header, and in the address for player and feed" {
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    provide { std.sys.Host } {
+        let ring = KeyRing.open("")
+        defer KeyRing.close(move ring)
+        let _ = ring.keep("http://mini:7878", std.Redacted.new(TOKEN.clone()))
+        provide { Gatekeeper(log) } { knock(ring) }
+    }
+    let sent: Vec<str> = []
+    let _ = log.drain(mut sent)
+    assert sent.len() == 5 && sent.all({ x => x.ends_with(" Bearer $TOKEN") == x.starts_with("http://mini:7878/") })
+    let base = "http://mini:7878"
+    let key: Option<std.Redacted<str>> = .Some(std.Redacted.new(TOKEN.clone()))
+    assert with_key(play_url(base, "t"), base, key) == "$base/api/v1/streams/play/t?token=$TOKEN"
+    assert with_key("$base/api/v1/events?x=1", base, key) == "$base/api/v1/events?x=1&token=$TOKEN"
+    for url in ["https://cdn.test/api/v1/film.mkv", "http://mini:7878.evil.test/api/v1/x", "/Volumes/Films/a.mkv", "$base/film.mkv"] { assert with_key(url, base, key) == url }
+    assert with_key(play_url(base, "t"), base, .None) == play_url(base, "t")
+}
+
+priv fn heed(mut s: AppState, msg: AppMsg) { let c = ui.Cmds.new<AppMsg>(); update(mut s, msg.clone(), mut c) }
+
+/// What is on its way to the brain, by its kind, and the keys to store or drop.
+priv fn posted(mut s: AppState) -> str {
+    std.text.join([match e { .Ask { ask } => std.text.replace("${ask.topic()}", "Topic.", ""), .KeepKey { key, .. } => "keep ${key.expose()}", .DropKey { .. } => "drop", _ => "other" } for e in s.take_work()], " ")
+}
+
+priv fn refused(s: AppState, topic: Topic) -> AppMsg { .Brain { reply: .Failed { topic, reason: "No.", gen: s.look_gen, locked: true } } }
+
+priv fn step_of(s: AppState) -> Option<EnrolStep> { if s.enrol is .Some(e) { .Some(e.step) } else { .None } }
+
+test "a brain that wants a key gets asked for a code, whatever comes of it" {
+    let s = AppState.opening("http://mini:7878")
+    assert posted(mut s) == "Profiles"
+    heed(mut s, refused(s, .Profiles))
+    // The key it had, if any, is no good.
+    assert posted(mut s) == "drop Enrol" && step_of(s) == .Some(.Asking) && s.brain is .Connecting && s.homes.all({ h => !h.loaded })
+    let gen = s.look_gen
+    heed(mut s, .Brain { reply: .Code { request_id: "old", code: "111111", gen: gen + 7 } })
+    assert step_of(s) == .Some(.Asking)
+    heed(mut s, .Brain { reply: .Failed { topic: .Enrol, reason: "Too many.", gen } })
+    assert step_of(s) == .Some(.Failed) && (s.enrol ?? fail std.NotFound {}).note == "Too many."
+    heed(mut s, .CheckEnrol)
+    heed(mut s, .Brain { reply: .Code { request_id: "r1", code: "482913", gen } })
+    let shown = s.enrol ?? fail std.NotFound {}
+    assert shown.line() == "PAIR THIS MAC · CODE 482913 · APPROVE ON HOST MAC OR PAIRED DEVICE" && posted(mut s) == "Enrol"
+    // One question at a time, and Esc doesn't take the code away.
+    for msg in [AppMsg.CheckEnrol, .CheckEnrol, .Back] { heed(mut s, msg) }
+    assert posted(mut s) == "CheckEnrol" && step_of(s) == .Some(.Waiting)
+    heed(mut s, .Brain { reply: .Enrolled { request_id: "r1", answer: .Waiting, gen } })
+    heed(mut s, .CheckEnrol)
+    assert posted(mut s) == "CheckEnrol"
+    // An answer to another request says nothing about this one.
+    heed(mut s, .Brain { reply: .Enrolled { request_id: "r0", answer: .Denied, gen } })
+    assert step_of(s) == .Some(.Waiting)
+    // It ran out, or the key got lost on its way: from the top.
+    heed(mut s, .Brain { reply: .Enrolled { request_id: "r1", answer: .Expired, gen } })
+    assert posted(mut s) == "Enrol" && step_of(s) == .Some(.Asking)
+    heed(mut s, .Brain { reply: .Code { request_id: "r2", code: "222222", gen } })
+    heed(mut s, .Brain { reply: .Enrolled { request_id: "r2", answer: .Denied, gen } })
+    assert step_of(s) == .Some(.Denied) && posted(mut s).is_empty()
+    heed(mut s, .EnrolAgain)
+    heed(mut s, .Brain { reply: .Code { request_id: "r3", code: "333333", gen } })
+    heed(mut s, .Brain { reply: .Enrolled { request_id: "r3", answer: .LetIn { key: .Some(std.Redacted.new(TOKEN.clone())) }, gen } })
+    // Stored before anything is asked with it.
+    assert posted(mut s) == "Enrol keep $TOKEN Profiles" && s.enrol.is_none()
+    // Another address in Setup is another door.
+    heed(mut s, refused(s, .Profiles))
+    heed(mut s, .OpenSetup)
+    for (field, text) in [(SetupField.BrainUrl, "http://127.0.0.1:7878"), (.YourName, "A"), (.TheirName, "B")] { heed(mut s, .SetupType { field, text: text.clone() }) }
+    heed(mut s, .SaveSetup)
+    assert s.enrol.is_none() && s.brain_url == "http://127.0.0.1:7878"
+}
+
+test "a Mac that is turned out while it is in use asks once whether that is so" {
+    let s = AppState.sample()
+    s.brain = .Online
+    for msg in [refused(s, .Home), refused(s, .Library), .Feed { event: .ShutOut }] { heed(mut s, msg) }
+    assert posted(mut s) == "Profiles" && s.enrol.is_none()
+    heed(mut s, refused(s, .Profiles))
+    assert step_of(s) == .Some(.Asking)
+    heed(mut s, .Feed { event: .ShutOut })
+    assert posted(mut s) == "drop Enrol"
+}
+
+test "the code fills the window, large and small, with what to do about it" {
+    for (step, code) in [(EnrolStep.Asking, ""), (.Waiting, "482913"), (.Denied, ""), (.Failed, "")] {
+        for (w, h) in [(1280.0f32, 800.0f32), (900.0, 560.0), (2560.0, 1440.0)] {
+            let s = AppState.opening("http://mini.local:7878")
+            s.enrol = .Some(Enrolment { step, code: code.clone(), note: "Busy." })
+            let scene = ui.Scene.open<AppMsg>(4096, w, h)
+            let sh = ui.FakeShell {}
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_browse)
+            assert scene.a11y_count() > 4
+            // The clock, and the question whether there is an answer or a code by now.
+            assert timers(App { state: move s }) == (if step is .Waiting | .Failed { 2 } else { 1 })
+        }
+    }
+}
+
+// ---------------------------------------------------------------- against a real brain
+
+/// The machine, for a brain on it.
+priv bundle Machine = { std.sys.Host, std.os.Libc, std.tasks.PoolTasks }
+
+priv const HOST_KEY: str = "abababababababababababababababababababababababababababababababab"
+
+/// Eight seconds of a tone, as a WAV file.
+priv fn tone_file() -> Vec<u8> {
+    let n: u64 = 32_000
+    let out: Vec<u8> = []
+    let word: fn(u64) -> Vec<u8> = { x => [(x & 255).to_u8(), (x >> 8 & 255).to_u8(), (x >> 16 & 255).to_u8(), (x >> 24 & 255).to_u8()] }
+    out.append_cloned(std.bytes.of_str("RIFF"))
+    out.append_cloned(word(36 + n))
+    out.append_cloned(std.bytes.of_str("WAVEfmt "))
+    for x in [16u64, 0x0001_0001, 4000, 4000, 0x0008_0001] { out.append_cloned(word(x)) }
+    out.append_cloned(std.bytes.of_str("data"))
+    out.append_cloned(word(n))
+    for i in 0..n { out.push(if i / 4 % 2 == 0 { 0x70 } else { 0x90 }) }
+    out
+}
+
+/// A household with one film, which is a file and has a picture, and a phone that is paired already.
+priv fn furnish(dir: str) needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error, std.sys.IoError, image.Error, keeno.brain.artwork.Error } {
+    let films = "$dir/films"
+    std.sys.Fs.make_dir_all(films)?
+    std.sys.Fs.write("$films/heat.wav", tone_file())?
+    let picture = keeno.brain.artwork.art_path(dir, "heat", .BackdropHd)?
+    if std.path.parent_view(picture) is .Some(folder) { std.sys.Fs.make_dir_all(folder)? }
+    std.sys.Fs.write(picture, image.jpeg_encode(image.Image { w: 64, h: 36, pixels: Vec.filled(64 * 36 * 4, 200u8) }, 80)?)?
+    let store = keeno.store.Store.open(keeno.store.db_path(dir))?
+    defer keeno.store.Store.close(move store)
+    store.upsert_media(keeno.store.MediaItem {
+        id: "heat", kind: .Movie, tmdb_id: .None, imdb_id: .None, title: "Heat", original_title: .None, year: .Some(1995), runtime_min: .Some(170), aspect_ratio: .Some(2.39)
+        director: .None, cinematographer: .None, overview: .None, genres_json: "[]", poster_path: .None, backdrop_path: .None, palette_json: .None, updated_at: 1
+    })?
+    store.upsert_source(keeno.store.Source { id: "disk", kind: .Local, name: "Films", config_json: std.Redacted.new("{\"path\":\"$films\"}"), enabled: true, priority: 0, created_at: 1 })?
+    store.upsert_local_file(keeno.store.LocalFile {
+        id: "file-heat", source_id: "disk", media_id: .Some("heat"), episode_id: .None, path: "$films/heat.wav", size_bytes: 32_044
+        video_codec: .Some("h264"), hdr_format: .None, audio_codec: .Some("aac"), width: .Some(1920), height: .Some(1080), mtime: 1
+    })?
+    store.insert_paired_device(keeno.store.PairedDevice { id: "phone", name: "Phone", token_hash: keeno.brain.pairing.hash_of(HOST_KEY), created_at: 1, last_seen_at: 1 })?
+}
+
+/// One request in the name of the paired phone.
+priv fn as_phone(base: str, path: str, body: str) -> u16 needs { keeno.net.HttpsClient } {
+    let req = keeno.net.Request.get("$base/api/v1/$path")
+    req.method = .Post
+    req.headers = [keeno.net.Header { name: "Authorization", value: std.Redacted.new("Bearer $HOST_KEY") }, keeno.net.Header { name: "Content-Type", value: std.Redacted.new("application/json") }]
+    req.body = std.bytes.of_str(body)
+    if (try keeno.net.HttpsClient.send(req)) is .Ok(res) { res.status } else { 0 }
+}
+
+/// Does the app's work until it is as `want` says, for five seconds at most.
+priv fn live_on(ring: KeyRing, mut s: AppState, want: |AppState| -> bool) -> bool needs { keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    provide { WithKeys(ring) } {
+        for _i in 0..250 {
+            for e in s.take_work() {
+                let saved = true
+                if ring.turn(e, mut saved) { if !saved { return false } } else if e is .Ask { ask } { heed(mut s, .Brain { reply: ask_brain(s.brain_url, ask) }) }
+            }
+            if want(s) { return true }
+            if s.enrol.is_some() { heed(mut s, .CheckEnrol) }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+    }
+    false
+}
+
+priv fn hears_from_feed(orders: std.sync.Channel<FeedEvent>, want: FeedEvent) -> bool needs { std.sys.Clock } {
+    for _i in 0..250 {
+        if orders.try_recv() is .Ok(e) && e == want { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+/// Everything the app asks a brain for, with whatever key it has. Returns the first thing that is refused.
+priv fn use_all(ring: KeyRing, base: str, profile_id: str) -> str needs { keeno.net.HttpsClient, keeno.player.Mpv, std.sys.Clock, std.sys.Random } {
+    provide { WithKeys(ring) } {
+        if !(ask_brain(base, .Home { profile_id: profile_id.clone() }) is .Home { .. }) { return "home" }
+        if art_from_brain(base, ArtWant { id: "heat", key: "heat", aspect: 1.78, wide: true }).is_none() { return "artwork" }
+        if !(ask_brain(base, .Progress { profile_id: profile_id.clone(), media_id: "heat", episode_id: .None, position_sec: 600, duration_sec: 10_200, reporter: "r", seq: 5, at_ms: 1_700_000_000_000 }) is .Noted { .. }) { return "progress" }
+        let .Streams { streams, .. } = ask_brain(base, .Streams { media_id: "heat", episode_id: .None, quick: true, gen: 1, profile_id: profile_id.clone() }) else { return "streams" }
+        let .Some(o) = streams.get_cloned(0) else { return "no streams" }
+        let url = play_url(base, o.token)
+        let .Ok(p) = (try keeno.player.Player.headless()) else { return "no player" }
+        defer p.close()
+        if (try p.load_url(with_key(url, base, ring.key_for(base)))).is_err() { return "not loaded" }
+        for _i in 0..500 {
+            if (try p.playback()) is .Ok(now) && (now.duration ?? 0.0) > 7.0 && now.last_error.is_none() { return "ok" }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    "the player"
+}
+
+/// A Mac on the other side of the house, from its first look at the brain on.
+priv fn move_in(base: str, key_path: str, data_dir: str, state: keeno.brain.api.State) -> str needs {
+    http.SseHub, keeno.net.HttpsClient, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+} fails { std.sys.IoError } {
+    for body in ["{\"name\":\"Ada\"}", "{\"name\":\"Bo\"}", "{\"name\":\"Us\",\"kind\":\"together\"}"] { if as_phone(base, "profiles", body) != 200 && as_phone(base, "profiles", body) != 201 { return "no household" } }
+    let ring = KeyRing.open(key_path)
+    defer KeyRing.close(move ring)
+    let s = AppState.opening(base)
+    s.device_name = "Bedroom"
+    if use_all(ring, base, "x") != "home" { return "let in without a key" }
+    let bell = open_bell()?
+    defer std.sys.Net.close_quiet(move bell)
+    let brains = std.sync.Channel.unbounded<str>()
+    let orders = std.sync.Channel.unbounded<FeedEvent>()
+    let result = ""
+    scope {
+        let quit = std.tasks.scope_token()
+        let reader = fork { follow(ring, brains, orders, bell, quit) }
+        let _ = brains.send(base.clone())
+        result = pair_up(ring, base, key_path, mut s, brains, orders, data_dir, state)
+        std.sync.Channel.close(brains)
+        std.tasks.CancelToken.cancel(quit)
+        let _ = (move reader).join()
+    }
+    std.sync.Channel.release(move brains)
+    std.sync.Channel.release(move orders)
+    result
+}
+
+priv fn pair_up(
+    ring: KeyRing, base: str, key_path: str, mut s: AppState, brains: std.sync.Channel<str>, orders: std.sync.Channel<FeedEvent>, data_dir: str, state: keeno.brain.api.State
+) -> str needs { http.SseHub, keeno.net.HttpsClient, keeno.player.Mpv, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if !hears_from_feed(orders, .ShutOut) { return "the feed isn't shut" }
+    if !live_on(ring, mut s, { s => s.enrol is .Some(e) && e.step is .Waiting }) { return "no code" }
+    let code = if s.enrol is .Some(e) { e.code.clone() } else { "" }
+    if as_phone(base, "pair/approve", "{\"code\":\"$code\"}") != 200 { return "not approved" }
+    if !live_on(ring, mut s, { s => s.brain is .Online && s.homes.any({ h => h.loaded }) }) { return "not let in" }
+    if s.enrol.is_some() || s.people[0].name != "Ada" { return "not at home" }
+    if (try mode_of(key_path)).ok() != .Some(0o600) { return "others can read the key" }
+    let _ = brains.send(base.clone())
+    if !hears_from_feed(orders, .LibraryChanged) { return "the feed is still shut" }
+    let used = use_all(ring, base, s.people[0].id)
+    if used != "ok" { return "refused: $used" }
+    // The app starts again.
+    let later = KeyRing.open(key_path)
+    defer KeyRing.close(move later)
+    let next = AppState.opening(base)
+    if !live_on(later, mut next, { s => s.brain is .Online || s.enrol.is_some() }) || next.enrol.is_some() { return "asked for a code again" }
+    // And is turned out.
+    let .Ok(store) = move (try keeno.store.Store.open(keeno.store.db_path(data_dir))) else { return "no library" }
+    let id = ""
+    for d in (try store.list_paired_devices()).ok() ?? [] { if d.name == "Bedroom" { id = d.id.clone() } }
+    let gone = (try store.revoke_paired_device(id, 9)).ok() ?? false
+    keeno.store.Store.close(move store)
+    if !gone { return "isn't listed by its name" }
+    state.pairing.lock_out(id)
+    next.ask(.Home { profile_id: "x" })
+    if !live_on(later, mut next, { s => s.enrol is .Some(e) && e.step is .Waiting }) { return "no new code" }
+    if later.key_for(base).is_some() || KeyRing.has_stored(key_path, base) { return "keeps a key that is no good" }
+    "ok"
+}
+
+priv fn KeyRing.has_stored(path: str, base: str) -> bool needs { std.sys.Fs } {
+    let ring = KeyRing.open(path)
+    defer KeyRing.close(move ring)
+    ring.key_for(base).is_some()
+}
+
+@timeout(ms: 60_000)
+@target(os: "macos")
+test "a Mac elsewhere in the house shows a code, is let in, and then sees, hears and plays everything" {
+    provide { Machine, keeno.net.Live, keeno.player.Mpv, http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([9; 16]), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-remote")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        furnish(dir)?
+        let config = keeno.brain.api.Config {
+            data_dir: dir.clone(), started_ns: std.sys.Clock.now(), token_key: [7; 32], tmdb: .None, ffmpeg: "ffmpeg", cache_bytes: 0, enable_cinemeta: false
+            // Whoever connects here is taken for another machine.
+            lan_pairing_enabled: true, trusts_this_machine: false
+        }
+        let state = keeno.brain.api.State.new()
+        defer keeno.brain.api.State.close(move state)
+        assert visited(config, state, temp.join("keys/device_tokens.json")?) == "ok"
+    }
+}
+
+priv fn visited(config: keeno.brain.api.Config, state: keeno.brain.api.State, key_path: str) -> str needs {
+    http.SseHub, keeno.net.HttpsClient, keeno.player.Mpv, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks
+} {
+    let result = "no port"
+    let ports = std.sync.Channel.unbounded<u16>()
+    scope {
+        let token = std.tasks.scope_token()
+        // The brain itself knows nobody on the internet.
+        let brain = fork {
+            if move (try std.sys.Signals.open([])) is .Ok(signals) {
+                if move (try keeno.brain.server.bind(http.LOOPBACK, 0)) is .Ok(bound) {
+                    let _ = ports.send(bound.port())
+                    let _ = provide { keeno.net.FakeHttps([]) } { try keeno.brain.server.serve_with(move bound, config, state, signals) }
+                }
+                signals.close() ?? ()
+            }
+            std.sync.Channel.close(ports)
+        }
+        if (try ports.recv()) is .Ok(port) { result = try { move_in("http://127.0.0.1:$port", key_path, config.data_dir, state)? } catch { std.sys.IoError { .. } => "a socket failed" } }
+        std.tasks.CancelToken.cancel(token)
+        let _ = (move brain).join()
+    }
+    std.sync.Channel.release(move ports)
+    result
+}

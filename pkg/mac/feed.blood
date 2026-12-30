@@ -19,11 +19,16 @@ pub enum FeedEvent {
     /// The channel's next episode.
     Next
     ThrowUrl { url: str, title: str }
-    /// `profile_id` is empty when the phone didn't say whose evening it is.
-    ThrowTitle { media_id: str, episode_id: Option<str>, title: str, profile_id: str }
+    /// `profile_id` is empty when the phone didn't say whose evening it is. `position_ms` is where they left
+    /// it, if the brain knows of such a place.
+    ThrowTitle { media_id: str, episode_id: Option<str>, title: str, profile_id: str, position_ms: Option<i64> = .None }
     /// A live channel. The feed names it without its address.
     ThrowChannel { title: str }
     Matched { room_id: str, media_id: str, title: str }
+    /// A device in the house shows `code` and wants to be let in.
+    PairRequest { request_id: str, code: str, name: str }
+    /// The brain doesn't take this Mac's key, or wants one. No message says so: the feed itself was refused.
+    ShutOut
     /// Titles, lists or pictures came in, by a sync or from the online catalog.
     LibraryChanged
 }
@@ -49,12 +54,16 @@ priv struct OrderWire {
     profile_id: Option<str>
     seek_by_sec: Option<f64>
     seek_to_sec: Option<f64>
+    position_ms: Option<i64>
     audio_preset: Option<str>
     value: Option<std.json.Value>
 }
 
 @derive(std.Json)
 priv struct MatchWire { room_id: str, media_id: str, title: Option<str> }
+
+@derive(std.Json)
+priv struct PairRequestWire { request_id: str, code: str, name: Option<str> }
 
 /// What one event asks for. Nothing for an event that is about something else, meant for another
 /// player, or malformed.
@@ -69,6 +78,12 @@ pub fn feed_event(name: str, data: str) -> Option<FeedEvent> {
             let w = std.json.decode<MatchWire>(data) ?? return .None
             if !is_name(w.media_id) { return .None }
             .Some(.Matched { room_id: w.room_id.clone(), media_id: w.media_id.clone(), title: shown_title(w.title) })
+        }
+        "pair_request" => {
+            let w = std.json.decode<PairRequestWire>(data) ?? return .None
+            // The code is compared with the one on the device, so one that isn't a code can't be approved.
+            if !is_name(w.request_id) || !is_code(w.code) { return .None }
+            .Some(.PairRequest { request_id: w.request_id.clone(), code: w.code.clone(), name: device_name(w.name) })
         }
         "sync_complete" => .Some(.LibraryChanged)
         _ => .None
@@ -106,13 +121,26 @@ priv fn thrown(w: OrderWire) -> Option<FeedEvent> {
     if w.url is .Some(url) { return if is_web_address(url) { .Some(.ThrowUrl { url: url.clone(), title }) } else { .None } }
     if w.media_id is .Some(id) {
         if !is_name(id) { return .None }
-        return .Some(.ThrowTitle { media_id: id.clone(), episode_id: w.episode_id.clone(), title, profile_id: (w.profile_id ?? "").clone() })
+        return .Some(.ThrowTitle { media_id: id.clone(), episode_id: w.episode_id.clone(), title, profile_id: (w.profile_id ?? "").clone(), position_ms: place_ms(w.position_ms) })
     }
     if w.channel_id.is_some() { .Some(.ThrowChannel { title }) } else { .None }
 }
 
+/// A place to start from, if it is one.
+priv fn place_ms(at: Option<i64>) -> Option<i64> { if at is .Some(ms) && ms > 0 && ms < (LAST_PLACE * 1000.0).to_i64() { .Some(ms) } else { .None } }
+
 /// An id that can be asked about.
 priv fn is_name(id: str) -> bool { !id.is_empty() && id.len() <= 200 }
+
+/// Whether this is a code to compare: digits, a few of them.
+fn is_code(code: str) -> bool { code.len() >= 4 && code.len() <= 12 && std.bytes.of_str(code).all({ b => b >= '0' && b <= '9' }) }
+
+/// What a device calls itself, short enough for one line. Anybody in the house can send this.
+priv fn device_name(name: Option<str>) -> str {
+    let text = shown_title(name)
+    if text.is_empty() { return "A device" }
+    if text.len() <= 32 { text } else { "${std.text.trim_end(text[..text.floor_char_boundary(31)])}…" }
+}
 
 /// A title fit to show, or nothing. Some senders put an address there, which can hold an account.
 priv fn shown_title(title: Option<str>) -> str {
@@ -161,8 +189,9 @@ priv const LONGEST_WAIT_S: u64 = 30
 priv enum Ended { Quit, Lost, Moved { to: str } }
 
 /// Reads the feed of whichever brain `brains` named last, and connects again whenever it breaks
-/// off. An empty address rests it. Returns once `quit` is cancelled or `brains` closes.
-fn follow(brains: std.sync.Channel<str>, heard: std.sync.Channel<FeedEvent>, bell: std.os.Fd, quit: std.tasks.CancelToken) needs {
+/// off. An empty address rests it. Returns once `quit` is cancelled or `brains` closes. `ring_of_keys` has
+/// the key for a brain on another machine.
+fn follow(ring_of_keys: KeyRing, brains: std.sync.Channel<str>, heard: std.sync.Channel<FeedEvent>, bell: std.os.Fd, quit: std.tasks.CancelToken) needs {
     std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.tasks.Tasks
 } {
     let base = ""
@@ -175,7 +204,7 @@ fn follow(brains: std.sync.Channel<str>, heard: std.sync.Channel<FeedEvent>, bel
             continue
         }
         let began = std.sys.Clock.now()
-        match attend(base, brains, heard, bell, quit) {
+        match attend(ring_of_keys, base, brains, heard, bell, quit) {
             .Quit => return
             .Moved { to } => { base = to.clone(); wait = 1; continue }
             .Lost => {}
@@ -191,10 +220,10 @@ fn follow(brains: std.sync.Channel<str>, heard: std.sync.Channel<FeedEvent>, bel
 }
 
 /// Reads one connection until it ends.
-priv fn attend(base: str, brains: std.sync.Channel<str>, heard: std.sync.Channel<FeedEvent>, bell: std.os.Fd, quit: std.tasks.CancelToken) -> Ended needs {
+priv fn attend(ring_of_keys: KeyRing, base: str, brains: std.sync.Channel<str>, heard: std.sync.Channel<FeedEvent>, bell: std.os.Fd, quit: std.tasks.CancelToken) -> Ended needs {
     std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.tasks.Tasks
 } {
-    let req = http.ClientRequest.get("$base/api/v1/events")
+    let req = http.ClientRequest.get(with_key("$base/api/v1/events", base, ring_of_keys.key_for(base)))
     req.timeout = http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 0, idle_ms: SILENCE_MS }
     // The brain is on this Mac or in the house. `keeno.net.HttpsClient` can't read an answer that
     // never ends, so a brain behind https:// has no feed here.
@@ -202,7 +231,10 @@ priv fn attend(base: str, brains: std.sync.Channel<str>, heard: std.sync.Channel
     provide { http.TlsNone, http.DnsLookup } {
         let .Ok(stream) = (try http.HttpStream.open_with_cancel(req, config, quit)) else { return .Lost }
         defer http.HttpStream.close(move stream)
-        if !stream.is_ok() { return .Lost }
+        if !stream.is_ok() {
+            if stream.status() == 401 && heard.send(.ShutOut).is_ok() { ring(bell) }
+            return .Lost
+        }
         // What the brain said before this feed was open went unheard.
         if heard.send(.LibraryChanged).is_err() { return .Quit }
         ring(bell)

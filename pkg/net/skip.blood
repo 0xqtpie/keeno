@@ -1,0 +1,269 @@
+/// Which parts of an episode or film can be skipped: from IntroDB by IMDb id, from AniSkip for anime,
+/// and from the titles of a file's own chapters.
+///
+/// Both services are free, need no key, and are filled in by viewers. Nothing they say is trusted, and
+/// nothing here fails: playing a film never depends on them, so without an answer there is no skip.
+namespace keeno.net.skip
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SkipKind { Intro, Recap, Credits }
+
+/// A stretch that a viewer may want to skip. `0 <= start_ms < end_ms`, always.
+@derive(std.Eq, std.Show)
+pub struct SkipSegment {
+    pub kind: SkipKind
+    pub start_ms: i64
+    pub end_ms: i64
+    /// Who says so: `introdb`, `aniskip`, or `introdb+aniskip` if they overlap.
+    pub source: str
+}
+
+/// Longest wait for one service. A skip button that comes later has missed its intro.
+const WAIT_MS: u32 = 4_000
+
+/// Real answers have a few hundred bytes.
+const MAX_BYTES: u64 = 262_144
+
+/// Entries read from one answer. Real ones have three at most; this only bounds a hostile one.
+const MAX_ENTRIES: u64 = 50
+
+const SHORTEST_MS: i64 = 1_000
+
+/// No segment ends later than a day into the file.
+const LATEST_MS: i64 = 86_400_000
+
+/// Longest believable segment. Films can have a quarter of an hour of credits.
+priv fn longest_ms(kind: SkipKind) -> i64 {
+    match kind {
+        .Intro | .Recap => 600_000
+        .Credits => 1_800_000
+    }
+}
+
+/// What can be skipped, in order. Segments of one kind never overlap. Empty if nobody knows, or if
+/// the services are down.
+///
+/// Without a season and an episode, `imdb_id` is taken to be a film's. `mal_id` is the title's id on
+/// MyAnimeList, which numbers every season apart, so `episode` has to count from that season's start.
+pub fn fetch_skip_segments(imdb_id: str, season: Option<i32>, episode: Option<i32>, mal_id: Option<i64>) -> Vec<SkipSegment>
+    needs { keeno.net.HttpsClient } {
+    let found: Vec<SkipSegment> = []
+    if introdb_url(imdb_id, season, episode) is .Some(url) { found.append_cloned(read_introdb(fetch(url))) }
+    if aniskip_url(mal_id, season, episode) is .Some(url) { found.append_cloned(read_aniskip(fetch(url))) }
+    merge(found)
+}
+
+/// The id on MyAnimeList of the anime with this IMDb id, from ARM, which keeps lists of such ids. `.None` if
+/// it isn't an anime, or if nobody can say which one it is.
+///
+/// IMDb has one id for all seasons, and MyAnimeList one for each. So `season` has to be the episode's, or
+/// what comes back is only certain for a film. Of a season in parts it is the first, whose episodes count
+/// from the season's start.
+pub fn lookup_mal_id(imdb_id: str, season: Option<i32> = .None) -> Option<i64> needs { keeno.net.HttpsClient } {
+    if !is_imdb_id(imdb_id) || (season ?? 1) < 1 { return .None }
+    read_arm(fetch("https://arm.haglund.dev/api/v2/imdb?id=$imdb_id"), season)
+}
+
+// ---------------------------------------------------------------- requests
+
+/// `.None` for what IntroDB can't have, such as specials.
+priv fn introdb_url(imdb_id: str, season: Option<i32>, episode: Option<i32>) -> Option<str> {
+    if !is_imdb_id(imdb_id) { return .None }
+    let base = "https://api.introdb.app/segments?imdb_id=$imdb_id"
+    if season is .None && episode is .None { return .Some("$base&is_movie=true") }
+    let (s, e) = (season ?? 0, episode ?? 0)
+    if s < 1 || e < 1 { .None } else { .Some("$base&season=$s&episode=$e") }
+}
+
+/// AniSkip files a film as its only episode.
+priv fn aniskip_url(mal_id: Option<i64>, season: Option<i32>, episode: Option<i32>) -> Option<str> {
+    let id = mal_id ?? 0
+    let number = episode ?? (if season is .None { 1 } else { 0 })
+    if id < 1 || number < 1 { return .None }
+    // It refuses a request without a length; 0 asks for segments of a file of any length.
+    .Some("https://api.aniskip.com/v2/skip-times/$id/$number?types=op&types=ed&types=recap&episodeLength=0")
+}
+
+/// `tt` and 7 or 8 digits, which is all that IntroDB takes.
+priv fn is_imdb_id(id: str) -> bool {
+    (id.len() == 9 || id.len() == 10) && id.starts_with("tt") && std.bytes.of_str(id[2..]).all({ b => std.text.is_ascii_digit(b) })
+}
+
+/// The answer's body, or nothing.
+priv fn fetch(url: str) -> Vec<u8> needs { keeno.net.HttpsClient } {
+    let request = keeno.net.Request { timeout_ms: WAIT_MS, max_bytes: MAX_BYTES, ..keeno.net.Request.get(url) }
+    let response = keeno.net.HttpsClient.send(request) catch {
+        keeno.net.HttpsError.Unreachable | keeno.net.HttpsError.TimedOut | keeno.net.HttpsError.InvalidUrl => return []
+        keeno.net.HttpsError.InvalidHeader | keeno.net.HttpsError.BodyTooLarge => return []
+    }
+    if response.status == 200 { response.body } else { [] }
+}
+
+// ---------------------------------------------------------------- answers
+
+/// IntroDB gives one object per kind, or null.
+priv fn read_introdb(body: [u8]) -> Vec<SkipSegment> {
+    let found: Vec<SkipSegment> = []
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return found }
+    let root = doc.root()
+    let kinds: Vec<(str, SkipKind)> = [("intro", .Intro), ("recap", .Recap), ("outro", .Credits)]
+    for (key, kind) in kinds {
+        let .Some(entry) = root.get(key) else { continue }
+        let .Some(start) = whole_field(entry, "start_ms") else { continue }
+        let .Some(end) = whole_field(entry, "end_ms") else { continue }
+        // Skipping the credits mustn't skip the scene that waits behind or among them.
+        if kind == .Credits && root.get("post_credits") is .Some(scene) && whole_field(scene, "start_ms") is .Some(at) {
+            if at > start { end = std.num.min(end, at) }
+        }
+        if segment(kind, start, end, "introdb") is .Some(valid) { found.push(valid) }
+    }
+    found
+}
+
+/// AniSkip gives a list, with times in seconds.
+priv fn read_aniskip(body: [u8]) -> Vec<SkipSegment> {
+    let found: Vec<SkipSegment> = []
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return found }
+    let .Some(results) = doc.root().get("results") else { return found }
+    if !results.is_array() { return found }
+    let looked: u64 = 0
+    let it = results.elems()
+    while looked < MAX_ENTRIES && it.next(results) is .Some(entry) {
+        looked += 1
+        let .Some(tag) = entry.get("skipType") else { continue }
+        let kind: SkipKind = match tag.as_str() ?? "" {
+            "op" => .Intro
+            "ed" => .Credits
+            "recap" => .Recap
+            _ => continue
+        }
+        let .Some(interval) = entry.get("interval") else { continue }
+        let .Some(start) = seconds_field(interval, "startTime") else { continue }
+        let .Some(end) = seconds_field(interval, "endTime") else { continue }
+        if segment(kind, start, end, "aniskip") is .Some(valid) { found.push(valid) }
+    }
+    found
+}
+
+/// ARM gives a list with an entry for each season, film and extra.
+priv fn read_arm(body: [u8], season: Option<i32>) -> Option<i64> {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return .None }
+    let results = doc.root()
+    if !results.is_array() { return .None }
+    let looked: u64 = 0
+    let it = results.elems()
+    while looked < MAX_ENTRIES && it.next(results) is .Some(entry) {
+        looked += 1
+        let id = whole_field(entry, "myanimelist") ?? 0
+        if id < 1 { continue }
+        let kind = if entry.get("media") is .Some(media) { media.as_str() ?? "" } else { "" }
+        if season is .Some(wanted) {
+            // Specials and films are filed under the series as well.
+            if kind != "TV" && kind != "ONA" { continue }
+            let of = whole_field(entry, "thetvdb-season") ?? whole_field(entry, "themoviedb-season") ?? 1
+            if of == wanted.to_i64() { return .Some(id) }
+        } else if kind == "MOVIE" { return .Some(id) }
+    }
+    .None
+}
+
+priv fn whole_field(node: std.json.DocNode, key: str) -> Option<i64> {
+    let .Some(value) = node.get(key) else { return .None }
+    value.as_i64()
+}
+
+/// A number of seconds, in milliseconds. `.None` for one that isn't within a day.
+priv fn seconds_field(node: std.json.DocNode, key: str) -> Option<i64> {
+    let .Some(value) = node.get(key) else { return .None }
+    let ms = (value.as_f64() ?? -1.0) * 1_000.0
+    if ms >= 0.0 && ms <= LATEST_MS.to_f64() { .Some((ms + 0.5).to_i64()) } else { .None }
+}
+
+/// The segment, unless its times make no sense.
+priv fn segment(kind: SkipKind, start_ms: i64, end_ms: i64, source: str) -> Option<SkipSegment> {
+    if start_ms < 0 || end_ms > LATEST_MS || end_ms <= start_ms { return .None }
+    let length = end_ms - start_ms
+    if length < SHORTEST_MS || length > longest_ms(kind) { return .None }
+    .Some(SkipSegment { kind, start_ms, end_ms, source: source.clone() })
+}
+
+/// In order, with overlapping segments of one kind made one. If that one would be unbelievably long,
+/// the earlier of the two stays as it is and the other goes.
+priv fn merge(found: Vec<SkipSegment>) -> Vec<SkipSegment> {
+    let ordered = found.clone()
+    ordered.sort_by { a, b => a.start_ms.cmp(b.start_ms).then(a.end_ms.cmp(b.end_ms)) }
+    let merged: Vec<SkipSegment> = []
+    for next in ordered {
+        let is_new = true
+        for kept in mut merged {
+            if kept.kind != next.kind || next.start_ms >= kept.end_ms { continue }
+            is_new = false
+            let end_ms = std.num.max(kept.end_ms, next.end_ms)
+            if end_ms - kept.start_ms > longest_ms(kept.kind) { continue }
+            kept.end_ms = end_ms
+            if !kept.source.contains(next.source) { kept.source = "introdb+aniskip" }
+        }
+        if is_new { merged.push(next.clone()) }
+    }
+    merged
+}
+
+// ---------------------------------------------------------------- chapters
+
+/// Words that say nothing about what a chapter is.
+priv const FILLER_WORDS: str = " a the chapter part song sequence title titles credits theme music "
+
+/// What a chapter of a file is, going by its title, such as `Opening`, `OP1`, `Previously On` or
+/// `End Credits`. A title with any word that doesn't belong to such a name is taken for the name of a
+/// scene: `The Ending of Things`, `Opening Night`, and `Post-Credits Scene`, which nobody wants skipped.
+pub fn classify_chapter_title(title: str) -> Option<SkipKind> {
+    let words = title_words(title) ?? return .None
+    let line = " ${std.text.join(words, " ")} "
+    // The show's name may follow.
+    if line.starts_with(" previously on ") { return .Some(.Recap) }
+
+    let found: Option<SkipKind> = .None
+    let is_theme = false
+    let is_credits = false
+    for i in 0..words.len() {
+        let .Some(word) = words.get_view(i) else { break }
+        let kind: Option<SkipKind> = match word {
+            "recap" | "previously" => .Some(.Recap)
+            "intro" | "introduction" | "opening" | "op" | "ncop" => .Some(.Intro)
+            "outro" | "ending" | "ed" | "nced" | "closing" => .Some(.Credits)
+            // Alone, `End` is the last scene, or where something ends.
+            "end" => {
+                let next = words.get_cloned(i + 1) ?? ""
+                if next == "credits" || next == "theme" || next == "title" || next == "titles" { .Some(.Credits) } else { return .None }
+            }
+            _ => {
+                if !FILLER_WORDS.contains(" $word ") { return .None }
+                .None
+            }
+        }
+        if word == "theme" { is_theme = true }
+        if word == "credits" { is_credits = true }
+        if found is .None { found = kind }
+    }
+    if found is .Some(kind) { return .Some(kind) }
+    if is_credits { return .Some(.Credits) }
+    if is_theme { .Some(.Intro) } else { .None }
+}
+
+/// The title's words in lowercase, without the numbers in and between them. `.None` if it has letters
+/// that no such name has.
+priv fn title_words(title: str) -> Option<Vec<str>> {
+    let words: Vec<str> = []
+    let word = ""
+    for c in title.chars() {
+        // Accented letters and other scripts, but not dashes and other punctuation.
+        if (c >= 0xc0 && c < 0x2000) || c >= 0x2e80 { return .None }
+        if c < 128 && std.text.is_ascii_alpha(c.to_u8()) {
+            word.push_byte(std.text.ascii_lower(c.to_u8()))
+        } else if !word.is_empty() {
+            words.push(std.mem.take(mut word))
+        }
+    }
+    if !word.is_empty() { words.push(word) }
+    .Some(words)
+}

@@ -22,6 +22,12 @@ priv const STEP: u64 = 8_388_608
 /// Tries for each step of a download.
 priv const TRIES: u64 = 3
 
+/// Bytes at the end of a download that are compared with the source's own end: 64 KiB.
+priv const TAIL: u64 = 65_536
+
+/// Smallest download taken for a film or an episode: 1 MiB.
+priv const MIN_DOWNLOAD: u64 = 1_048_576
+
 /// How long one step of a download may take.
 priv const STEP_MS: u32 = 30_000
 
@@ -45,6 +51,11 @@ pub struct Details {
     pub quality: str = "unknown"
     pub has_embedded_subs: bool = false
     pub is_direct_play: bool = false
+    /// Codes of the voice tracks its source named, the leading one first. `.None` for a copy from before
+    /// they were kept.
+    pub audio_languages: Option<Vec<str>> = .None
+    /// Whether it said to have several voice tracks.
+    pub multi_audio: bool = false
 }
 
 /// Where a copy comes from.
@@ -316,13 +327,20 @@ priv fn copy_one(copier: Copier, readers: keeno.brain.media.Readers, data_dir: s
     let part = file_of(data_dir, job.id, "part")
     errdefer remove_files(data_dir, job.id)
     let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .CreateNew, PRIVATE_MODE) catch { _ => fail .Disk }
-    let outcome = try { fill(copier, readers, mut store, data_dir, quota, stop, job, file)? }
+    let outcome = try {
+        let written = fill(copier, readers, mut store, data_dir, quota, stop, job, file)?
+        match job.origin {
+            // Cut short while it was read.
+            .File(_) => if written < expected { fail .Unreachable }
+            .Address(address) => check_download(address, part, written, job.expected_bytes, stop)?
+        }
+        written
+    }
     let is_flushed = try { std.sys.Fs.sync(file, .Ordered)? }
     let is_closed = try { std.sys.Fs.close(move file)? }
     let size: u64 = match outcome { .Ok(n) => n, .Err(why) => fail why }
     if is_flushed is .Err(_) || is_closed is .Err(_) { fail .Disk }
-    // An address that has expired often answers with a page that says so.
-    if size == 0 || size < job.expected_bytes / 100 { fail .Unreachable }
+    if size == 0 { fail .Unreachable }
 
     std.sys.Fs.write(file_of(data_dir, job.id, "json"), std.bytes.of_str(std.json.encode(job.details))) catch { std.sys.IoError { .. } => fail .Disk }
     let path = file_of(data_dir, job.id, "media")
@@ -372,7 +390,7 @@ priv fn fill(
             .Address(address) => fetch_step(address, done, stop)?
         }
         // An address that has expired may answer with a page that says so.
-        if done == 0 && is_web_page(bytes) { fail .Unreachable }
+        if done == 0 && is_message(bytes) { fail .Unreachable }
         if !bytes.is_empty() {
             let now = std.sys.Clock.now()
             let has_room = make_room(mut store, data_dir, quota, done + bytes.len(), { path => readers.is_playing(path, now) }) catch { _ => fail .Library }
@@ -385,10 +403,55 @@ priv fn fill(
     }
 }
 
-/// Whether a file starts the way web pages do, and no film does.
-priv fn is_web_page(bytes: Vec<u8>) -> bool {
-    let start = std.text.ascii_lower_str(std.text.trim(std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len(), 64)])))
-    start.starts_with("<!doctype html") || start.starts_with("<html")
+/// Whether a file starts the way web pages, XML and JSON do, and no film does.
+priv fn is_message(bytes: Vec<u8>) -> bool {
+    let start = std.text.trim(std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len(), 64)]))
+    start.starts_with("<") || start.starts_with("{")
+}
+
+/// Fails unless the `written` bytes at `part` are the whole download. A server that loses its place says
+/// "past the end" or sends nothing in the middle of a film, just as it does at the end of one. So its own
+/// last bytes have to be ours. If it can't be asked for those, only a size that is right to the byte shows that
+/// nothing is missing. `expected` is what the source says, often rounded, and 0 if it doesn't say.
+priv fn check_download(address: std.Redacted<str>, part: str, written: u64, expected: u64, stop: std.sync.WaitFlag) needs { keeno.net.HttpsClient, std.sys.Fs } fails { Failure } {
+    // Also a clip that says why there is no film.
+    if written < MIN_DOWNLOAD || written < expected / 2 { fail .Unreachable }
+    match ask_for_end(address, part, written, stop)? {
+        .Same => return
+        .Other => fail .Unreachable
+        // Close isn't enough: a film without its last minutes is 95% of its size too.
+        .Unknown => if expected == 0 || written != expected { fail .Unreachable }
+    }
+}
+
+@derive(Copy)
+priv enum End { Same, Other, Unknown }
+
+/// Whether the source ends with the last bytes at `part`. Not every server can say.
+priv fn ask_for_end(address: std.Redacted<str>, part: str, written: u64, stop: std.sync.WaitFlag) -> End needs { keeno.net.HttpsClient, std.sys.Fs } fails { Failure } {
+    let length = std.num.min(TAIL, written)
+    let ours = read_step(part, written - length)?.0
+    let request = keeno.net.Request {
+        url: address.clone(), timeout_ms: STEP_MS, max_bytes: STEP
+        headers: [keeno.net.Header { name: "Range", value: std.Redacted.new("bytes=-$length") }]
+    }
+    for attempt in 0..TRIES {
+        if attempt > 0 && stop.wait_timeout(RETRY_NS) { fail .Cancelled }
+        let reply = keeno.net.HttpsClient.send(request) catch {
+            keeno.net.HttpsError.Unreachable | keeno.net.HttpsError.TimedOut => continue
+            // It sends all of it whatever is asked for, and that is too much to hold.
+            keeno.net.HttpsError.BodyTooLarge => return .Unknown
+            keeno.net.HttpsError.InvalidUrl | keeno.net.HttpsError.InvalidHeader => fail .Unreachable
+        }
+        match reply.status {
+            206 if reply.body.len() == length => return if reply.body == ours { .Same } else { .Other }
+            // All of it, from a server without ranges.
+            200 => return if reply.body.len() == written && reply.body.slice(written - length, written) == ours { .Same } else { .Other }
+            429 | 500 | 502 | 503 | 504 => continue
+            _ => return .Unknown
+        }
+    }
+    fail .Unreachable
 }
 
 /// The next bytes of a file, and whether they are the last.
@@ -416,7 +479,7 @@ priv fn fetch_step(address: std.Redacted<str>, at: u64, stop: std.sync.WaitFlag)
         match reply.status {
             // Some servers send less than they are asked for, so only the next request finds the end.
             206 => return (reply.body, reply.body.is_empty())
-            // Past the end.
+            // Past the end, or so it says: see [[check_download]].
             416 if at > 0 => return ([], true)
             // Small enough to come whole.
             200 if at == 0 => return (reply.body, true)

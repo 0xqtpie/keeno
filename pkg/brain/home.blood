@@ -104,11 +104,8 @@ priv fn get_home(config: Config, state: State, mut store: keeno.store.Store, req
 
     let shelves: Vec<Shelf> = []
     let watching: Vec<Card> = []
-    let shown: Set<str> = []
-    // Several unfinished episodes of one series make one card, for the latest.
-    for seen in store.list_continue_watching(profile.id, SHELF_LEN * 10)? {
-        if watching.len() >= SHELF_LEN { break }
-        if !shown.insert(seen.media_id.clone()) { continue }
+    // One entry for each title. A series whose last episode was finished goes on with the next one.
+    for seen in store.list_continue_watching_on(profile.id, SHELF_LEN, .Some(today_utc_iso()))? {
         if find_title(library, at, seen.media_id) is .Some(m) { watching.push(card(m, .None, .Some(progress_view(seen)))) }
     }
     push_shelf(mut shelves, "continue_watching", "Continue Watching", watching)
@@ -287,6 +284,8 @@ priv struct EpisodeView {
     overview: Option<str>
     runtime_min: Option<i64>
     air_date: Option<str>
+    /// False only for one whose date is still to come, by this machine's clock. Nobody goes on to that.
+    aired: bool
     progress: Option<ProgressView>
 }
 
@@ -318,6 +317,12 @@ priv struct Dossier {
     episodes: Vec<EpisodeView>
     local_files: Vec<FileView>
     letterboxd: Vec<LetterboxdView>
+    /// Episodes that `?profile_id=` has watched to the end.
+    watched_episode_ids: Vec<str>
+    /// The episode that profile goes on with. Null for a film, and once everything that aired is watched.
+    next_up_episode_id: Option<str>
+    /// How far into that episode it is.
+    next_up_position_ms: i64
 }
 
 /// Progress is included only for `?profile_id=`, so nobody else's viewing spoils anything.
@@ -331,8 +336,17 @@ priv fn get_media(config: Config, state: State, mut store: keeno.store.Store, re
     let media = find_or_add_title(config, state, mut store, path_param(req, 0)?, kind)? ?? fail missing("title")
     media = complete_title(config, state, mut store, move media)?
     let states: Vec<keeno.store.WatchState> = []
+    let watched_episode_ids: Vec<str> = []
+    let next_up_episode_id: Option<str> = .None
+    let next_up_position_ms: i64 = 0
     if query_param(req, "profile_id") is .Some(id) {
-        states = store.list_watch_states_for_media(find_profile(mut store, id)?.id, media.id)?
+        let profile = find_profile(mut store, id)?
+        states = store.list_watch_states_for_media(profile.id, media.id)?
+        watched_episode_ids = store.watched_episode_ids(profile.id, media.id)?
+        if store.next_up_episode(profile.id, media.id, .Some(today_utc_iso()))? is .Some(next) {
+            for seen in states { if seen.episode_id == Option.Some(next.id.clone()) { next_up_position_ms = seen.position_sec.saturating_mul(1_000) } }
+            next_up_episode_id = .Some(next.id)
+        }
     }
     let film_progress: Option<ProgressView> = .None
     let by_episode: Map<str, ProgressView> = []
@@ -343,6 +357,7 @@ priv fn get_media(config: Config, state: State, mut store: keeno.store.Store, re
         }
     }
     let folders = keeno.brain.scanner.active_folders(mut store)?
+    let today = today_utc_iso()
     let letterboxd: Vec<LetterboxdView> = []
     for profile in store.list_profiles()? {
         let .Some(e) = store.get_letterboxd_entry(profile.id, media.id)? else { continue }
@@ -357,16 +372,19 @@ priv fn get_media(config: Config, state: State, mut store: keeno.store.Store, re
         cinematographer: media.cinematographer.clone()
         original_language: media.original_language.clone()
         overview: media.overview.clone()
-        episodes: [episode_view(e, by_episode.get_cloned(e.id)) for e in store.list_episodes(media.id)?]
+        episodes: [episode_view(e, by_episode.get_cloned(e.id), today) for e in store.list_episodes(media.id)?]
         local_files: [file_view(f) for f in store.list_local_files_for_media(media.id)? if keeno.brain.scanner.is_offered(folders, f)]
         letterboxd
+        watched_episode_ids
+        next_up_episode_id
+        next_up_position_ms
     })
 }
 
-priv fn episode_view(e: keeno.store.Episode, progress: Option<ProgressView>) -> EpisodeView {
+priv fn episode_view(e: keeno.store.Episode, progress: Option<ProgressView>, today_iso: str) -> EpisodeView {
     EpisodeView {
         id: e.id.clone(), season: e.season, episode: e.episode, title: e.title.clone(), overview: e.overview.clone()
-        runtime_min: e.runtime_min, air_date: e.air_date.clone(), progress: progress.clone()
+        runtime_min: e.runtime_min, air_date: e.air_date.clone(), aired: e.has_aired(today_iso), progress: progress.clone()
     }
 }
 

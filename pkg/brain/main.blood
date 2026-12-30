@@ -6,7 +6,7 @@ namespace keeno.brain
 @derive(cli.Command, std.Eq, std.Show)
 @cli.Command(name: "keeno-brain")
 pub struct ServeOptions {
-    /// IPv4 address to listen on. There is no sign-in, so anyone who can reach it is in charge.
+    /// IPv4 address to listen on. On any other than 127.0.0.1, phones and other Macs have to be paired first.
     pub host: str = "127.0.0.1"
     /// Port to listen on.
     pub port: u16 = 7878
@@ -19,16 +19,42 @@ pub struct ServeOptions {
 @derive(std.Eq, std.Show)
 pub enum Command {
     Serve(ServeOptions)
+    /// Lets a device in that waits to be paired, by the code it shows or by its request's id.
+    Approve { which: str, port: u16 }
     Version
     Help(str)
     /// What to print about a command line that makes no sense.
     Invalid(str)
 }
 
+/// What `pair approve` takes beside the code.
+@derive(cli.Command)
+@cli.Command(name: "keeno-brain pair approve CODE")
+priv struct ApproveOptions {
+    /// Port of the daemon on this Mac.
+    port: u16 = 7878
+}
+
+priv const PAIR_USAGE: str = "Usage: keeno-brain pair approve CODE [--port PORT]\nCODE is the six digits the device shows, or the id of its request."
+
+/// Reads what follows `pair`.
+priv fn parse_pair(args: Vec<str>) -> Command {
+    let which = (args.get_cloned(1) ?? "").clone()
+    if args.contains("--help") { return .Help(PAIR_USAGE.clone()) }
+    if (args.get_view(0) ?? "") != "approve" || !(is_code(which) || is_request_id(which)) { return .Invalid(PAIR_USAGE.clone()) }
+    let options = cli.parse<ApproveOptions>([a.clone() for a in args[2..]]) catch { cli.Usage { message, .. } => return .Invalid(message) }
+    .Approve { which, port: options.port }
+}
+
+priv fn is_code(text: str) -> bool { text.len() == 6 && std.bytes.of_str(text).all({ b => std.text.is_ascii_digit(b) }) }
+
+priv fn is_request_id(text: str) -> bool { text.len() == 32 && std.bytes.of_str(text).all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }) }
+
 /// Reads the command line, without the program name. `serve` is optional.
 pub fn parse_args(args: Vec<str>) -> Command {
     if args.len() == 1 && (args.get_view(0) ?? "") == "--version" { return .Version }
     let flags = args.clone()
+    if (flags.get_view(0) ?? "") == "pair" { return parse_pair([a.clone() for a in args[1..]]) }
     if (flags.get_view(0) ?? "") == "serve" { let _ = flags.try_remove(0) }
     let options = cli.parse<ServeOptions>(flags) catch {
         cli.Usage { message, kind: .Help, .. } => return .Help(message)
@@ -86,6 +112,7 @@ pub fn run(cmd: Command) -> u8 needs { Machine, keeno.net.HttpsClient, std.tasks
         .Version => { std.sys.Stdio.write_out("${keeno.core.banner()}\n")?; 0 }
         .Help(text) => { std.sys.Stdio.write_out("$text\n")?; 0 }
         .Invalid(text) => { std.sys.Stdio.eprintln(text); 2 }
+        .Approve { which, port } => approve(which, port)?
         .Serve(options) => {
             let signals = std.sys.Signals.open([.Int, .Term])?
             defer { signals.close() ?? () }
@@ -94,6 +121,31 @@ pub fn run(cmd: Command) -> u8 needs { Machine, keeno.net.HttpsClient, std.tasks
                 .Err(StartError { message }) => { std.sys.Stdio.eprintln("keeno-brain: $message"); 1 }
             }
         }
+    }
+}
+
+@derive(std.Json)
+priv struct ApprovedDevice { name: str = "" }
+
+/// Asks the daemon on this Mac to let a device in. It takes this machine's word without a token.
+priv fn approve(which: str, port: u16) -> u8 needs { keeno.net.HttpsClient, std.sys.Stdio } fails { std.sys.IoError } {
+    // Digits and hex letters only, so nothing has to be escaped.
+    let body = if is_code(which) { "{\"code\":\"$which\"}" } else { "{\"request_id\":\"$which\"}" }
+    let reply = keeno.net.HttpsClient.send(keeno.net.Request {
+        method: .Post, body: std.bytes.of_str(body), headers: [keeno.net.Header { name: "Content-Type", value: std.Redacted.new("application/json") }], follow_redirects: false
+        ..keeno.net.Request.get("http://127.0.0.1:$port/api/v1/pair/approve")
+    }) catch { _ => {
+        std.sys.Stdio.eprintln("keeno-brain: no daemon answers on port $port of this Mac")
+        return 1
+    } }
+    match reply.status {
+        200 => {
+            let name = (std.json.decode<ApprovedDevice>(std.text.from_utf8_lossy(reply.body.view_of())) ?? ApprovedDevice {}).name.clone()
+            std.sys.Stdio.write_out("${if name.is_empty() { "The device" } else { name }} is paired.\n")?
+            0
+        }
+        404 => { std.sys.Stdio.eprintln("keeno-brain: no device is waiting with that code. Codes hold for five minutes."); 1 }
+        status => { std.sys.Stdio.eprintln("keeno-brain: the daemon refused ($status)"); 1 }
     }
 }
 
@@ -115,6 +167,7 @@ priv fn serve(options: ServeOptions, signals: std.sys.SignalWatcher) needs { Mac
     for i in 0..32u64 { token_key[i] = random.get_cloned(i) ?? 0 }
     let config = keeno.brain.api.Config {
         data_dir: dir, started_ns: std.sys.Clock.now(), token_key, tmdb: tmdb_config(), ffmpeg: ffmpeg_path(), cache_bytes: options.cache_gb * 1_000_000_000
+        lan_pairing_enabled: !keeno.brain.gate.is_loopback(addr)
     }
 
     try {

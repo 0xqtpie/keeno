@@ -1,0 +1,74 @@
+namespace keeno.player
+
+test "a chapter ends where the next one starts, and the last one with the film" {
+    let two = parse_chapters(r#"[{"title":"Intro","time":0.0},{"time":90.5004,"title":"Episode"}]"#, .Some(1300.25))?
+    assert two == [Chapter { title: "Intro", start_ms: 0, end_ms: 90_500 }, Chapter { title: "Episode", start_ms: 90_500, end_ms: 1_300_250 }]
+    assert parse_chapters("", .Some(9.0))?.is_empty() && parse_chapters("[]", .None)?.is_empty()
+}
+
+test "odd chapter lists stay in order, and never end before they start" {
+    // Out of order, without a title, before the start, and after the end.
+    let odd = parse_chapters(r#"[{"time":50,"title":"B"},{"time":-1},{"time":70,"title":"C"}]"#, .Some(60.0))?
+    assert odd == [Chapter { title: "", start_ms: 0, end_ms: 50_000 }, Chapter { title: "B", start_ms: 50_000, end_ms: 70_000 }, Chapter { title: "C", start_ms: 70_000, end_ms: 70_000 }]
+    assert parse_chapters(r#"[{"time":5}]"#, .None)? == [Chapter { title: "", start_ms: 5_000, end_ms: 5_000 }]
+    for bad in ["{", "[{]", "[1]", "null", r#"[{"title":"x"}]"#, r#"[{"time":"x"}]"#] { assert (try parse_chapters(bad, .None)).is_err() }
+}
+
+test "a file can't make the player keep any number of chapters" {
+    let json = std.bytes.Bytes.new()
+    json.push_str("[")
+    for i in 0..5_000u64 { json.push_str(if i == 0 { r#"{"time":0}"# } else { r#",{"time":1}"# }) }
+    json.push_str("]")
+    assert parse_chapters(json.to_str()?, .Some(2.0))?.len() == MAX_CHAPTERS
+}
+
+const CHAPTERS: str = """
+;FFMETADATA1
+[CHAPTER]
+TIMEBASE=1/1000
+START=0
+END=1500
+title=Intro
+[CHAPTER]
+TIMEBASE=1/1000
+START=1500
+END=6250
+title=Episode “Zwölf”
+[CHAPTER]
+TIMEBASE=1/1000
+START=6250
+END=8000
+title=Credits
+"""
+
+@target(os: "macos")
+test "a film's chapters come with their titles and times, and go with the film" {
+    provide { std.sys.Host, Mpv } {
+        let dir = std.r#test.TempDir.with_prefix("keeno-player")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        make_film(dir.path())?
+        std.sys.write_text(dir.join("chapters.txt")?, CHAPTERS)?
+        let cmd = std.sys.command(FFMPEG)
+        cmd.args = ["-v", "error", "-i", dir.join("film.mkv")?, "-f", "ffmetadata", "-i", dir.join("chapters.txt")?, "-map", "0:v", "-map", "0:a:0", "-map_chapters", "1", "-c", "copy", dir.join("chapters.mkv")?]
+        let _ = std.sys.Process.run_status(cmd)?
+        let p = Player.headless()?
+        defer p.close()
+        p.pause()?
+        assert p.chapters()?.is_empty()
+        p.load_url(dir.join("chapters.mkv")?)?
+        assert sees(p) { e => e is .PlaybackRestart }? && settles(p) { s => near(s.duration, 8.0, 0.2) && s.chapters_rev > 0 }?
+        let found = p.chapters()?
+        assert found.len() == 3
+        assert found[0] == Chapter { title: "Intro", start_ms: 0, end_ms: 1_500 }
+        assert found[1] == Chapter { title: "Episode “Zwölf”", start_ms: 1_500, end_ms: 6_250 }
+        assert found[2].title == "Credits" && found[2].start_ms == 6_250 && found[2].end_ms >= 7_900 && found[2].end_ms <= 8_200
+
+        let rev = p.playback()?.chapters_rev
+        p.load_url(dir.join("film.mkv")?)?
+        assert sees(p) { e => e is .FileLoaded }? && settles(p) { s => s.chapters_rev > rev }?
+        a_moment(100)
+        assert p.chapters()?.is_empty()
+        p.close()
+        assert (try p.chapters()) == Result.Err(Error.Closed)
+    }
+}

@@ -1,0 +1,130 @@
+/// `keeno.brain.gate`: lets this machine and paired devices in, and nobody else.
+///
+/// `pkg/http` doesn't tell an exchange where a request comes from. But one thread reads every connection
+/// and passes a request's head on before it reads from another one. So [[Watching]] notes whom each read is
+/// from, and [[Gate]] asks for that when the first head of a connection arrives.
+namespace keeno.brain.gate
+
+/// Where connections come from. Has to be closed.
+pub struct Origins {
+    /// Whether the last read was from this machine.
+    priv is_here: std.sync.Atomic<bool>
+    /// The same for each connection that has asked for anything, by the number of its slot.
+    priv conns: std.sync.Mutex<Map<u32, (http.ConnId, bool)>>
+}
+
+pub fn Origins.new() -> Origins {
+    Origins { is_here: std.sync.Atomic.new<bool>(false), conns: std.sync.Mutex.new<Map<u32, (http.ConnId, bool)>>([]) }
+}
+
+pub fn Origins.close(move origins: Origins) {
+    let Origins { is_here: _, conns } = move origins
+    let _ = std.sync.Mutex.into_inner(move conns)
+}
+
+/// Whether the request that was just read on `conn` is from this machine. A later request of the connection
+/// may have been read along with the one before it, so what the first one found holds for all.
+priv fn Origins.is_local(origins: Origins, conn: http.ConnId) -> bool {
+    let is_here = origins.is_here.load(.Acquire)
+    origins.conns.with { mut conns =>
+        if conns.get_cloned(conn.slot) is .Some((known, was_here)) && known == conn { return was_here }
+        let _ = conns.put(conn.slot, (conn, is_here))
+        is_here
+    }
+}
+
+/// The network as the server's own thread uses it. Nobody else may read through this.
+pub layer Watching(origins: Origins): std.sys.Net needs { std.os.Libc, std.sys.Net } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        origins.is_here.store(is_from_here(fd), .Release)
+        std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+    }
+
+    ..
+}
+
+/// Whoever can't be told is somebody else.
+priv fn is_from_here(fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    let peer = std.os.peer_addr(fd) catch { std.os.Errno { .. } => return false }
+    is_loopback(peer)
+}
+
+/// Whether an IPv4 address is one of this machine's own: 127.0.0.0/8.
+pub fn is_loopback(addr: u32) -> bool { addr >> 24 == 127 }
+
+/// Whether anybody may use a route.
+priv fn is_public(route: keeno.brain.api.Route) -> bool { route is .Health | .Pwa | .AskToPair | .PairStatus }
+
+/// Refuses whoever may not come in, before the request's body is read, and passes everything else on.
+pub layer Gate(config: keeno.brain.api.Config, state: keeno.brain.api.State, origins: Origins): http.Exchange needs {
+    http.Exchange, http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Stdio
+} {
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let route = keeno.brain.server.route_of(meta.route_id)
+        let device: Option<str> = .None
+        if config.lan_pairing_enabled && !is_open(route, req) && !is_trusted(config, origins, meta.conn_id) {
+            device = .Some(find_device(config, state, req) catch {
+                Refused { reply } => return .Reply(move reply)
+            })
+        }
+        if route is .Some(.Events) && meta.conn_id.gen != 0 { state.pairing.expect_listener(meta.conn_id, device) }
+        http.Exchange.check_head(meta, req)
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let outcome = http.Exchange.handle(meta, mut req, body)
+        // It was locked out just now, while it wasn't listening yet.
+        if outcome is .Sse { .. } && meta.conn_id.gen != 0 && !state.pairing.may_listen(meta.conn_id) { http.SseHub.unsubscribe_all(meta.conn_id) }
+        move outcome
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        if meta.conn_id.gen != 0 { state.pairing.stopped_listening(meta.conn_id) }
+        http.Exchange.on_close(meta, reason)
+    }
+
+    ..
+}
+
+/// Whether anybody may ask for this. Outside the API there is only the app, and addresses that lead nowhere.
+priv fn is_open(route: Option<keeno.brain.api.Route>, req: http.Request) -> bool {
+    match route { .Some(r) => is_public(r), .None => !req.path().starts_with("/api/") }
+}
+
+priv fn is_trusted(config: keeno.brain.api.Config, origins: Origins, conn: http.ConnId) -> bool {
+    // `http.TestServer` has no connections, so nobody there is on this machine.
+    conn.gen != 0 && config.trusts_this_machine && origins.is_local(conn)
+}
+
+priv struct Refused { reply: http.Response }
+
+/// The paired device that a request is from.
+priv fn find_device(config: keeno.brain.api.Config, state: keeno.brain.api.State, req: http.Request) -> str needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Stdio
+} fails { Refused } {
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    for token in shown_tokens(req) {
+        let device = state.pairing.device_of(config.data_dir, token.expose(), now_ms) catch { e => {
+            // Not 401, or the device would throw a good token away.
+            std.sys.Stdio.eprintln("keeno-brain: couldn't look a device up: $e")
+            fail Refused { reply: keeno.brain.api.error_reply(503, "the library is busy, try again").with_header("Retry-After", "1") }
+        } }
+        if device is .Some(id) { return id.clone() }
+    }
+    fail Refused { reply: keeno.brain.api.error_reply(401, "pairing_required").with_header("Cache-Control", "no-store") }
+}
+
+/// Every token a request shows: `Authorization: Bearer ..`, the cookie `keeno_device`, and `?token=` for what a
+/// page can't send headers with, such as event streams, sockets, films and pictures.
+priv fn shown_tokens(req: http.Request) -> Vec<std.Redacted<str>> {
+    let shown: Vec<str> = []
+    let sign_in = (req.header("authorization") ?? "").trim()
+    if sign_in.len() > 7 && std.text.eq_ignore_ascii_case(sign_in[..7], "bearer ") { shown.push(sign_in[7..].trim()) }
+    for part in (req.header("cookie") ?? "").split(";") {
+        let pair = part.trim()
+        if pair.starts_with("keeno_device=") { shown.push(pair["keeno_device=".len()..].clone()) }
+    }
+    let query = http.query_text(req.rx.view_of(), req.head)
+    if http.Form.get_cloned(http.Form.parse(query), "token") is .Some(value) { shown.push(value) }
+    [std.Redacted.new(t.clone()) for t in shown if keeno.brain.pairing.is_token(t)]
+}

@@ -41,6 +41,9 @@ priv struct ResolveRequest {
     /// With `fast` false, ask every source again, whatever was kept. For somebody who looks a second time
     /// because the first answer was no use.
     fresh: bool = false
+    /// The `binge_group` of the episode before. A stream of the same release then comes first, if it can
+    /// start at once in the wanted language.
+    binge_group: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -62,6 +65,10 @@ priv struct StreamView {
     summary: str
     playable: bool
     instant: bool
+    /// Whether a player may start it by itself, for Play or in place of a version that failed. False for a
+    /// torrent that TorBox isn't known to hold, and for what has to download first: only somebody who picks
+    /// such a version should wait for it.
+    auto_start: bool
     /// Whether `/api/v1/hls/start` takes the token. False when only a torrent's hash is known.
     watch_here_ready: bool
     width: u32
@@ -80,6 +87,9 @@ priv struct StreamView {
     seeders: u32
     has_embedded_subs: bool
     is_direct_play: bool
+    /// The same for every episode of one release, if the addon says so. Send it along when asking for the
+    /// next episode.
+    binge_group: Option<str>
 }
 
 @derive(std.Json)
@@ -165,7 +175,7 @@ priv struct Found {
     problems: Vec<SourceProblem>
 }
 
-/// Asks the disks, the SSD cache and the sources. With `fast`, a copy in the cache or streams found
+/// Asks the disks, the SSD cache and the sources. With `fast`, a copy in the wanted language or streams found
 /// ahead of time answer without asking a source again. Without it, only a full list from the same
 /// sources a short while ago does.
 priv fn find_streams(config: Config, state: State, mut store: keeno.store.Store, body: ResolveRequest, wanted: Wanted) -> Found needs {
@@ -178,7 +188,7 @@ priv fn find_streams(config: Config, state: State, mut store: keeno.store.Store,
     if wanted.imdb_id.is_empty() { sources.addons.clear() }
     let caps = client_caps(body.client_caps, wanted.language)
     let local = cached_streams(config, mut store, title)?
-    let has_copy = keeno.core.ranker.pick_best([s.candidate.clone() for s in local], caps) is .Some(_)
+    let has_copy = local.any({ s => is_wanted_copy(s, caps) })
     for f in files { local.push(local_stream(f)) }
     let key = if body.fast { warm_key(wanted, body.client_caps) } else { list_key(wanted, body.client_caps, sources) }
     let now = std.sys.Clock.now()
@@ -188,7 +198,7 @@ priv fn find_streams(config: Config, state: State, mut store: keeno.store.Store,
         // Only ranks them, since nobody is asked.
         let ranked = state.races.race_to_play([], .None, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps)
         if warm is .Some(w) { ranked.source_errors = w.source_errors.clone() }
-        copies_first(mut ranked.streams, caps)
+        put_in_order(mut ranked.streams, body, caps)
         return Found { result: ranked, title, files, problems: sources.problems.clone() }
     }
     let result = if body.fast {
@@ -204,18 +214,64 @@ priv fn find_streams(config: Config, state: State, mut store: keeno.store.Store,
             _ => std.sys.Stdio.eprintln("keeno-brain: couldn't note where a film streams in 4K")
         }
     }
-    copies_first(mut result.streams, caps)
+    put_in_order(mut result.streams, body, caps)
     Found { result, title, files, problems: sources.problems.clone() }
 }
 
+/// What the ranker can't know: which release the last episode was, and that a copy was chosen by somebody.
+priv fn put_in_order(mut streams: Vec<keeno.net.stremio.ResolvedStream>, body: ResolveRequest, caps: keeno.core.models.ClientCaps) {
+    if body.binge_group is .Some(group) && !group.is_empty() { same_release_first(mut streams, group, caps) }
+    copies_first(mut streams, caps)
+    if body.fast { startable_first(mut streams, caps) }
+}
+
+/// Puts what can start by itself before what can't, for players that take the first there is. Lists to choose
+/// from keep the order of the ranks.
+priv fn startable_first(mut streams: Vec<keeno.net.stremio.ResolvedStream>, caps: keeno.core.models.ClientCaps) {
+    let ready: Vec<keeno.net.stremio.ResolvedStream> = []
+    let others: Vec<keeno.net.stremio.ResolvedStream> = []
+    for s in streams {
+        if s.starts_itself() && keeno.core.ranker.pick_best([s.candidate.clone()], caps) is .Some(_) { ready.push(s.clone()) } else { others.push(s.clone()) }
+    }
+    ready.append_cloned(others)
+    streams = ready
+}
+
+/// Whether the stream is as good a start as any: at once, on this client, in a language it wants.
+priv fn is_ready(s: keeno.net.stremio.ResolvedStream, caps: keeno.core.models.ClientCaps) -> bool {
+    let c = s.candidate
+    c.is_instant() && c.quality_tag != .Cam && c.bitrate_kbps <= caps.max_bitrate_kbps && c.audio_match(caps.preferred_audio_lang) != .Wrong
+        && keeno.core.ranker.pick_best([c.clone()], caps) is .Some(_)
+}
+
+/// Puts the ready streams of release `group` before all others, except for files on disk that already lead.
+priv fn same_release_first(mut streams: Vec<keeno.net.stremio.ResolvedStream>, group: str, caps: keeno.core.models.ClientCaps) {
+    let leading: Vec<keeno.net.stremio.ResolvedStream> = []
+    let same: Vec<keeno.net.stremio.ResolvedStream> = []
+    let others: Vec<keeno.net.stremio.ResolvedStream> = []
+    for s in streams {
+        let is_on_disk = s.candidate.source_kind is .Local | .CachedLocal
+        if is_on_disk && same.is_empty() && others.is_empty() && is_ready(s, caps) { leading.push(s.clone()); continue }
+        if s.binge_group == Option.Some(group.clone()) && is_ready(s, caps) { same.push(s.clone()) } else { others.push(s.clone()) }
+    }
+    leading.append_cloned(same)
+    leading.append_cloned(others)
+    streams = leading
+}
+
+/// Whether the stream is a copy in the SSD cache that the client can play, in a language it wants.
+priv fn is_wanted_copy(s: keeno.net.stremio.ResolvedStream, caps: keeno.core.models.ClientCaps) -> bool {
+    s.candidate.source_kind == .CachedLocal && s.candidate.audio_match(caps.preferred_audio_lang) != .Wrong
+        && keeno.core.ranker.pick_best([s.candidate.clone()], caps) is .Some(_)
+}
+
 /// Puts copies in the SSD cache before everything else, if the client can play them: they start at
-/// once, and somebody chose to have them.
+/// once, and somebody chose to have them. One in another language stays where it ranks.
 priv fn copies_first(mut streams: Vec<keeno.net.stremio.ResolvedStream>, caps: keeno.core.models.ClientCaps) {
     let copies: Vec<keeno.net.stremio.ResolvedStream> = []
     let others: Vec<keeno.net.stremio.ResolvedStream> = []
     for s in streams {
-        let is_copy = s.candidate.source_kind == .CachedLocal && keeno.core.ranker.pick_best([s.candidate.clone()], caps) is .Some(_)
-        if is_copy { copies.push(s.clone()) } else { others.push(s.clone()) }
+        if is_wanted_copy(s, caps) { copies.push(s.clone()) } else { others.push(s.clone()) }
     }
     copies.append_cloned(others)
     streams = copies
@@ -437,6 +493,7 @@ priv fn stream_view(config: Config, title: TitleRef, s: keeno.net.stremio.Resolv
         summary
         playable
         instant: c.is_instant()
+        auto_start: playable && s.starts_itself() && !(offered(s) is .Nowhere)
         watch_here_ready: is_watchable_here(s)
         width: c.width
         height: c.height
@@ -452,6 +509,7 @@ priv fn stream_view(config: Config, title: TitleRef, s: keeno.net.stremio.Resolv
         seeders: c.seeders
         has_embedded_subs: c.has_embedded_subs
         is_direct_play: c.is_direct_play
+        binge_group: s.binge_group.clone()
     }
 }
 

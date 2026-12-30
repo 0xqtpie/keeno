@@ -86,7 +86,7 @@ priv fn draw_channel(s: AppState, ch: ChannelItem, t: Theme, vp: ui.Size, mut v:
                         let facts = [
                             if a.runtime_min > 0 { "${a.runtime_min} MIN" } else { "" }
                             if a.runtime_min > 0 { ends_at_label(s.now_min, a.runtime_min) } else { "" }
-                            audio, if ch.sleep_min > 0 { "SLEEP ${ch.sleep_min} MIN" } else { "" }
+                            audio, match ch.sleep() { .Off => "", .Episode => "SLEEP AT END", _ => "SLEEP ${ch.sleep_min} MIN" }
                         ].to_vec()
                         line_of(mut v, "facts", dotted(facts), t.ink, 10.5, ui.FACE_MONO, words)
                     } else {
@@ -96,24 +96,50 @@ priv fn draw_channel(s: AppState, ch: ChannelItem, t: Theme, vp: ui.Size, mut v:
                 }
             }
             monument(mut v, "name", lines, COLUMN, baseline, pt, t.ink)
-            at(mut v, "actions", ui.Rect.new(COLUMN, baseline + 28.0, vp.w - COLUMN - MARGIN, 34.0)) { mut v =>
+            // The row ends in a quiet command, whose words end where the still does.
+            at(mut v, "actions", ui.Rect.new(COLUMN, baseline + 28.0, vp.w - COLUMN - MARGIN + COMMAND_PAD, 34.0)) { mut v =>
                 v.row("row", ui.Box { gap: 8.0 }) { mut v =>
                     command(mut v, t, "shuffle", "shuffle", "SHUFFLE NEXT", "N", .Solid, .ShuffleNext)
                     command(mut v, t, "play", "play.fill", "PLAY", "SPACE", .Outline, .PlayOnAir { mini: false })
                     command(mut v, t, "mini", "pip.enter", "POP TO MINI-PLAYER", "P", .Outline, .PlayOnAir { mini: true })
                     v.space()
-                    command(mut v, t, "delete", "", "DELETE CHANNEL", "", .Quiet, .DeleteChannel)
+                    if s.confirming == .Some(ch.id.clone()) {
+                        command(mut v, t, "confirm", "", "CONFIRM DELETE", "", .Outline, .DeleteChannel)
+                        command(mut v, t, "keep", "", "CANCEL", "ESC", .Quiet, .KeepChannel)
+                    } else { command(mut v, t, "delete", "", "DELETE CHANNEL", "", .Quiet, .AskDelete) }
                 }
             }
         }
         v.row("below", ui.Box { h: .Hug, gap: 40.0, pad: ui.Insets { left: COLUMN, top: 0.0, right: MARGIN, bottom: 40.0 } }) { mut v =>
-            up_next(ch, t, mut v)
+            v.col("left", ui.Box { w: .Fixed { pt: UP_NEXT_W }, gap: 24.0 }) { mut v =>
+                up_next(ch, t, mut v)
+                sleep_picker(ch, t, mut v)
+            }
             draw_mix(s, ch, t, vp.w - COLUMN - MARGIN - UP_NEXT_W - 40.0, mut v)
         }
     }
 }
 
 priv const UP_NEXT_W: f32 = 300.0
+
+/// The gap between the sleep timer's choices, across and down.
+priv const SLEEP_GAP: f32 = 5.0
+
+/// When to stop an evening of this channel. It counts from the first episode. The lengths divide
+/// the column into five; the end of the episode takes two of those under them.
+priv fn sleep_picker(ch: ChannelItem, t: Theme, mut v: ui.View<AppMsg>) {
+    let lengths = [z for z in sleeps() if !(z is .Episode)]
+    let n = std.num.max(lengths.len(), 1).to_f32()
+    let cell = (UP_NEXT_W - SLEEP_GAP * (n - 1.0)) / n
+    v.col("sleep", ui.Box { w: .Fixed { pt: UP_NEXT_W }, gap: 10.0 }) { mut v =>
+        rule(mut v, "line", t)
+        heading(mut v, "head", t, "SLEEP TIMER")
+        v.col("choices", ui.Box { gap: SLEEP_GAP }) { mut v =>
+            v.row("minutes", ui.Box { gap: SLEEP_GAP }) { mut v => for z in lengths { chip(mut v, t, z.label(), z.label(), ch.sleep() == z, .SetSleep { to: z }, cell) } }
+            chip(mut v, t, "episode", Sleep.Episode.label(), ch.sleep() is .Episode, .SetSleep { to: .Episode }, 2.0 * cell + SLEEP_GAP)
+        }
+    }
+}
 
 priv fn channel_scrim(mut v: ui.View<AppMsg>, t: Theme, frame: ui.Rect) {
     let low = v.style(ui.Style { gradient: .Some(ui.Gradient { r#from: t.ground.with_alpha(0.0), to: t.ground.with_alpha(0.92), vertical: true, rim_alpha: 0.0 }) })
@@ -316,7 +342,7 @@ priv fn library_row(s: AppState, ix: u64, f: FilmCard, t: Theme, columns: [f32; 
             v.row("shape", ui.Box { w: .Fixed { pt: columns[5] } }) { mut v => v.text("text", if f.aspect > 0.0 { aspect_label(f.aspect) } else { "" }, ink) }
             v.row("min", ui.Box { w: .Fixed { pt: columns[6] }, justify: .End, pad: figures_pad(6) }) { mut v => v.text("text", if f.runtime_min > 0 { "${f.runtime_min}" } else { "" }, ink) }
             v.row("where", ui.Box { w: .Fixed { pt: columns[7] } }) { mut v =>
-                line_of(mut v, "text", dotted([f.quality.clone(), match f.place { .Unknown => "", .Ssd => "SSD", .TorBox => "TORBOX", .Live => "LIVE" }]), t.muted, 10.5, ui.FACE_MONO, columns[7])
+                line_of(mut v, "text", dotted([f.quality.clone(), match f.place { .Unknown => "", .Ssd => "LOCAL", .TorBox => "TORBOX", .Live => "LIVE" }]), t.muted, 10.5, ui.FACE_MONO, columns[7])
             }
         }
         rule(mut v, "line", t)
@@ -619,18 +645,23 @@ priv fn episode_row(d: DossierState, e: EpisodeItem, t: Theme, w: f32, mut v: ui
     let row = v.style(ui.Style { bg: .Some(if chosen { t.surface } else { ui.Color.clear() }), hover_bg: .Some(t.surface), pressed_bg: .Some(t.surface) })
     let bar = v.style(ui.Style { bg: .Some(if chosen { t.accent } else { ui.Color.clear() }) })
     let quiet = mono_in(mut v, if chosen { t.ink } else { t.muted })
+    let seen = e.watched && e.progress <= 0.0
     let length = if e.progress > 0.0 { "${e.left_min} MIN LEFT" } else if e.runtime_min > 0 { "${e.runtime_min} MIN" } else { "" }
     v.col(e.id, ui.Box { w: .Fixed { pt: w } }) { mut v =>
         v.row("row", ui.Box { h: .Fixed { pt: 38.0 }, align: .Center }) { mut v =>
             v.row("pick", ui.Box { w: .Fixed { pt: w - 34.0 }, h: .Fill, align: .Center, gap: 12.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 10.0, bottom: 0.0 }, style: row }) { mut v =>
                 v.on_click(.PickEpisode { id: e.id.clone() })
                 v.describe_radio(chosen)
-                v.describe_label("${e.code()} ${e.title}")
+                v.describe_label("${e.code()} ${e.title}${if seen { ", watched" } else { "" }}")
                 v.rect("bar", ui.Box.fixed(2.0, 16.0).with_style(bar))
                 v.row("code", ui.Box { w: .Fixed { pt: 54.0 } }) { mut v => v.text("text", e.code(), quiet) }
-                line_of(mut v, "title", if e.title.is_empty() { "Episode ${e.episode}" } else { e.title }, t.ink, 13.5, ui.FACE_MEDIUM, w - 230.0)
+                line_of(mut v, "title", if e.title.is_empty() { "Episode ${e.episode}" } else { e.title }, if seen && !chosen { t.muted } else { t.ink }, 13.5, ui.FACE_MEDIUM, w - 250.0)
                 v.space()
-                v.text("length", length, mono_in(mut v, if e.progress > 0.0 { t.accent } else { t.muted }))
+                if seen { v.icon_styled("seen", "checkmark", ui.Size { w: 12.0, h: 12.0 }, ui.IconSpec { pt_size: 10.0 }, mono_in(mut v, t.accent.with_alpha(0.8))) }
+                // A length takes the room of `108 MIN`, so that the marks before it stand in one column.
+                v.row("length", ui.Box { w: if e.progress > 0.0 { .Hug } else { .Fixed { pt: 46.0 } }, justify: .End }) { mut v =>
+                    v.text("text", length, mono_in(mut v, if e.progress > 0.0 { t.accent } else { t.muted }))
+                }
             }
             v.space()
             arrow(mut v, t, "play", "play.fill", "Play ${e.code()}", .PlayEpisode { id: e.id.clone() })

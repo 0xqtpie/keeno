@@ -1,0 +1,70 @@
+namespace keeno.player
+
+// How loud the Audio Clarity presets are, measured with ffmpeg, which is where mpv has the filters from.
+
+/// Something like speech: noise in the range of voices, in syllables, at -27 LUFS as in most films. Real
+/// speech gains and loses the same from both presets, give or take 1 LU.
+priv const VOICE: str = "anoisesrc=c=pink:r=48000:a=1:s=11:d=12,highpass=f=150,lowpass=f=1200:p=1,lowpass=f=5000,volume='0.05+0.95*pow(sin(2*PI*2*t),2)':eval=frame,volume=-2dB"
+/// Something like an explosion every 4 s, nearly as loud as it gets.
+priv const BLASTS: str = "anoisesrc=c=brown:r=48000:a=1:s=7:d=12,lowpass=f=400,volume='10*exp(-2*mod(t,4))':eval=frame,alimiter=limit=0.95:level=disabled"
+/// From here to 4 kHz is what makes words clear.
+priv const CLEAR: str = "highpass=f=1500,lowpass=f=4000"
+
+/// The number behind the last `label` in what ffmpeg said.
+priv fn figure(said: str, label: str) -> f64 fails { std.Malformed } {
+    let found = -999.0
+    for line in said.lines() {
+        let at = (try line.find(label)).ok() ?? continue
+        let rest = line[at + label.len()..].trim()
+        let end = (try rest.find(" ")).ok() ?? rest.len()
+        found = std.num.parse_f64(rest[..end])?
+    }
+    found
+}
+
+/// How loud a sound is: as it is heard, its highest peak, and the mean between 1.5 and 4 kHz.
+@derive(Copy, std.Show)
+priv struct Loudness { lufs: f64, peak: f64, clear: f64 }
+
+priv fn measure(sound: str, preset: keeno.core.models.AudioPreset) -> Loudness needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let graph = audio_filter(preset)
+    let filters = if graph.is_empty() { "anull" } else { graph["lavfi=[".len()..graph.len() - 1].clone() }
+    let cmd = std.sys.command(FFMPEG)
+    cmd.args = [
+        "-hide_banner", "-nostats", "-filter_complex",
+        "$sound,aformat=channel_layouts=stereo,$filters,asplit=2[all][some];[all]ebur128=framelog=quiet:peak=sample[out];[some]$CLEAR,volumedetect[band]",
+        "-map", "[out]", "-map", "[band]", "-f", "null", "-",
+    ]
+    let said = std.sys.Process.run(cmd)?.stderr
+    Loudness { lufs: figure(said, "I:")?, peak: figure(said, "Peak:")?, clear: figure(said, "mean_volume:")? }
+}
+
+@target(os: "macos")
+test "Night Mode is never louder than the film, calms explosions and keeps whispers" {
+    provide { std.sys.Host } {
+        let whisper = "$VOICE,volume=-18dB"
+        let film = "$VOICE[v];$BLASTS[b];[v][b]amix=2:normalize=0"
+        let (flat, night) = (measure(film, .Flat)?, measure(film, .NightMode)?)
+        assert night.lufs <= flat.lufs - 3.0 && night.peak <= flat.peak - 9.0 && night.peak <= -11.0
+        let (flat_blast, night_blast) = (measure(BLASTS, .Flat)?, measure(BLASTS, .NightMode)?)
+        assert night_blast.lufs <= flat_blast.lufs - 6.0
+        // Ordinary speech stays what it is, or falls a little.
+        let (flat_voice, night_voice) = (measure(VOICE, .Flat)?, measure(VOICE, .NightMode)?)
+        assert night_voice.lufs <= flat_voice.lufs && night_voice.peak <= flat_voice.peak && night_voice.lufs >= flat_voice.lufs - 4.0
+        let (flat_whisper, night_whisper) = (measure(whisper, .Flat)?, measure(whisper, .NightMode)?)
+        assert night_whisper.lufs >= flat_whisper.lufs + 6.0 && night_whisper.lufs < night_voice.lufs
+    }
+}
+
+@target(os: "macos")
+test "Dialogue Boost lifts voices well above the rest without making the film louder" {
+    provide { std.sys.Host } {
+        let film = "$VOICE[v];$BLASTS[b];[v][b]amix=2:normalize=0"
+        let (flat_voice, clear_voice) = (measure(VOICE, .Flat)?, measure(VOICE, .DialogueBoost)?)
+        assert clear_voice.clear >= flat_voice.clear + 3.0 && clear_voice.lufs <= flat_voice.lufs + 4.0
+        let (flat_blast, clear_blast) = (measure(BLASTS, .Flat)?, measure(BLASTS, .DialogueBoost)?)
+        assert clear_blast.lufs <= flat_blast.lufs - 2.0
+        let (flat, clear) = (measure(film, .Flat)?, measure(film, .DialogueBoost)?)
+        assert clear.clear > flat.clear && clear.lufs <= flat.lufs + 1.0 && clear.peak <= -3.0
+    }
+}

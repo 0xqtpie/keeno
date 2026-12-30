@@ -76,7 +76,7 @@ priv fn torrent_link(config: Config, state: State, offer: Offer, hash: str) -> s
         stream_sources(mut store)?.torbox ?? fail missing("stream")
     }
     let address = ask_torbox(torbox, hash, offer) catch {
-        TorBoxProblem.NotThere => fail Refusal { status: 409, message: "that film isn't in your TorBox library" }
+        TorBoxProblem.NotThere => fail Refusal { status: 409, message: "TorBox doesn't have that film ready to play" }
         TorBoxProblem.Failed => fail Refusal { status: 502, message: "TorBox didn't give a link" }
     }
     state.offers.with { mut offers =>
@@ -88,18 +88,20 @@ priv fn torrent_link(config: Config, state: State, offer: Offer, hash: str) -> s
 }
 
 @derive(Copy)
-priv enum TorBoxProblem { NotThere, Failed }
+priv enum TorBoxProblem {
+    /// TorBox doesn't hold the torrent, or holds it without the wanted film or episode.
+    NotThere
+    Failed
+}
 
+/// Adds the torrent to the account first if TorBox holds it for somebody else. Never has it downloaded.
 priv fn ask_torbox(torbox: keeno.net.torbox.TorBoxConfig, hash: str, offer: Offer) -> std.Redacted<str> needs { keeno.net.HttpsClient } fails { TorBoxProblem } {
-    let library = keeno.net.torbox.list_cloud(torbox) catch { _ => fail .Failed }
-    for torrent in library {
-        if torrent.info_hash != hash || !torrent.ready { continue }
-        let file_id = file_to_play(torrent.files, offer) ?? continue
-        let link = keeno.net.torbox.request_download_link(torbox, torrent.id, file_id) catch { _ => fail .Failed }
-        if !keeno.brain.m3u.is_web_address(link.expose()) { fail .Failed }
-        return link
+    let link = keeno.net.torbox.resolve_cached_hash(torbox, hash, { files => file_to_play(files, offer) }) catch {
+        keeno.net.torbox.Error.NotCached | keeno.net.torbox.Error.NoSuchFile => fail .NotThere
+        _ => fail .Failed
     }
-    fail .NotThere
+    if !keeno.brain.m3u.is_web_address(link.expose()) { fail .Failed }
+    link
 }
 
 /// Which of a torrent's files to play. For an episode its name decides, since a season pack holds

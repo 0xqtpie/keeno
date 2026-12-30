@@ -20,7 +20,16 @@ pub enum BrainAsk {
     /// `quick` settles for the first version that starts at once, to play it: `gen` is
     /// `AppState.play_gen`. Otherwise every source answers, for the dossier `gen` names.
     /// `caps` says what this Mac's screen can show, and `profile_id` whose languages count.
-    Streams { media_id: str, episode_id: Option<str>, quick: bool, gen: u64, kind: str = "", caps: keeno.core.models.ClientCaps = keeno.core.models.ClientCaps.dell_sdr(), profile_id: str = "" }
+    Streams { media_id: str, episode_id: Option<str>, quick: bool, gen: u64, kind: str = "", caps: keeno.core.models.ClientCaps = keeno.core.models.ClientCaps.dell_sdr(), profile_id: str = "", binge_group: str = "" }
+    /// A series' episodes and the one to go on with, for Play. `gen` is `AppState.play_gen`.
+    Series { media_id: str, profile_id: str, gen: u64 }
+    /// The intro, recap and credits of what plays. `gen` is `Playable.gen`.
+    Skips { media_id: str, episode_id: Option<str>, gen: u64 }
+    /// Lets a device into the household, or turns it away.
+    Pair { request_id: str, approve: bool }
+    /// Asks for this Mac itself to be let in, and later whether it was. `gen` is `AppState.look_gen`.
+    Enrol { name: str, gen: u64 }
+    CheckEnrol { request_id: str, gen: u64 }
     /// Looks for titles in the library and the whole online catalog. `gen` is `AppState.search_gen`.
     Search { query: str, gen: u64 }
     /// The same for the grid, with as many as it has room for. `gen` is `DiscoverState.gen`, as below.
@@ -33,14 +42,17 @@ pub enum BrainAsk {
     DeleteChannel { channel_id: str }
     /// Everything the brain knows of, where Home shows only a part.
     Library { profile_id: str }
-    /// Has the brain keep a version on its SSD. `gen` is `AppState.dossier_gen`.
+    /// Has the brain keep a version on its own disk. `gen` is `AppState.dossier_gen`.
     Cache { token: str, media_id: str, gen: u64 }
     /// How far that copy is.
     CheckCache { media_id: str, gen: u64 }
     /// Opens a Match Night room. `gen` is `MatchState.gen`.
     OpenRoom { profile_id: str, overlap: bool, under_two_hours: bool, cached_4k: bool, gen: u64 }
     /// How far a title was watched, so that it can go on from there.
-    Progress { profile_id: str, media_id: str, episode_id: Option<str>, position_sec: i64, duration_sec: i64 }
+    /// `interrupted` says that it broke off or was put to sleep there, which is no reason to count it as seen.
+    /// `reporter` is this run of the app, and `seq` grows with each report it takes: the brain drops one that
+    /// was overtaken. `at_ms` is when it was taken, in Unix milliseconds, 0 if unknown. A second try says the same.
+    Progress { profile_id: str, media_id: str, episode_id: Option<str>, position_sec: i64, duration_sec: i64, interrupted: bool = false, reporter: str = "", seq: i64 = 0, at_ms: i64 = 0 }
     /// `gen` is `AppState.look_gen`, as for `Profiles`: this also finds out who lives there.
     Setup { form: SetupState, gen: u64 }
     /// Has the brain read its folders, Letterboxd and TMDb. It answers once that is done.
@@ -49,7 +61,7 @@ pub enum BrainAsk {
 
 /// `Resolve` is `BrainAsk.Streams` for playing, and `Streams` the same for a dossier.
 @derive(Copy, std.Eq, std.Show)
-pub enum Topic { Profiles, Home, Channels, Media, Streams, Resolve, Search, SearchAll, Discover, Next, SaveChannel, DeleteChannel, Library, Cache, CheckCache, OpenRoom, Progress, Setup, Sync }
+pub enum Topic { Profiles, Home, Channels, Media, Streams, Resolve, Search, SearchAll, Discover, Next, SaveChannel, DeleteChannel, Library, Cache, CheckCache, OpenRoom, Progress, Setup, Sync, Series, Skips, Pair, Enrol, CheckEnrol }
 
 /// What one person's Letterboxd says about a title.
 pub struct Rating { pub profile_id: str, pub half_stars: u8, pub wants: bool }
@@ -63,7 +75,13 @@ pub enum BrainReply {
     Home { profile_id: str, data: HomeData }
     Channels { profile_id: str, channels: Vec<ChannelItem> }
     /// `seasons` leaves out specials, which `episodes` has as season 0.
-    Media { film: FilmCard, seasons: Vec<u32>, ratings: Vec<Rating>, gen: u64, episodes: Vec<EpisodeItem> = [] }
+    Media { film: FilmCard, seasons: Vec<u32>, ratings: Vec<Rating>, gen: u64, episodes: Vec<EpisodeItem> = [], next_up: str = "", next_up_ms: i64 = 0 }
+    Series { film: FilmCard, episodes: Vec<EpisodeItem>, next_up: str, next_up_ms: i64, gen: u64 }
+    Skips { segments: Vec<keeno.net.skip.SkipSegment>, gen: u64 }
+    Paired { approved: bool }
+    /// The code to show for this Mac, and what somebody said to it.
+    Code { request_id: str, code: str, gen: u64 }
+    Enrolled { request_id: str, answer: EnrolAnswer, gen: u64 }
     Streams { media_id: str, episode_id: Option<str>, streams: Vec<StreamOption>, quick: bool, gen: u64 }
     /// `note` says why something may be missing.
     Found { films: Vec<FilmCard>, note: str, gen: u64 }
@@ -83,7 +101,8 @@ pub enum BrainReply {
     SetUp { people: Vec<Person>, gen: u64 }
     /// The brain has read all its sources.
     Synced
-    Failed { topic: Topic, reason: str, gen: u64 }
+    /// `locked` says that the brain only answers devices it has let in, and this Mac isn't one.
+    Failed { topic: Topic, reason: str, gen: u64, locked: bool = false }
 }
 
 @derive(std.Eq, std.Show)
@@ -92,6 +111,10 @@ pub enum BrainError {
     Away
     /// The brain said no, and why.
     Refused { reason: str }
+    /// It can't right now, as while its library is being written. The same again soon may do.
+    Busy { reason: str }
+    /// It wants a key, and this Mac has none or a wrong one.
+    Locked
     /// The answer made no sense, as from another server or another version.
     Garbled
 }
@@ -99,7 +122,8 @@ pub enum BrainError {
 pub fn BrainError.message(e: BrainError) -> str {
     match e {
         .Away => "No keeno-brain answered at this address."
-        .Refused { reason } => reason.clone()
+        .Refused { reason } | .Busy { reason } => reason.clone()
+        .Locked => "This Mac isn’t paired with keeno-brain."
         .Garbled => "This address answers, but not like the keeno-brain this app knows."
     }
 }
@@ -213,7 +237,7 @@ priv struct LibraryItemWire {
 priv struct LibraryWire { items: Vec<LibraryItemWire> }
 
 @derive(std.Json)
-priv struct EpisodeWire { id: str, season: i64, episode: i64, title: str, runtime_min: Option<i64>, progress: Option<ProgressWire> }
+priv struct EpisodeWire { id: str, season: i64, episode: i64, title: str, runtime_min: Option<i64>, progress: Option<ProgressWire>, aired: Option<bool> }
 
 @derive(std.Json)
 priv struct FileWire { path: str }
@@ -230,7 +254,29 @@ priv struct DossierWire {
     episodes: Vec<EpisodeWire>
     local_files: Vec<FileWire>
     letterboxd: Vec<RatingWire>
+    /// An older brain says none of these.
+    watched_episode_ids: Option<Vec<str>>
+    next_up_episode_id: Option<str>
+    next_up_position_ms: Option<i64>
 }
+
+@derive(std.Json)
+priv struct SegmentWire { kind: str, start_ms: i64, end_ms: i64, source: Option<str> }
+
+@derive(std.Json)
+priv struct SegmentsWire { segments: Vec<SegmentWire> }
+
+@derive(std.Json)
+priv struct PairWire { request_id: str }
+
+@derive(std.Json)
+priv struct EnrolWire { name: str }
+
+@derive(std.Json)
+priv struct CodeWire { request_id: str, code: str }
+
+@derive(std.Json)
+priv struct EnrolledWire { status: str, token: Option<str> }
 
 @derive(std.Json)
 priv struct ShowWire { series_id: str, weight: i64, allowed_seasons: Vec<u32>, blocked_seasons: Vec<u32> }
@@ -270,6 +316,11 @@ priv struct ProgressReportWire {
     episode_id: Option<str>
     position_sec: i64
     duration_sec: i64
+    interrupted: bool
+    reporter: str
+    seq: i64
+    @std.Json(omit_empty)
+    watched_at: Option<i64>
 }
 
 @derive(std.Json)
@@ -283,6 +334,8 @@ priv struct ResolveWire {
     client_caps: CapsWire
     @std.Json(omit_empty)
     profile_id: Option<str>
+    @std.Json(omit_empty)
+    binge_group: Option<str>
 }
 
 /// `keeno.core.models.ClientCaps` as the brain reads it.
@@ -318,6 +371,8 @@ priv struct PrewarmWire {
     client_caps: CapsWire
     @std.Json(omit_empty)
     profile_id: Option<str>
+    @std.Json(omit_empty)
+    binge_group: Option<str>
 }
 
 @derive(std.Json)
@@ -367,6 +422,10 @@ priv struct StreamWire {
     languages: Option<Vec<str>>
     multi_audio: Option<bool>
     quality: Option<str>
+    binge_group: Option<str>
+    /// An older brain has only the second one, which says that there is an address to play from.
+    auto_start: Option<bool>
+    watch_here_ready: Option<bool>
 }
 
 @derive(std.Json)
@@ -419,6 +478,8 @@ priv fn exchange(req: keeno.net.Request) -> Vec<u8> needs { keeno.net.HttpsClien
     // One line at most, whatever the server sent.
     let reason = std.text.replace(told.error, "\n", " ")
     if reason.is_empty() || reason.len() > 200 { fail BrainError.Garbled }
+    if res.status == 401 && reason == "pairing_required" { fail BrainError.Locked }
+    if res.status == 503 { fail BrainError.Busy { reason } }
     fail BrainError.Refused { reason }
 }
 
@@ -462,6 +523,7 @@ pub fn BrainAsk.topic(a: BrainAsk) -> Topic {
         .Streams { quick, .. } => if quick { .Resolve } else { .Streams }
         .Search { .. } => .Search, .SearchAll { .. } => .SearchAll, .Discover { .. } => .Discover, .DeleteChannel { .. } => .DeleteChannel, .Library { .. } => .Library, .Cache { .. } => .Cache, .CheckCache { .. } => .CheckCache, .OpenRoom { .. } => .OpenRoom
         .Next { .. } => .Next, .SaveChannel { .. } => .SaveChannel, .Progress { .. } => .Progress, .Setup { .. } => .Setup, .Sync => .Sync
+        .Series { .. } => .Series, .Skips { .. } => .Skips, .Pair { .. } => .Pair, .Enrol { .. } => .Enrol, .CheckEnrol { .. } => .CheckEnrol
     }
 }
 
@@ -470,21 +532,21 @@ pub fn BrainAsk.topic(a: BrainAsk) -> Topic {
 fn BrainAsk.is_slow(a: BrainAsk) -> bool {
     match a {
         .Media { is_far, .. } => is_far
-        .Streams { .. } | .Search { .. } | .SearchAll { .. } | .Discover { .. } | .Cache { .. } | .Sync => true
+        .Streams { .. } | .Search { .. } | .SearchAll { .. } | .Discover { .. } | .Cache { .. } | .Sync | .Series { .. } | .Skips { .. } => true
         _ => false
     }
 }
 
 /// The request's `gen`, 0 for a kind that has none.
 fn BrainAsk.gen_of(a: BrainAsk) -> u64 {
-    match a { .Profiles { gen } => gen, .Media { gen, .. } => gen, .Streams { gen, .. } => gen, .Search { gen, .. } => gen, .SearchAll { gen, .. } => gen, .Discover { gen, .. } => gen, .Next { gen, .. } => gen, .Cache { gen, .. } => gen, .CheckCache { gen, .. } => gen, .OpenRoom { gen, .. } => gen, .Setup { gen, .. } => gen, _ => 0 }
+    match a { .Profiles { gen } => gen, .Media { gen, .. } => gen, .Streams { gen, .. } => gen, .Search { gen, .. } => gen, .SearchAll { gen, .. } => gen, .Discover { gen, .. } => gen, .Next { gen, .. } => gen, .Cache { gen, .. } => gen, .CheckCache { gen, .. } => gen, .OpenRoom { gen, .. } => gen, .Setup { gen, .. } => gen, .Series { gen, .. } => gen, .Skips { gen, .. } => gen, .Enrol { gen, .. } => gen, .CheckEnrol { gen, .. } => gen, _ => 0 }
 }
 
 /// Asks the brain at `base`. A failure is an answer too.
 pub fn ask_brain(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsClient, std.sys.Random } {
     match try answer(base, a) {
         .Ok(reply) => reply
-        .Err(e) => .Failed { topic: a.topic(), reason: e.message(), gen: a.gen_of() }
+        .Err(e) => .Failed { topic: a.topic(), reason: e.message(), gen: a.gen_of(), locked: e is .Locked }
     }
 }
 
@@ -521,11 +583,42 @@ priv fn answer(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsClie
             let w = std.json.decode_bytes<PageWire>(get_within(base, path, SEARCH_MS)?) ?? fail BrainError.Garbled
             .Page { films: [film_of(x) for x in w.items], more: w.has_more, note: w.note ?? "", skip, next: (w.next_skip ?? 0).to_u64(), gen }
         }
-        .Streams { media_id, episode_id, quick, gen, kind, caps, profile_id } => {
+        .Streams { media_id, episode_id, quick, gen, kind, caps, profile_id, binge_group } => {
             let far = is_catalog_id(media_id) && !kind.is_empty()
-            let body = std.json.encode(ResolveWire { media_id: media_id.clone(), episode_id: episode_id.clone(), kind: if far { .Some(kind.clone()) } else { .None }, fast: quick, client_caps: CapsWire.of(caps), profile_id: known_id(profile_id) })
+            let body = std.json.encode(ResolveWire { media_id: media_id.clone(), episode_id: episode_id.clone(), kind: if far { .Some(kind.clone()) } else { .None }, fast: quick, client_caps: CapsWire.of(caps), profile_id: known_id(profile_id), binge_group: known_id(binge_group) })
             let w = std.json.decode_bytes<StreamsWire>(post(base, "streams/resolve", body, SOURCES_MS)?) ?? fail BrainError.Garbled
             .Streams { media_id: media_id.clone(), episode_id: episode_id.clone(), streams: [stream_of(x) for x in w.streams], quick, gen }
+        }
+        .Series { media_id, profile_id, gen } => {
+            let w = std.json.decode_bytes<DossierWire>(get_within(base, "media/${escaped(media_id)}?profile_id=${escaped(profile_id)}", SOURCES_MS)?) ?? fail BrainError.Garbled
+            let .Media { film, episodes, next_up, next_up_ms, .. } = media_of(w, gen) else { fail BrainError.Garbled }
+            .Series { film, episodes, next_up, next_up_ms, gen }
+        }
+        .Skips { media_id, episode_id, gen } => {
+            let path = "skip/${escaped(media_id)}"
+            if episode_id is .Some(id) { path.push("?episode_id=${escaped(id)}") }
+            let w = std.json.decode_bytes<SegmentsWire>(get_within(base, path, SOURCES_MS)?) ?? fail BrainError.Garbled
+            .Skips { segments: segments_of(w), gen }
+        }
+        .Pair { request_id, approve } => {
+            let _ = post(base, if approve { "pair/approve" } else { "pair/deny" }, std.json.encode(PairWire { request_id: request_id.clone() }), ANSWER_MS)?
+            .Paired { approved: approve }
+        }
+        .Enrol { name, gen } => {
+            let w = std.json.decode_bytes<CodeWire>(post(base, "pair/request", std.json.encode(EnrolWire { name: name.clone() }), ANSWER_MS)?) ?? fail BrainError.Garbled
+            if w.request_id.is_empty() || !is_code(w.code) { fail BrainError.Garbled }
+            .Code { request_id: w.request_id.clone(), code: w.code.clone(), gen }
+        }
+        .CheckEnrol { request_id, gen } => {
+            let w = std.json.decode_bytes<EnrolledWire>(get(base, "pair/status/${escaped(request_id)}")?) ?? fail BrainError.Garbled
+            let answer: EnrolAnswer = match w.status {
+                "pending" => .Waiting
+                "approved" => .LetIn { key: if w.token is .Some(t) && is_key(t) { .Some(std.Redacted.new(t.clone())) } else { .None } }
+                "denied" => .Denied
+                "expired" => .Expired
+                _ => fail BrainError.Garbled
+            }
+            .Enrolled { request_id: request_id.clone(), answer, gen }
         }
         .Next { channel_id, gen } => {
             let w = std.json.decode_bytes<OnAirWire>(post(base, "channels/${escaped(channel_id)}/next", std.json.encode(NextWire { count: 3 }), ANSWER_MS)?) ?? fail BrainError.Garbled
@@ -552,7 +645,7 @@ priv fn answer(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsClie
             .Library { profile_id: profile_id.clone(), films: [listed_film(x) for x in w.items] }
         }
         .Cache { token, media_id, gen } => {
-            let said = post(base, "cache", std.json.encode(KeepWire { stream_token: token.clone(), media_id: media_id.clone(), pinned: true }), SOURCES_MS)?
+            let said = post(base, "cache", std.json.encode(KeepWire { stream_token: token.clone(), media_id: media_id.clone(), pinned: false }), SOURCES_MS)?
             .Cached { media_id: media_id.clone(), copy: copied(said)?, gen }
         }
         .CheckCache { media_id, gen } => {
@@ -569,9 +662,10 @@ priv fn answer(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsClie
             let dealt: Vec<DealtWire> = w.candidates ?? []
             .RoomOpened { room: w.room_id.clone(), films: [dealt_film(x) for x in dealt], gen }
         }
-        .Progress { profile_id, media_id, episode_id, position_sec, duration_sec } => {
-            let report = ProgressReportWire { profile_id: profile_id.clone(), media_id: media_id.clone(), episode_id: episode_id.clone(), position_sec, duration_sec }
-            let _ = post(base, "watch/progress", std.json.encode(report), ANSWER_MS)?
+        .Progress { profile_id, .. } => {
+            // Somebody else may be writing to the library at this moment. Once more, and only then.
+            let first = try note_place(base, a)
+            if first is .Err(.Busy { .. }) { note_place(base, a)? } else { first? }
             .Noted { profile_id: profile_id.clone() }
         }
         .Setup { form, gen } => .SetUp { people: set_up(base, form)?, gen }
@@ -580,6 +674,13 @@ priv fn answer(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsClie
             .Synced
         }
     }
+}
+
+/// Stores how far a title was watched, as a `Progress` says. Anything else stores nothing.
+fn note_place(base: str, place: BrainAsk) -> () needs { keeno.net.HttpsClient } fails { BrainError } {
+    let .Progress { profile_id, media_id, episode_id, position_sec, duration_sec, interrupted, reporter, seq, at_ms } = place else { return }
+    let report = ProgressReportWire { profile_id: profile_id.clone(), media_id: media_id.clone(), episode_id: episode_id.clone(), position_sec, duration_sec, interrupted, reporter: reporter.clone(), seq, watched_at: if at_ms > 0 { .Some(at_ms) } else { .None } }
+    let _ = post(base, "watch/progress", std.json.encode(report), ANSWER_MS)?
 }
 
 priv fn profiles(base: str) -> Vec<ProfileWire> needs { keeno.net.HttpsClient } fails { BrainError } {
@@ -674,7 +775,7 @@ pub fn join_url(base: str, room: str) -> str { "$base/remote/match?room=${escape
 
 /// A title worth having ready before Play is pressed: a film, or one episode of a series.
 @derive(std.Eq, std.Show)
-pub struct Prewarm { pub media_id: str, pub episode_id: Option<str> = .None, pub series: bool, pub imdb_id: str, pub caps: keeno.core.models.ClientCaps = keeno.core.models.ClientCaps.dell_sdr(), pub profile_id: str = "" }
+pub struct Prewarm { pub media_id: str, pub episode_id: Option<str> = .None, pub series: bool, pub imdb_id: str, pub caps: keeno.core.models.ClientCaps = keeno.core.models.ClientCaps.dell_sdr(), pub profile_id: str = "", pub binge_group: str = "" }
 
 /// Has the brain find and open a title's best version. Nobody waits for the answer: without it Play
 /// only takes longer.
@@ -687,6 +788,7 @@ pub fn prewarm(base: str, want: Prewarm) needs { keeno.net.HttpsClient } {
         // The same as `BrainAsk.Streams` sends later: the brain keeps what it found for one kind of screen.
         client_caps: CapsWire.of(want.caps)
         profile_id: known_id(want.profile_id)
+        binge_group: known_id(want.binge_group)
     }
     let _ = try post(base, "streams/prewarm", std.json.encode(body), SOURCES_MS)
 }
@@ -770,7 +872,7 @@ priv fn place_in(at: Option<ProgressWire>) -> (f32, u32) {
 
 priv fn episode_of(w: EpisodeWire) -> EpisodeItem {
     let (progress, left_min) = place_in(w.progress)
-    EpisodeItem { id: w.id.clone(), season: small(.Some(w.season)), episode: small(.Some(w.episode)), title: w.title.clone(), runtime_min: small(w.runtime_min), progress, left_min }
+    EpisodeItem { id: w.id.clone(), season: small(.Some(w.season)), episode: small(.Some(w.episode)), title: w.title.clone(), runtime_min: small(w.runtime_min), progress, left_min, aired: w.aired ?? true }
 }
 
 /// A film the brain dealt into a Match Night deck.
@@ -862,8 +964,27 @@ priv fn media_of(w: DossierWire, gen: u64) -> BrainReply {
     }
     seasons.sort()
     let ratings = [Rating { profile_id: r.profile_id.clone(), half_stars: std.num.min(small(r.rating_half_stars), 10).to_u8(), wants: r.in_watchlist } for r in w.letterboxd]
-    .Media { film: f, seasons, ratings, gen, episodes: [episode_of(e) for e in w.episodes] }
+    let seen: Set<str> = []
+    for id in w.watched_episode_ids ?? [] { let _ = seen.insert(id.clone()) }
+    let episodes = [EpisodeItem { watched: seen.contains(e.id) || (e.progress is .Some(p) && p.completed), ..episode_of(e) } for e in w.episodes]
+    let at = w.next_up_position_ms ?? 0
+    .Media { film: f, seasons, ratings, gen, episodes, next_up: w.next_up_episode_id.clone() ?? "", next_up_ms: if at > 0 && at < LONGEST_SEC * 1000 { at } else { 0 } }
 }
+
+/// The parts of a film that can be skipped, as far as they make sense.
+priv fn segments_of(w: SegmentsWire) -> Vec<keeno.net.skip.SkipSegment> {
+    let out: Vec<keeno.net.skip.SkipSegment> = []
+    for x in w.segments {
+        let kind: keeno.net.skip.SkipKind = match x.kind { "intro" => .Intro, "recap" => .Recap, "credits" => .Credits, _ => continue }
+        if out.len() < MOST_SEGMENTS { out.push(keeno.net.skip.SkipSegment { kind, start_ms: x.start_ms, end_ms: x.end_ms, source: x.source.clone() ?? "" }) }
+    }
+    [x.clone() for x in out if makes_sense(x)]
+}
+
+/// More than these no film has.
+const MOST_SEGMENTS: u64 = 16
+
+fn makes_sense(x: keeno.net.skip.SkipSegment) -> bool { x.start_ms >= 0 && x.end_ms > x.start_ms && x.end_ms < LONGEST_SEC * 1000 }
 
 priv fn channel_of(w: ChannelWire) -> ChannelItem {
     ChannelItem {
@@ -907,7 +1028,7 @@ priv fn token_in(path: str) -> str {
 fn sharpness(label: str) -> u64 { match label { "4K" => 4, "1080P" => 3, "720P" => 2, "SD" => 1, _ => 0 } }
 
 /// What `StreamOption.source` says of a copy the brain keeps.
-const SSD_SOURCE: str = "SSD cache"
+const SSD_SOURCE: str = "Local cache"
 
 priv fn stream_of(w: StreamWire) -> StreamOption {
     StreamOption {
@@ -917,6 +1038,7 @@ priv fn stream_of(w: StreamWire) -> StreamOption {
         source: match w.source { "local" => "This Mac", "torbox" => "TorBox", "stremio_addon" => "Addon", "live" => "Live", _ => SSD_SOURCE }
         instant: w.instant
         playable: w.playable
+        waits: !(w.auto_start ?? (w.instant || (w.watch_here_ready ?? false) || w.local_path.is_some()))
         release: w.title.clone()
         size_bytes: std.num.max(w.size_bytes, 0).to_u64()
         bitrate_kbps: small(.Some(w.bitrate_kbps))
@@ -926,6 +1048,7 @@ priv fn stream_of(w: StreamWire) -> StreamOption {
         languages: w.languages.clone() ?? []
         multi_audio: w.multi_audio ?? false
         cam: (w.quality.clone() ?? "") == "cam"
+        binge_group: w.binge_group.clone() ?? ""
     }
 }
 
@@ -984,7 +1107,13 @@ fn AppState.heard(mut s: AppState, move reply: BrainReply, mut c: ui.Cmds<AppMsg
             s.know_shows()
             s.shuffle_thrown(mut c)
         }
-        .Media { film, seasons, ratings, gen, episodes } => {
+        .Series { film, episodes, next_up, next_up_ms, gen } => s.heard_series(film, episodes, next_up, next_up_ms, gen, mut c)
+        // For the film that plays, if it still does. The running app takes these.
+        .Skips { .. } => {}
+        .Paired { approved } => s.tell(if approved { "The device is paired." } else { "The device was turned away." }, mut c)
+        .Code { request_id, code, gen } => s.heard_code(request_id, code, gen)
+        .Enrolled { request_id, answer, gen } => s.heard_enrolment(request_id, answer, gen, mut c)
+        .Media { film, seasons, ratings, gen, episodes, next_up, next_up_ms } => {
             s.note_files(film.id, film.place is .Ssd)
             for i in 0..s.channels.len() {
                 for j in 0..s.channels[i].shows.len() {
@@ -1010,6 +1139,8 @@ fn AppState.heard(mut s: AppState, move reply: BrainReply, mut c: ui.Cmds<AppMsg
             if d.film.kept { fuller.kept = true; fuller.place = .Ssd }
             next.film = fuller
             next.detailed = true
+            next.next_up_id = next_up
+            next.next_up_ms = next_up_ms
             if film.series { next.seeking_streams = false }
             s.dossier = .Some(next)
             if film.series { s.list_episodes(episodes); s.rest_on_episode(mut c) }
@@ -1051,7 +1182,7 @@ fn AppState.heard(mut s: AppState, move reply: BrainReply, mut c: ui.Cmds<AppMsg
             s.match_night.dealt = films
         }
         .Noted { profile_id } => s.ask(.Home { profile_id })
-        .Failed { topic, reason, gen } => s.heard_failure(topic, reason, gen, mut c)
+        .Failed { topic, reason, gen, locked } => if locked { s.locked_out(topic, reason, gen, mut c) } else { s.heard_failure(topic, reason, gen, mut c) }
     }
 }
 
@@ -1062,14 +1193,19 @@ fn AppState.note_files(mut s: AppState, id: str, local: bool) {
     for i in 0..s.homes.len() { s.homes[i].mark_local(id, local) }
 }
 
-/// Shows what a sync found: a new Home, and pictures that weren't there before.
-fn AppState.see_synced(mut s: AppState) {
+/// Has pictures asked for once more that weren't there.
+fn AppState.forget_missing_art(mut s: AppState) {
     s.no_room = []
     for i in 0..s.art.len() {
         if s.art[i].art.wide.is_none() { s.art[i].art.asked_wide = false }
         if s.art[i].art.card.is_none() { s.art[i].art.asked_card = false }
         if s.art[i].art.poster.is_none() { s.art[i].art.asked_poster = false }
     }
+}
+
+/// Shows what a sync found: a new Home, and pictures that weren't there before.
+fn AppState.see_synced(mut s: AppState) {
+    s.forget_missing_art()
     let id = s.who()
     if !id.is_empty() { s.ask(.Home { profile_id: id.clone() }); s.ask(.Library { profile_id: id }) }
 }
@@ -1079,6 +1215,7 @@ fn AppState.meet(mut s: AppState, people: Vec<Person>, fresh: bool) {
     let was_online = s.brain is .Online
     s.people = people.clone()
     s.brain = .Online
+    s.enrol = .None
     s.missed = 0
     // From here on nothing from the sample library may show.
     if !was_online || fresh {
@@ -1117,8 +1254,9 @@ fn AppState.heard_streams(mut s: AppState, media_id: str, episode_id: Option<str
         next.streams = streams.clone()
         next.seeking_streams = false
         next.selected = 0
-        // Best first, except that a version that can't play is no default.
-        for i in 0..next.streams.len() { if next.streams[i].can_start() { next.selected = i; break } }
+        next.picked = false
+        // Best first, except that a version that can't play is no default, nor one that has to download.
+        next.selected = next.streams.find_index({ o => o.starts_itself() }) ?? next.streams.find_index({ o => o.can_start() }) ?? 0
         if next.streams.is_empty() { next.problem = "No source has this ${if d.film.series { "episode" } else { "film" }} right now." }
         s.dossier = .Some(next)
         // Play was pressed meanwhile, and waits for this.
@@ -1127,9 +1265,9 @@ fn AppState.heard_streams(mut s: AppState, media_id: str, episode_id: Option<str
     }
     let .Some(p) = s.pending_play.clone() else { return }
     if p.gen != gen || p.media_id != media_id || p.episode_id != episode_id { return }
-    let best = streams.find({ o => o.can_start() })
+    let best = streams.find({ o => o.starts_itself() })
     if !s.awaits_list(p) {
-        if best is .Some(o) { s.start(p, o); return }
+        if best is .Some(o) { s.start(p, o, streams); return }
         // In a dossier the list had nothing either, or failed.
         let problem = if p.sheet > 0 && s.dossier is .Some(d) { d.problem.clone() } else { "" }
         s.pending_play = .None
@@ -1137,7 +1275,7 @@ fn AppState.heard_streams(mut s: AppState, media_id: str, episode_id: Option<str
         return
     }
     // `update` starts it as soon as it may.
-    s.pending_play = .Some(Playable { quick_due: false, held: best.clone(), ..p.clone() })
+    s.pending_play = .Some(Playable { quick_due: false, held: best.clone(), versions: streams.clone(), ..p.clone() })
     if best.is_none() { s.tell(still_looking(p.title), mut c) }
 }
 
@@ -1175,7 +1313,8 @@ fn AppState.heard_failure(mut s: AppState, topic: Topic, reason: str, gen: u64, 
                 if s.pending_play.clone() is .Some(p) && p.sheet == gen { s.end_list(p, [], reason, mut c) }
             }
         }
-        .Resolve => {
+        // An episode is all these two are for, so a Play that waits for one ends the same way.
+        .Resolve | .Series => {
             let .Some(p) = s.pending_play.clone() else { return }
             if p.gen != gen { return }
             if s.awaits_list(p) { s.pending_play = .Some(Playable { quick_due: false, ..p.clone() }); s.tell(still_looking(p.title), mut c) } else { s.pending_play = .None; s.tell(reason, mut c) }
@@ -1198,7 +1337,9 @@ fn AppState.heard_failure(mut s: AppState, topic: Topic, reason: str, gen: u64, 
         // The page can be asked for again.
         .Discover => { if gen == s.discover.gen { s.discover.loading = false; s.discover.more = true; s.discover.note = reason.clone() } }
         // Without a list of its own, everything Home mentions is the library.
-        .Progress | .Library | .CheckCache => {}
+        .Progress | .Library | .CheckCache | .Skips => {}
+        .Pair => s.tell(reason, mut c)
+        .Enrol | .CheckEnrol => s.enrolment_failed(topic, reason, gen)
         .Cache => { if gen == s.dossier_gen { s.cache_step(.No) }; s.tell(reason, mut c) }
         .DeleteChannel => {
             // Requests about channels go out one at a time, so this is about the oldest.

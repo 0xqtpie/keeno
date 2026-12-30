@@ -1,0 +1,259 @@
+/// `keeno.brain.pairing`: which phones and Macs on the home network may use this daemon.
+///
+/// A device asks, and shows six digits. Somebody at the Mac compares them and approves, and the device gets
+/// a token, once. The library keeps only the token's SHA-256. Requests from this machine need none.
+namespace keeno.brain.pairing
+
+/// Devices waiting for an answer at once. More than this are turned away, so that nobody can fill the memory.
+pub const MAX_ASKS: u64 = 16
+
+/// How long an ask holds, answered or not: five minutes.
+pub const ASK_SEC: u64 = 300
+priv const ASK_NS: u64 = ASK_SEC * 1_000_000_000
+
+/// How often [[keep_noting]] writes down when devices were last seen: a minute.
+priv const NOTE_NS: u64 = 60_000_000_000
+
+/// Hex digits in a token: 32 random bytes.
+priv const TOKEN_LEN: u64 = 64
+
+@derive(std.Show)
+priv enum Answer {
+    Waiting
+    /// Approved, but the library doesn't have the device yet.
+    Granting
+    /// `.None` once the device has fetched its token.
+    Approved(Option<std.Redacted<str>>)
+    Denied
+}
+
+priv struct Ask { id: str, code: str, name: str, until_ns: u64, answer: Answer }
+
+/// What a device that asks gets to see.
+pub struct Asked { pub id: str, pub code: str }
+
+/// What became of an ask. Whoever hears of an approval with a token is the only one who ever does.
+@derive(std.Show)
+pub enum Status { Pending, Approved(Option<std.Redacted<str>>), Denied, Expired }
+
+/// How a device to approve or deny is named.
+pub enum Which { ById(str), ByCode(str) }
+
+/// The ask that is being approved. Has to end in [[Desk.granted]] or [[Desk.let_wait]].
+pub struct Grant { pub id: str, pub name: str }
+
+/// A device whose token was right since the daemon started.
+priv struct Known {
+    hash: str
+    device_id: str
+    /// Unix milliseconds.
+    seen_ms: i64
+    noted_ms: i64
+}
+
+/// An event stream, and whose it is: `.None` for this machine's own.
+priv struct Listener { conn: http.ConnId, device_id: Option<str> }
+
+/// Asks, and who is let in. Has to be closed.
+pub struct Desk {
+    priv asks: std.sync.Mutex<Vec<Ask>>
+    /// Saves looking a token up for every picture on a page.
+    priv known: std.sync.Mutex<Vec<Known>>
+    /// By the number of the connection's slot, which the next connection takes over.
+    priv listeners: std.sync.Mutex<Map<u32, Listener>>
+}
+
+pub fn Desk.new() -> Desk {
+    Desk { asks: std.sync.Mutex.new<Vec<Ask>>([]), known: std.sync.Mutex.new<Vec<Known>>([]), listeners: std.sync.Mutex.new<Map<u32, Listener>>([]) }
+}
+
+pub fn Desk.close(move desk: Desk) {
+    let Desk { asks, known, listeners } = move desk
+    std.sync.Mutex.into_inner(move asks)
+    std.sync.Mutex.into_inner(move known)
+    let _ = std.sync.Mutex.into_inner(move listeners)
+}
+
+// ---------------------------------------------------------------- asking
+
+@derive(Copy)
+pub enum Trouble { Full, NoRandom }
+
+/// Notes that the device `name` wants in. `now_ns` is `std.sys.Clock.now()`.
+pub fn Desk.ask(desk: Desk, name: str, now_ns: u64) -> Asked needs { std.sys.Random } fails { Trouble } {
+    let id = random_hex(16) ?? fail Trouble.NoRandom
+    // More codes than there are devices waiting, so that one of them is free.
+    let codes = random_codes() ?? fail Trouble.NoRandom
+    desk.asks.with { mut asks =>
+        asks.retain { a => a.until_ns > now_ns }
+        if asks.len() >= MAX_ASKS { asks.retain { a => !(a.answer is .Denied | .Approved(.None)) } }
+        if asks.len() >= MAX_ASKS { fail Trouble.Full }
+        let code = codes.find({ c => !asks.any({ a => a.code == c }) }) ?? fail Trouble.Full
+        asks.push(Ask { id: id.clone(), code: code.clone(), name: name.clone(), until_ns: now_ns + ASK_NS, answer: .Waiting })
+        Asked { id, code }
+    }
+}
+
+/// Six digits each, enough of them that sixteen devices can't have them all.
+priv fn random_codes() -> Option<Vec<str>> needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(4 * (MAX_ASKS + 1)) catch { std.os.Errno { .. } => return .None }
+    let codes: Vec<str> = []
+    for i in 0..MAX_ASKS + 1 {
+        let n: u64 = 0
+        for j in 0..4u64 { n = n * 256 + (bytes.get_cloned(i * 4 + j) ?? 0).to_u64() }
+        // Counting from a million keeps the zeros in front.
+        let digits = "${1_000_000 + n % 1_000_000}"
+        codes.push(digits[1..].clone())
+    }
+    .Some(codes)
+}
+
+priv fn random_hex(count: u64) -> Option<str> needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(count) catch { std.os.Errno { .. } => return .None }
+    .Some(std.text.to_hex(bytes))
+}
+
+/// What became of the ask `id`. An unknown one counts as expired. Hands a token out once, and forgets it.
+pub fn Desk.status(desk: Desk, id: str, now_ns: u64) -> Status {
+    desk.asks.with { mut asks =>
+        asks.retain { a => a.until_ns > now_ns }
+        for a in mut asks {
+            if a.id != id { continue }
+            let said: Status = match a.answer {
+                .Waiting | .Granting => .Pending
+                .Denied => .Denied
+                .Approved(token) => .Approved(token.clone())
+            }
+            if a.answer is .Approved(_) { a.answer = .Approved(.None) }
+            return said
+        }
+        .Expired
+    }
+}
+
+/// Takes a waiting ask, so that nobody else approves or denies it meanwhile. `.None` if there is none.
+pub fn Desk.take(desk: Desk, which: Which, now_ns: u64) -> Option<Grant> {
+    desk.asks.with { mut asks =>
+        for a in mut asks {
+            if a.until_ns <= now_ns || !(a.answer is .Waiting) || !is_meant(a, which) { continue }
+            a.answer = .Granting
+            return .Some(Grant { id: a.id.clone(), name: a.name.clone() })
+        }
+        .None
+    }
+}
+
+priv fn is_meant(a: Ask, which: Which) -> bool { match which { .ById(id) => a.id == id, .ByCode(code) => a.code == code } }
+
+/// The device is in the library, and may fetch its token.
+pub fn Desk.granted(desk: Desk, grant: Grant, token: std.Redacted<str>) { put_answer(desk, grant.id, .Approved(.Some(token.clone()))) }
+
+/// The library couldn't take the device, so it waits on.
+pub fn Desk.let_wait(desk: Desk, grant: Grant) { put_answer(desk, grant.id, .Waiting) }
+
+/// Turns a device away. False if it wasn't waiting.
+pub fn Desk.deny(desk: Desk, which: Which, now_ns: u64) -> bool {
+    let grant = desk.take(which, now_ns) ?? return false
+    put_answer(desk, grant.id, .Denied)
+    true
+}
+
+priv fn put_answer(desk: Desk, id: str, answer: Answer) {
+    desk.asks.with { mut asks => for a in mut asks { if a.id == id { a.answer = answer.clone() } } }
+}
+
+// ---------------------------------------------------------------- tokens
+
+/// A fresh token, which can't be guessed.
+pub fn new_token() -> Option<std.Redacted<str>> needs { std.sys.Random } {
+    let token = random_hex(TOKEN_LEN / 2) ?? return .None
+    .Some(std.Redacted.new(token))
+}
+
+/// Whether `text` could be a token. Whatever isn't never reaches the library, or an address.
+pub fn is_token(text: str) -> bool {
+    text.len() == TOKEN_LEN && std.bytes.of_str(text).all({ b => (b >= 48 && b <= 57) || (b >= 97 && b <= 102) })
+}
+
+/// What the library keeps of a token.
+pub fn hash_of(token: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(token))
+    std.text.to_hex([b for b in digest])
+}
+
+/// The device that `token` belongs to, unless it was locked out. Only asks the library the first time.
+pub fn Desk.device_of(desk: Desk, data_dir: str, token: str, now_ms: i64) -> Option<str> needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+    if !is_token(token) { return .None }
+    let hash = hash_of(token)
+    // Held while the library is read, so that a device locked out meanwhile isn't remembered.
+    desk.known.with { mut known =>
+        for k in mut known {
+            if k.hash != hash { continue }
+            k.seen_ms = std.num.max(k.seen_ms, now_ms)
+            return .Some(k.device_id.clone())
+        }
+        let store = keeno.store.Store.open_to_read(keeno.store.db_path(data_dir))?
+        defer keeno.store.Store.close(move store)
+        let device = store.find_active_paired_device_by_hash(hash)? ?? return .None
+        known.push(Known { hash, device_id: device.id.clone(), seen_ms: now_ms, noted_ms: device.last_seen_at })
+        .Some(device.id.clone())
+    }
+}
+
+/// When a device was last seen, if it was since the daemon started. Unix milliseconds.
+pub fn Desk.last_seen(desk: Desk, device_id: str) -> Option<i64> {
+    desk.known.with { known => for k in known { if k.device_id == device_id { return .Some(k.seen_ms) } }; .None }
+}
+
+/// Forgets a device that the library has locked out, and ends the events it gets.
+pub fn Desk.lock_out(desk: Desk, device_id: str) needs { http.SseHub } {
+    desk.known.with { mut known => known.retain { k => k.device_id != device_id } }
+    let conns: Vec<http.ConnId> = desk.listeners.with { mut listeners =>
+        let gone: Vec<http.ConnId> = []
+        for l in listeners.values_view() { if l.device_id is .Some(id) && id == device_id { gone.push(l.conn) } }
+        for c in gone { let _ = listeners.remove(c.slot) }
+        gone
+    }
+    for c in conns { http.SseHub.unsubscribe_all(c) }
+}
+
+// ---------------------------------------------------------------- events
+
+/// Notes who is about to listen on `conn`.
+pub fn Desk.expect_listener(desk: Desk, conn: http.ConnId, device_id: Option<str>) {
+    desk.listeners.with { mut listeners => let _ = listeners.put(conn.slot, Listener { conn, device_id: device_id.clone() }) }
+}
+
+/// Whether nobody was locked out between [[Desk.expect_listener]] and now.
+pub fn Desk.may_listen(desk: Desk, conn: http.ConnId) -> bool {
+    desk.listeners.with { listeners => listeners.get_view(conn.slot) is .Some(l) && l.conn == conn }
+}
+
+pub fn Desk.stopped_listening(desk: Desk, conn: http.ConnId) {
+    desk.listeners.with { mut listeners =>
+        if listeners.get_view(conn.slot) is .Some(l) && l.conn == conn { let _ = listeners.remove(conn.slot) }
+    }
+}
+
+// ---------------------------------------------------------------- last seen
+
+/// Writes down when devices were last seen, until `stop` is set and once more then. Never while a request
+/// waits for it.
+pub fn keep_noting(desk: Desk, data_dir: str, stop: std.sync.WaitFlag) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    while !stop.wait_timeout(NOTE_NS) { note_seen(desk, data_dir) }
+    note_seen(desk, data_dir)
+}
+
+/// Writes down when devices were last seen, where that is news.
+pub fn note_seen(desk: Desk, data_dir: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let news: Vec<(str, i64)> = desk.known.with { known => [(k.device_id.clone(), k.seen_ms) for k in known if k.seen_ms > k.noted_ms] }
+    if news.is_empty() { return }
+    try {
+        let store = keeno.store.Store.open(keeno.store.db_path(data_dir))?
+        defer keeno.store.Store.close(move store)
+        for (id, seen_ms) in news {
+            let _ = store.touch_paired_device(id, seen_ms)?
+            desk.known.with { mut known => for k in mut known { if k.device_id == id { k.noted_ms = std.num.max(k.noted_ms, seen_ms) } } }
+        }
+    } catch { e => std.sys.Stdio.eprintln("keeno-brain: couldn't note when devices were last seen: $e") }
+}

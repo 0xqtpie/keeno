@@ -7,6 +7,10 @@ pub const OSD_GROUND_ALPHA: f32 = 0.74
 /// Secondary text on the controls. `Palette.muted` is too dim over a bright film.
 pub const OSD_MUTED: u32 = 0xc9c5cb
 
+/// Behind the small plates that lie on the film itself. Nothing blurs the picture under them, so
+/// they are denser than the controls: their quiet type still reads over a white frame.
+pub const PLATE_GROUND_ALPHA: f32 = 0.94
+
 /// `1:02:07`, or `02:07` under an hour.
 pub fn clock_text(seconds: f64) -> str {
     let total = std.num.clamp(if std.f64.is_finite(seconds) { seconds } else { 0.0 }, 0.0, 359_999.0).to_u64()
@@ -34,15 +38,21 @@ pub fn telemetry(s: Screen) -> str {
 pub fn draw_player(s: Screen, mut v: ui.View<Msg>) {
     let p = Palette.nocturne()
     v.stack("player", ui.Box.fill()) { mut v =>
-        for (key, msg) in shortcuts() { v.key(key, ui.Mods {}, msg) }
-        if s.picker { v.key(.Escape, ui.Mods {}, .TogglePicker) } else if s.embedded { v.key(.Escape, ui.Mods {}, .Leave) }
+        for (key, msg) in shortcuts(s.keys()) { v.key(key, ui.Mods {}, msg) }
+        if s.escapes() { v.key(.Escape, ui.Mods {}, .Escape) }
         if s.mini {
             draw_canvas(mut v, if s.pip { PIP_NOTE } else { "NOW PLAYING IN THE MINI-PLAYER" }, "")
             if !s.pip { draw_mini(s, p, mut v) }
             return
         }
         if s.still { draw_still(mut v, 96.0, 0.0) }
-        if s.holding_2x { draw_hold(p, mut v) } else if s.waits() { draw_waiting(p, mut v) }
+        if s.moving_on { draw_moving_on(s, p, mut v); return }
+        // The last frame of a film that broke off may be the very thing nobody should see for minutes.
+        if !s.fault.is_empty() { draw_fault(s, p, mut v) }
+        else if s.holding_2x { draw_hold(s.pair.is_some(), p, mut v) }
+        else if s.waits() || !s.version_note.is_empty() { draw_waiting(s, p, mut v) }
+        draw_corner(s, p, mut v)
+        if s.pair is .Some(asks) { draw_pair_plate(asks, p, mut v) }
         if !s.osd { return }
         let fade = v.style(ui.Style { fade_enter: true, fade_exit: true, group_opacity: true })
         v.col("osd", ui.Box { h: .Fill, justify: .SpaceBetween, style: fade }) { mut v =>
@@ -54,7 +64,7 @@ pub fn draw_player(s: Screen, mut v: ui.View<Msg>) {
     // One node takes the presses whether the controls are up or not, so that they can come and go
     // while the picture is held.
     let input = ui.InputMask.of(.Move).with(.Key).with(.Text).with(.Down).with(.Up).with(.Cancel)
-    let on = FilmInput { shown: s.osd, escapes: s.embedded || s.picker, mini: s.mini, pressed: s.pressed, picker: if s.picker { .Some(picker_frame(s, v.vp())) } else { .None } }
+    let on = FilmInput { shown: s.osd, escapes: s.escapes(), keys: s.keys(), covered: !s.fault.is_empty() || s.moving_on, plates: s.plates(v.vp()), mini: s.mini, pressed: s.pressed, picker: if s.picker { .Some(picker_frame(s, v.vp())) } else { .None } }
     v.on_input_masked(input, { move e => on_film_input(e, on) })
 }
 
@@ -80,25 +90,256 @@ fn draw_pip_note(s: Screen, mut v: ui.View<Msg>) {
 }
 
 /// `2×` under the title strip, for as long as the picture is held.
-priv fn draw_hold(p: Palette, mut v: ui.View<Msg>) {
+priv fn draw_hold(pairing: bool, p: Palette, mut v: ui.View<Msg>) {
     let text = v.style(ui.Style { color: .Some(p.ink), font: ui.Font.sized(12.0, ui.FACE_MONO) })
-    draw_plate(p, "hold", "Twice the speed", mut v) { mut v =>
+    draw_plate(p, "hold", "Twice the speed", plate_top(pairing), mut v) { mut v =>
         v.text("text", "2×", text)
         v.icon_styled("icon", "forward.fill", ui.Size { w: 13.0, h: 13.0 }, ui.IconSpec { pt_size: 9.5 }, text)
     }
 }
 
-/// `BUFFERING` in the same place, with or without the controls: a film that stands still for no reason
-/// to be seen looks broken. It doesn't move, so that waiting costs no frames.
-priv fn draw_waiting(p: Palette, mut v: ui.View<Msg>) {
+/// `BUFFERING 42%` in the same place, with or without the controls: a film that stands still for no
+/// reason to be seen looks broken. It only changes when the player hears of more, so waiting costs no frames.
+priv fn draw_waiting(s: Screen, p: Palette, mut v: ui.View<Msg>) {
     let text = v.style(ui.Style { color: .Some(p.ink), font: ui.Font.sized(12.0, ui.FACE_MONO) })
-    draw_plate(p, "waiting", "Buffering", mut v) { mut v => v.text("text", "BUFFERING", text) }
+    draw_plate(p, "waiting", "Buffering", plate_top(s.pair.is_some()), mut v) { mut v => v.text("text", waiting_text(s), text) }
 }
 
+/// What the plate over a film that waits says.
+pub fn waiting_text(s: Screen) -> str {
+    if !s.version_note.is_empty() { return s.version_note.clone() }
+    // An empty buffer and a full one say nothing.
+    if s.play.cache_percent > 0 && s.play.cache_percent < 100 { "BUFFERING ${s.play.cache_percent}%" } else { "BUFFERING" }
+}
+
+/// Size of the plate that announces the next episode, and of the buttons in the same corner.
+const NEXT_W: f32 = 380.0
+const NEXT_H: f32 = 118.0
+const SKIP_H: f32 = 34.0
+
+/// What a film is asked by its keys right now, beyond those that always mean the same.
+@derive(Copy)
+struct FilmKeys {
+    /// `S` jumps over what is on.
+    skips: bool
+    /// `N` goes to the next episode.
+    follows: bool
+    /// Return plays the episode that is announced.
+    counts: bool
+    /// Return tries a film again that broke off.
+    broken: bool
+}
+
+fn Screen.keys(s: Screen) -> FilmKeys { FilmKeys { skips: s.segment().is_some(), follows: s.next.is_some() || s.channel, counts: s.count.is_some(), broken: !s.fault.is_empty() } }
+
+/// Whether Esc has something to close.
+fn Screen.escapes(s: Screen) -> bool { s.embedded || s.picker || s.count.is_some() || s.play.fullscreen }
+
+/// Lower right, above the controls whether they are up or not, so that nothing jumps when they come.
+/// The list of tracks opens in the same corner, and what is here then stands on top of it.
+fn Screen.corner_rect(s: Screen, vp: ui.Size, w: f32, h: f32) -> ui.Rect {
+    let margin = OSD_MARGIN.to_f32()
+    let floor = if s.picker { picker_frame(s, vp).y - 10.0 } else { vp.h - margin - OSD_HEIGHT.to_f32() - 14.0 }
+    ui.Rect.new(vp.w - margin - w, floor - h, w, h)
+}
+
+fn segment_label(kind: keeno.net.skip.SkipKind) -> str { match kind { .Intro => "SKIP INTRO", .Recap => "SKIP RECAP", .Credits => "SKIP CREDITS" } }
+
+const SKIP_W: f32 = 164.0
+const PAIR_W: f32 = 520.0
+
+/// Where clicks are for a plate over the film, and not for the film.
+fn Screen.plates(s: Screen, vp: ui.Size) -> [Option<ui.Rect>; 3] {
+    [
+        if s.count.is_some() { .Some(s.corner_rect(vp, NEXT_W, NEXT_H)) } else { .None }
+        if s.segment().is_some() { .Some(s.skip_rect(vp)) } else { .None }
+        if s.pair.is_some() { .Some(pair_rect(vp)) } else { .None }
+    ]
+}
+
+/// Over the plate of the next episode, should both be up.
+priv fn Screen.skip_rect(s: Screen, vp: ui.Size) -> ui.Rect {
+    let r = s.corner_rect(vp, SKIP_W, SKIP_H)
+    if s.count.is_some() { ui.Rect.new(r.x, r.y - NEXT_H - 10.0, r.w, r.h) } else { r }
+}
+
+fn pair_rect(vp: ui.Size) -> ui.Rect { ui.Rect.new(vp.w - OSD_MARGIN.to_f32() - PAIR_W, STRIP_HEIGHT + 16.0, PAIR_W, 44.0) }
+
+/// Where the small plates under the title strip begin: on its first line, or on a second one under a
+/// request to pair, which is as wide as half a small window and would lie across them.
+fn plate_top(pairing: bool) -> f32 { STRIP_HEIGHT + OSD_MARGIN.to_f32() + if pairing { 48.0 } else { 0.0 } }
+
+/// Puts `body` at `r` over the film.
+priv fn over_film(mut v: ui.View<Msg>, key: str, r: ui.Rect, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fixed { pt: r.x + r.w }, h: .Fixed { pt: r.y + r.h }, pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 } }) { mut v => body(mut v) }
+}
+
+/// The ground of what lies over the film: the controls' own, with a hairline. `clips` keeps what is
+/// drawn along an edge inside the corners.
+priv fn film_plate(mut v: ui.View<Msg>, p: Palette, clips: bool) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(p.ground.with_alpha(PLATE_GROUND_ALPHA)), border: .Some(p.ink.with_alpha(0.22)), border_w: 0.5, radius: 3.0, clip_children: clips })
+}
+
+/// The next episode, a part to skip, or what a key just changed. Nothing most of the time.
+priv fn draw_corner(s: Screen, p: Palette, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    if s.count is .Some(left) && s.next is .Some(next) { draw_up_next(next, left, p, s.corner_rect(vp, NEXT_W, NEXT_H), mut v) }
+    if s.segment() is .Some(x) {
+        let plate = v.style(ui.Style { bg: .Some(p.ground.with_alpha(PLATE_GROUND_ALPHA)), hover_bg: .Some(p.hairline), pressed_bg: .Some(p.hairline), border: .Some(p.ink.with_alpha(0.55)), border_w: 0.5, radius: 2.0 })
+        let text = v.style(ui.Style { color: .Some(p.ink), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+        let hint = v.style(ui.Style { color: .Some(ui.Color.from_rgb(OSD_MUTED, 1.0)), font: ui.Font.sized(10.5, ui.FACE_MONO) })
+        over_film(mut v, "skip", s.skip_rect(vp)) { mut v =>
+            v.row("button", ui.Box { w: .Fixed { pt: SKIP_W }, h: .Fixed { pt: SKIP_H }, align: .Center, justify: .Center, gap: 10.0, style: plate }) { mut v =>
+                v.on_click(.SkipSegment)
+                v.describe_label(segment_label(x.kind))
+                v.text("label", segment_label(x.kind), text)
+                v.text("hint", "S", hint)
+            }
+        }
+    }
+    if s.readout.is_empty() { return }
+    let text = v.style(ui.Style { color: .Some(p.ink), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let plate = film_plate(mut v, p, false)
+    v.row("readout", ui.Box { justify: .End, pad: ui.Insets { left: 0.0, top: plate_top(s.pair.is_some()), right: OSD_MARGIN.to_f32(), bottom: 0.0 } }) { mut v =>
+        v.row("plate", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: plate }) { mut v =>
+            v.describe_live_polite()
+            v.text("text", s.readout, text)
+        }
+    }
+}
+
+/// `UP NEXT · S02E13 — The Secret`, the seconds until then, and both ways out.
+priv fn draw_up_next(next: EpisodeItem, left: u32, p: Palette, r: ui.Rect, mut v: ui.View<Msg>) {
+    let plate = film_plate(mut v, p, true)
+    let quiet = v.style(ui.Style { color: .Some(ui.Color.from_rgb(OSD_MUTED, 1.0)), font: ui.Font.sized(10.5, ui.FACE_MONO) })
+    let title = v.style(ui.Style { color: .Some(p.ink), font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
+    let line = v.style(ui.Style { bg: .Some(p.ink.with_alpha(0.22)) })
+    let done = v.style(ui.Style { bg: .Some(p.ink) })
+    over_film(mut v, "up-next", r) { mut v =>
+        v.col("card", ui.Box.fixed(r.w, r.h).with_style(plate)) { mut v =>
+            v.col("words", ui.Box { h: .Fill, justify: .SpaceBetween, pad: ui.Insets { left: 16.0, top: 14.0, right: 16.0, bottom: 12.0 } }) { mut v =>
+                v.col("names", ui.Box { gap: 6.0 }) { mut v =>
+                    v.row("head", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("label", "UP NEXT · ${next.code()}", quiet)
+                        v.text("left", "IN ${left}S", quiet)
+                    }
+                    let name = clipped(mut v, if next.title.is_empty() { "Episode ${next.episode}" } else { next.title }, ui.Font.sized(16.0, ui.FACE_SEMIBOLD), r.w - 32.0)
+                    v.text("title", name, title)
+                }
+                v.row("ways", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    plate_button(mut v, p, "play", "PLAY NEXT", "ENTER", true, .PlayNext)
+                    plate_button(mut v, p, "cancel", "CANCEL", "ESC", false, .CancelNext)
+                }
+            }
+            // The wait as a hairline that fills up.
+            let part = ui.clamp01(1.0 - left.to_f32() / COUNT_S.to_f32())
+            v.row("wait", ui.Box { h: .Fixed { pt: 1.5 } }) { mut v =>
+                v.rect("done", ui.Box { w: .Fixed { pt: r.w * part }, h: .Fill, style: done })
+                v.rect("rest", ui.Box { h: .Fill, style: line })
+            }
+        }
+    }
+}
+
+/// A command on a plate. The one Return stands for is solid.
+priv fn plate_button(mut v: ui.View<Msg>, p: Palette, key: str, label: str, hint: str, first: bool, msg: Msg) {
+    let ink = if first { p.ground } else { p.ink }
+    let box = v.style(ui.Style { bg: .Some(if first { p.ink } else { ui.Color.clear() }), hover_bg: .Some(if first { ui.Color.from_rgb(OSD_MUTED, 1.0) } else { p.ink.with_alpha(0.12) }), pressed_bg: .Some(if first { ui.Color.from_rgb(OSD_MUTED, 1.0) } else { p.ink.with_alpha(0.2) }), border: .Some(p.ink.with_alpha(0.45)), border_w: 0.5, radius: 2.0 })
+    let text = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+    let small = v.style(ui.Style { color: .Some(if first { p.ground } else { ui.Color.from_rgb(OSD_MUTED, 1.0) }), font: ui.Font.sized(10.0, ui.FACE_MONO) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, gap: 9.0, pad: ui.Insets.xy(12.0, 0.0), style: box }) { mut v =>
+        v.on_click(msg)
+        v.describe_label(label)
+        v.text("label", label, text)
+        if !hint.is_empty() { v.text("hint", hint, small) }
+    }
+}
+
+/// `text`, shortened with an ellipsis to fit `room` points.
+priv fn clipped(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> str {
+    if v.measure_text(text, font) <= room { return text.clone() }
+    let end = text.len()
+    while end > 0 {
+        end = text.floor_char_boundary(end - 1)
+        let cut = "${std.text.trim_end(text[..end])}…"
+        if v.measure_text(cut, font) <= room { return cut }
+    }
+    "…"
+}
+
+/// A dark room in place of the frozen frame, what happened, and what can be done about it.
+priv fn draw_fault(s: Screen, p: Palette, mut v: ui.View<Msg>) {
+    let room = v.style(ui.Style { bg: .Some(p.ground) })
+    let line = v.style(ui.Style { bg: .Some(p.hairline) })
+    let head = v.style(ui.Style { color: .Some(p.ink), font: ui.Font.sized(13.0, ui.FACE_MONO) })
+    let title = v.style(ui.Style { color: .Some(p.ink), font: ui.Font.sized(40.0, ui.FACE_SEMIBOLD) })
+    let quiet = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let w = std.num.min(v.vp().w - 2.0 * MARGIN, 640.0)
+    v.col("fault", ui.Box { h: .Fill, align: .Center, justify: .Center, style: room }) { mut v =>
+        v.col("words", ui.Box { w: .Fixed { pt: w }, gap: 18.0 }) { mut v =>
+            v.describe_live_polite()
+            let name = clipped(mut v, s.title, ui.Font.sized(40.0, ui.FACE_SEMIBOLD), w)
+            v.text("title", name, title)
+            v.rect("line", ui.Box { h: .Fixed { pt: 1.0 }, style: line })
+            let why = clipped(mut v, s.fault, ui.Font.sized(13.0, ui.FACE_MONO), w)
+            v.text("why", why, head)
+            v.text("place", if s.began { "STOPPED AT ${clock_text(s.position())}" } else { "NOTHING ELSE IS LEFT TO TRY" }, quiet)
+            v.row("ways", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                plate_button(mut v, p, "retry", "RETRY", "ENTER", true, .Retry)
+                if s.has_version { plate_button(mut v, p, "other", "TRY NEXT VERSION", "", false, .TryNext) }
+                if s.embedded { plate_button(mut v, p, "close", "CLOSE", "ESC", false, .Leave) }
+            }
+        }
+    }
+}
+
+/// Between two episodes: what comes, and that it is on its way.
+priv fn draw_moving_on(s: Screen, p: Palette, mut v: ui.View<Msg>) {
+    let room = v.style(ui.Style { bg: .Some(p.ground) })
+    let title = v.style(ui.Style { color: .Some(p.ink), font: ui.Font.sized(28.0, ui.FACE_SEMIBOLD) })
+    let quiet = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let w = std.num.min(v.vp().w - 2.0 * MARGIN, 640.0)
+    v.col("moving-on", ui.Box { h: .Fill, align: .Center, justify: .Center, style: room }) { mut v =>
+        v.col("words", ui.Box { w: .Fixed { pt: w }, gap: 14.0 }) { mut v =>
+            v.describe_live_polite()
+            if s.next is .Some(e) {
+                let name = clipped(mut v, e.name(), ui.Font.sized(28.0, ui.FACE_SEMIBOLD), w)
+                v.text("title", name, title)
+            }
+            v.text("status", FINDING, quiet)
+        }
+    }
+}
+
+/// While Play waits for a version, on every screen.
+const FINDING: str = "FINDING STREAM… · ESC TO CANCEL"
+
+/// `PAIRING REQUEST · iPhone · CODE 482913`, with its two answers, out of the film's way.
+priv fn draw_pair_plate(asks: PairAsk, p: Palette, mut v: ui.View<Msg>) {
+    let r = pair_rect(v.vp())
+    let plate = film_plate(mut v, p, false)
+    let text = v.style(ui.Style { color: .Some(p.ink), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+    over_film(mut v, "pair", r) { mut v =>
+        v.row("plate", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, align: .Center, justify: .SpaceBetween, gap: 10.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 8.0, bottom: 0.0 }, style: plate }) { mut v =>
+            v.describe_live_polite()
+            // What the two answers leave.
+            let line = clipped(mut v, asks.line(), ui.Font.sized(11.0, ui.FACE_MONO), r.w - 164.0)
+            v.text("text", line, text)
+            v.row("answers", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                plate_button(mut v, p, "approve", "APPROVE", "", true, .Pair { approve: true })
+                plate_button(mut v, p, "deny", "DENY", "", false, .Pair { approve: false })
+            }
+        }
+    }
+}
+
+/// The code comes before the name: a long name must not push it off the line.
+fn PairAsk.line(a: PairAsk) -> str { "PAIRING REQUEST · CODE ${a.code} · ${a.name}" }
+
 /// A plate in the controls' own type and corners, small enough to leave the film alone.
-priv fn draw_plate(p: Palette, key: str, label: str, mut v: ui.View<Msg>, content: |mut ui.View<Msg>| -> ()) {
-    let plate = v.style(ui.Style { bg: .Some(p.ground.with_alpha(OSD_GROUND_ALPHA)), border: .Some(p.ink.with_alpha(0.22)), border_w: 0.5, radius: 3.0 })
-    v.col(key, ui.Box { align: .Center, pad: ui.Insets { left: 0.0, top: STRIP_HEIGHT + OSD_MARGIN.to_f32(), right: 0.0, bottom: 0.0 } }) { mut v =>
+priv fn draw_plate(p: Palette, key: str, label: str, top: f32, mut v: ui.View<Msg>, content: |mut ui.View<Msg>| -> ()) {
+    let plate = film_plate(mut v, p, false)
+    v.col(key, ui.Box { align: .Center, pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 } }) { mut v =>
         v.row("plate", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, gap: 7.0, pad: ui.Insets.xy(10.0, 0.0), style: plate }) { mut v =>
             v.describe_label(label)
             content(mut v)
@@ -115,16 +356,31 @@ fn draw_mini_over(s: Screen, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn shortcuts() -> Vec<(ui.KeyIn, Msg)> {
-    [
-        (.Space, .PlayPause)
+priv fn shortcuts(on: FilmKeys) -> Vec<(ui.KeyIn, Msg)> {
+    let keys: Vec<(ui.KeyIn, Msg)> = [
+        (.Space, if on.broken { .Retry } else { .PlayPause })
         (.Char { ch: 'a' }, .CycleAudio)
-        (.Char { ch: 's' }, .CycleSubtitles)
+        (.Char { ch: 's' }, if on.skips { .SkipSegment } else { .CycleSubtitles })
         (.Char { ch: 't' }, .TogglePicker)
         (.Char { ch: 'p' }, .ToggleMini)
         (.Left, .Skip { seconds: -10.0 })
         (.Right, .Skip { seconds: 10.0 })
+        (.Up, .Volume { by: VOLUME_STEP })
+        (.Down, .Volume { by: 0 - VOLUME_STEP })
+        (.Char { ch: 'm' }, .ToggleMute)
+        (.Char { ch: 'f' }, .ToggleFullscreen)
+        (.Char { ch: 'z' }, .SubDelay { by_ms: 0 - DELAY_STEP_MS })
+        (.Char { ch: 'x' }, .SubDelay { by_ms: DELAY_STEP_MS })
+        (.Char { ch: 'l' }, .CycleSleep)
     ]
+    if on.follows { keys.push((.Char { ch: 'n' }, .PlayNext)) }
+    if on.counts { keys.push((.Enter, .PlayNext)) } else if on.broken { keys.push((.Enter, .Retry)) }
+    keys
+}
+
+/// Whether typing `text` is one of the shortcuts, which come as keys as well.
+priv fn is_shortcut(on: FilmKeys, text: str) -> bool {
+    text.len() == 1 && shortcuts(on).any({ s => s.0 is .Char { ch } && ch == text.byte(0).to_u32() })
 }
 
 /// What `on_film_input` goes by.
@@ -134,6 +390,11 @@ priv struct FilmInput {
     shown: bool
     /// Esc has something to close.
     escapes: bool
+    keys: FilmKeys
+    /// Something other than the film fills the window.
+    covered: bool
+    /// The plates that lie over the film with buttons of their own.
+    plates: [Option<ui.Rect>; 3]
     mini: bool
     pressed: bool
     /// Where the list of tracks is, if it is open.
@@ -152,6 +413,8 @@ fn on_stage(x: f32, y: f32, h: f32, shown: bool, picker: Option<ui.Rect>) -> boo
 priv fn on_film_input(e: ui.InputEvent, on: FilmInput) -> ui.Reply<Msg> {
     match e.kind {
         .Down { button, .. } => {
+            if on.covered { return .Pass }
+            for plate in on.plates { if plate is .Some(r) && e.x >= r.x && e.x < r.x + r.w && e.y >= r.y && e.y < r.y + r.h { return .Pass } }
             if on.mini || !(button is .Left) || !on_stage(e.x, e.y, e.rect.h, on.shown, on.picker) { return if on.shown { .Pass } else { .Send(Msg.Stir) } }
             // Beside an open list, a click only closes it.
             return .Send(if on.picker.is_some() { .TogglePicker } else { Msg.Press { at_ns: e.time_ns, x: e.x, y: e.y } })
@@ -165,8 +428,8 @@ priv fn on_film_input(e: ui.InputEvent, on: FilmInput) -> ui.Reply<Msg> {
     let (shown, leaves) = (on.shown, on.escapes)
     let chord = e.mods.cmd || e.mods.ctrl || e.mods.opt
     let passes = match e.kind {
-        .Key { key, .. } => chord || (shown && key is .Tab) || (leaves && key is .Escape) || (!e.mods.shift && shortcuts().any({ s => s.0 == key }))
-        .Text { text } => text == "a" || text == "s" || text == "p" || text == "t"
+        .Key { key, .. } => chord || (shown && key is .Tab) || (leaves && key is .Escape) || (!e.mods.shift && shortcuts(on.keys).any({ s => s.0 == key }))
+        .Text { text } => is_shortcut(on.keys, text)
         _ => false
     }
     if passes { .Pass } else { .Send(Msg.Stir) }
@@ -222,19 +485,88 @@ priv fn control_bar(s: Screen, p: Palette, mut v: ui.View<Msg>) {
         }
         v.row("actions", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
             let paused = s.play.paused
-            control(mut v, p, "play", if paused { "play.fill" } else { "pause.fill" }, if paused { "PLAY" } else { "PAUSE" }, "SPACE", .PlayPause)
+            // A window half as wide has room for the names or the keys, and not for both.
+            let tight = v.vp().w < TIGHT_BAR
+            v.row("film", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                control(mut v, p, "play", if paused { "play.fill" } else { "pause.fill" }, if paused { "PLAY" } else { "PAUSE" }, if tight { "" } else { "SPACE" }, .PlayPause)
+                if s.next.is_some() || s.channel { control(mut v, p, "next", "forward.end.fill", "NEXT", if tight { "" } else { "N" }, .PlayNext) }
+                volume_control(s, p, tight, mut v)
+                control(mut v, p, "sleep", "moon", sleep_text(s, tight), if tight { "" } else { "L" }, .CycleSleep)
+            }
             v.row("options", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                 audio_control(s, p, mut v)
                 if s.tracks_of(.Subtitle).is_empty() {
                     v.text("no-subs", "NO SUBTITLES", quiet)
                 } else {
-                    let size = if s.subs_on() { "SUBTITLES ${std.f64.round(s.sub_scale * 100.0).to_i64()}%" } else { "SUBTITLES OFF" }
-                    control(mut v, p, "subs", "captions.bubble", size, "S", .CycleSubtitles)
+                    let name = if tight { "" } else { "SUBTITLES " }
+                    let size = if s.subs_on() { "$name${std.f64.round(s.sub_scale * 100.0).to_i64()}%" } else { "${name}OFF" }
+                    if s.sub_delay_ms != 0 && !tight { size = "$size ${delay_text(s.sub_delay_ms)}" }
+                    // While something can be skipped, S is for that.
+                    control(mut v, p, "subs", "captions.bubble", size, if tight || s.segment().is_some() { "" } else { "S" }, .CycleSubtitles)
                 }
-                if !s.tracks.is_empty() { control(mut v, p, "tracks", if s.picker { "chevron.down" } else { "chevron.up" }, "TRACKS", "T", .TogglePicker) }
-                control(mut v, p, "mini", "pip.enter", "MINI-PLAYER", "P", .ToggleMini)
+                if !s.tracks.is_empty() { control(mut v, p, "tracks", if s.picker { "chevron.down" } else { "chevron.up" }, if tight { "" } else { "TRACKS" }, if tight { "" } else { "T" }, .TogglePicker) }
+                key_control(mut v, p, "mini", "pip.enter", "Mini-Player", "P", .ToggleMini)
+                key_control(mut v, p, "full", if s.play.fullscreen { "arrow.down.right.and.arrow.up.left" } else { "arrow.up.left.and.arrow.down.right" }, if s.play.fullscreen { "Leave full screen" } else { "Full screen" }, "F", .ToggleFullscreen)
             }
         }
+    }
+}
+
+/// Below this width the control bar drops names and keys. With the longest of everything it can say
+/// (`SLEEP AT END`, subtitles ten seconds late) the full bar needs some 1,210 points.
+const TIGHT_BAR: f32 = 1240.0
+
+/// `SLEEP 42M`: what is left of the timer, or that there is none.
+pub fn sleep_text(s: Screen, tight: bool = false) -> str {
+    let name = if tight { "" } else { "SLEEP " }
+    match s.sleep {
+        .Off => "${name}OFF"
+        .Episode => if tight { "END" } else { "SLEEP AT END" }
+        _ => if s.sleep_left_s < 60 { "$name<1M" } else { "$name${(s.sleep_left_s + 59) / 60}M" }
+    }
+}
+
+/// The speaker, which mutes, and a short slider.
+priv fn volume_control(s: Screen, p: Palette, tight: bool, mut v: ui.View<Msg>) {
+    let level = if s.muted { 0 } else { s.volume }
+    let text = v.style(ui.Style { color: .Some(p.ink), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+    let hint = v.style(ui.Style { color: .Some(ui.Color.from_rgb(OSD_MUTED, 1.0)), font: ui.Font.sized(10.0, ui.FACE_MONO) })
+    let track = v.style(ui.Style { bg: .Some(p.ink.with_alpha(0.28)), radius: 1.0 })
+    let fill = v.style(ui.Style { bg: .Some(p.ink), radius: 1.0 })
+    v.row("volume", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+        v.row("mute", control_box(mut v, p)) { mut v =>
+            v.on_click(.ToggleMute)
+            v.describe_label(if s.muted { "Sound on" } else { "Mute" })
+            v.icon_styled("icon", if s.muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" }, ui.Size { w: 17.0, h: 15.0 }, ui.IconSpec { pt_size: 12.0 }, text)
+        }
+        v.row("slider", ui.Box { w: .Fixed { pt: VOLUME_W }, h: .Fixed { pt: 30.0 }, align: .Center }) { mut v =>
+            v.describe_label("Volume")
+            v.describe_range(level.to_f32(), 0.0, 100.0, true, true)
+            v.on_drag { e =>
+                let at = if e.rect.w > 0.0 { ui.clamp01((e.x - e.rect.x) / e.rect.w) } else { 0.0 }
+                match e.kind { .Start | .Move | .End => .Some(Msg.VolumeTo { percent: (at * 100.0 + 0.5).to_i32() }), .Cancel => .None }
+            }
+            v.rect("done", ui.Box { w: .Fixed { pt: VOLUME_W * level.to_f32() / 100.0 }, h: .Fixed { pt: 2.0 }, style: fill })
+            v.rect("rest", ui.Box { h: .Fixed { pt: 2.0 }, style: track })
+        }
+        v.row("level", ui.Box { w: .Fixed { pt: if tight { 40.0 } else { 52.0 } }, h: .Fixed { pt: 30.0 }, align: .Center, gap: 7.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.text("percent", if s.muted { "MUTE" } else { "${s.volume}%" }, text)
+            if !tight { v.text("hint", "M", hint) }
+        }
+    }
+}
+
+const VOLUME_W: f32 = 56.0
+
+/// A control that is all picture and key.
+priv fn key_control(mut v: ui.View<Msg>, p: Palette, key: str, symbol: str, label: str, shortcut: str, msg: Msg) {
+    let ink = v.style(ui.Style { color: .Some(p.ink) })
+    let hint = v.style(ui.Style { color: .Some(ui.Color.from_rgb(OSD_MUTED, 1.0)), font: ui.Font.sized(10.0, ui.FACE_MONO) })
+    v.row(key, control_box(mut v, p)) { mut v =>
+        v.on_click(msg)
+        v.describe_label(label)
+        v.icon_styled("icon", symbol, ui.Size { w: 15.0, h: 15.0 }, ui.IconSpec { pt_size: 12.0 }, ink)
+        v.text("hint", shortcut, hint)
     }
 }
 
@@ -280,8 +612,8 @@ priv fn control(mut v: ui.View<Msg>, p: Palette, key: str, symbol: str, label: s
         v.on_click(msg)
         v.describe_label(label)
         v.icon_styled("icon", symbol, ui.Size { w: 15.0, h: 15.0 }, ui.IconSpec { pt_size: 12.0 }, text)
-        v.text("label", label, text)
-        v.text("hint", shortcut, hint)
+        if !label.is_empty() { v.text("label", label, text) }
+        if !shortcut.is_empty() { v.text("hint", shortcut, hint) }
     }
 }
 
@@ -408,7 +740,10 @@ priv fn draw_mini(s: Screen, p: Palette, mut v: ui.View<Msg>) {
             if s.still { draw_still(mut v, 28.0, MINI_RADIUS.to_f32()) }
         }
         v.row("caption", ui.Box { w: .Fixed { pt: f.w.to_f32() }, h: .Fixed { pt: MINI_CAPTION.to_f32() }, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 10.0, top: 0.0, right: 0.0, bottom: 0.0 }, style: ground }) { mut v =>
-            v.row("name", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center }) { mut v => v.text("title", s.title, title) }
+            v.row("name", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center }) { mut v =>
+                let name = clipped(mut v, if !s.fault.is_empty() { s.fault } else if s.count is .Some(left) && s.next is .Some(e) { "${e.code()} in ${left}s" } else { s.title }, ui.Font.sized(12.0, ui.FACE_SEMIBOLD), f.w.to_f32() - 120.0)
+                v.text("title", name, title)
+            }
             v.row("buttons", ui.Box { w: .Hug }) { mut v =>
                 let paused = s.play.paused
                 mini_button(mut v, p, "play", if paused { "play.fill" } else { "pause.fill" }, if paused { "Play" } else { "Pause" }, .PlayPause)
