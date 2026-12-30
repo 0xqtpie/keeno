@@ -40,8 +40,8 @@ priv struct Session {
 
 priv struct Desk {
     priv sessions: Vec<Session>
-    /// Sessions nobody watches any more, whose `ffmpeg` is still to be ended. They don't count towards
-    /// [[MAX_SESSIONS]], and are here so that a daemon that stops finds them.
+    /// Sessions that are over, but whose `ffmpeg` is still to be ended. They don't count towards
+    /// [[MAX_SESSIONS]], and are kept here so that a daemon that stops finds them.
     priv leaving: Vec<Session>
     /// Sessions about to start, which count towards [[MAX_SESSIONS]].
     priv starting: u64
@@ -255,11 +255,12 @@ pub fn HlsManager.end_idle(hls: HlsManager, now_ns: u64) -> u64 needs { std.sys.
         }
         count
     }
-    while end_next_leaving(hls) {}
+    while end_next(hls) {}
     count
 }
 
-priv fn end_next_leaving(hls: HlsManager) -> bool needs { std.sys.Fs, std.sys.Process } {
+/// Ends one session that is over. False if there is none.
+priv fn end_next(hls: HlsManager) -> bool needs { std.sys.Fs, std.sys.Process } {
     let taken: Option<Session> = hls.desk.with { mut d => d.leaving.try_remove(0) }
     match move taken {
         .Some(session) => { end(move session); true }
@@ -270,20 +271,15 @@ priv fn end_next_leaving(hls: HlsManager) -> bool needs { std.sys.Fs, std.sys.Pr
 /// Ends every session, and lets none start from now on. Each one is ended by a task of its own, since
 /// an `ffmpeg` that reads from a drive that hangs is killed at once but may not be gone for a while.
 pub fn HlsManager.end_for_good(hls: HlsManager) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
-    hls.desk.with { mut d => d.is_closing = true }
+    hls.desk.with { mut d =>
+        d.is_closing = true
+        while d.sessions.try_remove(0) is .Some(session) { d.leaving.push_linear(move session) }
+    }
     scope {
         let enders = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         // One for each that may be there: as many as can play, and as many that were left.
-        for _ in 0..2 * MAX_SESSIONS { enders.push_linear(fork { while end_next_leaving(hls) || end_next(hls) {} }) }
+        for _ in 0..2 * MAX_SESSIONS { enders.push_linear(fork { while end_next(hls) {} }) }
         for ender in move enders { std.tasks.Task.join_ok<()>(move ender) }
-    }
-}
-
-priv fn end_next(hls: HlsManager) -> bool needs { std.sys.Fs, std.sys.Process } {
-    let taken: Option<Session> = hls.desk.with { mut d => d.sessions.try_remove(0) }
-    match move taken {
-        .Some(session) => { end(move session); true }
-        .None => false
     }
 }
 
