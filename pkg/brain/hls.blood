@@ -40,6 +40,9 @@ priv struct Session {
 
 priv struct Desk {
     priv sessions: Vec<Session>
+    /// Sessions nobody watches any more, whose `ffmpeg` is still to be ended. They don't count towards
+    /// [[MAX_SESSIONS]], and are here so that a daemon that stops finds them.
+    priv leaving: Vec<Session>
     /// Sessions about to start, which count towards [[MAX_SESSIONS]].
     priv starting: u64
     /// Whether the daemon is stopping, so that none may start.
@@ -50,12 +53,13 @@ priv struct Desk {
 pub struct HlsManager { priv desk: std.sync.Mutex<Desk> }
 
 pub fn HlsManager.new() -> HlsManager {
-    HlsManager { desk: std.sync.Mutex.new(Desk { sessions: Vec.new_linear<Session>(), starting: 0, is_closing: false }) }
+    HlsManager { desk: std.sync.Mutex.new(Desk { sessions: Vec.new_linear<Session>(), leaving: Vec.new_linear<Session>(), starting: 0, is_closing: false }) }
 }
 
 pub fn HlsManager.close(move hls: HlsManager) needs { std.sys.Fs, std.sys.Process } {
     let HlsManager { desk } = move hls
-    let Desk { sessions, starting: _, is_closing: _ } = std.sync.Mutex.into_inner(move desk)
+    let Desk { sessions, leaving, starting: _, is_closing: _ } = std.sync.Mutex.into_inner(move desk)
+    end_all(move leaving)
     end_all(move sessions)
 }
 
@@ -234,24 +238,29 @@ pub fn HlsManager.stop(hls: HlsManager, id: str) -> bool needs { std.sys.Fs, std
     }
 }
 
-/// Ends the sessions nobody has used since [[IDLE_NS]] before `now_ns`. Returns how many. Each one stays
-/// on the desk until its turn, so that a daemon that stops meanwhile still finds it there.
+/// Ends the sessions nobody has used since [[IDLE_NS]] before `now_ns`. Returns how many.
 pub fn HlsManager.end_idle(hls: HlsManager, now_ns: u64) -> u64 needs { std.sys.Fs, std.sys.Process } {
-    let count: u64 = 0
-    while end_next_idle(hls, now_ns) { count += 1 }
-    count
-}
-
-priv fn end_next_idle(hls: HlsManager, now_ns: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
-    let taken: Option<Session> = hls.desk.with { mut d =>
-        for i in 0..d.sessions.len_linear() {
+    let count: u64 = hls.desk.with { mut d =>
+        let count: u64 = 0
+        let i: u64 = 0
+        while i < d.sessions.len_linear() {
             // Collects an `ffmpeg` that has finished, which would otherwise linger as a zombie.
             d.sessions[i].child.try_wait() catch { std.sys.IoError { .. } => .None }
             let used = d.sessions[i].used_ns
-            if now_ns > used && now_ns - used >= IDLE_NS { return d.sessions.try_remove(i) }
+            if now_ns > used && now_ns - used >= IDLE_NS {
+                let .Some(session) = d.sessions.try_remove(i) else { break }
+                d.leaving.push_linear(move session)
+                count += 1
+            } else { i += 1 }
         }
-        .None
+        count
     }
+    while end_next_leaving(hls) {}
+    count
+}
+
+priv fn end_next_leaving(hls: HlsManager) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let taken: Option<Session> = hls.desk.with { mut d => d.leaving.try_remove(0) }
     match move taken {
         .Some(session) => { end(move session); true }
         .None => false
@@ -264,7 +273,8 @@ pub fn HlsManager.end_for_good(hls: HlsManager) needs { std.sys.Fs, std.sys.Proc
     hls.desk.with { mut d => d.is_closing = true }
     scope {
         let enders = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..MAX_SESSIONS { enders.push_linear(fork { while end_next(hls) {} }) }
+        // One for each that may be there: as many as can play, and as many that were left.
+        for _ in 0..2 * MAX_SESSIONS { enders.push_linear(fork { while end_next_leaving(hls) || end_next(hls) {} }) }
         for ender in move enders { std.tasks.Task.join_ok<()>(move ender) }
     }
 }
