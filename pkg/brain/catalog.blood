@@ -25,6 +25,25 @@ priv const QUIET_WAIT_MS: u32 = 10_000
 /// the episodes that are there already are worth showing.
 priv const MORE_WAIT_MS: u32 = 4_000
 
+/// Longest wait for one list that somebody waits for, a search or a page. Cinemeta mostly takes a quarter
+/// of a second and seldom a whole one, so this still suits a slow network.
+priv const LIST_WAIT_MS: u32 = 2_000
+
+/// Requests that may wait for such a list at a time. Far fewer than the server has workers, so that
+/// Home and the player never queue behind a catalog that hangs. A search asks twice, and macOS opens at
+/// most six connections to one host, so with more than three some would time out waiting for a turn.
+priv const MAX_WAITING: u64 = 3
+
+/// How long to do without those lists after one kept somebody waiting for nothing: 15 seconds. It is
+/// also how long searching again may not help yet, so it is short.
+priv const PAUSE_NS: u64 = 15_000_000_000
+
+/// A failure sooner than this, half a second, kept nobody waiting, and the next request may try again.
+priv const QUICK_NS: u64 = 500_000_000
+
+/// What [[Catalog.miss]] calls Cinemeta as a whole.
+priv const ONLINE: str = "online"
+
 /// How often the popular titles are looked at when nobody asks for them: every 5 seconds.
 priv const LOOK_NS: u64 = 5_000_000_000
 
@@ -53,6 +72,10 @@ pub struct Catalog {
     priv hydrated: std.sync.Mutex<Map<str, u64>>
     /// Pages of Discover, in at most one cache.
     priv pages: std.sync.Mutex<Vec<cache.Cache<str, DiscoverPage>>>
+    /// What searches found, in at most one cache.
+    priv searches: std.sync.Mutex<Vec<cache.Cache<str, CatalogHits>>>
+    /// A permit for each request that may wait for a list.
+    priv waiting: std.sync.Semaphore
     /// Holds a permit when [[run_catalog]] should look now.
     priv wanted: std.sync.Semaphore
     /// Requests for the same thing at the same time ask once.
@@ -63,18 +86,19 @@ pub fn Catalog.new() -> Catalog {
     Catalog {
         popular: std.sync.Mutex.new(Popular {}), known: std.sync.Mutex.new<Map<str, Glimpse>>([])
         misses: std.sync.Mutex.new<Map<str, u64>>([]), hydrated: std.sync.Mutex.new<Map<str, u64>>([])
-        pages: std.sync.Mutex.new(new_pages())
+        pages: std.sync.Mutex.new(new_pages()), searches: std.sync.Mutex.new(new_searches()), waiting: std.sync.Semaphore.new(MAX_WAITING)
         wanted: std.sync.Semaphore.new(0), flights: std.sync.SingleFlight.new()
     }
 }
 
 pub fn Catalog.close(move catalog: Catalog) {
-    let Catalog { popular, known, misses, hydrated, pages, wanted: _, flights } = move catalog
+    let Catalog { popular, known, misses, hydrated, pages, searches, waiting: _, wanted: _, flights } = move catalog
     let _ = std.sync.Mutex.into_inner(move popular)
     let _ = std.sync.Mutex.into_inner(move known)
     let _ = std.sync.Mutex.into_inner(move misses)
     let _ = std.sync.Mutex.into_inner(move hydrated)
     let _ = std.sync.Mutex.into_inner(move pages)
+    let _ = std.sync.Mutex.into_inner(move searches)
     std.sync.SingleFlight.release(move flights)
 }
 
@@ -92,7 +116,7 @@ priv fn Catalog.glimpse(catalog: Catalog, imdb_id: str) -> Option<Glimpse> { cat
 
 priv fn Catalog.is_missed(catalog: Catalog, what: str, now_ns: u64) -> bool { catalog.misses.with { misses => (misses.get_cloned(what) ?? 0) > now_ns } }
 
-priv fn Catalog.miss(catalog: Catalog, what: str, until_ns: u64) {
+fn Catalog.miss(catalog: Catalog, what: str, until_ns: u64) {
     catalog.misses.with { mut misses =>
         if misses.len() >= MAX_KNOWN { misses.clear() }
         misses.insert(what.clone(), until_ns)
@@ -110,6 +134,26 @@ fn Catalog.hydrate(catalog: Catalog, series_id: str, now_ns: u64) {
 
 /// Has [[run_catalog]] look at once, whether there is something to ask for or it should stop.
 fn Catalog.wake(catalog: Catalog) { if catalog.wanted.available_permits() == 0 { catalog.wanted.release(1) } }
+
+// ---------------------------------------------------------------- lists somebody waits for
+
+/// Cinemeta for such a list.
+fn list_config(config: Config) -> keeno.net.cinemeta.CinemetaConfig {
+    keeno.net.cinemeta.CinemetaConfig { timeout_ms: std.num.min(LIST_WAIT_MS, config.cinemeta.timeout_ms), ..config.cinemeta.clone() }
+}
+
+/// What `work` got from Cinemeta, and whether that is all of it. `.None` at once, without asking, while
+/// enough others wait or shortly after Cinemeta kept somebody waiting for nothing.
+fn ask_for_list<T>(state: State, work: () -> (T, bool)) -> Option<(T, bool)> needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    if state.catalog.is_missed(ONLINE, started) { return .None }
+    if !state.catalog.waiting.try_acquire_one() { return .None }
+    defer state.catalog.waiting.release(1)
+    let (found, is_whole) = work()
+    let now = std.sys.Clock.now()
+    if !is_whole && now - started >= QUICK_NS { state.catalog.miss(ONLINE, now + PAUSE_NS) }
+    .Some((found, is_whole))
+}
 
 // ---------------------------------------------------------------- ids
 

@@ -112,21 +112,30 @@ priv fn add_progress(mut store: keeno.store.Store, profile_id: str, mut items: V
     for c in mut items { c.progress = latest.get_cloned(c.id) }
 }
 
-/// A page from the cache or else from Cinemeta. `.None` if Cinemeta is switched off or didn't answer,
-/// which is not remembered, so that trying again helps.
+/// A page from the cache or else from Cinemeta. `.None` if Cinemeta is switched off or didn't answer.
+/// Trying again helps, if need be after the pause in [[ask_for_list]].
 priv fn find_page(
     config: Config, state: State, kind: keeno.core.MediaKind, catalog: str, genre: Option<str>, skip: u64, limit: u64
 ) -> Option<DiscoverPage> needs { keeno.net.HttpsClient, std.sys.Clock } {
     if !config.enable_cinemeta { return .None }
     let key = "${media_kind_name(kind)}/$catalog/${genre ?? ""}/$skip/$limit"
     if state.catalog.kept_page(key, std.sys.Clock.now()) is .Some(page) { return .Some(page) }
-    let titles = match try keeno.net.cinemeta.fetch_catalog_page(config.cinemeta, kind, catalog, genre, skip.to_u32(), limit) { .Ok(found) => found.clone(), .Err(_) => return .None }
+    let (page, is_whole) = ask_for_list(state, { => fetch_page(list_config(config), kind, catalog, genre, skip, limit) }) ?? return .None
+    if is_whole && page is .Some(p) { state.catalog.keep_page(key, p, std.sys.Clock.now()) }
+    page
+}
+
+/// A page from Cinemeta, and whether it came whole.
+priv fn fetch_page(
+    cinemeta: keeno.net.cinemeta.CinemetaConfig, kind: keeno.core.MediaKind, catalog: str, genre: Option<str>, skip: u64, limit: u64
+) -> (Option<DiscoverPage>, bool) needs { keeno.net.HttpsClient } {
+    let titles = match try keeno.net.cinemeta.fetch_catalog_page(cinemeta, kind, catalog, genre, skip.to_u32(), limit) { .Ok(found) => found.clone(), .Err(_) => return (.None, false) }
     let is_whole = true
     let consumed = titles.len()
     let next = skip + consumed
     if titles.len() >= FULL_PAGE && titles.len() < limit && next <= std.u32.MAX.to_u64() {
         // One answer is shorter than the page asked for, and the client goes on after the whole page.
-        match try keeno.net.cinemeta.fetch_catalog_page(config.cinemeta, kind, catalog, genre, next.to_u32(), limit) {
+        match try keeno.net.cinemeta.fetch_catalog_page(cinemeta, kind, catalog, genre, next.to_u32(), limit) {
             .Ok(more) => {
                 let seen: Set<str> = []
                 for t in titles { seen.insert(t.imdb_id.clone()) }
@@ -139,7 +148,5 @@ priv fn find_page(
             .Err(_) => { is_whole = false }
         }
     }
-    let page = DiscoverPage { has_more: titles.len() >= limit || !is_whole, titles, consumed }
-    if is_whole { state.catalog.keep_page(key, page, std.sys.Clock.now()) }
-    .Some(page)
+    (.Some(DiscoverPage { has_more: titles.len() >= limit || !is_whole, titles, consumed }), is_whole)
 }
