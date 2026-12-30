@@ -83,7 +83,8 @@ enum {
     KEENO_MPV_SEEK_BY = 0,     // exactly `seconds` further, or back when negative
     KEENO_MPV_SEEK_TO = 1,     // exactly `seconds` from the start
     KEENO_MPV_SEEK_SCRUB = 2,  // the keyframe before `seconds` if it is within 2 s, else as SEEK_TO, with
-                               // that keyframe on screen until the exact place is ready
+                               // that keyframe on screen until the exact place is ready. As SEEK_TO in a
+                               // stream that can only be played on
     KEENO_MPV_SEEK_RESUME = 3, // the keyframe before `seconds`, or on it
 };
 int32_t keeno_mpv_seek(keeno_mpv_t id, double seconds, uint32_t how);
