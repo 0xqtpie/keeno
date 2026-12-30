@@ -1,0 +1,345 @@
+namespace keeno.mac
+
+// Slow requests: their workers, their order, and what becomes of them when a page is left.
+
+/// Most of a household's titles come from the online catalog, and keep that id in its library.
+priv fn owned(n: u64) -> FilmCard { FilmCard { id: "imdb:tt$n", title: "Film $n", world: keeno.core.color_world.default_world() } }
+priv fn unknown(n: u64) -> FilmCard { FilmCard { in_library: false, ..owned(n) } }
+
+/// At Home with films 0 to 9 in the library, and 10 to 19 only in Discover.
+priv fn browsing() -> App {
+    let s = at_home([owned(n) for n in 0..10u64])
+    s.discover = DiscoverState { items: [unknown(n) for n in 10..20u64], begun: true }
+    App { state: s }
+}
+
+/// Sends what the last inputs asked for, as the window's loop does.
+priv fn send_asked(mut a: App, jobs: std.sync.Channel<Job>, slow: std.sync.Channel<Job>) {
+    let asks: Vec<BrainAsk> = []
+    for e in std.mem.take(mut a.state.outbox) {
+        if e is .Ask { ask } { asks.push(ask.clone()) }
+        if e is .Play { .. } { a.state.dossier = .None }
+    }
+    a.send(jobs, slow, asks)
+}
+
+/// What came out of a channel, as `Streams imdb:tt1`.
+priv fn sent(jobs: std.sync.Channel<Job>) -> Vec<str> {
+    let all: Vec<Job> = []
+    let _ = jobs.drain(mut all)
+    let out: Vec<str> = []
+    for j in all { if j is .Ask { ask, .. } { out.push(match ask { .Media { media_id, .. } => "Media $media_id", .Streams { media_id, quick, .. } => if quick { "Play $media_id" } else { "Streams $media_id" }, .Search { .. } => "Search", .Sync => "Sync", _ => "other" }) } }
+    out
+}
+
+test "what waits for other servers is slow, and a title's details only until the library has it" {
+    let list = BrainAsk.Streams { media_id: "m", episode_id: .None, quick: false, gen: 1 }
+    assert [list, .Search { query: "q", gen: 1 }, .SearchAll { query: "q", gen: 1 }, .Discover { kind: "movie", catalog: "top", genre: "", skip: 0, gen: 1, profile_id: "p" }, .Cache { token: "t", media_id: "m", gen: 1 }, .Sync].all({ ask => ask.is_slow() })
+    assert ![BrainAsk.Home { profile_id: "p" }, .Library { profile_id: "p" }, .Channels { profile_id: "p" }, .Next { channel_id: "c", gen: 1 }, .CheckCache { media_id: "m", gen: 1 }].any({ ask => ask.is_slow() })
+    let play = BrainAsk.Streams { media_id: "m", episode_id: .None, quick: true, gen: 1 }
+    assert !play.is_slow()
+    // Nor finding a brain, and Setup.
+    let first = AppState.opening(BRAIN)
+    let setup = browsing().state
+    setup.setup = .Some(filled_form())
+    send(mut setup, [.SaveSetup])
+    for s in [first, setup] { let asks = asked(mut s.clone()); assert asks.len() == 1 && !asks[0].is_slow() }
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let late = std.sync.Channel.unbounded<Job>()
+    let a = browsing()
+    send(mut a.state, [.OpenFilm { id: "imdb:tt1" }])
+    send_asked(mut a, jobs, late)
+    assert sent(jobs) == ["Media imdb:tt1"] && sent(late) == ["Streams imdb:tt1"]
+    send(mut a.state, [.OpenFilm { id: "imdb:tt11" }])
+    send_asked(mut a, jobs, late)
+    // Its details first: they are what the page shows first.
+    assert sent(jobs).is_empty() && sent(late) == ["Media imdb:tt11", "Streams imdb:tt11"] && a.due == 4
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move late)
+}
+
+test "three lists at a time, then the newest page's, and none for a page that was left" {
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let slow = std.sync.Channel.unbounded<Job>()
+    let a = browsing()
+    for n in 0..6u64 { send(mut a.state, [.OpenFilm { id: "imdb:tt$n" }]); send_asked(mut a, jobs, slow) }
+    assert sent(slow) == ["Streams imdb:tt0", "Streams imdb:tt1", "Streams imdb:tt2"]
+    // Every page got its details. Of the lists that wait, only the open page's is left.
+    assert sent(jobs).len() == 6 && a.waiting.len() == 1 && a.due == 9
+    // The place that no list may take: the online catalog doesn't wait for an addon.
+    send(mut a.state, [.OpenSearch, .SearchType { text: "zzz" }, .SearchEnter])
+    send_asked(mut a, jobs, slow)
+    assert sent(slow) == ["Search"] && a.waiting.len() == 1
+    a.free_place(.Streams)
+    a.send(jobs, slow, [])
+    assert sent(slow) == ["Streams imdb:tt5"] && a.waiting.is_empty()
+    // A sync counts as a list, so it can't be the fifth to occupy the brain.
+    a.send(jobs, slow, [.Sync])
+    assert sent(slow).is_empty() && a.syncs == 0 && a.waiting.len() == 1
+    a.free_place(.Streams)
+    a.send(jobs, slow, [])
+    assert sent(slow) == ["Sync"] && a.syncs == 1
+    // What waits is dropped as soon as its page is left, and isn't due.
+    send(mut a.state, [.OpenFilm { id: "imdb:tt7" }])
+    send_asked(mut a, jobs, slow)
+    let due = a.due
+    assert a.waiting.len() == 1
+    send(mut a.state, [.Back])
+    a.send(jobs, slow, [])
+    assert a.waiting.is_empty() && a.due == due
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move slow)
+}
+
+test "opening a new title adds it to the library even if its page is left at once" {
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let slow = std.sync.Channel.unbounded<Job>()
+    let a = browsing()
+    for n in 10..18u64 { send(mut a.state, [.OpenFilm { id: "imdb:tt$n" }, .Back]); send_asked(mut a, jobs, slow) }
+    let details = sent(slow)
+    // The page that is open now goes before those that were left.
+    send(mut a.state, [.OpenFilm { id: "imdb:tt18" }])
+    for want in ["Media imdb:tt18", "Streams imdb:tt18"] {
+        send_asked(mut a, jobs, slow)
+        a.free_place(.Media)
+        a.send(jobs, slow, [])
+        assert sent(slow) == [want.clone()]
+    }
+    while !a.under_way.is_empty() { a.free_place(a.under_way[0]); a.send(jobs, slow, []); details.append_move(sent(slow)) }
+    details.sort()
+    assert details == ["Media imdb:tt$n" for n in 10..18u64] && a.waiting.is_empty()
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move slow)
+}
+
+/// Everything on screen that says an answer is still to come.
+priv fn spinning(s: AppState) -> bool {
+    s.discover.loading || s.pending_play.is_some() || (s.search is .Some(o) && o.searching) || (s.dossier is .Some(d) && d.seeking_streams)
+}
+
+test "a lookup is dropped only if its answer would change nothing" {
+    let a = browsing()
+    let ways: Vec<Vec<AppMsg>> = [
+        [.OpenFilm { id: "imdb:tt1" }], [.OpenSearch, .SearchType { text: "zzz" }, .SearchEnter], [.OpenSearch, .SearchType { text: "zzz" }, .SearchExpand]
+        [.Go { tab: .Discover }, .DiscoverKindTo { to: .Series }],
+    ]
+    let leaving: Vec<Vec<AppMsg>> = [
+        [], [.Back], [.OpenFilm { id: "imdb:tt2" }], [.OpenSearch], [.OpenSearch, .SearchType { text: "yyy" }], [.OpenSetup], [.Go { tab: .Discover }], [.DiscoverGenre { to: "Drama" }], [.GridClear]
+        [.SwitchProfile { to: .You }], [.SearchExpand], [.OpenDiscover { kind: .Movies, list: .TopRated }],
+    ]
+    let dropped: u64 = 0
+    let kept: u64 = 0
+    for way in ways {
+        for left in leaving {
+            let s = a.state.clone()
+            send(mut s, way)
+            let asks: Vec<BrainAsk> = []
+            for e in std.mem.take(mut s.outbox) { if e is .Ask { ask } { asks.push(ask.clone()) } }
+            send(mut s, left)
+            s.outbox = []
+            for ask in asks {
+                if !ask.is_slow() { continue }
+                if !s.is_past(ask) { kept += 1; continue }
+                dropped += 1
+                let gen = ask.gen_of()
+                let replies = [BrainReply.Failed { topic: ask.topic(), reason: "no", gen }].to_vec()
+                match ask {
+                    .Streams { media_id, episode_id, .. } => replies.push(.Streams { media_id: media_id.clone(), episode_id: episode_id.clone(), streams: [StreamOption { token: "t", source: "Addon" }], quick: false, gen })
+                    .Search { .. } => replies.push(.Found { films: [owned(1)], note: "", gen })
+                    .SearchAll { .. } => replies.push(.FoundAll { films: [owned(1)], note: "", gen })
+                    .Discover { skip, .. } => replies.push(.Page { films: [owned(1)], more: true, note: "", skip, gen })
+                    _ => fail std.NotFound {}
+                }
+                for reply in replies {
+                    let next = s.clone()
+                    send(mut next, [.Brain { reply: reply.clone() }])
+                    assert next.dossier == s.dossier && next.search == s.search && next.discover == s.discover && next.pending_play == s.pending_play && next.notice == s.notice && next.outbox.is_empty()
+                }
+            }
+        }
+    }
+    assert dropped >= 20 && kept >= 15
+}
+
+/// What the brain was asked, over which connections, and how many of those were busy.
+priv struct Seen { is_slow: bool, busy: u64, url: str, body: str }
+
+/// A brain whose slow answers take a while, fail, or don't come before `open` says so.
+priv struct Moods { open: std.sync.Atomic<bool>, rolls: std.sync.Atomic<u64>, quick: std.sync.Atomic<u64>, slow: std.sync.Atomic<u64> }
+
+priv const VERSIONS: str = "{\"streams\":[{\"token\":\"t\",\"source\":\"torbox\",\"title\":\"F\",\"playable\":true,\"instant\":true,\"height\":2160,\"width\":3840,\"bitrate_kbps\":1,\"size_bytes\":1,\"hdr_format\":\"\"}]}"
+
+priv fn reply_to(m: Moods, seen: std.sync.Channel<Seen>, req: keeno.net.Request) -> keeno.net.Response needs { std.sys.Clock } fails { keeno.net.HttpsError } {
+    let url = req.url.expose()
+    let busy = if req.is_slow { m.slow.fetch_add(1, .AcqRel) } else { m.quick.fetch_add(1, .AcqRel) }
+    let _ = seen.send(Seen { is_slow: req.is_slow, busy: busy + 1, url: url.to_owned(), body: std.text.from_utf8_lossy(req.body.view_of()) })
+    let roll = m.rolls.fetch_add(0x9e3779b97f4a7c15 % 1_000_003, .AcqRel) % 97
+    let hangs = req.is_slow && roll % 3 == 0
+    if hangs { while !m.open.load(.Acquire) && !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(2)) } }
+    else { std.sys.Clock.sleep(std.time.millis((if req.is_slow { roll % 12 } else { roll % 3 }).to_i64())) }
+    let _ = if req.is_slow { m.slow.fetch_sub(1, .AcqRel) } else { m.quick.fetch_sub(1, .AcqRel) }
+    if hangs || roll % 5 == 0 { fail .TimedOut }
+    let body = if url.contains("resolve") { VERSIONS } else if url.contains("search") { "{\"results\":[]}" } else if url.contains("discover") { "{\"items\":[],\"has_more\":false}" } else { "{\"error\":\"no\"}" }
+    keeno.net.Response { status: if body.contains("error") { 500 } else { 200 }, body: std.bytes.of_str(body) }
+}
+
+priv layer Moody(m: Moods, seen: std.sync.Channel<Seen>): keeno.net.HttpsClient needs { std.sys.Clock } {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } { reply_to(m, seen, req)? }
+}
+
+/// Takes the answers that are here, as the window's loop does.
+priv fn hear(mut a: App, done: std.sync.Channel<Done>) {
+    loop {
+        let .Ok(result) = done.try_recv() else { return }
+        a.due -= 1
+        if move result is .Reply { reply, slow } {
+            if slow is .Some(topic) { a.free_place(topic) }
+            if reply is .Synced || (reply is .Failed { topic, .. } && topic is .Sync) { a.syncs -= 1 }
+            send(mut a.state, [.Brain { reply }])
+        }
+    }
+}
+
+priv fn wander(mut rng: std.rand.Rng, mut s: AppState) {
+    let film = rng.below(20)
+    match rng.below(14) {
+        0 | 1 | 2 | 3 => send(mut s, [.OpenFilm { id: "imdb:tt$film" }])
+        4 | 5 => send(mut s, [.Back])
+        6 => send(mut s, [.PlayFilm { id: "imdb:tt$film" }])
+        7 => send(mut s, [.PlaySelected])
+        8 => send(mut s, [.OpenSearch, .SearchType { text: "film $film" }, .SearchCatalog { gen: s.search_gen + 2 }])
+        9 => send(mut s, [.SearchExpand])
+        10 => send(mut s, [.Go { tab: if film % 2 == 0 { .Discover } else { .Home } }])
+        11 => send(mut s, [.DiscoverKindTo { to: if film % 2 == 0 { .Movies } else { .Series } }])
+        12 => send(mut s, [.SwitchProfile { to: if film % 2 == 0 { .You } else { .Together } }])
+        _ => if film == 0 { s.ask(.Sync) } else { send(mut s, [.Feed { event: .LibraryChanged }]) }
+    }
+    // What Discover lists goes with each new page. New titles stay in reach.
+    for n in 10..20u64 { if !s.discover.items.any({ f => f.id == "imdb:tt$n" }) { s.discover.items.push(unknown(n)) } }
+}
+
+/// What one walk through the app met.
+priv struct Walk { app: App, asked: Vec<Seen>, hung: bool, spared: u64, quick_left: u64, took_ns: u64 }
+
+/// Wanders through the app with its real workers. The window closes on the way, or once everything has settled.
+priv fn walk(seed: u64, closes_early: bool, m: Moods, seen: std.sync.Channel<Seen>, jobs: std.sync.Channel<Job>, slow: std.sync.Channel<Job>, done: std.sync.Channel<Done>) -> Walk needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let rng = std.rand.Rng { state: seed * 7_919 }
+    let a = browsing()
+    let out = Walk { app: a.clone(), asked: [], hung: false, spared: 0, quick_left: 0, took_ns: 0 }
+    provide { Moody(m, seen) } {
+        scope {
+            let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _i in 0..3u64 { workers.push_linear(fork { work(jobs, done) }) }
+            for _i in 0..SLOW_AT_ONCE { workers.push_linear(fork { work_apart(slow, done) }) }
+            for _step in 0..if closes_early { 10 + rng.below(40) } else { 70 } {
+                wander(mut rng, mut a.state)
+                if rng.below(8) == 0 { let _ = slow.send(.Hello { base: BRAIN }) }
+                let before = a.waiting.len()
+                send_asked(mut a, jobs, slow)
+                if a.waiting.len() < before { out.spared += 1 }
+                std.sys.Clock.sleep(std.time.millis(rng.below(3).to_i64()))
+                hear(mut a, done)
+            }
+            if !closes_early {
+                // What hangs still does. Everything quick is answered all the same.
+                for _i in 0..4000 {
+                    hear(mut a, done)
+                    send_asked(mut a, jobs, slow)
+                    out.quick_left = a.due - a.under_way.len()
+                    if out.quick_left == 0 { break }
+                    std.sys.Clock.sleep(std.time.millis(2))
+                }
+                out.hung = m.slow.load(.Acquire) > 0
+                m.open.store(true, .Release)
+                for _i in 0..4000 {
+                    hear(mut a, done)
+                    send_asked(mut a, jobs, slow)
+                    if a.due == 0 && a.waiting.is_empty() { break }
+                    std.sys.Clock.sleep(std.time.millis(2))
+                }
+            }
+            let began = std.sys.Clock.now()
+            std.sync.Channel.close(jobs)
+            std.sync.Channel.close(slow)
+            std.tasks.CancelToken.cancel(std.tasks.scope_token())
+            workers.drain_with { move one => std.tasks.Task.join_ok(move one) }
+            out.took_ns = std.sys.Clock.now() - began
+        }
+    }
+    let _ = seen.drain(mut out.asked)
+    out.app = a
+    out
+}
+
+priv fn repeating(a: App) -> u64 {
+    let sh = ui.app.Shell.new<ui.app.Main, AppMsg>()
+    a.shell(mut sh)
+    sh.everies.len()
+}
+
+@target(os: "macos")
+@timeout(ms: 60000)
+test "whatever is slow, hangs or fails: quick requests are answered, nothing is waited for in vain, and the window closes at once" {
+    let hung: u64 = 0
+    let spared: u64 = 0
+    for seed in 1..25u64 {
+        let closes_early = seed % 4 == 0
+        let m = Moods { open: std.sync.Atomic.new(false), rolls: std.sync.Atomic.new(seed * 31), quick: std.sync.Atomic.new(0u64), slow: std.sync.Atomic.new(0u64) }
+        let seen = std.sync.Channel.unbounded<Seen>()
+        let jobs = std.sync.Channel.unbounded<Job>()
+        let slow = std.sync.Channel.unbounded<Job>()
+        let done = std.sync.Channel.unbounded<Done>()
+        let w = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { walk(seed, closes_early, m, seen, jobs, slow, done) }
+        assert w.took_ns < 1_000_000_000 && w.quick_left == 0
+        if w.hung { hung += 1 }
+        spared += w.spared
+        let a = w.app
+        if !closes_early {
+            assert a.due == 0 && a.syncs == 0 && a.waiting.is_empty() && a.under_way.is_empty() && !spinning(a.state)
+            assert repeating(a) == repeating(browsing())
+        }
+        for x in w.asked {
+            // Three pictures more, and macOS has a connection for each: six for quick requests, and six for slow ones.
+            assert x.busy <= if x.is_slow { SLOW_AT_ONCE } else { 3 }
+            let is_list = x.url.contains("resolve") && x.body.contains("\"fast\":false")
+            if is_list || x.url.contains("search") || x.url.contains("discover") || x.url.contains("sync") { assert x.is_slow }
+            if x.url.contains("home") || x.url.contains("library") || x.body.contains("\"fast\":true") { assert !x.is_slow }
+        }
+        std.sync.Channel.release(move seen)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move slow)
+        std.sync.Channel.release(move done)
+    }
+    // The seeds did meet what they are for.
+    assert hung >= 10 && spared >= 20
+}
+
+priv fn greet(m: Moods, seen: std.sync.Channel<Seen>, slow: std.sync.Channel<Job>, done: std.sync.Channel<Done>) -> () needs { std.sys.Clock, std.sys.Fs, std.sys.Random } { provide { Moody(m, seen) } { work_apart(slow, done) } }
+
+test "a connection for the next list is opened while somebody browses" {
+    let a = App { state: at_home([]) }
+    let s = 1_000_000_000u64
+    assert a.needs_connection(5 * s)
+    assert !a.needs_connection(6 * s) && !a.needs_connection(24 * s)
+    assert a.needs_connection(25 * s)
+    // A list under way has one already.
+    a.under_way = [.Streams]
+    assert !a.needs_connection(90 * s)
+    a.under_way = []
+    a.state.brain = .Offline
+    assert !a.needs_connection(90 * s)
+
+    let m = Moods { open: std.sync.Atomic.new(true), rolls: std.sync.Atomic.new(1u64), quick: std.sync.Atomic.new(0u64), slow: std.sync.Atomic.new(0u64) }
+    let seen = std.sync.Channel.unbounded<Seen>()
+    let slow = std.sync.Channel.unbounded<Job>()
+    let done = std.sync.Channel.unbounded<Done>()
+    let _ = slow.send(.Hello { base: BRAIN })
+    std.sync.Channel.close(slow)
+    provide { std.sys.Host } { greet(m, seen, slow, done) }
+    assert seen.try_recv() is .Ok(x) && x.is_slow && x.url.contains("health")
+    // No answer is due for it.
+    assert done.try_recv() is .Err(_)
+    std.sync.Channel.release(move seen)
+    std.sync.Channel.release(move slow)
+    std.sync.Channel.release(move done)
+}
