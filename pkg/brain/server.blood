@@ -17,6 +17,10 @@ priv const MAX_IN_FLIGHT: u64 = 64
 /// Largest answer a worker may hand over: a segment and its headers.
 priv const MAX_ANSWER: u64 = keeno.brain.hls.MAX_SEGMENT_BYTES + 65_536
 
+/// How long shutting down waits for what is under way: ten seconds. `launchd` kills after twenty, of
+/// which open streams get five.
+priv const LEAVE_NS: u64 = 10_000_000_000
+
 /// Limits for the server and for the tests that stand in for it.
 pub fn http_config() -> http.Config { http.Config { max_body: MAX_BODY } }
 
@@ -122,7 +126,9 @@ pub fn Bound.serve(move bound: Bound, config: keeno.brain.api.Config, signals: s
     defer keeno.brain.api.State.close(move state)
     let stop = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move stop)
-    run_until_signal(move server, pool, config, state, stop, signals)?
+    let is_over = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move is_over)
+    run_until_signal(move server, handle, pool, config, state, stop, is_over, signals)?
 }
 
 /// The id of the route that `keeno.brain.matchmaker` upgrades.
@@ -132,11 +138,20 @@ pub fn match_socket_route() -> u32 {
     id
 }
 
+/// Ends the process if the rest of it doesn't end soon after `stop`. A thread that reads from a drive
+/// that was unplugged may never come back, and can't be stopped.
+priv fn leave_if_stuck(stop: std.sync.WaitFlag, is_over: std.sync.WaitFlag) needs { std.os.Libc, std.sys.Stdio } {
+    while !stop.wait_timeout(3_600_000_000_000) {}
+    if is_over.wait_timeout(LEAVE_NS) { return }
+    std.sys.Stdio.eprintln("keeno-brain: something doesn't end, maybe a drive that was unplugged; leaving without it")
+    std.os.exit(1)
+}
+
 /// Runs the workers, the server and what goes on beside them until a signal arrives. `stop` ends
-/// whatever runs beside the server.
+/// whatever runs beside the server, and `is_over` is set once all of it has ended.
 priv fn run_until_signal(
-    move server: http.BoundServer, pool: http.WorkerPool, config: keeno.brain.api.Config
-    state: keeno.brain.api.State, stop: std.sync.WaitFlag, signals: std.sys.SignalWatcher
+    move server: http.BoundServer, handle: http.ServerHandle, pool: http.WorkerPool, config: keeno.brain.api.Config
+    state: keeno.brain.api.State, stop: std.sync.WaitFlag, is_over: std.sync.WaitFlag, signals: std.sys.SignalWatcher
 ) needs {
     keeno.brain.api.Services, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Signals
 } fails { Stopped } {
@@ -148,6 +163,8 @@ priv fn run_until_signal(
             let matching = fork { keeno.brain.matchmaker.run(state.matches, stop) }
             let sweeping = fork { keeno.brain.hls.watch(state.hls, stop) }
             let reading = fork { keeno.brain.media.watch(state.readers, stop) }
+            let filling = fork { keeno.brain.media.fill(state.readers, handle) }
+            let leaving = fork { leave_if_stuck(stop, is_over) }
             let copying = fork { keeno.brain.ssd_cache.run(state.copier, state.readers, config.data_dir, config.cache_bytes, stop) }
             let warming_1 = fork { keeno.brain.api.run_warmer(config, state, stop) }
             let warming_2 = fork { keeno.brain.api.run_warmer(config, state, stop) }
@@ -162,6 +179,7 @@ priv fn run_until_signal(
             }
             pool.close()
             stop.notify_all()
+            state.readers.stop_filling()
             state.matches.wake()
             state.catalog.wake()
             let _ = (move working).join()
@@ -169,10 +187,13 @@ priv fn run_until_signal(
             let _ = (move matching).join()
             let _ = (move sweeping).join()
             let _ = (move reading).join()
+            let _ = (move filling).join()
             let _ = (move copying).join()
             let _ = (move warming_1).join()
             let _ = (move warming_2).join()
             let _ = (move browsing).join()
+            is_over.notify_all()
+            let _ = (move leaving).join()
             served?
         }
     }

@@ -84,23 +84,40 @@ test "a token plays a file on disk, whole or in ranges" {
     }
 }
 
-priv fn play_a_long_film(dir: str, state: State, film: Vec<u8>) needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad, std.NotFound } {
-    provide { keeno.brain.server.ApiWorker(config_for(dir), state) } {
-        provide { keeno.brain.server.ApiExchange, keeno.brain.media.Files(state.readers) } {
-            let server = http.TestServer.new(keeno.brain.server.http_config())?
-            let path = stream_from(server, "heat", "local")?.play_path
-            let from = 100_001u64
-            let answer = get_range(server, path, "bytes=$from-")
-            assert answer.status == 206 && answer.body == film.slice(from, film.len())
-            assert (answer.header("content-range") ?? "") == "bytes $from-${film.len() - 1}/${film.len()}"
-            assert server.get(path).body == film
-            assert state.readers.count() == 0
-            // A token only lasts so long.
-            let token = path.strip_prefix("/api/v1/streams/play/") ?? ""
-            let now = std.sys.Clock.now()
-            assert (try { find_offer(state, token, now)? }) is .Ok(_)
-            assert (try { find_offer(state, token, now + PLAYED_NS)? }) is .Err(Refusal { status: 404, .. })
+/// A film's bytes from `range` on, over HTTP 1.0, which has no chunks. Empty if anything goes wrong.
+priv fn film_from(port: u16, path: str, range: str) -> Vec<u8> needs { std.sys.Clock, std.sys.Net } {
+    let seen = std.bytes.Bytes.new()
+    try {
+        let fd = connect(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.send(fd, "GET $path HTTP/1.0\r\nHost: localhost\r\nRange: $range\r\n\r\n")?
+        let deadline = std.sys.Clock.now() + 20_000_000_000
+        while std.sys.Clock.now() < deadline {
+            let got: u64 = std.sys.Net.recv_upto(fd, mut seen, 65_536) catch {
+                io => if io.kind is .WouldBlock { std.sys.Clock.sleep(std.time.millis(1)); continue } else { fail io }
+            }
+            if got == 0 { break }
         }
+    } catch { std.sys.IoError { .. } => return [] }
+    let bytes = seen.view_of()
+    for i in 0..bytes.len() { if bytes[i..].starts_with(b"\r\n\r\n") { return seen.view_range(i + 4, bytes.len()).to_vec() } }
+    []
+}
+
+priv fn play_a_long_film(port: u16, film: Vec<u8>) -> str needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    let path = quoted_after(ask(port, "POST", "/api/v1/streams/resolve", "{\"media_id\":\"heat\"}"), "\"play_path\":\"")
+    if path.is_empty() { return "no stream" }
+    scope {
+        // Two players at once, and one that seeks to the end.
+        let other = fork { film_from(port, path, "bytes=0-") }
+        let rest = film_from(port, path, "bytes=100001-")
+        let whole = std.tasks.Task.join_ok(move other)
+        let tail = film_from(port, path, "bytes=-${film.len() - 5}")
+        if whole != film { return "the whole film came as ${whole.len()} bytes" }
+        if rest != film.slice(100_001, film.len()) { return "the rest came as ${rest.len()} bytes" }
+        if tail != film.slice(5, film.len()) { return "the last part came as ${tail.len()} bytes" }
+        "ok"
     }
 }
 
@@ -265,16 +282,48 @@ priv fn an_offer() -> Offer {
     }
 }
 
-test "a film too long for memory is sent piece by piece, and its file is closed after" {
+test "a film too long for memory is sent piece by piece" {
     provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
         let temp = std.r#test.TempDir.with_prefix("keeno-m6")?
         defer std.r#test.TempDir.close_quiet(move temp)
-        let films = seed_disk(temp.path())?
         let film = film_bytes(keeno.brain.media.MAX_WHOLE + 200_003)
-        std.sys.Fs.write(std.path.join(films, "heat.1080p.mp4"), film)?
+        std.sys.Fs.write(std.path.join(seed_disk(temp.path())?, "heat.1080p.mp4"), film)?
+        let signals = std.sys.Signals.open([])?
+        defer { signals.close() ?? () }
+        let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
+        let port = bound.port()
+        let outcome: str = scope {
+            let token = std.tasks.scope_token()
+            let client = fork { let result = play_a_long_film(port, film); std.tasks.CancelToken.cancel(token); result }
+            let _ = try (move bound).serve(config_for(temp.path()), signals)
+            match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => "the client task died" }
+        }
+        assert outcome == "ok"
+    }
+}
+
+test "a token only lasts so long" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m6")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_disk(temp.path())?
         let state = State.new()
         defer State.close(move state)
-        play_a_long_film(temp.path(), state, film)?
+        outlast_a_token(temp.path(), state)?
+    }
+}
+
+priv fn outlast_a_token(dir: str, state: State) needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad, std.NotFound } {
+    provide { keeno.brain.server.ApiWorker(config_for(dir), state) } {
+        provide { keeno.brain.server.ApiExchange, keeno.brain.media.Files(state.readers) } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            let path = stream_from(server, "heat", "local")?.play_path
+            let _ = server.get(path)
+            let token = path.strip_prefix("/api/v1/streams/play/") ?? ""
+            let now = std.sys.Clock.now()
+            assert (try { find_offer(state, token, now)? }) is .Ok(_)
+            assert (try { find_offer(state, token, now + PLAYED_NS)? }) is .Err(Refusal { status: 404, .. })
+        }
     }
 }
 

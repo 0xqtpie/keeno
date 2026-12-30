@@ -1,0 +1,180 @@
+/// Reading ahead of players: what is sent, how much is held, and players and files that go away.
+namespace keeno.brain.media
+
+priv bundle Bench = { std.sys.Host, std.tasks.PoolTasks }
+
+/// `size` bytes that differ from place to place.
+priv fn film_bytes(size: u64) -> Vec<u8> { [((i * 7 + i / 251) % 256).to_u8() for i in 0..size] }
+
+/// Has `request_id` send the file at `path` from its start up to `end`, with nothing read so far.
+priv fn seat(readers: Readers, request_id: u64, path: str, drive: u64, end: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadNonBlock)?
+    readers.desk.with { mut d =>
+        d.readers.push_linear(Reader {
+            request_id, path: path.clone(), drive, file: .Some(move file), sending: std.bytes.Bytes.new(), sent: 0
+            ahead: std.bytes.Bytes.new(), is_due: true, is_broken: false, at: 0, end, used_ns: 0
+        })
+        d.due.push(request_id)
+    }
+}
+
+/// Bytes held for `request_id`.
+priv fn held(readers: Readers, request_id: u64) -> u64 {
+    readers.desk.with { d =>
+        let i = position(d.readers, request_id) ?? return 0
+        d.readers[i].sending.len() + d.readers[i].ahead.len()
+    }
+}
+
+/// Sends until there is nothing left in memory or it ends.
+priv fn send_all(readers: Readers, request_id: u64, mut sent: std.bytes.Bytes) -> http.PullStep needs { std.sys.Clock } {
+    while true {
+        let step = next_chunk(readers, request_id, mut sent)
+        if step != .More { return step }
+    }
+    .Abort
+}
+
+/// Which requests fillers would take now, in turn, without any of them coming back.
+priv fn take_all(readers: Readers) -> Vec<u64> needs { std.sys.Fs } {
+    let ids: Vec<u64> = []
+    while true {
+        let taken: Option<Errand> = readers.desk.with { mut d => take_due(mut d) }
+        let .Some(errand) = move taken else { break }
+        let Errand { request_id, file, at: _, len: _ } = move errand
+        std.sys.Fs.close_quiet(move file)
+        ids.push(request_id)
+    }
+    ids
+}
+
+test "a film is sent byte for byte, with two pieces of it in memory at most" {
+    provide { Bench } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-media")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let film = film_bytes(AHEAD * 3 + 12_345)
+        std.sys.Fs.write(temp.join("film"), film)?
+        let readers = Readers.new()
+        defer Readers.close(move readers)
+        seat(readers, 1, temp.join("film"), 1, film.len())?
+        let sent = std.bytes.Bytes.new()
+        // Nothing is read on the network thread.
+        assert next_chunk(readers, 1, mut sent) == .Wait && sent.is_empty()
+        assert fill_next(readers) && !fill_next(readers)
+        assert next_chunk(readers, 1, mut sent) == .More && sent.len() == CHUNK
+        // It is due again as soon as there is room, but a player that stops gets no more than that.
+        assert fill_next(readers) && !fill_next(readers)
+        assert held(readers, 1) == AHEAD * 2
+        let steps: u64 = 0
+        while send_all(readers, 1, mut sent) == .Wait { assert fill_next(readers); steps += 1; assert steps < 10 }
+        assert sent.view_of() == film.view_of()
+    }
+}
+
+test "a file that became shorter breaks off, and one that was deleted plays on" {
+    provide { Bench } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-media")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let film = film_bytes(200_000)
+        for name in ["short", "gone"] { std.sys.Fs.write(temp.join(name), film)? }
+        let readers = Readers.new()
+        defer Readers.close(move readers)
+        seat(readers, 1, temp.join("short"), 1, film.len() + 50_000)?
+        seat(readers, 2, temp.join("gone"), 1, film.len())?
+        std.sys.Fs.remove(temp.join("gone"))?
+        while fill_next(readers) {}
+        let (short, gone) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        // What there was is sent, and then it doesn't end as if that had been everything.
+        assert send_all(readers, 1, mut short) == .Wait && fill_next(readers)
+        assert send_all(readers, 1, mut short) == .Abort && short.view_of() == film.view_of()
+        assert !fill_next(readers)
+        assert send_all(readers, 2, mut gone) == .Done && gone.view_of() == film.view_of()
+    }
+}
+
+test "reads that hang leave fillers for other films and other drives" {
+    provide { Bench } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-media")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for name in ["a", "b", "c", "d"] { std.sys.Fs.write(temp.join(name), film_bytes(100))? }
+        let readers = Readers.new()
+        defer Readers.close(move readers)
+        // One film sought in over and over, two more from its drive, and one from another.
+        for id in 1u64..=5 { seat(readers, id, temp.join("a"), 1, 100)? }
+        for id in 6u64..=7 { seat(readers, id, temp.join("b"), 1, 100)? }
+        seat(readers, 8, temp.join("c"), 1, 100)?
+        seat(readers, 9, temp.join("d"), 2, 100)?
+        assert take_all(readers) == [1, 2, 6, 7, 9]
+        // Hanging up doesn't bring back the filler. The read has to end first.
+        finish(readers, 1)
+        assert take_all(readers).is_empty()
+        readers.desk.with { mut d => d.reading.retain { r => r.request_id != 1 } }
+        assert take_all(readers) == [3]
+        // One that hung up while it waited is passed over.
+        finish(readers, 4)
+        readers.desk.with { mut d => d.reading.clear() }
+        assert take_all(readers) == [5, 8]
+    }
+}
+
+test "many readers at once each read less ahead" {
+    provide { Bench } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-media")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.write(temp.join("film"), film_bytes(AHEAD * 2))?
+        let readers = Readers.new()
+        defer Readers.close(move readers)
+        for id in 1..=MAX_READERS { seat(readers, id, temp.join("film"), 1, AHEAD * 2)? }
+        while fill_next(readers) {}
+        assert held(readers, 1) == AHEAD / 4 && held(readers, MAX_READERS) == AHEAD / 4
+        for id in FEW_READERS..MAX_READERS { finish(readers, id + 1) }
+        assert readers.count() == FEW_READERS
+        let sent = std.bytes.Bytes.new()
+        assert next_chunk(readers, 1, mut sent) == .More && fill_next(readers)
+        assert held(readers, 1) == AHEAD / 4 + AHEAD
+    }
+}
+
+/// Reads from an offset past zero wait until `gate` is open, as from a drive that spins up.
+priv layer SlowDrive(move is_reading: std.sync.Shared<std.sync.Atomic<bool>>, move gate: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Fs needs { std.sys.Clock, std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        is_reading.with { b => b.store(true, .Release) }
+        while !gate.with({ b => b.load(.Acquire) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+
+    ..
+}
+
+priv fn hang_up_meanwhile(readers: Readers, is_reading: std.sync.Shared<std.sync.Atomic<bool>>, gate: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs {
+    std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+} {
+    scope {
+        let filling = fork { fill_next(readers) }
+        while !is_reading.with({ b => b.load(.Acquire) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+        // Neither the network thread nor a hang-up waits for the drive.
+        let sent = std.bytes.Bytes.new()
+        let is_waiting = next_chunk(readers, 1, mut sent) == .Wait
+        finish(readers, 1)
+        let is_gone = readers.count() == 0 && next_chunk(readers, 1, mut sent) == .Abort
+        gate.with { b => b.store(true, .Release) }
+        std.tasks.Task.join_ok(move filling) && is_waiting && is_gone
+    }
+}
+
+test "a player can hang up while its film is being read" {
+    let is_reading = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move is_reading)
+    let gate = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move gate)
+    provide { Bench, SlowDrive(is_reading.share(), gate.share()) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-media")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.write(temp.join("film"), film_bytes(1_000))?
+        let readers = Readers.new()
+        defer Readers.close(move readers)
+        seat(readers, 1, temp.join("film"), 1, 1_000)?
+        assert hang_up_meanwhile(readers, is_reading, gate)
+        assert readers.desk.with { d => d.reading.is_empty() && d.due.is_empty() }
+    }
+}

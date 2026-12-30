@@ -3,13 +3,32 @@
 /// A small range is read whole and sent with its `Content-Length`. A film is too big for that, so a
 /// long range is read as fast as the player takes it. `pkg/http` sends such an answer in chunks,
 /// without a `Content-Length`; `Content-Range` still tells the player how long the file is.
+///
+/// The server has one network thread, and a slow drive must not hold it up. So a few fillers read
+/// ahead of each player, and the network thread only ever sends what is in memory already.
 namespace keeno.brain.media
 
 /// Largest answer that is read into memory: 8 MiB.
 pub const MAX_WHOLE: u64 = 8_388_608
 
-/// Bytes read at a time for a longer one.
+/// Bytes of a longer one handed to the server at a time.
 priv const CHUNK: u64 = 65_536
+
+/// Bytes read ahead at a time: 1 MiB. A reader holds two of these at most, one being sent and one
+/// that comes after it.
+priv const AHEAD: u64 = 1_048_576
+
+/// With more readers than this each reads ahead a quarter as much, which keeps all of them together
+/// under 56 MiB.
+priv const FEW_READERS: u64 = 16
+
+/// Threads that read ahead.
+priv const FILLERS: u64 = 8
+
+/// Fillers reading from one drive at once, and from one file. A read from a drive that was unplugged
+/// may never return, and the others have to go on.
+priv const MAX_PER_DRIVE: u64 = 4
+priv const MAX_PER_FILE: u64 = 2
 
 /// Files being sent at once.
 priv const MAX_READERS: u64 = 64
@@ -29,36 +48,71 @@ priv struct Reader {
     /// The request it answers.
     priv request_id: u64
     priv path: str
-    priv file: std.os.Fd
+    /// The drive the file is on.
+    priv drive: u64
+    /// `.None` while a filler reads from it.
+    priv file: Option<std.os.Fd>
+    /// What is being sent, and how much of it was.
+    priv sending: std.bytes.Bytes
+    priv sent: u64
+    /// What comes after that. Empty until a filler has read it.
+    priv ahead: std.bytes.Bytes
+    /// Whether it waits for a filler or is with one.
+    priv is_due: bool
+    /// Whether the file ended early or can't be read any more.
+    priv is_broken: bool
+    /// Where to read next.
     priv at: u64
     priv end: u64
     priv used_ns: u64
 }
 
+/// A read that a filler is busy with. It outlasts its reader if the player hangs up meanwhile.
+priv struct Reading { request_id: u64, path: str, drive: u64 }
+
 priv struct Desk {
     priv readers: Vec<Reader>
+    /// The requests that wait for a filler, the longest wait first.
+    priv due: Vec<u64>
+    priv reading: Vec<Reading>
     /// When each file was last asked for or closed, by path.
     priv last_used: Map<str, u64>
 }
 
 /// Every file being sent. Has to be closed.
-pub struct Readers { priv desk: std.sync.Mutex<Desk> }
+pub struct Readers {
+    priv desk: std.sync.Mutex<Desk>
+    /// Gets an item for each request that becomes due, which wakes a filler.
+    priv asks: std.sync.Channel<u64>
+}
 
 pub fn Readers.new() -> Readers {
-    Readers { desk: std.sync.Mutex.new(Desk { readers: Vec.new_linear<Reader>(), last_used: [] }) }
+    Readers {
+        desk: std.sync.Mutex.new(Desk { readers: Vec.new_linear<Reader>(), due: [], reading: [], last_used: [] })
+        asks: std.sync.Channel.unbounded<u64>()
+    }
 }
 
 pub fn Readers.close(move readers: Readers) needs { std.sys.Fs } {
-    let Readers { desk } = move readers
-    let Desk { readers: open, last_used: _ } = std.sync.Mutex.into_inner(move desk)
+    let Readers { desk, asks } = move readers
+    std.sync.Channel.release(move asks)
+    let Desk { readers: open, due: _, reading: _, last_used: _ } = std.sync.Mutex.into_inner(move desk)
     close_all(move open)
 }
+
+/// Sends the fillers home, each after the read it is busy with.
+pub fn Readers.stop_filling(readers: Readers) { readers.asks.close() }
 
 priv fn close_all(move readers: Vec<Reader>) needs { std.sys.Fs } { readers.drain_with { move r => close_one(move r) } }
 
 priv fn close_one(move reader: Reader) needs { std.sys.Fs } {
-    let Reader { request_id: _, path: _, file, at: _, end: _, used_ns: _ } = move reader
-    std.sys.Fs.close_quiet(move file)
+    let Reader { request_id: _, path: _, drive: _, file, sending: _, sent: _, ahead: _, is_due: _, is_broken: _, at: _, end: _, used_ns: _ } = move reader
+    close_file(move file)
+}
+
+/// Does nothing if a filler has the file, who then closes it.
+priv fn close_file(move file: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move file { .Some(open) => std.sys.Fs.close_quiet(move open), .None => () }
 }
 
 /// How many files are open.
@@ -92,8 +146,8 @@ priv fn wanted(req: http.Request, size: u64) -> Option<Wanted> {
 pub fn Readers.answer(readers: Readers, meta: http.RequestMeta, req: http.Request, path: str) -> Option<http.Outcome> needs { std.sys.Clock, std.sys.Fs } {
     // Opened here, on a worker's thread, because a drive that is asleep takes seconds.
     let file = std.sys.Fs.open(path, .ReadNonBlock) catch { std.sys.IoError { .. } => return .None }
-    let size: u64 = match (try std.sys.Fs.stat_fd(file)) {
-        .Ok(found) if found.kind == .File => found.len
+    let (size, drive): (u64, u64) = match (try std.sys.Fs.stat_fd(file)) {
+        .Ok(found) if found.kind == .File => (found.len, found.dev)
         _ => { std.sys.Fs.close_quiet(move file); return .None }
     }
     let now = std.sys.Clock.now()
@@ -121,17 +175,23 @@ pub fn Readers.answer(readers: Readers, meta: http.RequestMeta, req: http.Reques
         return .Some(.Reply(if content_range.is_empty() { move reply } else { (move reply).with_header("Content-Range", content_range) }))
     }
 
-    // Wakes a drive that is asleep before the server's only network thread reads from it.
+    // Read here, so that the answer starts with what the player needs first.
     let first = std.bytes.Bytes.new()
     let is_readable = (try std.sys.Fs.read_at(file, range.start, CHUNK, mut first)) is .Ok(_)
+    let at = range.start + first.len()
     let head = long_head(range.status, kind, content_range)
     if !is_readable || head is .None { std.sys.Fs.close_quiet(move file); return .None }
     let is_open = readers.desk.with { mut d =>
         if d.readers.len_linear() >= MAX_READERS { std.sys.Fs.close_quiet(move file); return false }
-        d.readers.push_linear(Reader { request_id: meta.request_id, path: path.clone(), file: move file, at: range.start, end: range.end, used_ns: now })
+        d.readers.push_linear(Reader {
+            request_id: meta.request_id, path: path.clone(), drive, file: .Some(move file), sending: move first, sent: 0
+            ahead: std.bytes.Bytes.new(), is_due: true, is_broken: false, at, end: range.end, used_ns: now
+        })
+        d.due.push(meta.request_id)
         true
     }
     if !is_open { return .Some(.Reply(http.Response.status(503).with_header("Retry-After", "1"))) }
+    let _ = readers.asks.try_send(meta.request_id)
     .Some(.Pull { head: head ?? http.ResponseHead.new(range.status), flight: http.FlightId.new(meta.request_id) })
 }
 
@@ -156,19 +216,93 @@ priv fn content_type(path: str) -> str {
     }
 }
 
-/// Puts the next bytes of a request's file into `out`.
-priv fn next_chunk(readers: Readers, request_id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Clock, std.sys.Fs } {
+/// Puts the next bytes of a request's file into `out`, from memory. Says `Wait` if they aren't there
+/// yet; whoever reads them wakes the server.
+priv fn next_chunk(readers: Readers, request_id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
-    readers.desk.with { mut d =>
-        let at = position(d.readers, request_id) ?? return .Abort
-        let want = std.num.min(CHUNK, d.readers[at].end - d.readers[at].at)
-        let got: u64 = std.sys.Fs.read_at(d.readers[at].file, d.readers[at].at, want, mut out) catch { std.sys.IoError { .. } => return .Abort }
-        // The file became shorter than promised. Ending cleanly would pass that off as the whole of it.
-        if got == 0 && want > 0 { return .Abort }
-        d.readers[at].at += got
-        d.readers[at].used_ns = now
-        if d.readers[at].at >= d.readers[at].end { .Done } else { .More }
+    let (step, is_newly_due): (http.PullStep, bool) = readers.desk.with { mut d =>
+        let i = position(d.readers, request_id) ?? return (.Abort, false)
+        if d.readers[i].sent == d.readers[i].sending.len() {
+            // Ending cleanly would pass off a file that became shorter as the whole of it.
+            if d.readers[i].ahead.is_empty() { return (if d.readers[i].is_broken { .Abort } else { .Wait }, false) }
+            d.readers[i].sending = std.mem.replace(mut d.readers[i].ahead, std.bytes.Bytes.new())
+            d.readers[i].sent = 0
+        }
+        let from = d.readers[i].sent
+        let to = std.num.min(from + CHUNK, d.readers[i].sending.len())
+        out.push_bytes(d.readers[i].sending.view_range(from, to))
+        d.readers[i].sent = to
+        d.readers[i].used_ns = now
+        let is_all_read = d.readers[i].at >= d.readers[i].end
+        if is_all_read && d.readers[i].ahead.is_empty() && to == d.readers[i].sending.len() { return (.Done, false) }
+        if is_all_read || d.readers[i].is_due || d.readers[i].is_broken || !d.readers[i].ahead.is_empty() { return (.More, false) }
+        d.readers[i].is_due = true
+        d.due.push(request_id)
+        (.More, true)
     }
+    if is_newly_due { let _ = readers.asks.try_send(request_id) }
+    step
+}
+
+/// Reads ahead for whoever is due until [[Readers.stop_filling]], and wakes `server` when there is
+/// more to send.
+pub fn fill(readers: Readers, server: http.ServerHandle) needs { std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let fillers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..FILLERS { fillers.push_linear(fork { run_filler(readers, server) }) }
+        for filler in move fillers { std.tasks.Task.join_ok<()>(move filler) }
+    }
+}
+
+priv fn run_filler(readers: Readers, server: http.ServerHandle) needs { std.sys.Fs } {
+    while true {
+        let _ = readers.asks.recv() catch { std.sync.ChannelClosed { .. } => return }
+        // Goes on for as long as it can: one that was passed over while its drive had enough readers
+        // has nobody else to wake a filler for it.
+        while !readers.asks.is_closed() && fill_next(readers) { server.wake() }
+    }
+}
+
+/// What a filler took from the desk.
+priv struct Errand { request_id: u64, file: std.os.Fd, at: u64, len: u64 }
+
+/// Reads ahead for one request. False if none is due that may be read for now.
+priv fn fill_next(readers: Readers) -> bool needs { std.sys.Fs } {
+    let taken: Option<Errand> = readers.desk.with { mut d => take_due(mut d) }
+    let .Some(errand) = move taken else { return false }
+    let Errand { request_id, file, at, len } = move errand
+    let bytes = std.bytes.Bytes.with_capacity(len)
+    let got: u64 = std.sys.Fs.read_at(file, at, len, mut bytes) catch { std.sys.IoError { .. } => 0 }
+    let orphan: Option<std.os.Fd> = readers.desk.with { mut d =>
+        if d.reading.find_index({ r => r.request_id == request_id }) is .Some(done) { let _ = d.reading.try_remove(done) }
+        // The player may have hung up meanwhile.
+        let i = position(d.readers, request_id) ?? return .Some(move file)
+        d.readers[i].ahead = move bytes
+        d.readers[i].at += got
+        d.readers[i].is_due = false
+        d.readers[i].is_broken = got == 0
+        std.mem.replace(mut d.readers[i].file, .Some(move file))
+    }
+    close_file(move orphan)
+    true
+}
+
+/// The errand of the request that has been due longest, leaving out those whose drive or file has
+/// enough fillers on it.
+priv fn take_due(mut d: Desk) -> Option<Errand> {
+    let next: u64 = 0
+    while next < d.due.len() {
+        let request_id = d.due[next]
+        let .Some(i) = position(d.readers, request_id) else { let _ = d.due.try_remove(next); continue }
+        let (on_drive, on_file) = (d.reading.count({ r => r.drive == d.readers[i].drive }), d.reading.count({ r => r.path == d.readers[i].path }))
+        if on_drive >= MAX_PER_DRIVE || on_file >= MAX_PER_FILE { next += 1; continue }
+        let _ = d.due.try_remove(next)
+        let .Some(file) = std.mem.replace(mut d.readers[i].file, .None) else { continue }
+        d.reading.push(Reading { request_id, path: d.readers[i].path.clone(), drive: d.readers[i].drive })
+        let most = if d.readers.len_linear() > FEW_READERS { AHEAD / 4 } else { AHEAD }
+        return .Some(Errand { request_id, file: move file, at: d.readers[i].at, len: std.num.min(most, d.readers[i].end - d.readers[i].at) })
+    }
+    .None
 }
 
 priv fn position(readers: Vec<Reader>, request_id: u64) -> Option<u64> {
