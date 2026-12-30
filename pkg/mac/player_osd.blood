@@ -7,6 +7,10 @@ pub const OSD_GROUND_ALPHA: f32 = 0.74
 /// Secondary text on the controls. `Palette.muted` is too dim over a bright film.
 pub const OSD_MUTED: u32 = 0xc9c5cb
 
+/// Behind the small plates that lie on the film itself. Nothing blurs the picture under them, so
+/// they are denser than the controls: their quiet type still reads over a white frame.
+pub const PLATE_GROUND_ALPHA: f32 = 0.94
+
 /// `1:02:07`, or `02:07` under an hour.
 pub fn clock_text(seconds: f64) -> str {
     let total = std.num.clamp(if std.f64.is_finite(seconds) { seconds } else { 0.0 }, 0.0, 359_999.0).to_u64()
@@ -45,7 +49,7 @@ pub fn draw_player(s: Screen, mut v: ui.View<Msg>) {
         if s.moving_on { draw_moving_on(s, p, mut v); return }
         // The last frame of a film that broke off may be the very thing nobody should see for minutes.
         if !s.fault.is_empty() { draw_fault(s, p, mut v) }
-        else if s.holding_2x { draw_hold(p, mut v) }
+        else if s.holding_2x { draw_hold(s.pair.is_some(), p, mut v) }
         else if s.waits() || !s.version_note.is_empty() { draw_waiting(s, p, mut v) }
         draw_corner(s, p, mut v)
         if s.pair is .Some(asks) { draw_pair_plate(asks, p, mut v) }
@@ -86,9 +90,9 @@ fn draw_pip_note(s: Screen, mut v: ui.View<Msg>) {
 }
 
 /// `2×` under the title strip, for as long as the picture is held.
-priv fn draw_hold(p: Palette, mut v: ui.View<Msg>) {
+priv fn draw_hold(pairing: bool, p: Palette, mut v: ui.View<Msg>) {
     let text = v.style(ui.Style { color: .Some(p.ink), font: ui.Font.sized(12.0, ui.FACE_MONO) })
-    draw_plate(p, "hold", "Twice the speed", mut v) { mut v =>
+    draw_plate(p, "hold", "Twice the speed", plate_top(pairing), mut v) { mut v =>
         v.text("text", "2×", text)
         v.icon_styled("icon", "forward.fill", ui.Size { w: 13.0, h: 13.0 }, ui.IconSpec { pt_size: 9.5 }, text)
     }
@@ -98,7 +102,7 @@ priv fn draw_hold(p: Palette, mut v: ui.View<Msg>) {
 /// reason to be seen looks broken. It only changes when the player hears of more, so waiting costs no frames.
 priv fn draw_waiting(s: Screen, p: Palette, mut v: ui.View<Msg>) {
     let text = v.style(ui.Style { color: .Some(p.ink), font: ui.Font.sized(12.0, ui.FACE_MONO) })
-    draw_plate(p, "waiting", "Buffering", mut v) { mut v => v.text("text", waiting_text(s), text) }
+    draw_plate(p, "waiting", "Buffering", plate_top(s.pair.is_some()), mut v) { mut v => v.text("text", waiting_text(s), text) }
 }
 
 /// What the plate over a film that waits says.
@@ -132,9 +136,11 @@ fn Screen.keys(s: Screen) -> FilmKeys { FilmKeys { skips: s.segment().is_some(),
 fn Screen.escapes(s: Screen) -> bool { s.embedded || s.picker || s.count.is_some() || s.play.fullscreen }
 
 /// Lower right, above the controls whether they are up or not, so that nothing jumps when they come.
-fn corner_rect(vp: ui.Size, w: f32, h: f32) -> ui.Rect {
+/// The list of tracks opens in the same corner, and what is here then stands on top of it.
+fn Screen.corner_rect(s: Screen, vp: ui.Size, w: f32, h: f32) -> ui.Rect {
     let margin = OSD_MARGIN.to_f32()
-    ui.Rect.new(vp.w - margin - w, vp.h - margin - OSD_HEIGHT.to_f32() - 14.0 - h, w, h)
+    let floor = if s.picker { picker_frame(s, vp).y - 10.0 } else { vp.h - margin - OSD_HEIGHT.to_f32() - 14.0 }
+    ui.Rect.new(vp.w - margin - w, floor - h, w, h)
 }
 
 fn segment_label(kind: keeno.net.skip.SkipKind) -> str { match kind { .Intro => "SKIP INTRO", .Recap => "SKIP RECAP", .Credits => "SKIP CREDITS" } }
@@ -145,7 +151,7 @@ const PAIR_W: f32 = 520.0
 /// Where clicks are for a plate over the film, and not for the film.
 fn Screen.plates(s: Screen, vp: ui.Size) -> [Option<ui.Rect>; 3] {
     [
-        if s.count.is_some() { .Some(corner_rect(vp, NEXT_W, NEXT_H)) } else { .None }
+        if s.count.is_some() { .Some(s.corner_rect(vp, NEXT_W, NEXT_H)) } else { .None }
         if s.segment().is_some() { .Some(s.skip_rect(vp)) } else { .None }
         if s.pair.is_some() { .Some(pair_rect(vp)) } else { .None }
     ]
@@ -153,28 +159,33 @@ fn Screen.plates(s: Screen, vp: ui.Size) -> [Option<ui.Rect>; 3] {
 
 /// Over the plate of the next episode, should both be up.
 priv fn Screen.skip_rect(s: Screen, vp: ui.Size) -> ui.Rect {
-    let r = corner_rect(vp, SKIP_W, SKIP_H)
+    let r = s.corner_rect(vp, SKIP_W, SKIP_H)
     if s.count.is_some() { ui.Rect.new(r.x, r.y - NEXT_H - 10.0, r.w, r.h) } else { r }
 }
 
 fn pair_rect(vp: ui.Size) -> ui.Rect { ui.Rect.new(vp.w - OSD_MARGIN.to_f32() - PAIR_W, STRIP_HEIGHT + 16.0, PAIR_W, 44.0) }
+
+/// Where the small plates under the title strip begin: on its first line, or on a second one under a
+/// request to pair, which is as wide as half a small window and would lie across them.
+fn plate_top(pairing: bool) -> f32 { STRIP_HEIGHT + OSD_MARGIN.to_f32() + if pairing { 48.0 } else { 0.0 } }
 
 /// Puts `body` at `r` over the film.
 priv fn over_film(mut v: ui.View<Msg>, key: str, r: ui.Rect, body: |mut ui.View<Msg>| -> ()) {
     v.col(key, ui.Box { w: .Fixed { pt: r.x + r.w }, h: .Fixed { pt: r.y + r.h }, pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 } }) { mut v => body(mut v) }
 }
 
-/// The ground of what lies over the film: the controls' own, with a hairline.
-priv fn film_plate(mut v: ui.View<Msg>, p: Palette, alpha: f32) -> ui.StyleId {
-    v.style(ui.Style { bg: .Some(p.ground.with_alpha(alpha)), border: .Some(p.ink.with_alpha(0.22)), border_w: 0.5, radius: 3.0 })
+/// The ground of what lies over the film: the controls' own, with a hairline. `clips` keeps what is
+/// drawn along an edge inside the corners.
+priv fn film_plate(mut v: ui.View<Msg>, p: Palette, clips: bool) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(p.ground.with_alpha(PLATE_GROUND_ALPHA)), border: .Some(p.ink.with_alpha(0.22)), border_w: 0.5, radius: 3.0, clip_children: clips })
 }
 
 /// The next episode, a part to skip, or what a key just changed. Nothing most of the time.
 priv fn draw_corner(s: Screen, p: Palette, mut v: ui.View<Msg>) {
     let vp = v.vp()
-    if s.count is .Some(left) && s.next is .Some(next) { draw_up_next(next, left, p, corner_rect(vp, NEXT_W, NEXT_H), mut v) }
+    if s.count is .Some(left) && s.next is .Some(next) { draw_up_next(next, left, p, s.corner_rect(vp, NEXT_W, NEXT_H), mut v) }
     if s.segment() is .Some(x) {
-        let plate = v.style(ui.Style { bg: .Some(p.ground.with_alpha(PICKER_GROUND_ALPHA)), hover_bg: .Some(p.hairline), pressed_bg: .Some(p.hairline), border: .Some(p.ink.with_alpha(0.55)), border_w: 0.5, radius: 2.0 })
+        let plate = v.style(ui.Style { bg: .Some(p.ground.with_alpha(PLATE_GROUND_ALPHA)), hover_bg: .Some(p.hairline), pressed_bg: .Some(p.hairline), border: .Some(p.ink.with_alpha(0.55)), border_w: 0.5, radius: 2.0 })
         let text = v.style(ui.Style { color: .Some(p.ink), font: ui.Font.sized(12.0, ui.FACE_MONO) })
         let hint = v.style(ui.Style { color: .Some(ui.Color.from_rgb(OSD_MUTED, 1.0)), font: ui.Font.sized(10.5, ui.FACE_MONO) })
         over_film(mut v, "skip", s.skip_rect(vp)) { mut v =>
@@ -188,9 +199,8 @@ priv fn draw_corner(s: Screen, p: Palette, mut v: ui.View<Msg>) {
     }
     if s.readout.is_empty() { return }
     let text = v.style(ui.Style { color: .Some(p.ink), font: ui.Font.sized(12.0, ui.FACE_MONO) })
-    let plate = film_plate(mut v, p, OSD_GROUND_ALPHA)
-    let below = if s.pair.is_some() { 56.0 } else { 0.0 }
-    v.row("readout", ui.Box { justify: .End, pad: ui.Insets { left: 0.0, top: STRIP_HEIGHT + OSD_MARGIN.to_f32() + below, right: OSD_MARGIN.to_f32(), bottom: 0.0 } }) { mut v =>
+    let plate = film_plate(mut v, p, false)
+    v.row("readout", ui.Box { justify: .End, pad: ui.Insets { left: 0.0, top: plate_top(s.pair.is_some()), right: OSD_MARGIN.to_f32(), bottom: 0.0 } }) { mut v =>
         v.row("plate", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: plate }) { mut v =>
             v.describe_live_polite()
             v.text("text", s.readout, text)
@@ -200,7 +210,7 @@ priv fn draw_corner(s: Screen, p: Palette, mut v: ui.View<Msg>) {
 
 /// `UP NEXT · S02E13 — The Secret`, the seconds until then, and both ways out.
 priv fn draw_up_next(next: EpisodeItem, left: u32, p: Palette, r: ui.Rect, mut v: ui.View<Msg>) {
-    let plate = film_plate(mut v, p, PICKER_GROUND_ALPHA)
+    let plate = film_plate(mut v, p, true)
     let quiet = v.style(ui.Style { color: .Some(ui.Color.from_rgb(OSD_MUTED, 1.0)), font: ui.Font.sized(10.5, ui.FACE_MONO) })
     let title = v.style(ui.Style { color: .Some(p.ink), font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
     let line = v.style(ui.Style { bg: .Some(p.ink.with_alpha(0.22)) })
@@ -307,12 +317,13 @@ const FINDING: str = "FINDING STREAM… · ESC TO CANCEL"
 /// `PAIRING REQUEST · iPhone · CODE 482913`, with its two answers, out of the film's way.
 priv fn draw_pair_plate(asks: PairAsk, p: Palette, mut v: ui.View<Msg>) {
     let r = pair_rect(v.vp())
-    let plate = film_plate(mut v, p, PICKER_GROUND_ALPHA)
+    let plate = film_plate(mut v, p, false)
     let text = v.style(ui.Style { color: .Some(p.ink), font: ui.Font.sized(11.0, ui.FACE_MONO) })
     over_film(mut v, "pair", r) { mut v =>
         v.row("plate", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, align: .Center, justify: .SpaceBetween, gap: 10.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 8.0, bottom: 0.0 }, style: plate }) { mut v =>
             v.describe_live_polite()
-            let line = clipped(mut v, asks.line(), ui.Font.sized(11.0, ui.FACE_MONO), r.w - 200.0)
+            // What the two answers leave.
+            let line = clipped(mut v, asks.line(), ui.Font.sized(11.0, ui.FACE_MONO), r.w - 164.0)
             v.text("text", line, text)
             v.row("answers", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
                 plate_button(mut v, p, "approve", "APPROVE", "", true, .Pair { approve: true })
@@ -326,9 +337,9 @@ priv fn draw_pair_plate(asks: PairAsk, p: Palette, mut v: ui.View<Msg>) {
 fn PairAsk.line(a: PairAsk) -> str { "PAIRING REQUEST · CODE ${a.code} · ${a.name}" }
 
 /// A plate in the controls' own type and corners, small enough to leave the film alone.
-priv fn draw_plate(p: Palette, key: str, label: str, mut v: ui.View<Msg>, content: |mut ui.View<Msg>| -> ()) {
-    let plate = v.style(ui.Style { bg: .Some(p.ground.with_alpha(OSD_GROUND_ALPHA)), border: .Some(p.ink.with_alpha(0.22)), border_w: 0.5, radius: 3.0 })
-    v.col(key, ui.Box { align: .Center, pad: ui.Insets { left: 0.0, top: STRIP_HEIGHT + OSD_MARGIN.to_f32(), right: 0.0, bottom: 0.0 } }) { mut v =>
+priv fn draw_plate(p: Palette, key: str, label: str, top: f32, mut v: ui.View<Msg>, content: |mut ui.View<Msg>| -> ()) {
+    let plate = film_plate(mut v, p, false)
+    v.col(key, ui.Box { align: .Center, pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 } }) { mut v =>
         v.row("plate", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, gap: 7.0, pad: ui.Insets.xy(10.0, 0.0), style: plate }) { mut v =>
             v.describe_label(label)
             content(mut v)
@@ -501,8 +512,9 @@ priv fn control_bar(s: Screen, p: Palette, mut v: ui.View<Msg>) {
     }
 }
 
-/// Below this width the control bar drops names and keys.
-const TIGHT_BAR: f32 = 1180.0
+/// Below this width the control bar drops names and keys. With the longest of everything it can say
+/// (`SLEEP AT END`, subtitles ten seconds late) the full bar needs some 1,210 points.
+const TIGHT_BAR: f32 = 1240.0
 
 /// `SLEEP 42M`: what is left of the timer, or that there is none.
 pub fn sleep_text(s: Screen, tight: bool = false) -> str {
