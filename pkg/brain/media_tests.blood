@@ -244,6 +244,92 @@ test "a player that hangs up before its film is open leaves no reader behind" {
     }
 }
 
+/// Closing a file waits until `gate` is open, as on a drive that hangs.
+priv layer SlowClose(move is_closing: std.sync.Shared<std.sync.Atomic<bool>>, move gate: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Fs needs { std.sys.Clock, std.sys.Fs } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        is_closing.with { b => b.store(true, .Release) }
+        while !gate.with({ b => b.load(.Acquire) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+        std.sys.Fs.close(move fd)?
+    }
+
+    ..
+}
+
+/// Asks for the film as `request_id`, which is refused, and says whether others get to the desk while
+/// its file is being closed.
+priv fn is_desk_free(readers: Readers, path: str, request_id: u64, is_closing: std.sync.Shared<std.sync.Atomic<bool>>, gate: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs {
+    std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+} fails { http.RouteConflict } {
+    let is_free = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move is_free)
+    provide { Cinema(readers, path) } {
+        let server = http.TestServer.new(http.Config {})?
+        scope {
+            let looking = fork {
+                while !is_closing.with({ b => b.load(.Acquire) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+                let _ = readers.count()
+                is_free.with { b => b.store(true, .Release) }
+            }
+            let timing = fork {
+                while !is_closing.with({ b => b.load(.Acquire) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+                let deadline = std.sys.Clock.now() + 3_000_000_000
+                while !is_free.with({ b => b.load(.Acquire) }) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(1)) }
+                let was_free = is_free.with { b => b.load(.Acquire) }
+                gate.with { b => b.store(true, .Release) }
+                was_free
+            }
+            let _ = server.call(http.TestReq.get("/film").header("Id", "$request_id"))
+            std.tasks.Task.join_ok(move looking)
+            std.tasks.Task.join_ok(move timing)
+        }
+    }
+}
+
+/// The same for a player that hangs up during the first read.
+priv fn is_desk_free_after_leaving(
+    readers: Readers, path: str, is_reading: std.sync.Shared<std.sync.Atomic<bool>>, has_read: std.sync.Shared<std.sync.Atomic<bool>>
+    is_closing: std.sync.Shared<std.sync.Atomic<bool>>, gate: std.sync.Shared<std.sync.Atomic<bool>>
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { http.RouteConflict } {
+    scope {
+        let leaving = fork {
+            while !is_reading.with({ b => b.load(.Acquire) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+            hang_up(readers, 100)
+            has_read.with { b => b.store(true, .Release) }
+        }
+        let was_free = try { is_desk_free(readers, path, 100, is_closing, gate)? }
+        std.tasks.Task.join_ok(move leaving)
+        was_free?
+    }
+}
+
+test "a file that is slow to close holds up nobody else" {
+    let is_reading = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move is_reading)
+    let has_read = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move has_read)
+    let is_closing = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move is_closing)
+    let gate = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move gate)
+    provide { Bench, SlowDrive(is_reading.share(), has_read.share()), SlowClose(is_closing.share(), gate.share()) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-media")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.write(temp.join("film"), film_bytes(MAX_WHOLE + AHEAD))?
+        let readers = Readers.new()
+        defer Readers.close(move readers)
+        let after_leaving = is_desk_free_after_leaving(readers, temp.join("film"), is_reading, has_read, is_closing, gate)?
+
+        // One more than there is room for.
+        for id in 1..=MAX_READERS { seat(readers, id, temp.join("film"), 1, AHEAD)? }
+        is_closing.with { b => b.store(false, .Release) }
+        gate.with { b => b.store(false, .Release) }
+        let when_full = is_desk_free(readers, temp.join("film"), 101, is_closing, gate)?
+        assert after_leaving
+        assert when_full
+        assert readers.count() == MAX_READERS
+    }
+}
+
 test "only so many players that hung up are remembered" {
     let readers = Readers.new()
     for id in 1..=MAX_LEFT + 1 { note_left(readers, id) }
