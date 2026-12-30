@@ -85,9 +85,9 @@ enum { CHECK_GOOD = 1, CHECK_BAD = 2 };
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveResponse:(NSURLResponse *)response
     completionHandler:(void (^)(NSURLSessionResponseDisposition))go_on {
     NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
-    // A page that says why there is no film may come with a 200.
+    // A page or a line of text that says why there is no film may come with a 200.
     NSString *kind = response.MIMEType.lowercaseString;
-    bool film = (status == 200 || status == 206) && ![kind isEqualToString:@"text/html"] && ![kind isEqualToString:@"application/json"];
+    bool film = (status == 200 || status == 206) && ![kind hasPrefix:@"text/"] && ![kind isEqualToString:@"application/json"];
     go_on(film ? NSURLSessionResponseAllow : NSURLSessionResponseCancel);
     if (!film) [self settle:CHECK_BAD];
 }
