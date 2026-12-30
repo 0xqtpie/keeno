@@ -180,6 +180,13 @@ priv fn titled(cached: bool, title: str) -> keeno.net.stremio.ResolvedStream {
 
 priv fn a_screen() -> keeno.core.models.ClientCaps { keeno.core.models.ClientCaps.dell_sdr() }
 
+/// Looks for a title of its own that `key` names, and keeps what is found.
+priv fn keep_new(warmer: Warmer, key: str, result: keeno.net.racer.RaceResult, caps: keeno.core.models.ClientCaps, now_ns: u64) {
+    let ticket = begin_lookup(warmer, key, false)
+    keep_list(warmer, ticket, key, result, caps, now_ns)
+    end_lookup(warmer, ticket)
+}
+
 /// What the sources say when none of them fails.
 priv fn all_of(streams: Vec<keeno.net.stremio.ResolvedStream>) -> keeno.net.racer.RaceResult {
     keeno.net.racer.RaceResult { streams: streams.clone(), source_errors: [] }
@@ -188,27 +195,29 @@ priv fn all_of(streams: Vec<keeno.net.stremio.ResolvedStream>) -> keeno.net.race
 test "lists keep to their time and their memory" {
     let warmer = Warmer.new()
     defer Warmer.close(move warmer)
-    keep_list(warmer, "whole", all_of([titled(true, "a")]), a_screen(), 0, 100)
+    keep_new(warmer, "whole", all_of([titled(true, "a")]), a_screen(), 100)
     assert find_list(warmer, "whole", 100 + WARM_NS - 1) is .Some(_) && find_list(warmer, "whole", 100 + WARM_NS) is .None
     // TorBox may finish a film any moment.
-    keep_list(warmer, "waiting", all_of([titled(false, "a")]), a_screen(), 0, 100)
+    keep_new(warmer, "waiting", all_of([titled(false, "a")]), a_screen(), 100)
     assert find_list(warmer, "waiting", 100 + PARTIAL_LIST_NS - 1) is .Some(_) && find_list(warmer, "waiting", 100 + PARTIAL_LIST_NS) is .None
-    keep_list(warmer, "nothing", all_of([]), a_screen(), 0, 100)
+    keep_new(warmer, "nothing", all_of([]), a_screen(), 100)
     assert find_list(warmer, "nothing", 100) is .None
     // Play never takes a list for its own quick answer.
     assert find_warm(warmer, "whole", 100) is .None
 
     // The sources changed while they were asked.
+    let ticket = begin_lookup(warmer, "whole", false)
     forget_warm(warmer)
     assert find_list(warmer, "whole", 100) is .None
-    keep_list(warmer, "whole", all_of([titled(true, "a")]), a_screen(), 0, 100)
+    keep_list(warmer, ticket, "whole", all_of([titled(true, "a")]), a_screen(), 100)
+    end_lookup(warmer, ticket)
     assert find_list(warmer, "whole", 100) is .None
 
     let long = "x".repeat(MAX_LIST_BYTES / 4)
-    for i in 0..6u64 { keep_list(warmer, "$i", all_of([titled(true, long)]), a_screen(), 1, 100) }
+    for i in 0..6u64 { keep_new(warmer, "$i", all_of([titled(true, long)]), a_screen(), 100) }
     assert [i for i in 0..6u64 if find_list(warmer, "$i", 100) is .Some(_)] == [3u64, 4u64, 5u64]
     // One that is too big for the shelf leaves the others alone.
-    keep_list(warmer, "huge", all_of([titled(true, long), titled(true, long), titled(true, long), titled(true, long)]), a_screen(), 1, 100)
+    keep_new(warmer, "huge", all_of([titled(true, long), titled(true, long), titled(true, long), titled(true, long)]), a_screen(), 100)
     assert find_list(warmer, "huge", 100) is .None && find_list(warmer, "5", 100) is .Some(_)
 }
 
@@ -228,7 +237,7 @@ test "a stream comes back from a list just as it went in" {
     }
     let bare = titled(false, "")
     let before = [all_about(whole), all_about(bare)]
-    keep_list(warmer, "k", keeno.net.racer.RaceResult { streams: [whole, bare], source_errors: [keeno.net.racer.SourceError { addon_id: "s1", failure: .TimedOut }] }, a_screen(), 0, 100)
+    keep_new(warmer, "k", keeno.net.racer.RaceResult { streams: [whole, bare], source_errors: [keeno.net.racer.SourceError { addon_id: "s1", failure: .TimedOut }] }, a_screen(), 100)
     let kept = find_list(warmer, "k", 100) ?? fail std.NotFound {}
     assert kept.streams.len() == 2 && all_about(kept.streams[0]) == before[0] && all_about(kept.streams[1]) == before[1]
     assert kept.source_errors.len() == 1 && kept.source_errors[0].addon_id == "s1"
@@ -270,10 +279,11 @@ test "somebody who asks again gets a fresh answer, and that one is kept" {
 
         // Nor does what was found for Play ahead of time.
         let body = ResolveRequest { media_id: "heat", episode_id: .None, imdb_id: .None, kind: .None, season: .None, episode: .None }
-        let key = warm_key(what_to_find(mut store, body)?, body.client_caps)
+        let wanted = what_to_find(mut store, body)?
+        let key = warm_key(wanted, body.client_caps)
         let ready = titled(true, "a")
         ready.url = std.Redacted.new(old.clone())
-        state.warmer.shelf.with { mut shelf => shelf.entries.push(Warm { key: key.clone(), streams: [ready.clone()], source_errors: [], since_ns: std.sys.Clock.now() }) }
+        state.warmer.shelf.with { mut shelf => shelf.entries.push(Warm { key: key.clone(), title: title_key(wanted), streams: [ready.clone()], source_errors: [], since_ns: std.sys.Clock.now() }) }
         assert links_of(temp.path(), state, says(new), "")? == [old.clone()]
         assert links_of(temp.path(), state, says(new), ",\"fresh\":true")? == [new.clone()]
         assert links_of(temp.path(), state, says(new), "")? == [new]
@@ -287,9 +297,9 @@ test "a list with nothing at once that this client can play is soon asked for ag
     av1.candidate.video_codec = .Av1
     let waiting = titled(false, "b")
     let phone = keeno.core.models.ClientCaps { supports_av1: false, ..a_screen() }
-    keep_list(warmer, "phone", all_of([av1.clone(), waiting.clone()]), phone, 0, 100)
-    keep_list(warmer, "screen", all_of([av1.clone(), waiting]), keeno.core.models.ClientCaps { supports_av1: true, ..a_screen() }, 0, 100)
-    keep_list(warmer, "both", all_of([av1, titled(true, "c")]), phone, 0, 100)
+    keep_new(warmer, "phone", all_of([av1.clone(), waiting.clone()]), phone, 100)
+    keep_new(warmer, "screen", all_of([av1.clone(), waiting]), keeno.core.models.ClientCaps { supports_av1: true, ..a_screen() }, 100)
+    keep_new(warmer, "both", all_of([av1, titled(true, "c")]), phone, 100)
     assert find_list(warmer, "phone", 100 + PARTIAL_LIST_NS - 1) is .Some(_) && find_list(warmer, "phone", 100 + PARTIAL_LIST_NS) is .None
     for key in ["screen", "both"] { assert find_list(warmer, key, 100 + WARM_NS - 1) is .Some(_) }
 }
@@ -307,8 +317,8 @@ priv fn copy_refused(dir: str, state: State, asked: std.sync.Shared<std.sync.Ato
                 let ready = titled(true, "a")
                 ready.url = std.Redacted.new(CDN.clone())
                 ready.info_hash = .Some(HASH.clone())
-                state.warmer.shelf.with { mut shelf => shelf.entries.push(Warm { key: "warm", streams: [ready.clone()], source_errors: [], since_ns: std.sys.Clock.now() }) }
-                keep_list(state.warmer, "other", all_of([titled(true, "a longer one: $CDN&more $HASH")]), a_screen(), 0, std.sys.Clock.now())
+                state.warmer.shelf.with { mut shelf => shelf.entries.push(Warm { key: "warm", title: "warm", streams: [ready.clone()], source_errors: [], since_ns: std.sys.Clock.now() }) }
+                keep_new(state.warmer, "other", all_of([titled(true, "a longer one: $CDN&more $HASH")]), a_screen(), std.sys.Clock.now())
                 let res = post(server, "/api/v1/cache", "{\"stream_token\":\"$token\"}")
                 let told = res.body_text() ?? ""
                 if res.status != 502 || told.contains("cdn.test") || told.contains("store.test") { return "$source: ${res.status}" }

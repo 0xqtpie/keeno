@@ -138,8 +138,8 @@ priv fn resolve_streams(config: Config, state: State, mut store: keeno.store.Sto
     body = add_wanted_title(config, state, mut store, body)?
     let wanted = what_to_find(mut store, body)?
     let edits = state.source_changes.load(.Acquire)
-    let Found { result, title, files, problems } = find_streams(config, state, mut store, body, wanted)?
-    remember_offers(config, state, title, result.streams, edits, std.sys.Clock.now())
+    let Found { result, title, sought, files, problems } = find_streams(config, state, mut store, body, wanted)?
+    remember_offers(config, state, title, sought, result.streams, edits, std.sys.Clock.now())
     for e in result.source_errors {
         problems.push(SourceProblem { source_id: e.addon_id.clone(), reason: source_failure(e.failure) })
     }
@@ -159,6 +159,8 @@ priv fn client_caps(c: CapsBody, language: keeno.core.models.Language) -> keeno.
 priv struct Found {
     result: keeno.net.racer.RaceResult
     title: TitleRef
+    /// Its [[title_key]].
+    sought: str
     /// The files on disk among the streams.
     files: Vec<keeno.store.LocalFile>
     problems: Vec<SourceProblem>
@@ -166,12 +168,15 @@ priv struct Found {
 
 /// Asks the disks, the SSD cache and the sources. With `fast`, a copy in the cache or streams found
 /// ahead of time answer without asking a source again. Without it, only a full list from the same
-/// sources a short while ago does. With `fresh`, nothing that was kept does.
-priv fn find_streams(config: Config, state: State, mut store: keeno.store.Store, body: ResolveRequest, wanted: Wanted) -> Found needs {
+/// sources a short while ago does. With `fresh`, nothing that was kept does,
+/// and no answer that is still on its way. `is_ahead` keeps a fast answer, for Play.
+priv fn find_streams(config: Config, state: State, mut store: keeno.store.Store, body: ResolveRequest, wanted: Wanted, is_ahead: bool = false) -> Found needs {
     keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
 } fails { keeno.store.Error } {
-    // Read before the sources are, so that an edit in between is noticed.
-    let generation = state.warmer.shelf.with { shelf => shelf.generation }
+    let sought = title_key(wanted)
+    // Before the sources are read, so that an edit in between is noticed.
+    let ticket = begin_lookup(state.warmer, sought, body.fresh)
+    defer end_lookup(state.warmer, ticket)
     let title = title_wanted(mut store, body, wanted)?
     let files = playable_files(mut store, body, wanted, title.episode_id)?
     let sources = stream_sources(mut store)?
@@ -181,24 +186,23 @@ priv fn find_streams(config: Config, state: State, mut store: keeno.store.Store,
     let has_copy = keeno.core.ranker.pick_best([s.candidate.clone() for s in local], caps) is .Some(_)
     for f in files { local.push(local_stream(f)) }
     let key = if body.fast { warm_key(wanted, body.client_caps) } else { list_key(wanted, body.client_caps, sources) }
-    // Both go before anybody is asked: what was no use may not come back if nobody answers now.
-    if body.fresh { forget_keys(state.warmer, [warm_key(wanted, body.client_caps), list_key(wanted, body.client_caps, sources)]) }
     let now = std.sys.Clock.now()
-    let warm = if body.fast { find_warm(state.warmer, key, now) } else { find_list(state.warmer, key, now) }
+    let warm: Option<Warm> = if body.fresh { .None } else if body.fast { find_warm(state.warmer, key, now) } else { find_list(state.warmer, key, now) }
     if warm is .Some(_) || (body.fast && has_copy) {
         if warm is .Some(w) { local.append_cloned(w.streams) }
         // Only ranks them, since nobody is asked.
         let ranked = state.races.race_to_play([], .None, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps)
         if warm is .Some(w) { ranked.source_errors = w.source_errors.clone() }
         copies_first(mut ranked.streams, caps)
-        return Found { result: ranked, title, files, problems: sources.problems.clone() }
+        return Found { result: ranked, title, sought, files, problems: sources.problems.clone() }
     }
     let result = if body.fast {
-        state.races.race_to_play(sources.addons, sources.torbox, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps)
+        state.races.race_to_play(sources.addons, sources.torbox, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps, ticket.era, ticket.id)
     } else {
-        state.races.race_sources(sources.addons, sources.torbox, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps)
+        state.races.race_sources(sources.addons, sources.torbox, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps, ticket.era, ticket.id)
     }
-    if !body.fast { keep_list(state.warmer, key, result, caps, generation, std.sys.Clock.now()) }
+    if !body.fast { keep_list(state.warmer, ticket, key, result, caps, std.sys.Clock.now()) }
+    if body.fast && is_ahead { keep_warm(state.warmer, ticket, key, result, std.sys.Clock.now()) }
     // One episode in 4K says little about a whole series.
     if wanted.kind == .Movie && !sources.addons.is_empty() {
         // The streams matter more than the note, so a busy library only costs the note.
@@ -207,7 +211,7 @@ priv fn find_streams(config: Config, state: State, mut store: keeno.store.Store,
         }
     }
     copies_first(mut result.streams, caps)
-    Found { result, title, files, problems: sources.problems.clone() }
+    Found { result, title, sought, files, problems: sources.problems.clone() }
 }
 
 /// Puts copies in the SSD cache before everything else, if the client can play them: they start at

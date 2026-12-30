@@ -2072,12 +2072,12 @@ priv fn freshness(mut s: AppState) -> Vec<bool> {
     out
 }
 
-/// A brain from before `fresh`, which refuses fields it doesn't know.
-priv layer OldBrain(log: std.sync.Channel<str>): keeno.net.HttpsClient {
+/// Answers `fresh` with this status and error, and anything else with no streams.
+priv layer NotFresh(log: std.sync.Channel<str>, status: u16, error: str): keeno.net.HttpsClient {
     fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
         let body = std.text.from_utf8_lossy(req.body.view_of())
         let _ = log.send(body.clone())
-        if body.contains("\"fresh\"") { return keeno.net.Response { status: 400, body: std.bytes.of_str("{\"error\":\"the body is not valid: `fresh` should be a known field\"}") } }
+        if body.contains("\"fresh\"") { return keeno.net.Response { status, body: std.bytes.of_str("{\"error\":\"$error\"}") } }
         keeno.net.Response { status: 200, body: std.bytes.of_str("{\"streams\":[],\"source_errors\":[]}") }
     }
 }
@@ -2098,7 +2098,8 @@ test "clicking an episode again to retry has the sources asked anew, and opening
 test "only a request for fresh versions says so, and an older brain is asked without" {
     let log = std.sync.Channel.unbounded<str>()
     defer std.sync.Channel.release(move log)
-    provide { std.sys.Host, OldBrain(log) } {
+    // The very words of such a brain.
+    provide { std.sys.Host, NotFresh(log, 400, "the body is not valid: `fresh` should be a known field") } {
         let plain = BrainAsk.Streams { media_id: "m", episode_id: .None, quick: false, gen: 1 }
         assert ask_brain(BRAIN, plain) is .Streams { .. }
         let bodies = wire(log)
@@ -2106,6 +2107,27 @@ test "only a request for fresh versions says so, and an older brain is asked wit
         assert ask_brain(BRAIN, plain.renewed()) is .Streams { gen: 1, .. }
         let again = wire(log)
         assert again.len() == 2 && again[0].contains("\"fresh\":true") && again[1] == bodies[0]
+    }
+}
+
+test "a passing failure doesn't bring back the links that were no use" {
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let ask = BrainAsk.Streams { media_id: "m", episode_id: .None, quick: false, gen: 1, fresh: true }
+    // Even one that says the same.
+    for error in ["the library failed", NO_FRESH.clone()] {
+        provide { std.sys.Host, NotFresh(log, 500, error) } { assert ask_brain(BRAIN, ask) is .Failed { topic: .Streams, gen: 1, .. } }
+        assert wire(log).len() == 1
+    }
+}
+
+test "a brain that finds something else wrong isn't asked without fresh" {
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let ask = BrainAsk.Streams { media_id: "m", episode_id: .None, quick: false, gen: 1, fresh: true }
+    for error in ["the body is not valid: `media_id` should be str", "the body is not valid: `fresh` should be bool", "no such episode"] {
+        provide { std.sys.Host, NotFresh(log, 400, error) } { assert ask_brain(BRAIN, ask) is .Failed { reason, .. } && reason == error }
+        assert wire(log).len() == 1
     }
 }
 
@@ -2121,7 +2143,7 @@ priv fn gives_up(mut a: App) -> Option<bool> needs { keeno.player.Mpv, std.sys.C
 }
 
 @target(os: "macos")
-test "a film that wouldn't play is looked for anew the next time, once" {
+test "a film that wouldn't play is looked for anew until the brain has" {
     provide { std.sys.Host, keeno.player.Mpv } {
         for (path, is_bad) in [("/nowhere/film.mkv", true), (tone(60), false)] {
             let p = keeno.player.Player.headless()?
@@ -2133,8 +2155,14 @@ test "a film that wouldn't play is looked for anew the next time, once" {
             a.stop()
             a.state.outbox = []
             // Another title's links are nobody's worry.
-            send(mut a.state, [.OpenFilm { id: "n" }, .OpenFilm { id: "m" }, .OpenFilm { id: "m" }])
-            assert freshness(mut a.state) == [false, is_bad, false]
+            send(mut a.state, [.OpenFilm { id: "n" }, .OpenFilm { id: "m" }])
+            assert freshness(mut a.state) == [false, is_bad]
+            // That one failed, and an answer to an older question came: the brain may have the old links yet.
+            let found: fn(bool, u64) -> AppMsg = { fresh, gen => .Brain { reply: .Streams { media_id: "m", episode_id: .None, streams: [], quick: false, gen, fresh } } }
+            send(mut a.state, [.Brain { reply: .Failed { topic: .Streams, reason: "No.", gen: a.state.dossier_gen } }, found(false, 1), .OpenFilm { id: "m" }])
+            assert freshness(mut a.state) == [is_bad]
+            send(mut a.state, [found(is_bad, a.state.dossier_gen), .OpenFilm { id: "m" }])
+            assert freshness(mut a.state) == [false]
         }
     }
 }

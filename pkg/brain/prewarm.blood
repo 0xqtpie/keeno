@@ -43,19 +43,25 @@ priv struct PrewarmReply { queued: bool }
 /// What the sources offered for one title and one kind of screen.
 priv struct Warm {
     key: str
+    /// [[title_key]] of what they are streams of.
+    title: str = ""
     streams: Vec<keeno.net.stremio.ResolvedStream>
     source_errors: Vec<keeno.net.racer.SourceError>
     since_ns: u64
+    /// [[Lookup]] whose race found them.
+    began: u64 = 0
 }
 
 /// What every source had to say about one title. Its streams are one text of [[KeptStream]]s, because
 /// thousands of small strings that come and go with lists leave gaps in memory that are never used again.
 priv struct KeptList {
     key: str
+    title: str
     streams: std.Redacted<str>
     source_errors: Vec<keeno.net.racer.SourceError>
     since_ns: u64
     lasts_ns: u64
+    began: u64
 }
 
 /// A [[keeno.net.stremio.ResolvedStream]] with its address in the clear, which only [[KeptList]] may hold.
@@ -69,14 +75,32 @@ priv struct KeptStream {
     file_index: Option<u64>
 }
 
+/// Sources that are being asked about a title. Later ones have higher ids.
+priv struct Lookup {
+    id: u64
+    title: str
+    /// Lookups of a title that may share an answer have the same one.
+    era: u64
+    /// Somebody asked afresh, a link was refused or the sources changed since it began. What it finds
+    /// may be what they were about, so it is shown to whoever waits for it, and not kept.
+    is_stale: bool = false
+}
+
+/// A [[Lookup]], for whoever began it.
+@derive(Copy)
+priv struct Ticket { id: u64, era: u64 }
+
 priv struct WarmShelf {
     entries: Vec<Warm>
     /// By [[list_key]]. Kept apart from `entries`, so that neither pushes the other out.
     lists: Vec<KeptList>
     /// Keys being looked for, or about to be.
     pending: Set<str>
-    /// Goes up when the sources change. What was asked of the old ones is then not kept.
-    generation: u64
+    /// The lookups that aren't over.
+    out: Vec<Lookup>
+    last_id: u64
+    /// How often a source refused an address.
+    refusals: u64
     /// The screen that last asked for streams.
     caps: Option<CapsBody>
 }
@@ -91,7 +115,7 @@ pub struct Warmer {
 }
 
 pub fn Warmer.new() -> Warmer {
-    Warmer { jobs: std.sync.Channel.unbounded<WarmJob>(), shelf: std.sync.Mutex.new(WarmShelf { entries: [], lists: [], pending: [], generation: 0, caps: .None }) }
+    Warmer { jobs: std.sync.Channel.unbounded<WarmJob>(), shelf: std.sync.Mutex.new(WarmShelf { entries: [], lists: [], pending: [], out: [], last_id: 0, refusals: 0, caps: .None }) }
 }
 
 pub fn Warmer.close(move warmer: Warmer) {
@@ -112,7 +136,40 @@ priv fn find_warm(warmer: Warmer, key: str, now_ns: u64) -> Option<Warm> {
 }
 
 /// Forgets every stream found so far, and those being looked for. For when the sources changed.
-priv fn forget_warm(warmer: Warmer) { warmer.shelf.with { mut shelf => shelf.generation += 1; shelf.entries.clear(); shelf.lists.clear() } }
+priv fn forget_warm(warmer: Warmer) {
+    warmer.shelf.with { mut shelf =>
+        for l in mut shelf.out { l.is_stale = true }
+        shelf.entries.clear()
+        shelf.lists.clear()
+    }
+}
+
+/// Names a film or an episode, whatever the screen and the language.
+priv fn title_key(wanted: Wanted) -> str { "${wanted.kind} ${wanted.imdb_id} ${wanted.season} ${wanted.episode}" }
+
+/// Notes that a title is about to be looked for. To be called before the sources are read, and followed
+/// by [[end_lookup]]. With `fresh`, nothing about the title from before this moment is kept or shared.
+priv fn begin_lookup(warmer: Warmer, title: str, fresh: bool) -> Ticket {
+    warmer.shelf.with { mut shelf =>
+        if fresh {
+            for l in mut shelf.out { if l.title == title { l.is_stale = true } }
+            shelf.entries.retain { e => e.title != title }
+            shelf.lists.retain { l => l.title != title }
+        }
+        shelf.last_id += 1
+        let id = shelf.last_id
+        let era = if shelf.out.find({ l => l.title == title && !l.is_stale }) is .Some(l) { l.era } else { id }
+        shelf.out.push(Lookup { id, title: title.clone(), era })
+        Ticket { id, era }
+    }
+}
+
+priv fn end_lookup(warmer: Warmer, ticket: Ticket) { warmer.shelf.with { mut shelf => shelf.out.retain { l => l.id != ticket.id } } }
+
+/// What a lookup is about, unless it has gone stale.
+fn WarmShelf.title_of(shelf: WarmShelf, ticket: Ticket) -> Option<str> {
+    if shelf.out.find({ l => l.id == ticket.id && !l.is_stale }) is .Some(l) { .Some(l.title.clone()) } else { .None }
+}
 
 /// Only the screen counts: the language may have been meant for one title.
 priv fn remember_caps(warmer: Warmer, caps: CapsBody) {
@@ -187,29 +244,32 @@ priv enum WarmFailure { Library }
 priv fn warm(config: Config, state: State, job: WarmJob) needs {
     keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
 } fails { WarmFailure } {
-    // Read before the sources are, so that an edit in between is noticed.
-    let generation = state.warmer.shelf.with { shelf => shelf.generation }
-    let found = try {
+    try {
         let store = keeno.store.Store.open(keeno.store.db_path(config.data_dir))?
         defer keeno.store.Store.close(move store)
         let wanted = Wanted { language: job.language, ..what_to_find(mut store, job.body)? }
         // The library may have learned meanwhile that this is another title. Its streams don't belong under this key.
         if warm_key(wanted, job.body.client_caps) != job.key { return }
-        find_streams(config, state, mut store, job.body, wanted)?.result
+        let _ = find_streams(config, state, mut store, job.body, wanted, true)?
     } catch {
         // The title is gone.
         Refusal { .. } => return
         _ => fail .Library
     }
+}
+
+/// Keeps what was found ahead of time, for Play.
+priv fn keep_warm(warmer: Warmer, ticket: Ticket, key: str, result: keeno.net.racer.RaceResult, now_ns: u64) {
     // Files are looked up when they are needed: a drive can be unplugged in the meantime.
-    let streams = [s.clone() for s in found.streams if !(s.candidate.source_kind is .Local | .CachedLocal)]
+    let streams = [s.clone() for s in result.streams if !(s.candidate.source_kind is .Local | .CachedLocal)]
     if !streams.any({ s => s.candidate.is_instant() }) { return }
-    let now = std.sys.Clock.now()
-    state.warmer.shelf.with { mut shelf =>
-        if shelf.generation != generation { return }
-        shelf.entries.retain { e => e.key != job.key && e.since_ns + WARM_NS > now }
+    warmer.shelf.with { mut shelf =>
+        let title = shelf.title_of(ticket) ?? return
+        // Answers can overtake each other. The one that was asked for last counts.
+        if shelf.entries.any({ e => e.key == key && e.began > result.began }) { return }
+        shelf.entries.retain { e => e.key != key && e.since_ns + WARM_NS > now_ns }
         while shelf.entries.len() >= MAX_WARM { let _ = shelf.entries.try_remove(0) }
-        shelf.entries.push(Warm { key: job.key.clone(), streams, source_errors: found.source_errors.clone(), since_ns: now })
+        shelf.entries.push(Warm { key: key.clone(), title, streams, source_errors: result.source_errors.clone(), since_ns: now_ns, began: result.began })
     }
 }
 
@@ -235,9 +295,9 @@ priv fn find_list(warmer: Warmer, key: str, now_ns: u64) -> Option<Warm> {
     .Some(Warm { key: list.key.clone(), streams, source_errors: list.source_errors.clone(), since_ns: list.since_ns })
 }
 
-/// Keeps what every source said to a client with `caps`. `generation` is the shelf's from before the
-/// sources were read. Handing a list out doesn't make it last longer.
-priv fn keep_list(warmer: Warmer, key: str, result: keeno.net.racer.RaceResult, caps: keeno.core.models.ClientCaps, generation: u64, now_ns: u64) {
+/// Keeps what every source said to a client with `caps`, unless the lookup has gone stale. Handing a
+/// list out doesn't make it last longer.
+priv fn keep_list(warmer: Warmer, ticket: Ticket, key: str, result: keeno.net.racer.RaceResult, caps: keeno.core.models.ClientCaps, now_ns: u64) {
     // Files and copies are looked up when they are needed.
     let kept = [KeptStream {
         candidate: s.candidate.clone(), url: s.url.expose().to_owned(), info_hash: s.info_hash.clone(), addon_id: s.addon_id.clone()
@@ -250,11 +310,13 @@ priv fn keep_list(warmer: Warmer, key: str, result: keeno.net.racer.RaceResult, 
     if text.len() > MAX_LIST_BYTES { return }
     let room = MAX_LIST_BYTES - text.len()
     let list = KeptList {
-        key: key.clone(), streams: std.Redacted.new(text), source_errors: result.source_errors.clone(), since_ns: now_ns
-        lasts_ns: if is_whole { WARM_NS } else { PARTIAL_LIST_NS }
+        key: key.clone(), title: "", streams: std.Redacted.new(text), source_errors: result.source_errors.clone(), since_ns: now_ns
+        lasts_ns: if is_whole { WARM_NS } else { PARTIAL_LIST_NS }, began: result.began
     }
     warmer.shelf.with { mut shelf =>
-        if shelf.generation != generation { return }
+        list.title = shelf.title_of(ticket) ?? return
+        // Answers can overtake each other. The one that was asked for last counts.
+        if shelf.lists.any({ l => l.key == key && l.began > result.began }) { return }
         shelf.lists.retain { l => l.key != key && l.since_ns + l.lasts_ns > now_ns }
         let held: u64 = 0
         for l in shelf.lists { held += l.streams.expose().len() }
@@ -263,25 +325,28 @@ priv fn keep_list(warmer: Warmer, key: str, result: keeno.net.racer.RaceResult, 
     }
 }
 
-/// Forgets what was kept under any of `keys`, for a client that wants to hear it again.
-priv fn forget_keys(warmer: Warmer, keys: Vec<str>) {
-    warmer.shelf.with { mut shelf =>
-        shelf.entries.retain { e => !keys.contains(e.key) }
-        shelf.lists.retain { l => !keys.contains(l.key) }
-    }
-}
-
-/// Forgets everything kept that has a stream its source won't give any more, by its address or by its
-/// torrent's hash. The next look then finds new links.
+/// Forgets everything kept about the titles that have a stream its source won't give any more, by its
+/// address or by its torrent's hash. The next look then finds new links.
 priv fn forget_refused(state: State, named: std.Redacted<str>) {
     let what = named.expose().to_owned()
     if what.is_empty() { return }
+    // What was offered may have left the shelf since, while other links to the same title are there.
+    let titles: Set<str> = []
+    state.offers.with { offers => for o in offers { if is_called(o.stream, what) { titles.insert(o.sought.clone()) } } }
     // As it stands in the text of a list, quotes and all, so that no longer address matches.
     let quoted = std.json.encode(what)
     state.warmer.shelf.with { mut shelf =>
-        shelf.lists.retain { l => !l.streams.expose().contains(quoted) }
-        shelf.entries.retain { e => !e.streams.any({ s => std.Redacted.eq_str(s.url, what) || (s.info_hash ?? "") == what }) }
+        shelf.refusals += 1
+        // Any of them may be about to bring it back: a season's torrent is in the lists of all its episodes.
+        for l in mut shelf.out { l.is_stale = true }
+        for l in shelf.lists { if l.streams.expose().contains(quoted) { titles.insert(l.title.clone()) } }
+        for e in shelf.entries { if e.streams.any({ s => is_called(s, what) }) { titles.insert(e.title.clone()) } }
+        shelf.lists.retain { l => !titles.contains(l.title) }
+        shelf.entries.retain { e => !titles.contains(e.title) }
     }
     // TorBox's link to a torrent is used for a while, and this may be what was refused.
-    state.offers.with { mut offers => for o in mut offers { if (o.stream.info_hash ?? "") == what { o.link = .None } } }
+    state.offers.with { mut offers => for o in mut offers { if is_called(o.stream, what) { o.link = .None } } }
 }
+
+/// Whether `what` is the stream's address, or its torrent's hash.
+priv fn is_called(s: keeno.net.stremio.ResolvedStream, what: str) -> bool { std.Redacted.eq_str(s.url, what) || (s.info_hash ?? "") == what }
