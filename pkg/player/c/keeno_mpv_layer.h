@@ -26,26 +26,28 @@ enum {
 
 enum {
     KEENO_MPV_PAUSED = 1u << 0,
-    KEENO_MPV_EOF = 1u << 1,
+    KEENO_MPV_EOF = 1u << 1, // the film is over, and not only its stream: see end_error
     KEENO_MPV_SEEKING = 1u << 2,
     KEENO_MPV_BUFFERING = 1u << 3, // the viewer waits for the stream, or for it to be opened again
     KEENO_MPV_IDLE = 1u << 4,
     KEENO_MPV_MUTED = 1u << 5,
     KEENO_MPV_ON_SCREEN = 1u << 6, // mpv's video view is inside the app's window, or its PiP window
     KEENO_MPV_SUB_VISIBLE = 1u << 7, // the selected subtitle track, if any, is drawn
+    KEENO_MPV_FULLSCREEN = 1u << 8,  // the app's window has its own full-screen space
 };
 
 // Doubles are NaN while mpv has no value for them; tracks are 0 when off.
 typedef struct {
     double time_pos, duration, fps, volume, sub_delay, sub_scale, speed;
     int64_t width, height, cache_percent, audio_track, sub_track;
-    uint64_t tracks_rev;
+    uint64_t tracks_rev, chapters_rev;
     uint32_t flags, events_dropped;
+    int32_t end_error, http_status; // why the film failed: an MPV_ERROR_*, and what the server said, or 0
 } keeno_mpv_snapshot_t;
 
 enum {
     KEENO_MPV_EV_FILE_LOADED = 1,
-    KEENO_MPV_EV_END_FILE = 2, // detail: mpv_end_file_reason
+    KEENO_MPV_EV_END_FILE = 2, // detail: mpv_end_file_reason. ERROR also when a film was cut short
     KEENO_MPV_EV_PLAYBACK_RESTART = 3,
     KEENO_MPV_EV_PROPERTY_CHANGED = 4, // coalesced; never sent for time_pos alone
     KEENO_MPV_EV_REQUEST_FAILED = 5,   // a request made on the main thread failed later
@@ -61,7 +63,7 @@ typedef struct {
     int32_t detail, error;
 } keeno_mpv_event_t;
 
-enum { KEENO_MPV_TEXT_TRACKS = 0, KEENO_MPV_TEXT_HWDEC, KEENO_MPV_TEXT_VO, KEENO_MPV_TEXT_AF, KEENO_MPV_TEXT_SUB_ASS, KEENO_MPV_TEXT_COUNT };
+enum { KEENO_MPV_TEXT_TRACKS = 0, KEENO_MPV_TEXT_HWDEC, KEENO_MPV_TEXT_VO, KEENO_MPV_TEXT_AF, KEENO_MPV_TEXT_SUB_ASS, KEENO_MPV_TEXT_CHAPTERS, KEENO_MPV_TEXT_COUNT };
 
 // Attached players must be created on the main thread, once the app's window exists.
 int32_t keeno_mpv_create(uint32_t mode, uint64_t *id);

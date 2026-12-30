@@ -52,8 +52,11 @@ pub struct RawSnapshot {
     audio_track: i64 = 0
     sub_track: i64 = 0
     tracks_rev: u64 = 0
+    chapters_rev: u64 = 0
     flags: u32 = 0
     events_dropped: u32 = 0
+    end_error: i32 = 0
+    http_status: i32 = 0
 }
 
 /// `keeno_mpv_event_t`.
@@ -143,7 +146,8 @@ pub enum EndReason { Finished, Stopped, Quit, Failed, Redirected, Unknown }
 pub enum Event {
     FileLoaded
     /// `error` is an `mpv_error` code, `0` unless `reason` is `Failed`. A film that plays to its end
-    /// stays open on its last frame instead: see `Playback.ended`.
+    /// stays open on its last frame instead: see `Playback.ended`. One whose stream ends too soon has
+    /// `Failed`: see `Playback.last_error`.
     EndFile { reason: EndReason, error: i32 }
     /// Playback started, or resumed after a seek.
     PlaybackRestart
@@ -188,6 +192,14 @@ fn Event.from_raw(raw: RawEvent) -> Option<Event> {
     }
 }
 
+/// Why a film stopped before its end.
+@derive(Copy, std.Eq, std.Show)
+pub struct Failure {
+    pub error: Error
+    /// What the server answered, such as `403`, or `0` if it wasn't that.
+    pub http_status: i32 = 0
+}
+
 /// What the player is doing now. Times are in seconds, and `.None` until known.
 @derive(std.Eq, std.Show)
 pub struct Playback {
@@ -195,8 +207,14 @@ pub struct Playback {
     pub duration: Option<f64>
     pub fps: Option<f64>
     pub paused: bool
-    /// The film played to its end and is paused on the last frame.
+    /// The film played to its end and is paused on the last frame. Never set because a stream broke off
+    /// or a server refused to go on: that is `last_error`.
     pub ended: bool
+    /// The same as `ended`, for code that wants to say so.
+    pub ended_cleanly: bool = false
+    /// Why the film stopped before its end, until it plays again or another is loaded. The position is
+    /// where it stopped, or where the viewer wanted to go. `Player.play` or a seek opens it again there.
+    pub last_error: Option<Failure> = .None
     pub seeking: bool
     /// The film waits for its stream: `libmpv` paused it until enough has downloaded, `cache_percent`
     /// says how much has, or the stream went silent and is being opened again.
@@ -221,8 +239,12 @@ pub struct Playback {
     pub speed: f64 = 1.0
     /// Changes whenever `Player.list_tracks` does.
     pub tracks_rev: u64
+    /// Changes whenever the list behind `Player.chapters` does.
+    pub chapters_rev: u64 = 0
     /// Video is showing inside the app's window, or in Picture in Picture.
     pub on_screen: bool
+    /// The app's window is in full screen, however it got there. Always false for a headless player.
+    pub fullscreen: bool = false
     /// Events lost because nobody called `Player.next_event`.
     pub events_dropped: u32
 }
@@ -235,6 +257,15 @@ pub fn Playback.nothing() -> Playback {
     Playback { time_pos: .None, duration: .None, fps: .None, volume: .None, ..Playback.from_raw(raw) }
 }
 
+/// The volume as a whole number from `0` to `100`, and `100` until it is known.
+pub fn Playback.volume_percent(s: Playback) -> i32 { std.num.clamp(((s.volume ?? 100.0) + 0.5).to_i32(), 0, 100) }
+
+/// How much later subtitles show, in milliseconds; negative when earlier.
+pub fn Playback.sub_delay_ms(s: Playback) -> i64 { ms_of(s.sub_delay) }
+
+/// The nearest whole millisecond. NaN gives 0.
+priv fn ms_of(seconds: f64) -> i64 { (seconds * 1000.0 + if seconds < 0.0 { -0.5 } else { 0.5 }).to_i64() }
+
 fn Playback.from_raw(raw: RawSnapshot) -> Playback {
     Playback {
         time_pos: known(raw.time_pos)
@@ -242,6 +273,8 @@ fn Playback.from_raw(raw: RawSnapshot) -> Playback {
         fps: known(raw.fps)
         paused: raw.flags & 1 != 0
         ended: raw.flags & 2 != 0
+        ended_cleanly: raw.flags & 2 != 0
+        last_error: if raw.end_error < 0 { .Some(Failure { error: Error.from_code(raw.end_error), http_status: raw.http_status }) } else { .None }
         seeking: raw.flags & 4 != 0
         buffering: raw.flags & 8 != 0
         cache_percent: raw.cache_percent
@@ -257,7 +290,9 @@ fn Playback.from_raw(raw: RawSnapshot) -> Playback {
         sub_visible: raw.flags & 128 != 0
         speed: raw.speed
         tracks_rev: raw.tracks_rev
+        chapters_rev: raw.chapters_rev
         on_screen: raw.flags & 64 != 0
+        fullscreen: raw.flags & 256 != 0
         events_dropped: raw.events_dropped
     }
 }
@@ -300,6 +335,39 @@ pub fn parse_tracks(json: str) -> Vec<Track> fails { std.json.Bad } {
             selected: entry.bool_or("selected", false)?
             external: entry.bool_or("external", false)?
         })
+    }
+    out
+}
+
+/// One chapter of the loaded file.
+@derive(std.Eq, std.Show)
+pub struct Chapter {
+    /// Empty if the file doesn't name it.
+    pub title: str
+    pub start_ms: i64
+    /// Where the next chapter starts, or the film ends. The same as `start_ms` while that is unknown.
+    pub end_ms: i64
+}
+
+/// Films have a few dozen. A file that claims more than this is broken, or up to something.
+const MAX_CHAPTERS: u64 = 1_000
+
+/// Reads `libmpv`'s `chapter-list` JSON, at most `MAX_CHAPTERS` of it, in order of time.
+fn parse_chapters(json: str, duration: Option<f64>) -> Vec<Chapter> fails { std.json.Bad } {
+    let out: Vec<Chapter> = []
+    if json.is_empty() { return out }
+    let list = std.json.Cursor.new(std.bytes.of_str(json))
+    while out.len() < MAX_CHAPTERS && list.next_elem()? is .Some(entry) {
+        let start = std.num.max(ms_of(entry.field("time")?.as_f64()?), 0)
+        out.push(Chapter { title: entry.str_or("title", "")?, start_ms: start, end_ms: start })
+    }
+    out.sort_by { a, b => a.start_ms.cmp(b.start_ms) }
+    let end = ms_of(duration ?? 0.0)
+    let i = out.len()
+    while i > 0 {
+        i -= 1
+        out[i].end_ms = std.num.max(end, out[i].start_ms)
+        end = out[i].start_ms
     }
     out
 }
@@ -351,6 +419,9 @@ fn Player.set_patience(p: Player, seconds: f64) -> () needs { Mpv } fails { Erro
 /// `Playback.buffering` is set and the position, length and tracks stay as they were. If nothing helps,
 /// `Event.EndFile` with `EndReason.Failed` says so; `play` or a seek then tries afresh. Subtitles added
 /// with `Player.add_external_subtitle` don't survive this.
+///
+/// A film whose stream ends too soon, or whose server refuses to go on from where the viewer wants to
+/// be, fails like that at once.
 pub fn Player.load_url(p: Player, url: str) -> () needs { Mpv } fails { Error } {
     if url.is_empty() { fail .BadArgument }
     check(Mpv.player_command(p.id, "loadfile", url, ""))?
@@ -555,6 +626,14 @@ priv fn cached_text(p: Player, which: u32) -> str needs { Mpv } fails { Error } 
 /// The tracks of the loaded file.
 pub fn Player.list_tracks(p: Player) -> Vec<Track> needs { Mpv } fails { Error, std.json.Bad } {
     parse_tracks(cached_text(p, 0)?)?
+}
+
+/// The chapters of the loaded file, empty if it has none. Read from a cache, so it never waits for
+/// `libmpv`; `Playback.chapters_rev` says when to look again.
+pub fn Player.chapters(p: Player) -> Vec<Chapter> needs { Mpv } fails { Error } {
+    let (json, length) = (cached_text(p, 5)?, p.playback()?.duration)
+    // -9 is `MPV_ERROR_PROPERTY_FORMAT`.
+    parse_chapters(json, length) catch { std.json.Bad { .. } => fail .Mpv { code: -9 } }
 }
 
 /// The hardware decoder in use, such as `videotoolbox`. Empty or `no` when decoding in software.
