@@ -1,6 +1,6 @@
 /// The running app: one window that browses and plays, and the workers that fetch for it. The
-/// window's loop sleeps until input, an answer it is waiting for, or the next minute; with a film
-/// up and its controls hidden, it does not wake at all.
+/// window's loop sleeps until input, an answer it is waiting for, the next minute, or the next look
+/// for a brain that isn't there; with a film up and its controls hidden, it does not wake at all.
 namespace keeno.mac
 
 /// How often to look for answers while some are due.
@@ -108,6 +108,8 @@ pub fn App.shell(a: App, mut sh: ui.app.Shell<ui.app.Main, AppMsg>) {
     if a.due > a.syncs { sh.every("answers", std.time.millis(ANSWER_POLL_MS), .Poll) }
     else if a.syncs > 0 && browsing { sh.every("sync", std.time.seconds(SYNC_POLL_S), .Poll) }
     if browsing && !(a.state.brain is .Sample) { sh.every("minute", std.time.seconds(CLOCK_POLL_S), .Clock) }
+    // Never beside a film. The timer is gone while a try is out, so each wait starts when one failed.
+    if a.film.is_none() && a.state.looks_again_in() is .Some(wait) { sh.every("brain", std.time.seconds(wait.to_i64()), .FindBrain) }
     // No timer: a film with its controls hidden sleeps until a phone really asks for something.
     if a.bell is .Some(fd) { sh.fd(fd, .Poll) }
     if a.film is .Some(f) { f.wake_ups(mut sh, a.event_fd, { m => AppMsg.Player { msg: m } }) }
@@ -150,36 +152,66 @@ fn hang(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, AppMsg>, want: ArtWan
     }
 }
 
-/// Notes the window's size and how far its lists are scrolled, which says what pictures are in view.
+/// Notes what the window shows, and asks for a new frame once the wall needs rows that aren't drawn.
+/// It runs between the input and its frame, so scrolling shows no gap.
 fn look_at(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, AppMsg>) -> () needs { ui.WindowHost } {
-    if r.window(ui.app.MAIN) is .Some(w) { s.window_w = w.w; s.window_h = w.h }
+    let window = if r.window(ui.app.MAIN) is .Some(w) { ui.Size { w: w.w, h: w.h } } else { s.window() }
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
     let slot = r.take_slot(ix)
+    let stale = false
     if move slot is .Some(lw) {
-        s.wall_scroll = lw.session.scene.scroll_of(wall_id(s.discover.gen))
-        s.rows_scroll = lw.session.scene.scroll_of(library_id())
+        stale = s.look(lw.session.scene, window, lw.sh.window_display())
         r.restore_slot(ix, move lw)
     }
+    if stale { r.invalidate(ui.app.MAIN) }
+}
+
+/// Notes the size of the window and of its screen, and how far its lists are scrolled, which says what
+/// pictures are in view. True if only part of the wall is drawn, and for another width or other rows.
+fn AppState.look(mut s: AppState, scene: ui.Scene<AppMsg>, window: ui.Size, screen: Option<ui.DisplayMetrics>) -> bool {
+    let (was, drawn) = (s.window_w, s.wall_rows(s.window()))
+    if screen is .Some(m) { s.screen_h = std.simd.f32x4.to_array(m.frame)[3] }
+    s.window_w = window.w
+    s.window_h = window.h
+    s.wall_scroll = scene.scroll_of(wall_id(s.discover.gen))
+    s.rows_scroll = scene.scroll_of(library_id())
+    let needs = s.wall_rows(window)
+    s.tab is .Discover && (needs != drawn || needs is .Some(_) && window.w != was)
 }
 
 // ---------------------------------------------------------------- live
 
 /// Work for the background, and what comes back.
 /// `Hello` only leaves a connection open, and nothing comes back.
-enum Job { Ask { base: str, ask: BrainAsk }, Art { base: str, dir: Option<str>, want: ArtWant }, Hello { base: str } }
+enum Job { Ask { base: str, ask: BrainAsk }, Art { base: str, dir: Option<str>, want: ArtWant, wait: bool = false }, Hello { base: str } }
 /// `slow` says that the place of a slow request is free again.
 enum Done { Reply { reply: BrainReply, slow: bool = false }, Art { want: ArtWant, found: Option<Pixels> } }
 
-fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) -> () needs { keeno.net.HttpsClient, std.sys.Fs, std.sys.Random } {
+/// Does what comes in. A picture that the brain has yet to fetch goes on to `to_fetch`, whose workers
+/// have the time to wait for it. Here it would hold up those that are there.
+fn work(jobs: std.sync.Channel<Job>, to_fetch: std.sync.Channel<Job>, done: std.sync.Channel<Done>) -> () needs { keeno.net.HttpsClient, std.sys.Fs, std.sys.Random } {
     loop {
         let .Ok(job) = (try jobs.recv()) else { return }
+        // A closed channel still gives what is left in it. Dozens of pictures that nobody will see could
+        // keep the brain busy long after the window is gone.
+        if job is .Art { .. } && std.tasks.scope_cancelled() { continue }
         let result = match job {
             .Hello { base } => { say_hello(base); continue }
             .Ask { base, ask } => Done.Reply { reply: ask_brain(base, ask), slow: ask.is_slow() }
-            .Art { base, dir, want } => {
+            .Art { base, dir, want, wait } => {
                 let found: Option<Pixels> = .None
                 if dir is .Some(d) { found = art_from_dir(d, want) }
-                if found.is_none() { found = art_from_brain(base, want) }
+                if found.is_none() && wait { found = art_from_brain(base, want) }
+                else if found.is_none() {
+                    match cached_art(base, want) {
+                        .Here { picture } => found = .Some(picture)
+                        .NotYet => {
+                            if to_fetch.send(Job.Art { base: base.clone(), dir: .None, want: want.clone(), wait: true }).is_err() { return }
+                            continue
+                        }
+                        .Missing => {}
+                    }
+                }
                 Done.Art { want: want.clone(), found }
             }
         }
@@ -199,7 +231,7 @@ layer Apart: keeno.net.HttpsClient needs { keeno.net.HttpsClient } {
 }
 
 fn work_apart(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) -> () needs { keeno.net.HttpsClient, std.sys.Fs, std.sys.Random } {
-    provide { Apart } { work(jobs, done) }
+    provide { Apart } { work(jobs, jobs, done) }
 }
 
 /// A title to warm, at the brain of that moment.
@@ -225,6 +257,7 @@ pub fn run_app(brain_url: str, art_dir: Option<str>) -> u8 needs {
 } {
     let jobs = std.sync.Channel.unbounded<Job>()
     let pictures = std.sync.Channel.unbounded<Job>()
+    let to_fetch = std.sync.Channel.unbounded<Job>()
     let done = std.sync.Channel.unbounded<Done>()
     let warm = std.sync.Channel.unbounded<Warming>()
     let brains = std.sync.Channel.unbounded<str>()
@@ -234,15 +267,19 @@ pub fn run_app(brain_url: str, art_dir: Option<str>) -> u8 needs {
     let bell: Option<std.os.Fd> = (try open_bell()).ok()
     let code: u8 = 0
     // Three at once, so that a slow source doesn't hold up Home. Pictures have workers of their own:
-    // Home's shelves want dozens, and a search or a dossier shouldn't queue behind them.
+    // Home's shelves want dozens, and a search or a dossier shouldn't queue behind them. So do the
+    // pictures that the brain has to fetch first, or a slow picture host would hold up all the others.
     scope {
-        let a = fork { work(jobs, done) }
-        let b = fork { work(jobs, done) }
-        let c = fork { work(jobs, done) }
+        let a = fork { work(jobs, to_fetch, done) }
+        let b = fork { work(jobs, to_fetch, done) }
+        let c = fork { work(jobs, to_fetch, done) }
         let d = fork { warm_up(warm) }
-        let p = fork { work(pictures, done) }
-        let q = fork { work(pictures, done) }
-        let r = fork { work(pictures, done) }
+        let p = fork { work(pictures, to_fetch, done) }
+        let q = fork { work(pictures, to_fetch, done) }
+        let r = fork { work(pictures, to_fetch, done) }
+        let u = fork { work(to_fetch, to_fetch, done) }
+        let v = fork { work(to_fetch, to_fetch, done) }
+        let w = fork { work(to_fetch, to_fetch, done) }
         let quit = std.tasks.scope_token()
         let e = fork { if bell is .Some(b) { follow(brains, orders, b, quit) } }
         // What waits for addons and the online catalog has workers of its own as well: three pages
@@ -253,6 +290,7 @@ pub fn run_app(brain_url: str, art_dir: Option<str>) -> u8 needs {
         // Nobody waits for the rest: requests under way stop with the window.
         std.sync.Channel.close(jobs)
         std.sync.Channel.close(pictures)
+        std.sync.Channel.close(to_fetch)
         std.sync.Channel.close(warm)
         std.sync.Channel.close(brains)
         std.sync.Channel.close(slow)
@@ -266,6 +304,9 @@ pub fn run_app(brain_url: str, art_dir: Option<str>) -> u8 needs {
         let _ = (move p).join()
         let _ = (move q).join()
         let _ = (move r).join()
+        let _ = (move u).join()
+        let _ = (move v).join()
+        let _ = (move w).join()
     }
     if move bell is .Some(b) { std.sys.Net.close_quiet(move b) }
     std.sync.Channel.release(move warm)
@@ -274,6 +315,7 @@ pub fn run_app(brain_url: str, art_dir: Option<str>) -> u8 needs {
     std.sync.Channel.release(move slow)
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move pictures)
+    std.sync.Channel.release(move to_fetch)
     std.sync.Channel.release(move done)
     code
 }

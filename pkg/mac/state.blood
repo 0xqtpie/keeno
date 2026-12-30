@@ -433,7 +433,9 @@ pub struct DiscoverState {
 }
 
 /// The posters to show.
-pub fn DiscoverState.shown(d: DiscoverState) -> Vec<FilmCard> { [f.clone() for f in d.items if d.query.is_empty() || d.kind.admits(f)] }
+pub fn DiscoverState.shown(d: DiscoverState) -> Vec<FilmCard> { [f.clone() for f in d.items if d.shows(f)] }
+
+fn DiscoverState.shows(d: DiscoverState, f: FilmCard) -> bool { d.query.is_empty() || d.kind.admits(f) }
 
 /// `Popular Movies`, `Top Rated Series` or `Movies of 2024`.
 pub fn DiscoverState.title(d: DiscoverState) -> str {
@@ -616,6 +618,14 @@ pub struct AppState {
     pub now_sec: i64 = 0
     pub brain: BrainLink = .Sample
     pub brain_url: str = DEFAULT_BRAIN
+    /// The app is asking whether a brain is there. One that hangs takes seconds to fail, and the next
+    /// try waits for that.
+    pub looking: bool = false
+    /// Counts those tries, and saves of Setup, so that an answer to an earlier one, perhaps from
+    /// another address, is told from the current one's.
+    pub look_gen: u64 = 0
+    /// Tries that failed since a brain last answered.
+    pub missed: u64 = 0
     /// What the screen the window is on can show.
     pub caps: keeno.core.models.ClientCaps = keeno.core.models.ClientCaps.dell_sdr()
     /// What Play is waiting for. Without a path, for a version to play; without a `media_id` either,
@@ -645,6 +655,8 @@ pub struct AppState {
     /// The window's size, for lists that are scrolled from here and for which pictures are in view.
     pub window_w: f32 = 1280.0
     pub window_h: f32 = 800.0
+    /// The height of the screen it is on, or 0 until that is known.
+    pub screen_h: f32 = 0.0
     /// How far Discover's wall and the Library's rows are scrolled, in points.
     pub wall_scroll: f32 = 0.0
     pub rows_scroll: f32 = 0.0
@@ -743,6 +755,8 @@ pub enum AppMsg {
     Poll
     /// The minute on the clock changed.
     Clock
+    /// Time to look for the brain again.
+    FindBrain
     Brain { reply: BrainReply }
     /// The brain's event feed asks for something. The running app takes what is for the player.
     Feed { event: FeedEvent }
@@ -768,8 +782,29 @@ pub fn AppState.opening(brain_url: str) -> AppState {
     s.channels = []
     s.brain = .Connecting
     s.brain_url = clean_base(brain_url)
-    s.outbox = [Effect.Ask { ask: .Profiles }]
+    s.start_look()
     s
+}
+
+/// The longest wait between two looks for a brain, in seconds.
+const LONGEST_LOOK_S: u64 = 5
+
+/// Seconds until the app looks for a brain again, or nothing if it has no reason to. Every second at
+/// first, since one that is starting up is there soon, and less often the longer there is none.
+fn AppState.looks_again_in(s: AppState) -> Option<u64> {
+    if !(s.brain is .Offline) || s.setup.is_some() || s.looking { return .None }
+    .Some(std.num.min(1 + s.missed / 5, LONGEST_LOOK_S))
+}
+
+/// Asks whether a brain is there by now. Setup finds its own.
+fn AppState.look_for_brain(mut s: AppState) {
+    if s.looks_again_in().is_some() { s.start_look() }
+}
+
+fn AppState.start_look(mut s: AppState) {
+    s.looking = true
+    s.look_gen += 1
+    s.outbox.push(.Ask { ask: .Profiles { gen: s.look_gen } })
 }
 
 pub fn AppState.home(s: AppState) -> view HomeData { s.homes[s.profile.index()] }
@@ -1173,10 +1208,11 @@ pub fn update(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
             s.now_min = now_min
             s.now_sec = now_sec
             s.no_room = []
-            // A brain that starts later is found within a minute.
-            if s.brain is .Offline && s.setup.is_none() { s.outbox.push(.Ask { ask: .Profiles }) }
+            // Beside a small film nothing else looks for a brain.
+            s.look_for_brain()
             if s.dossier.clone() is .Some(d) && d.cache is .Copying { s.ask(.CheckCache { media_id: d.film.id.clone(), gen: s.dossier_gen }) }
         }
+        .FindBrain => s.look_for_brain()
         .ClearNotice { seq } => { if seq == s.notice_seq { s.notice = "" } }
         .Brain { reply } => s.heard(move reply, mut c)
         .Feed { event } => s.told(event, mut c)
@@ -1396,6 +1432,7 @@ pub fn AppState.discover_years(s: AppState) -> Vec<u32> {
 fn AppState.load_grid(mut s: AppState) {
     let d = s.discover.clone()
     s.discover = DiscoverState { kind: d.kind, catalog_kind: d.catalog_kind, list: d.list, genre: d.genre.clone(), query: d.query.clone(), whose: s.who(), begun: true, gen: d.gen + 1 }
+    s.wall_scroll = 0.0
     if d.query.is_empty() { s.ask_page() } else { s.ask_grid() }
 }
 
@@ -1457,6 +1494,7 @@ fn AppState.expand_search(mut s: AppState) {
     s.tab = .Discover
     let d = s.discover.clone()
     s.discover = DiscoverState { kind: .All, catalog_kind: d.catalog_kind, list: d.list, genre: d.genre.clone(), query: std.text.trim(o.query), items: films, whose: s.who(), begun: true, gen: d.gen + 1 }
+    s.wall_scroll = 0.0
     s.ask_grid()
 }
 
@@ -1468,6 +1506,7 @@ fn AppState.type_in_grid(mut s: AppState, text: str, mut c: ui.Cmds<AppMsg>) {
     if words == words_of(d.query) { s.discover.query = text.clone(); return }
     // What was found for the last query stays up as far as it fits this one. The catalog's page goes.
     s.discover = DiscoverState { kind: if d.query.is_empty() { .All } else { d.kind }, skip: 0, more: false, query: text.clone(), items: [f.clone() for f in d.items if !d.query.is_empty() && f.has_words(words)], loading: s.can_ask(), asked: false, note: "", gen: d.gen + 1, ..d }
+    s.wall_scroll = 0.0
     let here = s.known_for(text)
     s.discover.add(here)
     if s.can_ask() { c.after(std.time.millis(SEARCH_PAUSE_MS), .GridAsk { gen: s.discover.gen }) }
@@ -2000,7 +2039,10 @@ fn AppState.save_setup(mut s: AppState) {
         next.saving = true
         s.brain_url = clean_base(f.brain_url)
         s.brain = .Connecting
-        s.outbox.push(.Ask { ask: .Setup { form: f.clone() } })
+        // Whatever a try that is still out hears, it is no longer about this address.
+        s.looking = false
+        s.look_gen += 1
+        s.outbox.push(.Ask { ask: .Setup { form: f.clone(), gen: s.look_gen } })
     }
     s.setup = .Some(next)
 }

@@ -99,16 +99,21 @@ fn shown_art(s: AppState) -> Vec<ArtWant> {
 /// Which of `n` titles are in view in a list `across` titles wide, then those a window further down,
 /// then those a window further up.
 priv fn in_view(n: u64, across: u64, row_h: f32, scroll: f32, window_h: f32) -> Vec<u64> {
-    let rows = (n + across - 1) / across
-    // A row can be cut at both ends. The list is less tall than the window, so this is never too few.
-    let tall = (std.num.max(window_h, 0.0) / row_h).to_u64() + 1
-    let first = std.num.min((std.num.max(scroll, 0.0) / row_h).to_u64(), rows - std.num.min(rows, tall))
-    let above = first - std.num.min(first, tall)
+    let (above, first, end) = rows_near((n + across - 1) / across, row_h, scroll, window_h)
     let out: Vec<u64> = []
-    for (from, to) in [(first, first + 2 * tall), (above, first)] {
+    for (from, to) in [(first, end), (above, first)] {
         for i in std.num.min(from * across, n)..std.num.min(to * across, n) { out.push(i) }
     }
     out
+}
+
+/// Of `rows` rows: the first one a window above those in view, the first one in view, and the end of
+/// those a window below. A list that got shorter is about to stop at its new end, so this does too.
+fn rows_near(rows: u64, row_h: f32, scroll: f32, window_h: f32) -> (u64, u64, u64) {
+    // A row can be cut at both ends. The list is less tall than the window, so this is never too few.
+    let tall = (std.num.max(window_h, 0.0) / row_h).to_u64() + 1
+    let first = std.num.min((std.num.max(scroll, 0.0) / row_h).to_u64(), rows - std.num.min(rows, tall))
+    (first - std.num.min(first, tall), first, std.num.min(first + 2 * tall, rows))
 }
 
 /// The series on the open channel.
@@ -252,16 +257,32 @@ pub fn art_from_dir(dir: str, want: ArtWant) -> Option<Pixels> needs { std.sys.F
     .None
 }
 
+/// What the brain says about a picture it was asked for without waiting. One that is not there yet is
+/// not the same as none.
+enum ArtAnswer { Here { picture: Pixels }, NotYet, Missing }
+
 /// Asks the brain for a film's picture: its backdrop, or for a film without one its poster. For the
-/// grid it is the other way round. `framed` makes a thumbnail of either.
+/// grid it is the other way round. `framed` makes a thumbnail of either. The brain may have to fetch
+/// it first, and this waits for that.
 pub fn art_from_brain(base: str, want: ArtWant) -> Option<Pixels> needs { keeno.net.HttpsClient } {
+    if ask_for_art(base, want, true) is .Here { picture } { .Some(picture) } else { .None }
+}
+
+/// [[art_from_brain]] for a picture that the brain has already, or else the news that it doesn't. A
+/// brain from before `cached` ignores that, and fetches the picture at once.
+fn cached_art(base: str, want: ArtWant) -> ArtAnswer needs { keeno.net.HttpsClient } { ask_for_art(base, want, false) }
+
+priv fn ask_for_art(base: str, want: ArtWant, wait: bool) -> ArtAnswer needs { keeno.net.HttpsClient } {
     for variant in if want.poster { ["poster_md", "backdrop_hd"] } else { ["backdrop_hd", "poster_md"] } {
-        let req = keeno.net.Request.get(art_url(base, want.id, variant))
+        let url = art_url(base, want.id, variant)
+        let req = keeno.net.Request.get(if wait { url } else { "$url?cached=1" })
         req.max_bytes = MAX_FILE
-        let .Ok(res) = (try keeno.net.HttpsClient.send(req)) else { return .None }
-        if res.status == 200 && framed(res.body.view_of(), want) is .Some(p) { return .Some(p) }
+        req.is_slow = wait
+        let .Ok(res) = (try keeno.net.HttpsClient.send(req)) else { return .Missing }
+        if res.status == 204 { return .NotYet }
+        if res.status == 200 && framed(res.body.view_of(), want) is .Some(p) { return .Here { picture: p } }
     }
-    .None
+    .Missing
 }
 
 /// Decodes a JPEG or PNG and cuts its middle out in the film's shape. A damaged file is no picture.
