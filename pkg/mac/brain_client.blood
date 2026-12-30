@@ -363,6 +363,7 @@ priv struct StreamWire {
     summary: Option<str>
     languages: Option<Vec<str>>
     multi_audio: Option<bool>
+    quality: Option<str>
 }
 
 @derive(std.Json)
@@ -885,12 +886,18 @@ priv fn token_in(path: str) -> str {
     rest[..std.text.find_byte_from(rest, 0, { b => b == '/' || b == '?' || b == '#' }) ?? rest.len()].clone()
 }
 
+/// How sharp a `resolution_label` is, for comparing two.
+fn sharpness(label: str) -> u64 { match label { "4K" => 4, "1080P" => 3, "720P" => 2, "SD" => 1, _ => 0 } }
+
+/// What `StreamOption.source` says of a copy the brain keeps.
+const SSD_SOURCE: str = "SSD cache"
+
 priv fn stream_of(w: StreamWire) -> StreamOption {
     StreamOption {
         token: w.stream_token.clone() ?? w.token.clone() ?? token_in(w.play_path.clone() ?? "")
         resolution: resolution_label(small(.Some(w.width)), small(.Some(w.height)))
         hdr: match w.hdr_format { "hdr10" => "HDR10", "hdr10+" => "HDR10+", "hlg" => "HLG", "dv5" | "dv7" | "dv8" => "DV", _ => "" }
-        source: match w.source { "local" => "This Mac", "torbox" => "TorBox", "stremio_addon" => "Addon", "live" => "Live", _ => "SSD cache" }
+        source: match w.source { "local" => "This Mac", "torbox" => "TorBox", "stremio_addon" => "Addon", "live" => "Live", _ => SSD_SOURCE }
         instant: w.instant
         playable: w.playable
         release: w.title.clone()
@@ -901,6 +908,7 @@ priv fn stream_of(w: StreamWire) -> StreamOption {
         summary: w.summary.clone() ?? ""
         languages: w.languages.clone() ?? []
         multi_audio: w.multi_audio ?? false
+        cam: (w.quality.clone() ?? "") == "cam"
     }
 }
 
@@ -984,6 +992,7 @@ fn AppState.heard(mut s: AppState, move reply: BrainReply, mut c: ui.Cmds<AppMsg
             }
             if d.film.kept { fuller.kept = true; fuller.place = .Ssd }
             next.film = fuller
+            next.detailed = true
             if film.series { next.seeking_streams = false }
             s.dossier = .Some(next)
             if film.series { s.list_episodes(episodes) }
@@ -1094,17 +1103,24 @@ fn AppState.heard_streams(mut s: AppState, media_id: str, episode_id: Option<str
         for i in 0..next.streams.len() { if next.streams[i].can_start() { next.selected = i; break } }
         if next.streams.is_empty() { next.problem = "No source has this ${if d.film.series { "episode" } else { "film" }} right now." }
         s.dossier = .Some(next)
+        // Play was pressed meanwhile, and waits for this.
+        if s.pending_play.clone() is .Some(p) && p.sheet == gen { s.end_list(p, streams, none_plays(p.title, streams), mut c) }
         return
     }
     let .Some(p) = s.pending_play.clone() else { return }
     if p.gen != gen || p.media_id != media_id || p.episode_id != episode_id { return }
-    s.pending_play = .None
-    for o in streams {
-        if !o.can_start() { continue }
-        s.outbox.push(.Play { film: s.from_stream(p, o) })
+    let best = streams.find({ o => o.can_start() })
+    if !s.awaits_list(p) {
+        if best is .Some(o) { s.start(p, o); return }
+        // In a dossier the list had nothing either, or failed.
+        let problem = if p.sheet > 0 && s.dossier is .Some(d) { d.problem.clone() } else { "" }
+        s.pending_play = .None
+        s.tell(if streams.is_empty() && !problem.is_empty() { problem } else { none_plays(p.title, streams) }, mut c)
         return
     }
-    s.tell(if streams.is_empty() { "No source has ${p.title} right now." } else { "No version of ${p.title} can play on this Mac." }, mut c)
+    // `update` starts it as soon as it may.
+    s.pending_play = .Some(Playable { quick_due: false, held: best.clone(), ..p.clone() })
+    if best.is_none() { s.tell(still_looking(p.title), mut c) }
 }
 
 fn AppState.heard_failure(mut s: AppState, topic: Topic, reason: str, gen: u64, mut c: ui.Cmds<AppMsg>) {
@@ -1130,17 +1146,21 @@ fn AppState.heard_failure(mut s: AppState, topic: Topic, reason: str, gen: u64, 
                 s.setup = .Some(next)
             }
         }
-        // Only the dossier that asked. What Play waits for is another request's to end.
+        // Only the dossier that asked, and what waits in it. Anything else Play waits for is another
+        // request's to end.
         .Streams => {
             if s.dossier is .Some(d) && gen == s.dossier_gen {
                 let next = d.clone()
                 next.seeking_streams = false
                 next.problem = reason.clone()
                 s.dossier = .Some(next)
+                if s.pending_play.clone() is .Some(p) && p.sheet == gen { s.end_list(p, [], reason, mut c) }
             }
         }
         .Resolve => {
-            if s.pending_play is .Some(p) && p.gen == gen { s.pending_play = .None; s.tell(reason, mut c) }
+            let .Some(p) = s.pending_play.clone() else { return }
+            if p.gen != gen { return }
+            if s.awaits_list(p) { s.pending_play = .Some(Playable { quick_due: false, ..p.clone() }); s.tell(still_looking(p.title), mut c) } else { s.pending_play = .None; s.tell(reason, mut c) }
         }
         // A film's versions come from another request. A series has nothing to show without this one.
         .Media => {
