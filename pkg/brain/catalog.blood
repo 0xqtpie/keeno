@@ -25,20 +25,17 @@ priv const QUIET_WAIT_MS: u32 = 10_000
 /// the episodes that are there already are worth showing.
 priv const MORE_WAIT_MS: u32 = 4_000
 
-/// Requests that may wait for such a list at a time. Far fewer than the server has workers, so that
-/// Home and the player never queue behind a catalog that hangs. A search asks twice, and macOS opens at
-/// most six connections to one host, so with more than three some would time out waiting for a turn.
-priv const MAX_WAITING: u64 = 3
+/// Searches that may ask Cinemeta at a time, and as many pages of Discover. Together they leave half the
+/// server's workers to Home and the player, however long Cinemeta takes. They also fit into the six
+/// connections macOS opens to one host, since a search asks twice.
+priv const MAX_ASKING: u64 = 2
 
-/// How long one more request, a page of Discover, may wait for its turn. Searches mostly end sooner.
-priv const TURN_WAIT_MS: i64 = 1_000
+/// How soon one that has to give way does: 50 milliseconds.
+priv const WATCH_NS: u64 = 50_000_000
 
-/// How long to do without those lists after one kept somebody waiting for nothing: 15 seconds. It is
-/// also how long searching again may not help yet, so it is short.
+/// How long to do without searches and pages, from the start of a request that Cinemeta left without an
+/// answer: 15 seconds. Longer, and searching again after an outage wouldn't help for too long.
 priv const PAUSE_NS: u64 = 15_000_000_000
-
-/// A failure sooner than this, half a second, kept nobody waiting, and the next request may try again.
-priv const QUICK_NS: u64 = 500_000_000
 
 /// What [[Catalog.miss]] calls Cinemeta as a whole.
 priv const ONLINE: str = "online"
@@ -57,6 +54,9 @@ priv struct Popular { films: PopularList = PopularList {}, series: PopularList =
 /// What a list said about a title, so that its picture and details need no further question.
 priv struct Glimpse { kind: keeno.core.MediaKind, poster_url: Option<str>, backdrop_url: Option<str> }
 
+/// A search or a page that is asking now. No other has the same `number`.
+priv struct Asking { what: str, number: u64 }
+
 /// Why adding a title failed.
 priv enum AddFailure { Refused(Refusal), Library(keeno.store.Error) }
 
@@ -73,10 +73,13 @@ pub struct Catalog {
     priv pages: std.sync.Mutex<Vec<cache.Cache<str, DiscoverPage>>>
     /// What searches found, in at most one cache.
     priv searches: std.sync.Mutex<Vec<cache.Cache<str, CatalogHits>>>
-    /// A permit for each request that may wait for a list.
-    priv waiting: std.sync.Semaphore
-    /// A permit for the one request that may wait for such a permit.
-    priv next: std.sync.Semaphore
+    /// The searches that are asking now, oldest first, and the pages of Discover.
+    priv searching: std.sync.Mutex<Vec<Asking>>
+    priv browsing: std.sync.Mutex<Vec<Asking>>
+    /// How many have asked so far.
+    priv asked: std.sync.Atomic<u64>
+    /// When Cinemeta last answered one of them.
+    priv answered_ns: std.sync.Atomic<u64>
     /// Holds a permit when [[run_catalog]] should look now.
     priv wanted: std.sync.Semaphore
     /// Requests for the same thing at the same time ask once.
@@ -87,19 +90,23 @@ pub fn Catalog.new() -> Catalog {
     Catalog {
         popular: std.sync.Mutex.new(Popular {}), known: std.sync.Mutex.new<Map<str, Glimpse>>([])
         misses: std.sync.Mutex.new<Map<str, u64>>([]), hydrated: std.sync.Mutex.new<Map<str, u64>>([])
-        pages: std.sync.Mutex.new(new_pages()), searches: std.sync.Mutex.new(new_searches()), waiting: std.sync.Semaphore.new(MAX_WAITING), next: std.sync.Semaphore.new(1)
+        pages: std.sync.Mutex.new(new_pages()), searches: std.sync.Mutex.new(new_searches())
+        searching: std.sync.Mutex.new<Vec<Asking>>([]), browsing: std.sync.Mutex.new<Vec<Asking>>([])
+        asked: std.sync.Atomic.new<u64>(0), answered_ns: std.sync.Atomic.new<u64>(0)
         wanted: std.sync.Semaphore.new(0), flights: std.sync.SingleFlight.new()
     }
 }
 
 pub fn Catalog.close(move catalog: Catalog) {
-    let Catalog { popular, known, misses, hydrated, pages, searches, waiting: _, next: _, wanted: _, flights } = move catalog
+    let Catalog { popular, known, misses, hydrated, pages, searches, searching, browsing, asked: _, answered_ns: _, wanted: _, flights } = move catalog
     let _ = std.sync.Mutex.into_inner(move popular)
     let _ = std.sync.Mutex.into_inner(move known)
     let _ = std.sync.Mutex.into_inner(move misses)
     let _ = std.sync.Mutex.into_inner(move hydrated)
     let _ = std.sync.Mutex.into_inner(move pages)
     let _ = std.sync.Mutex.into_inner(move searches)
+    let _ = std.sync.Mutex.into_inner(move searching)
+    let _ = std.sync.Mutex.into_inner(move browsing)
     std.sync.SingleFlight.release(move flights)
 }
 
@@ -138,33 +145,61 @@ fn Catalog.wake(catalog: Catalog) { if catalog.wanted.available_permits() == 0 {
 
 // ---------------------------------------------------------------- lists somebody waits for
 
-/// What `work` got from Cinemeta. `.None` without asking while enough others wait, or shortly after
-/// Cinemeta kept somebody waiting for nothing. With `is_patient`, one request at a time waits a moment
-/// for its turn.
-fn ask_for_list<T>(state: State, is_patient: bool, work: () -> T) -> Option<T> needs { std.sys.Clock } {
-    if state.catalog.is_missed(ONLINE, std.sys.Clock.now()) || !state.catalog.take_turn(is_patient) { return .None }
-    defer state.catalog.waiting.release(1)
-    // Cinemeta may have failed the one before.
-    if state.catalog.is_missed(ONLINE, std.sys.Clock.now()) { return .None }
-    .Some(work())
+/// A place among those `asking` for something to ask Cinemeta for `what`, as a number for
+/// [[leave_place]]. There always is one at once: the last thing somebody typed or chose is what they
+/// want to see. If too many are asking, the one most like it gives way, which is likely the same query
+/// a letter ago, and does without Cinemeta's titles. `.None` during the pause that [[Catalog.ask]] starts.
+fn Catalog.take_place(catalog: Catalog, asking: std.sync.Mutex<Vec<Asking>>, what: str) -> Option<u64> needs { std.sys.Clock } {
+    if catalog.is_missed(ONLINE, std.sys.Clock.now()) { return .None }
+    let number = catalog.asked.fetch_add(1, .Relaxed)
+    asking.with { mut all =>
+        if all.len() >= MAX_ASKING { let _ = all.try_remove(most_like(all, what)) }
+        all.push(Asking { what: what.clone(), number })
+    }
+    .Some(number)
 }
 
-/// Takes a permit to wait for a list, if there is one.
-priv fn Catalog.take_turn(catalog: Catalog, is_patient: bool) -> bool {
-    if catalog.waiting.try_acquire_one() { return true }
-    if !is_patient || !catalog.next.try_acquire_one() { return false }
-    defer catalog.next.release(1)
-    catalog.waiting.acquire_timeout(1, std.time.millis(TURN_WAIT_MS))
+/// Gives the place back, if it still is there.
+fn leave_place(asking: std.sync.Mutex<Vec<Asking>>, number: u64) { asking.with { mut all => all.retain { a => a.number != number } } }
+
+/// Cancels the requests under `token` once their place went to another. Returns when `token` is
+/// cancelled, by whoever.
+fn watch_place(asking: std.sync.Mutex<Vec<Asking>>, number: u64, token: std.tasks.CancelToken) needs { std.tasks.Tasks } {
+    while !token.wait_timeout(WATCH_NS) {
+        let is_there = asking.with { all => all.any { a => a.number == number } }
+        if !is_there { token.cancel() }
+    }
 }
 
-/// What one `request` for a list got. If it failed and took its time, [[ask_for_list]] pauses. Others
-/// that ran beside it don't count: a slow answer is an answer.
-fn time_request(state: State, request: () -> Option<Vec<keeno.net.cinemeta.CinemetaMeta>>) -> Option<Vec<keeno.net.cinemeta.CinemetaMeta>> needs { std.sys.Clock } {
+/// The position of the one that begins most like `what`. Of equals, the oldest.
+priv fn most_like(all: Vec<Asking>, what: str) -> u64 {
+    let wanted = std.bytes.of_str(what)
+    let best: u64 = 0
+    let most: u64 = 0
+    for i in 0..all.len() {
+        let .Some(a) = all.get_view(i) else { continue }
+        let other = std.bytes.of_str(a.what)
+        let same: u64 = 0
+        while same < wanted.len() && other.get_cloned(same) == wanted.get_cloned(same) { same += 1 }
+        if same > most { best = i; most = same }
+    }
+    best
+}
+
+/// What one request got, or `.None`. One that Cinemeta left without an answer for as long as it may take
+/// starts a pause, unless Cinemeta answered another one meanwhile: then it is only slow.
+fn Catalog.ask(
+    catalog: Catalog, token: std.tasks.CancelToken, request: () -> Result<Vec<keeno.net.cinemeta.CinemetaMeta>, keeno.net.cinemeta.Error>
+) -> Option<Vec<keeno.net.cinemeta.CinemetaMeta>> needs { std.sys.Clock, std.tasks.Tasks } {
     let started = std.sys.Clock.now()
-    let titles = request()
-    let now = std.sys.Clock.now()
-    if titles is .None && now - started >= QUICK_NS { state.catalog.miss(ONLINE, now + PAUSE_NS) }
-    titles
+    match request() {
+        .Ok(titles) => { catalog.answered_ns.store(std.sys.Clock.now(), .Relaxed); .Some(titles.clone()) }
+        .Err(why) => {
+            let is_silent = why == .Network { error: .TimedOut } && !token.is_cancelled()
+            if is_silent && catalog.answered_ns.load(.Relaxed) <= started { catalog.miss(ONLINE, started + PAUSE_NS) }
+            .None
+        }
+    }
 }
 
 // ---------------------------------------------------------------- ids

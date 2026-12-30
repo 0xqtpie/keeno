@@ -15,10 +15,6 @@ priv const PAGE_LEN: u64 = 40
 /// likely more, and with fewer that was the end.
 priv const FULL_PAGE: u64 = 30
 
-/// How long both halves of a page may take together. The Mac app gives up after ten seconds, and a page
-/// may have waited a second for its turn.
-priv const PAGE_WAIT_MS: u32 = 8_000
-
 /// One page as Cinemeta told it. What the library knows is added to each answer.
 priv struct DiscoverPage {
     titles: Vec<keeno.net.cinemeta.CinemetaMeta>
@@ -73,7 +69,7 @@ priv fn query_number(req: http.Request, name: str, fallback: u64, least: u64, mo
 /// be `year`, whose `genre` is a year, or `imdbRating`. With `profile_id`, titles of the library have that
 /// profile's progress. Without an answer from Cinemeta the first page is the library's.
 priv fn get_discover(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
-    keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs
+    keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
 } fails { Refusal, keeno.store.Error } {
     let kind = checked_media_kind(query_param(req, "kind") ?? "movie")?
     let catalog = query_param(req, "catalog") ?? "top"
@@ -85,7 +81,7 @@ priv fn get_discover(config: Config, state: State, mut store: keeno.store.Store,
     let viewer: Option<str> = if query_param(req, "profile_id") is .Some(id) { .Some(find_profile(mut store, id)?.id) } else { .None }
 
     let library = store.list_media()?
-    let page = find_page(config, state, kind, catalog, genre, skip, limit)
+    let page = find_page(config, state.catalog, kind, catalog, genre, skip, limit)
     let items: Vec<Card> = []
     let has_more = false
     let next_skip = skip
@@ -117,31 +113,38 @@ priv fn add_progress(mut store: keeno.store.Store, profile_id: str, mut items: V
 }
 
 /// A page from the cache or else from Cinemeta. `.None` if Cinemeta is switched off or didn't answer.
-/// Trying again helps, if need be after the pause in [[ask_for_list]].
+/// Trying again helps, if need be after the pause that [[Catalog.ask]] starts.
 priv fn find_page(
-    config: Config, state: State, kind: keeno.core.MediaKind, catalog: str, genre: Option<str>, skip: u64, limit: u64
-) -> Option<DiscoverPage> needs { keeno.net.HttpsClient, std.sys.Clock } {
+    config: Config, known: Catalog, kind: keeno.core.MediaKind, catalog: str, genre: Option<str>, skip: u64, limit: u64
+) -> Option<DiscoverPage> needs { keeno.net.HttpsClient, std.sys.Clock, std.tasks.Tasks } {
     if !config.enable_cinemeta { return .None }
     let key = "${media_kind_name(kind)}/$catalog/${genre ?? ""}/$skip/$limit"
-    if state.catalog.kept_page(key, std.sys.Clock.now()) is .Some(page) { return .Some(page) }
-    let (page, is_whole) = ask_for_list(state, true, { => fetch_page(state, config.cinemeta, kind, catalog, genre, skip, limit) }) ?? return .None
-    if is_whole && page is .Some(p) { state.catalog.keep_page(key, p, std.sys.Clock.now()) }
+    if known.kept_page(key, std.sys.Clock.now()) is .Some(page) { return .Some(page) }
+    let place = known.take_place(known.browsing, key) ?? return .None
+    defer leave_place(known.browsing, place)
+    let (page, is_whole) = scope {
+        let token = std.tasks.scope_token()
+        let watch = fork { watch_place(known.browsing, place, token) }
+        let found = fetch_page(known, token, config.cinemeta, kind, catalog, genre, skip, limit)
+        token.cancel()
+        let _ = (move watch).join()
+        found
+    }
+    if is_whole && page is .Some(p) { known.keep_page(key, p, std.sys.Clock.now()) }
     page
 }
 
 /// A page from Cinemeta, and whether it came whole.
 priv fn fetch_page(
-    state: State, cinemeta: keeno.net.cinemeta.CinemetaConfig, kind: keeno.core.MediaKind, catalog: str, genre: Option<str>, skip: u64, limit: u64
-) -> (Option<DiscoverPage>, bool) needs { keeno.net.HttpsClient, std.sys.Clock } {
-    let started = std.sys.Clock.now()
-    let titles = time_request(state, { => fetch_part(cinemeta, kind, catalog, genre, skip, limit) }) ?? return (.None, false)
+    known: Catalog, token: std.tasks.CancelToken, cinemeta: keeno.net.cinemeta.CinemetaConfig, kind: keeno.core.MediaKind, catalog: str, genre: Option<str>, skip: u64, limit: u64
+) -> (Option<DiscoverPage>, bool) needs { keeno.net.HttpsClient, std.sys.Clock, std.tasks.Tasks } {
+    let titles = known.ask(token, { => try keeno.net.cinemeta.fetch_catalog_page(cinemeta, kind, catalog, genre, skip.to_u32(), limit) }) ?? return (.None, false)
     let is_whole = true
     let consumed = titles.len()
     let next = skip + consumed
     if titles.len() >= FULL_PAGE && titles.len() < limit && next <= std.u32.MAX.to_u64() {
         // One answer is shorter than the page asked for, and the client goes on after the whole page.
-        let rest = keeno.net.cinemeta.CinemetaConfig { timeout_ms: time_left_ms(cinemeta.timeout_ms, std.sys.Clock.now() - started), ..cinemeta.clone() }
-        match time_request(state, { => fetch_part(rest, kind, catalog, genre, next, limit) }) {
+        match known.ask(token, { => try keeno.net.cinemeta.fetch_catalog_page(cinemeta, kind, catalog, genre, next.to_u32(), limit) }) {
             .Some(more) => {
                 let seen: Set<str> = []
                 for t in titles { seen.insert(t.imdb_id.clone()) }
@@ -155,17 +158,4 @@ priv fn fetch_page(
         }
     }
     (.Some(DiscoverPage { has_more: titles.len() >= limit || !is_whole, titles, consumed }), is_whole)
-}
-
-/// How long the second half of a page may take when the first took `spent_ns`.
-priv fn time_left_ms(timeout_ms: u32, spent_ns: u64) -> u32 {
-    let spent = std.num.min(spent_ns / 1_000_000, PAGE_WAIT_MS.to_u64() - 1_000).to_u32()
-    std.num.min(timeout_ms, PAGE_WAIT_MS - spent)
-}
-
-/// The titles in one answer, or `.None` without one.
-priv fn fetch_part(
-    cinemeta: keeno.net.cinemeta.CinemetaConfig, kind: keeno.core.MediaKind, catalog: str, genre: Option<str>, skip: u64, limit: u64
-) -> Option<Vec<keeno.net.cinemeta.CinemetaMeta>> needs { keeno.net.HttpsClient } {
-    match try keeno.net.cinemeta.fetch_catalog_page(cinemeta, kind, catalog, genre, skip.to_u32(), limit) { .Ok(titles) => .Some(titles), .Err(_) => .None }
 }
