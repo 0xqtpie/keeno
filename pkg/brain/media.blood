@@ -37,6 +37,10 @@ priv const MAX_READERS: u64 = 64
 /// that stops reading well before that, so this only finds players that left before the first byte.
 priv const ABANDONED_NS: u64 = 300_000_000_000
 
+/// Players remembered that hung up before their file was open. The server has far fewer requests under
+/// way than this, so none is forgotten while a worker still has it.
+priv const MAX_LEFT: u64 = 256
+
 /// How long a file counts as playing after it was last read: half an hour, for a film that is paused.
 priv const PLAYING_NS: u64 = 1_800_000_000_000
 
@@ -75,6 +79,9 @@ priv struct Desk {
     /// The requests that wait for a filler, the longest wait first.
     priv due: Vec<u64>
     priv reading: Vec<Reading>
+    /// Requests that ended without a reader, the latest last. A worker may still be opening the file,
+    /// or not have started yet.
+    priv left: Vec<u64>
     /// When each file was last asked for or closed, by path.
     priv last_used: Map<str, u64>
 }
@@ -88,7 +95,7 @@ pub struct Readers {
 
 pub fn Readers.new() -> Readers {
     Readers {
-        desk: std.sync.Mutex.new(Desk { readers: Vec.new_linear<Reader>(), due: [], reading: [], last_used: [] })
+        desk: std.sync.Mutex.new(Desk { readers: Vec.new_linear<Reader>(), due: [], reading: [], left: [], last_used: [] })
         asks: std.sync.Channel.unbounded<u64>()
     }
 }
@@ -96,7 +103,7 @@ pub fn Readers.new() -> Readers {
 pub fn Readers.close(move readers: Readers) needs { std.sys.Fs } {
     let Readers { desk, asks } = move readers
     std.sync.Channel.release(move asks)
-    let Desk { readers: open, due: _, reading: _, last_used: _ } = std.sync.Mutex.into_inner(move desk)
+    let Desk { readers: open, due: _, reading: _, left: _, last_used: _ } = std.sync.Mutex.into_inner(move desk)
     close_all(move open)
 }
 
@@ -144,6 +151,8 @@ priv fn wanted(req: http.Request, size: u64) -> Option<Wanted> {
 /// Sends the file at `path`, or the range of it that `req` asks for. `.None` if it can't be read.
 /// `path` must have been checked already.
 pub fn Readers.answer(readers: Readers, meta: http.RequestMeta, req: http.Request, path: str) -> Option<http.Outcome> needs { std.sys.Clock, std.sys.Fs } {
+    // Somebody who drags through a film leaves a trail of these, and the drive has better things to do.
+    if has_left(readers, meta.request_id) { return .Some(.Abort) }
     // Opened here, on a worker's thread, because a drive that is asleep takes seconds.
     let file = std.sys.Fs.open(path, .ReadNonBlock) catch { std.sys.IoError { .. } => return .None }
     let (size, drive): (u64, u64) = match (try std.sys.Fs.stat_fd(file)) {
@@ -181,17 +190,20 @@ pub fn Readers.answer(readers: Readers, meta: http.RequestMeta, req: http.Reques
     let at = range.start + first.len()
     let head = long_head(range.status, kind, content_range)
     if !is_readable || head is .None { std.sys.Fs.close_quiet(move file); return .None }
-    let is_open = readers.desk.with { mut d =>
-        if d.readers.len_linear() >= MAX_READERS { std.sys.Fs.close_quiet(move file); return false }
+    let refusal: Option<http.Outcome> = readers.desk.with { mut d =>
+        // Nobody would ever take it off the desk again.
+        if d.left.contains(meta.request_id) { std.sys.Fs.close_quiet(move file); return .Some(.Abort) }
+        if d.readers.len_linear() >= MAX_READERS {
+            std.sys.Fs.close_quiet(move file)
+            return .Some(.Reply(http.Response.status(503).with_header("Retry-After", "1")))
+        }
         d.readers.push_linear(Reader {
             request_id: meta.request_id, path: path.clone(), drive, file: .Some(move file), sending: move first, sent: 0
-            ahead: std.bytes.Bytes.new(), is_due: true, is_broken: false, at, end: range.end, used_ns: now
+            ahead: std.bytes.Bytes.new(), is_due: false, is_broken: false, at, end: range.end, used_ns: now
         })
-        d.due.push(meta.request_id)
-        true
+        .None
     }
-    if !is_open { return .Some(.Reply(http.Response.status(503).with_header("Retry-After", "1"))) }
-    let _ = readers.asks.try_send(meta.request_id)
+    if move refusal is .Some(outcome) { return .Some(move outcome) }
     .Some(.Pull { head: head ?? http.ResponseHead.new(range.status), flight: http.FlightId.new(meta.request_id) })
 }
 
@@ -222,9 +234,7 @@ priv fn next_chunk(readers: Readers, request_id: u64, mut out: std.bytes.Bytes) 
     let now = std.sys.Clock.now()
     let (step, is_newly_due): (http.PullStep, bool) = readers.desk.with { mut d =>
         let i = position(d.readers, request_id) ?? return (.Abort, false)
-        if d.readers[i].sent == d.readers[i].sending.len() {
-            // Ending cleanly would pass off a file that became shorter as the whole of it.
-            if d.readers[i].ahead.is_empty() { return (if d.readers[i].is_broken { .Abort } else { .Wait }, false) }
+        if d.readers[i].sent == d.readers[i].sending.len() && !d.readers[i].ahead.is_empty() {
             d.readers[i].sending = std.mem.replace(mut d.readers[i].ahead, std.bytes.Bytes.new())
             d.readers[i].sent = 0
         }
@@ -232,13 +242,19 @@ priv fn next_chunk(readers: Readers, request_id: u64, mut out: std.bytes.Bytes) 
         let to = std.num.min(from + CHUNK, d.readers[i].sending.len())
         out.push_bytes(d.readers[i].sending.view_range(from, to))
         d.readers[i].sent = to
-        d.readers[i].used_ns = now
+        if to > from { d.readers[i].used_ns = now }
         let is_all_read = d.readers[i].at >= d.readers[i].end
-        if is_all_read && d.readers[i].ahead.is_empty() && to == d.readers[i].sending.len() { return (.Done, false) }
-        if is_all_read || d.readers[i].is_due || d.readers[i].is_broken || !d.readers[i].ahead.is_empty() { return (.More, false) }
-        d.readers[i].is_due = true
-        d.due.push(request_id)
-        (.More, true)
+        let is_all_sent = to == d.readers[i].sending.len() && d.readers[i].ahead.is_empty()
+        // Only from here on is it certain that somebody is there to read ahead for.
+        let is_newly_due = !is_all_read && d.readers[i].ahead.is_empty() && !d.readers[i].is_due && !d.readers[i].is_broken
+        if is_newly_due {
+            d.readers[i].is_due = true
+            d.due.push(request_id)
+        }
+        if is_all_read && is_all_sent { return (.Done, false) }
+        if to > from { return (.More, is_newly_due) }
+        // Ending cleanly would pass off a file that became shorter as the whole of it.
+        (if d.readers[i].is_broken { .Abort } else { .Wait }, is_newly_due)
     }
     if is_newly_due { let _ = readers.asks.try_send(request_id) }
     step
@@ -310,6 +326,18 @@ priv fn position(readers: Vec<Reader>, request_id: u64) -> Option<u64> {
     .None
 }
 
+/// Whether the player hung up before its file was open.
+priv fn has_left(readers: Readers, request_id: u64) -> bool { readers.desk.with { d => d.left.contains(request_id) } }
+
+/// Remembers that `request_id` ended, unless it has a reader, which [[finish]] takes care of.
+priv fn note_left(readers: Readers, request_id: u64) {
+    readers.desk.with { mut d =>
+        if position(d.readers, request_id) is .Some(_) { return }
+        d.left.push(request_id)
+        if d.left.len() > MAX_LEFT { let _ = d.left.try_remove(0) }
+    }
+}
+
 priv fn finish(readers: Readers, request_id: u64) needs { std.sys.Clock, std.sys.Fs } {
     let now = std.sys.Clock.now()
     let taken: Option<Reader> = readers.desk.with { mut d =>
@@ -348,12 +376,15 @@ pub fn watch(readers: Readers, stop: std.sync.WaitFlag) needs { std.sys.Clock, s
 }
 
 /// The network thread's side of [[Readers.answer]], in front of an exchange that does everything else.
-pub layer Files(readers: Readers): http.Exchange needs { http.Exchange, std.sys.Clock, std.sys.Fs } {
+/// `play_route` is the id of the route that answers with it.
+pub layer Files(readers: Readers, play_route: u32): http.Exchange needs { http.Exchange, std.sys.Clock, std.sys.Fs } {
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
         next_chunk(readers, flight.raw(), mut out)
     }
 
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        // `http.TestServer` has no connections, and gives every request the same id.
+        if meta.route_id == play_route && meta.conn_id.gen != 0 { note_left(readers, meta.request_id) }
         finish(readers, meta.request_id)
         http.Exchange.on_close(meta, reason)
     }

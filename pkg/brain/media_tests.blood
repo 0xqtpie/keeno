@@ -178,3 +178,75 @@ test "a player can hang up while its film is being read" {
         assert readers.desk.with { d => d.reading.is_empty() && d.due.is_empty() }
     }
 }
+
+/// Answers with the film at `path`. The request's id is what the `Id` header says, as `http.TestServer`
+/// gives every request the same one.
+priv layer Cinema(readers: Readers, path: str): http.Exchange needs { std.sys.Clock, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/film", 0)? }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let request_id: u64 = std.num.parse_u64(req.header("id") ?? "") ?? 0
+        readers.answer(http.RequestMeta { request_id, ..meta }, req, path) ?? .Abort
+    }
+}
+
+/// What the network thread does when the connection of `request_id` closes.
+priv fn hang_up(readers: Readers, request_id: u64) needs { std.sys.Clock, std.sys.Fs } {
+    note_left(readers, request_id)
+    finish(readers, request_id)
+}
+
+priv fn drag_through(readers: Readers, path: str, is_reading: std.sync.Shared<std.sync.Atomic<bool>>, gate: std.sync.Shared<std.sync.Atomic<bool>>) needs {
+    std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+} fails { http.RouteConflict } {
+    provide { Cinema(readers, path) } {
+        let server = http.TestServer.new(http.Config {})?
+        // Gone before a worker had time for it: the drive is left alone.
+        hang_up(readers, 1)
+        let _ = server.call(http.TestReq.get("/film").header("Id", "1"))
+        assert !is_reading.with({ b => b.load(.Acquire) }) && readers.count() == 0
+
+        // Gone while the drive wakes up.
+        scope {
+            let leaving = fork {
+                while !is_reading.with({ b => b.load(.Acquire) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+                hang_up(readers, 2)
+                gate.with { b => b.store(true, .Release) }
+            }
+            let _ = server.call(http.TestReq.get("/film").header("Id", "2"))
+            std.tasks.Task.join_ok(move leaving)
+        }
+        assert readers.count() == 0 && !fill_next(readers)
+
+        // One that stays is read ahead for once the server sends it something, and not before.
+        let _ = server.call(http.TestReq.get("/film").header("Id", "3"))
+        assert readers.count() == 1 && !fill_next(readers)
+        let sent = std.bytes.Bytes.new()
+        assert next_chunk(readers, 3, mut sent) == .More && fill_next(readers)
+        assert held(readers, 3) == CHUNK + AHEAD
+        hang_up(readers, 3)
+        assert readers.count() == 0 && !has_left(readers, 3)
+    }
+}
+
+test "a player that hangs up before its film is open leaves no reader behind" {
+    let is_reading = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move is_reading)
+    let gate = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move gate)
+    provide { Bench, SlowDrive(is_reading.share(), gate.share()) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-media")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.write(temp.join("film"), film_bytes(MAX_WHOLE + AHEAD))?
+        let readers = Readers.new()
+        defer Readers.close(move readers)
+        drag_through(readers, temp.join("film"), is_reading, gate)?
+    }
+}
+
+test "only so many players that hung up are remembered" {
+    let readers = Readers.new()
+    for id in 1..=MAX_LEFT + 1 { note_left(readers, id) }
+    assert !has_left(readers, 1) && has_left(readers, 2) && has_left(readers, MAX_LEFT + 1)
+    provide { std.sys.MemFs } { readers.close() }
+}

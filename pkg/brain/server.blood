@@ -112,6 +112,15 @@ pub struct Stopped { pub why: str }
 pub fn Bound.serve(move bound: Bound, config: keeno.brain.api.Config, signals: std.sys.SignalWatcher) needs {
     keeno.brain.api.Services, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Signals
 } fails { Stopped } {
+    let state = keeno.brain.api.State.new()
+    defer keeno.brain.api.State.close(move state)
+    serve_with(move bound, config, state, signals)?
+}
+
+/// [[Bound.serve]] with a state that outlasts it.
+pub fn serve_with(move bound: Bound, config: keeno.brain.api.Config, state: keeno.brain.api.State, signals: std.sys.SignalWatcher) needs {
+    keeno.brain.api.Services, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Signals
+} fails { Stopped } {
     // Made before the server is taken apart, so that a failure here still gives the port back.
     let pool = http.WorkerPool.new(http.WorkerConfig {
         offload: http.OffloadOptions { max_in_flight: MAX_IN_FLIGHT, retry_after_secs: .Some(1) }
@@ -122,8 +131,6 @@ pub fn Bound.serve(move bound: Bound, config: keeno.brain.api.Config, signals: s
     defer pool.release()
     let Bound { server, handle } = move bound
     defer handle.release()
-    let state = keeno.brain.api.State.new()
-    defer keeno.brain.api.State.close(move state)
     let stop = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move stop)
     let is_over = std.sync.WaitFlag.new()
@@ -132,9 +139,14 @@ pub fn Bound.serve(move bound: Bound, config: keeno.brain.api.Config, signals: s
 }
 
 /// The id of the route that `keeno.brain.matchmaker` upgrades.
-pub fn match_socket_route() -> u32 {
+pub fn match_socket_route() -> u32 { id_of(.MatchSocket) }
+
+/// The id of the route that `keeno.brain.media` sends films on.
+pub fn play_route() -> u32 { id_of(.PlayStream) }
+
+priv fn id_of(wanted: keeno.brain.api.Route) -> u32 {
     let id: u32 = 0
-    for (_, _, route) in keeno.brain.api.routes() { if route == .MatchSocket { return id }; id += 1 }
+    for (_, _, route) in keeno.brain.api.routes() { if route == wanted { return id }; id += 1 }
     id
 }
 
@@ -170,7 +182,7 @@ priv fn run_until_signal(
             let warming_2 = fork { keeno.brain.api.run_warmer(config, state, stop) }
             let browsing = fork { keeno.brain.api.run_catalog(config, state, stop) }
             let served = try {
-                provide { http.WorkerLane.FromPool(pool), http.PipeLane.None, http.Ticker.None, ApiExchange, keeno.brain.media.Files(state.readers), keeno.brain.matchmaker.Sockets(state.matches, match_socket_route()) } {
+                provide { http.WorkerLane.FromPool(pool), http.PipeLane.None, http.Ticker.None, ApiExchange, keeno.brain.media.Files(state.readers, play_route()), keeno.brain.matchmaker.Sockets(state.matches, match_socket_route()) } {
                     server.run_on_signals(signals) catch {
                         std.sys.IoError { kind, .. } => fail Stopped { why: "the network failed: $kind" }
                         e => fail Stopped { why: "two routes clash: $e" }
@@ -182,6 +194,8 @@ priv fn run_until_signal(
             state.readers.stop_filling()
             state.matches.wake()
             state.catalog.wake()
+            // Now rather than with the state, which is never closed if a drive hangs.
+            let ending = fork { state.hls.end_for_good() }
             let _ = (move working).join()
             let _ = (move following).join()
             let _ = (move matching).join()
@@ -192,6 +206,7 @@ priv fn run_until_signal(
             let _ = (move warming_1).join()
             let _ = (move warming_2).join()
             let _ = (move browsing).join()
+            let _ = (move ending).join()
             is_over.notify_all()
             let _ = (move leaving).join()
             served?
