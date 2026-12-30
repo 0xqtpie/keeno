@@ -2,6 +2,7 @@ namespace keeno.brain.api
 
 // Pre-warming: looks for a title's streams before anybody presses Play, so that Play finds them ready.
 // A client asks for it when somebody lingers on a title, and a channel does for the episode after next.
+// Full lists are kept here too, so that opening a title again doesn't ask every source again.
 
 /// Titles whose streams are kept at once. The oldest go first.
 priv const MAX_WARM: u64 = 64
@@ -11,6 +12,16 @@ priv const MAX_WARM_WAITING: u64 = 32
 
 /// How long streams stay good: five minutes. The links in them expire, so they are not kept for longer.
 priv const WARM_NS: u64 = 300_000_000_000
+
+/// How long a full list stays good: two minutes, for going back and forth between titles.
+priv const LIST_NS: u64 = 120_000_000_000
+
+/// The same when a source failed, or when nothing in it both starts at once and plays on the client that
+/// asked: thirty seconds. The source may be back by then, or TorBox may have finished the film.
+priv const PARTIAL_LIST_NS: u64 = 30_000_000_000
+
+/// Memory for full lists: 16 MB. One addon alone may send 1,000 streams. The oldest go first.
+priv const MAX_LIST_BYTES: u64 = 16_000_000
 
 /// [[ResolveRequest]] without `fast`, which it always is.
 @derive(std.Json)
@@ -39,8 +50,33 @@ priv struct Warm {
     since_ns: u64
 }
 
+/// What every source had to say about one title. Its streams are one text of [[KeptStream]]s, because
+/// thousands of small strings that come and go with lists leave gaps in memory that are never used again.
+priv struct KeptList {
+    key: str
+    streams: std.Redacted<str>
+    source_errors: Vec<keeno.net.racer.SourceError>
+    since_ns: u64
+    lasts_ns: u64
+}
+
+/// A [[keeno.net.stremio.ResolvedStream]] with its address in the clear, which only [[KeptList]] may hold.
+@derive(std.Json)
+priv struct KeptStream {
+    candidate: keeno.core.models.StreamCandidate
+    url: str
+    info_hash: Option<str>
+    addon_id: str
+    binge_group: Option<str>
+    file_index: Option<u64>
+}
+
 priv struct WarmShelf {
     entries: Vec<Warm>
+    /// By [[list_key]]. Kept apart from `entries`, so that neither pushes the other out.
+    lists: Vec<KeptList>
+    /// Goes up whenever lists are let go. One that was being looked for by then isn't kept or shared.
+    era: u64
     /// Keys being looked for, or about to be.
     pending: Set<str>
     /// Goes up when the sources change. What was asked of the old ones is then not kept.
@@ -59,7 +95,7 @@ pub struct Warmer {
 }
 
 pub fn Warmer.new() -> Warmer {
-    Warmer { jobs: std.sync.Channel.unbounded<WarmJob>(), shelf: std.sync.Mutex.new(WarmShelf { entries: [], pending: [], generation: 0, caps: .None }) }
+    Warmer { jobs: std.sync.Channel.unbounded<WarmJob>(), shelf: std.sync.Mutex.new(WarmShelf { entries: [], lists: [], era: 0, pending: [], generation: 0, caps: .None }) }
 }
 
 pub fn Warmer.close(move warmer: Warmer) {
@@ -80,7 +116,10 @@ priv fn find_warm(warmer: Warmer, key: str, now_ns: u64) -> Option<Warm> {
 }
 
 /// Forgets every stream found so far, and those being looked for. For when the sources changed.
-priv fn forget_warm(warmer: Warmer) { warmer.shelf.with { mut shelf => shelf.generation += 1; shelf.entries.clear() } }
+priv fn forget_warm(warmer: Warmer) {
+    warmer.shelf.with { mut shelf => shelf.generation += 1; shelf.entries.clear() }
+    let_go(warmer)
+}
 
 /// Only the screen counts: the language may have been meant for one title.
 priv fn remember_caps(warmer: Warmer, caps: CapsBody) {
@@ -178,5 +217,70 @@ priv fn warm(config: Config, state: State, job: WarmJob) needs {
         shelf.entries.retain { e => e.key != job.key && e.since_ns + WARM_NS > now }
         while shelf.entries.len() >= MAX_WARM { let _ = shelf.entries.try_remove(0) }
         shelf.entries.push(Warm { key: job.key.clone(), streams, source_errors: found.source_errors.clone(), since_ns: now })
+    }
+}
+
+// ---------------------------------------------------------------- full lists
+
+/// [[warm_key]] of a full list from exactly these sources, as they are set up now. An edit so never
+/// gets a list of the old ones, even if another program made it. A digest, because it holds credentials.
+priv fn list_key(wanted: Wanted, caps: CapsBody, sources: StreamSources) -> str {
+    let parts: Vec<str> = [warm_key(wanted, caps)]
+    for addon in sources.addons { parts.push("$addon ${addon.manifest_url.expose()}") }
+    if sources.torbox is .Some(torbox) { parts.push("$torbox ${torbox.api_key.expose()}") }
+    std.text.to_hex(std.hash.blake3(std.bytes.of_str(std.text.join(parts, "\n"))).to_vec())
+}
+
+/// Lets go of every list. For when a link is asked for: whether it works, only the player hears, and
+/// somebody who opens the title again may do so because it didn't. Lists of other titles can hold it too,
+/// as a season's torrent is in those of all its episodes.
+priv fn let_go(warmer: Warmer) {
+    warmer.shelf.with { mut shelf =>
+        shelf.era += 1
+        shelf.lists.clear()
+    }
+}
+
+/// To be read before the sources are, for [[keep_list]].
+priv fn list_era(warmer: Warmer) -> u64 { warmer.shelf.with { shelf => shelf.era } }
+
+/// The full list for `key`, while it is good.
+priv fn find_list(warmer: Warmer, key: str, now_ns: u64) -> Option<Warm> {
+    let list = warmer.shelf.with { shelf => shelf.lists.find({ l => l.key == key && l.since_ns + l.lasts_ns > now_ns }) } ?? return .None
+    let kept = std.json.decode<Vec<KeptStream>>(list.streams.expose()) ?? return .None
+    let streams = [keeno.net.stremio.ResolvedStream {
+        candidate: k.candidate.clone(), url: std.Redacted.new(k.url.clone()), info_hash: k.info_hash.clone(), addon_id: k.addon_id.clone()
+        binge_group: k.binge_group.clone(), file_index: k.file_index
+    } for k in kept]
+    .Some(Warm { key: list.key.clone(), streams, source_errors: list.source_errors.clone(), since_ns: list.since_ns })
+}
+
+/// Keeps what every source said to a client with `caps` who asked at `since_ns`, unless lists were let go
+/// since `era`. Handing a list out doesn't make it last longer.
+priv fn keep_list(warmer: Warmer, era: u64, key: str, result: keeno.net.racer.RaceResult, caps: keeno.core.models.ClientCaps, since_ns: u64) {
+    // Files and copies are looked up when they are needed.
+    let kept = [KeptStream {
+        candidate: s.candidate.clone(), url: s.url.expose().to_owned(), info_hash: s.info_hash.clone(), addon_id: s.addon_id.clone()
+        binge_group: s.binge_group.clone(), file_index: s.file_index
+    } for s in result.streams if !(s.candidate.source_kind is .Local | .CachedLocal)]
+    // Whoever finds nothing and looks again wants the sources to be asked again.
+    if kept.is_empty() { return }
+    let is_whole = result.source_errors.is_empty() && kept.any({ k => k.candidate.is_instant() && keeno.core.ranker.pick_best([k.candidate.clone()], caps) is .Some(_) })
+    let text = std.json.encode(kept)
+    if text.len() > MAX_LIST_BYTES { return }
+    let room = MAX_LIST_BYTES - text.len()
+    let list = KeptList {
+        key: key.clone(), streams: std.Redacted.new(text), source_errors: result.source_errors.clone(), since_ns
+        lasts_ns: if is_whole { LIST_NS } else { PARTIAL_LIST_NS }
+    }
+    warmer.shelf.with { mut shelf =>
+        if shelf.era != era { return }
+        // Answers can overtake each other. The one that was asked for last counts.
+        if shelf.lists.any({ l => l.key == key && l.since_ns > since_ns }) { return }
+        shelf.lists.retain { l => l.key != key && l.since_ns + l.lasts_ns > since_ns }
+        let held: u64 = 0
+        for l in shelf.lists { held += l.streams.expose().len() }
+        while held > room && shelf.lists.try_remove(0) is .Some(oldest) { held -= oldest.streams.expose().len() }
+        shelf.lists.push(list)
     }
 }
