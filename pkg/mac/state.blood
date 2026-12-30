@@ -563,8 +563,12 @@ pub struct Playable {
     pub language: str = ""
     /// Which press of Play this is, by `AppState.play_gen`.
     pub gen: u64 = 0
-    /// The dossier it waits in while that still looks for versions, by `AppState.dossier_gen`. 0 elsewhere.
+    /// The dossier it waits in for a version, by `AppState.dossier_gen`. 0 elsewhere.
     pub sheet: u64 = 0
+    /// There, whether the brain has yet to say what can start right now.
+    pub quick_due: bool = false
+    /// There, a version that could start, while the list may have a better one.
+    pub held: Option<StreamOption> = .None
 }
 
 /// Whether this waits for its channel to pick an episode.
@@ -614,7 +618,7 @@ pub struct AppState {
     /// What the screen the window is on can show.
     pub caps: keeno.core.models.ClientCaps = keeno.core.models.ClientCaps.dell_sdr()
     /// What Play is waiting for. Without a path, for a version to play; without a `media_id` either,
-    /// for its channel to pick an episode. With one, for a better version than that.
+    /// for its channel to pick an episode.
     pub pending_play: Option<Playable> = .None
     /// Counts presses of Play. Only the answer to the latest one may start or stop anything.
     pub play_gen: u64 = 0
@@ -946,7 +950,13 @@ pub fn AppState.hits(s: AppState, query: str) -> Vec<Hit> {
 
 /// Applies one input.
 pub fn update(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
+    // Before as well: a film that starts closes the dossier by itself.
     s.drop_left_sheet()
+    apply(mut s, move msg, mut c)
+    s.drop_left_sheet()
+}
+
+priv fn apply(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
     match move msg {
         .Go { tab } => {
             s.tab = tab
@@ -1179,7 +1189,7 @@ pub fn update(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
         .PlayWaits { gen, settle } => {
             let .Some(p) = s.pending_play.clone() else { return }
             if p.gen != gen { return }
-            if settle { s.end_wait(p, [], mut c) } else { s.tell("Still looking for versions of ${p.title}.", mut c) }
+            if !settle { s.tell(still_looking(p.title), mut c) } else if p.held is .Some(o) { s.start(p, o) }
         }
         .Brain { reply } => s.heard(move reply, mut c)
         .Feed { event } => s.told(event, mut c)
@@ -1259,8 +1269,13 @@ fn AppState.supersede_play(mut s: AppState) {
 
 /// Stops waiting in a dossier that was left: its film must not start over whatever is on screen now.
 fn AppState.drop_left_sheet(mut s: AppState) {
-    if s.pending_play is .Some(p) && p.sheet > 0 && (s.dossier.is_none() || p.sheet != s.dossier_gen) { s.pending_play = .None }
+    let .Some(p) = s.pending_play else { return }
+    if p.sheet == 0 || (s.dossier.is_some() && p.sheet == s.dossier_gen) { return }
+    if s.notice == still_looking(p.title) { s.notice = "" }
+    s.pending_play = .None
 }
+
+fn still_looking(title: str) -> str { "Still looking for versions of $title." }
 
 /// Stops waiting for a channel that is no longer listed.
 fn AppState.drop_lost_wait(mut s: AppState) {
@@ -1502,7 +1517,8 @@ fn AppState.play_selected(mut s: AppState, mut c: ui.Cmds<AppMsg>) {
     if chosen is .Some(e) && d.streams.is_empty() { s.play_episode(e.id, mut c); return }
     if !(s.brain is .Online) { s.play_title(d.film, d.audio, mut c); return }
     // Nor a film.
-    if d.streams.is_empty() && d.seeking_streams { s.play_early(d, mut c); return }
+    let waits = s.pending_play is .Some(p) && p.sheet == s.dossier_gen
+    if waits || (d.streams.is_empty() && d.seeking_streams) { s.play_early(d, mut c); return }
     s.supersede_play()
     let .Some(o) = d.streams.get_cloned(d.selected) else {
         s.tell(if d.problem.is_empty() { "No versions of ${d.film.title} were found." } else { d.problem }, mut c)
@@ -1529,36 +1545,58 @@ const BETTER_WAIT_MS: i64 = 2_500
 /// now, or else the best of the list once that is here.
 fn AppState.play_early(mut s: AppState, d: DossierState, mut c: ui.Cmds<AppMsg>) {
     // It is on its way. A second press must not start it twice.
-    if s.pending_play is .Some(p) && p.sheet == s.dossier_gen { s.tell("Still looking for versions of ${d.film.title}.", mut c); return }
-    let gen = s.await_play(Playable { sheet: s.dossier_gen, ..film_to_play(d, s.who()) })
+    if s.pending_play is .Some(p) && p.sheet == s.dossier_gen { s.tell(still_looking(p.title), mut c); return }
+    let gen = s.await_play(Playable { sheet: s.dossier_gen, quick_due: true, ..film_to_play(d, s.who()) })
     s.ask(.Streams { media_id: d.film.id.clone(), episode_id: .None, quick: true, gen, kind: d.film.kind(), caps: s.caps, profile_id: s.who() })
     c.after(std.time.millis(QUIET_WAIT_MS), .PlayWaits { gen, settle: false })
 }
 
-/// Whether `p` waits in a dossier whose list is still to come. That has the last word.
+/// Whether `p` waits in a dossier whose list is still to come.
 fn AppState.awaits_list(s: AppState, p: Playable) -> bool { p.sheet > 0 && s.dossier is .Some(d) && d.seeking_streams }
 
 /// Whether a film is worth waiting for a better version than this: it is less sharp than the screen, or
 /// in the wrong language. A copy on the SSD was chosen by somebody.
 fn AppState.is_lesser(s: AppState, p: Playable, o: StreamOption) -> bool {
-    if o.source == SSD_SOURCE { return false }
-    let sharp = o.resolution == "4K" || o.resolution == resolution_label(s.caps.max_width, s.caps.max_height)
+    o.source != SSD_SOURCE && (sharpness(o.resolution) < sharpness(resolution_label(s.caps.max_width, s.caps.max_height)) || !s.is_spoken(p, o))
+}
+
+/// Whether a version may have the language `p` is wanted in.
+fn AppState.is_spoken(s: AppState, p: Playable, o: StreamOption) -> bool {
     let pref = s.people[s.profile.index()].audio_pref.clone()
     let asked = if pref == ORIGINAL_AUDIO || pref.is_empty() { p.language.clone() } else { pref }
     let wanted = if asked.is_empty() { "en" } else { asked }
-    !sharp || (!o.multi_audio && !o.languages.is_empty() && !o.languages.contains(wanted))
+    o.multi_audio || o.languages.is_empty() || o.languages.contains(wanted)
 }
 
-/// Ends the wait for `p` with the best of `streams` that can play, or the one it already has, or a
-/// word on why there is none.
-fn AppState.end_wait(mut s: AppState, p: Playable, streams: Vec<StreamOption>, mut c: ui.Cmds<AppMsg>) {
+/// Whether the list's best is no step down from what `p` has already. The list may lack a source that
+/// was heard before.
+fn AppState.keeps_up(s: AppState, p: Playable, o: StreamOption) -> bool {
+    let .Some(held) = p.held else { return true }
+    o.instant && sharpness(o.resolution) >= sharpness(held.resolution) && (s.is_spoken(p, o) || !s.is_spoken(p, held))
+}
+
+/// Ends the wait for `p` by playing this version.
+fn AppState.start(mut s: AppState, p: Playable, o: StreamOption) {
     s.pending_play = .None
     let film = p.clone()
     // The dossier may have learned more since Play was pressed: how far the film was seen, or another sound.
-    if p.sheet > 0 && s.dossier is .Some(d) { film = Playable { path: p.path.clone(), fallback: p.fallback.clone(), gen: p.gen, ..film_to_play(d, p.profile_id) } }
-    for o in streams { if o.can_start() { s.outbox.push(.Play { film: s.from_stream(film, o) }); return } }
-    if !film.path.is_empty() { s.outbox.push(.Play { film }); return }
-    s.tell(if streams.is_empty() { "No source has ${p.title} right now." } else { "No version of ${p.title} can play on this Mac." }, mut c)
+    if p.sheet > 0 && s.dossier is .Some(d) { film = Playable { gen: p.gen, ..film_to_play(d, p.profile_id) } }
+    s.outbox.push(.Play { film: s.from_stream(film, o) })
+}
+
+/// The list of the dossier `p` waits in is here, or `why` not. It has the last word, unless it has
+/// nothing: then what the brain can start right now still counts.
+fn AppState.end_list(mut s: AppState, p: Playable, streams: Vec<StreamOption>, why: str, mut c: ui.Cmds<AppMsg>) {
+    if streams.find({ o => o.can_start() }) is .Some(o) && s.keeps_up(p, o) { s.start(p, o); return }
+    if p.held is .Some(o) { s.start(p, o); return }
+    if p.quick_due { return }
+    s.pending_play = .None
+    s.tell(why, mut c)
+}
+
+/// Why none of `streams` plays.
+fn none_plays(title: str, streams: Vec<StreamOption>) -> str {
+    if streams.is_empty() { "No source has $title right now." } else { "No version of $title can play on this Mac." }
 }
 
 /// `p`, to be played from this version: from the file if it is one, and otherwise through the brain.

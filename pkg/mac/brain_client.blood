@@ -61,8 +61,7 @@ pub enum BrainReply {
     Channels { profile_id: str, channels: Vec<ChannelItem> }
     /// `seasons` leaves out specials, which `episodes` has as season 0.
     Media { film: FilmCard, seasons: Vec<u32>, ratings: Vec<Rating>, gen: u64, episodes: Vec<EpisodeItem> = [] }
-    /// Best first. `partial` says that a source was not heard, which may have a better one.
-    Streams { media_id: str, episode_id: Option<str>, streams: Vec<StreamOption>, quick: bool, gen: u64, partial: bool = false }
+    Streams { media_id: str, episode_id: Option<str>, streams: Vec<StreamOption>, quick: bool, gen: u64 }
     /// `note` says why something may be missing.
     Found { films: Vec<FilmCard>, note: str, gen: u64 }
     FoundAll { films: Vec<FilmCard>, note: str, gen: u64 }
@@ -365,10 +364,7 @@ priv struct StreamWire {
 }
 
 @derive(std.Json)
-priv struct StreamsWire { streams: Vec<StreamWire>, source_errors: Option<Vec<SourceErrorWire>> }
-
-@derive(std.Json)
-priv struct SourceErrorWire { reason: Option<str> }
+priv struct StreamsWire { streams: Vec<StreamWire> }
 
 @derive(std.Json)
 priv struct SourceWire { id: str, kind: str, name: str }
@@ -513,7 +509,7 @@ priv fn answer(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsClie
             let far = is_catalog_id(media_id) && !kind.is_empty()
             let body = std.json.encode(ResolveWire { media_id: media_id.clone(), episode_id: episode_id.clone(), kind: if far { .Some(kind.clone()) } else { .None }, fast: quick, client_caps: CapsWire.of(caps), profile_id: known_id(profile_id) })
             let w = std.json.decode_bytes<StreamsWire>(post(base, "streams/resolve", body, SOURCES_MS)?) ?? fail BrainError.Garbled
-            .Streams { media_id: media_id.clone(), episode_id: episode_id.clone(), streams: [stream_of(x) for x in w.streams], quick, gen, partial: !(w.source_errors ?? []).is_empty() }
+            .Streams { media_id: media_id.clone(), episode_id: episode_id.clone(), streams: [stream_of(x) for x in w.streams], quick, gen }
         }
         .Next { channel_id, gen } => {
             let w = std.json.decode_bytes<OnAirWire>(post(base, "channels/${escaped(channel_id)}/next", std.json.encode(NextWire { count: 3 }), ANSWER_MS)?) ?? fail BrainError.Garbled
@@ -887,6 +883,9 @@ priv fn token_in(path: str) -> str {
     rest[..std.text.find_byte_from(rest, 0, { b => b == '/' || b == '?' || b == '#' }) ?? rest.len()].clone()
 }
 
+/// How sharp a `resolution_label` is, for comparing two.
+fn sharpness(label: str) -> u64 { match label { "4K" => 4, "1080P" => 3, "720P" => 2, "SD" => 1, _ => 0 } }
+
 /// What `StreamOption.source` says of a copy the brain keeps.
 const SSD_SOURCE: str = "SSD cache"
 
@@ -997,7 +996,7 @@ fn AppState.heard(mut s: AppState, move reply: BrainReply, mut c: ui.Cmds<AppMsg
                 for i in 0..s.art.len() { if s.art[i].id == film.id && s.art[i].art.wide.is_none() { s.art[i].art.asked_wide = false } }
             }
         }
-        .Streams { media_id, episode_id, streams, quick, gen, partial } => s.heard_streams(media_id, episode_id, streams, quick, gen, partial, mut c)
+        .Streams { media_id, episode_id, streams, quick, gen } => s.heard_streams(media_id, episode_id, streams, quick, gen, mut c)
         .Found { films, note, gen } => {
             // Of a query typed since, there will be another answer.
             if s.search is .Some(o) && gen == s.search_gen { s.search = .Some(SearchOverlay { found: films, note, searching: false, ..o.clone() }) }
@@ -1085,7 +1084,7 @@ fn AppState.meet(mut s: AppState, people: Vec<Person>, fresh: bool) {
     s.refresh_profile()
 }
 
-fn AppState.heard_streams(mut s: AppState, media_id: str, episode_id: Option<str>, streams: Vec<StreamOption>, quick: bool, gen: u64, partial: bool, mut c: ui.Cmds<AppMsg>) {
+fn AppState.heard_streams(mut s: AppState, media_id: str, episode_id: Option<str>, streams: Vec<StreamOption>, quick: bool, gen: u64, mut c: ui.Cmds<AppMsg>) {
     if !quick {
         let .Some(d) = s.dossier.clone() else { return }
         if gen != s.dossier_gen || (episode_id ?? "") != d.episode { return }
@@ -1097,26 +1096,25 @@ fn AppState.heard_streams(mut s: AppState, media_id: str, episode_id: Option<str
         for i in 0..next.streams.len() { if next.streams[i].can_start() { next.selected = i; break } }
         if next.streams.is_empty() { next.problem = "No source has this ${if d.film.series { "episode" } else { "film" }} right now." }
         s.dossier = .Some(next)
-        // Play was pressed meanwhile, and waits for this. What it has already starts at once, which
-        // nothing that must be downloaded first is better than.
-        if s.pending_play.clone() is .Some(p) && p.sheet == gen { s.end_wait(p, [o.clone() for o in streams if p.path.is_empty() || o.instant], mut c) }
+        // Play was pressed meanwhile, and waits for this.
+        if s.pending_play.clone() is .Some(p) && p.sheet == gen { s.end_list(p, streams, none_plays(p.title, streams), mut c) }
         return
     }
     let .Some(p) = s.pending_play.clone() else { return }
     if p.gen != gen || p.media_id != media_id || p.episode_id != episode_id { return }
-    if s.awaits_list(p) {
-        let .Some(o) = streams.find({ o => o.can_start() }) else {
-            s.tell("Still looking for versions of ${p.title}.", mut c)
-            return
-        }
-        // A source that was slow when the brain looked ahead may have a better one by now.
-        if partial && s.is_lesser(p, o) {
-            s.pending_play = .Some(s.from_stream(p, o))
-            c.after(std.time.millis(BETTER_WAIT_MS), .PlayWaits { gen, settle: true })
-            return
-        }
+    let best = streams.find({ o => o.can_start() })
+    if !s.awaits_list(p) {
+        if best is .Some(o) { s.start(p, o); return }
+        // In a dossier the list had nothing either, or failed.
+        let problem = if p.sheet > 0 && s.dossier is .Some(d) { d.problem.clone() } else { "" }
+        s.pending_play = .None
+        s.tell(if streams.is_empty() && !problem.is_empty() { problem } else { none_plays(p.title, streams) }, mut c)
+        return
     }
-    s.end_wait(p, streams, mut c)
+    if best is .Some(o) && !s.is_lesser(p, o) { s.start(p, o); return }
+    // The brain may have looked before a better version was there, so the list gets a moment.
+    s.pending_play = .Some(Playable { quick_due: false, held: best.clone(), ..p.clone() })
+    if best.is_some() { c.after(std.time.millis(BETTER_WAIT_MS), .PlayWaits { gen, settle: true }) } else { s.tell(still_looking(p.title), mut c) }
 }
 
 fn AppState.heard_failure(mut s: AppState, topic: Topic, reason: str, gen: u64, mut c: ui.Cmds<AppMsg>) {
@@ -1146,15 +1144,13 @@ fn AppState.heard_failure(mut s: AppState, topic: Topic, reason: str, gen: u64, 
                 next.seeking_streams = false
                 next.problem = reason.clone()
                 s.dossier = .Some(next)
-                if s.pending_play.clone() is .Some(p) && p.sheet == gen {
-                    if p.path.is_empty() { s.pending_play = .None; s.tell(reason, mut c) } else { s.end_wait(p, [], mut c) }
-                }
+                if s.pending_play.clone() is .Some(p) && p.sheet == gen { s.end_list(p, [], reason, mut c) }
             }
         }
         .Resolve => {
             let .Some(p) = s.pending_play.clone() else { return }
             if p.gen != gen { return }
-            if s.awaits_list(p) { s.tell("Still looking for versions of ${p.title}.", mut c) } else { s.pending_play = .None; s.tell(reason, mut c) }
+            if s.awaits_list(p) { s.pending_play = .Some(Playable { quick_due: false, ..p.clone() }); s.tell(still_looking(p.title), mut c) } else { s.pending_play = .None; s.tell(reason, mut c) }
         }
         // A film's versions come from another request. A series has nothing to show without this one.
         .Media => {
