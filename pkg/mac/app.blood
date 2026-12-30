@@ -10,12 +10,10 @@ const CLOCK_POLL_S: i64 = 15
 /// How often to look while only a sync is under way, which can take minutes.
 const SYNC_POLL_S: i64 = 1
 
-/// Slow requests at the brain at once. It has eight workers for everybody, so these and three pictures
-/// leave one for a phone. Each has a worker here.
-const SLOW_AT_ONCE: u64 = 4
-/// How many of them may be stream lists or syncs. The last place is for the online catalog, which
-/// doesn't have to wait for an addon that hangs.
-const LISTS_AT_ONCE: u64 = 3
+/// Slow requests at the brain at once, each with a worker here. The brain has eight workers for
+/// everybody, and a request that waits for an addon holds one: more from here, and two Macs could leave
+/// none for anybody's Home.
+const SLOW_AT_ONCE: u64 = 3
 /// How long a connection for them is taken to stay open unused. The brain closes one after 60 s.
 const APART_NS: u64 = 20_000_000_000
 
@@ -31,10 +29,10 @@ pub struct App {
     due: u64 = 0
     /// How many of them are syncs.
     syncs: u64 = 0
-    /// Slow requests that have yet to be sent, the latest page's first. No answer is due for them.
+    /// Slow requests that have yet to be sent, the latest first. No answer is due for them.
     waiting: Vec<Slow> = []
-    /// What the slow requests under way are about.
-    under_way: Vec<Topic> = []
+    /// How many slow requests are under way.
+    under_way: u64 = 0
     /// When a connection for slow requests was last opened ahead.
     apart_at: Option<u64> = .None
 }
@@ -169,15 +167,15 @@ fn look_at(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, AppMsg>) -> () nee
 /// Work for the background, and what comes back.
 /// `Hello` only leaves a connection open, and nothing comes back.
 enum Job { Ask { base: str, ask: BrainAsk }, Art { base: str, dir: Option<str>, want: ArtWant }, Hello { base: str } }
-/// `slow` says what a slow request was about, whose place is free again.
-enum Done { Reply { reply: BrainReply, slow: Option<Topic> = .None }, Art { want: ArtWant, found: Option<Pixels> } }
+/// `slow` says that the place of a slow request is free again.
+enum Done { Reply { reply: BrainReply, slow: bool = false }, Art { want: ArtWant, found: Option<Pixels> } }
 
 fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) -> () needs { keeno.net.HttpsClient, std.sys.Fs, std.sys.Random } {
     loop {
         let .Ok(job) = (try jobs.recv()) else { return }
         let result = match job {
             .Hello { base } => { say_hello(base); continue }
-            .Ask { base, ask } => Done.Reply { reply: ask_brain(base, ask), slow: if ask.is_slow() { .Some(ask.topic()) } else { .None } }
+            .Ask { base, ask } => Done.Reply { reply: ask_brain(base, ask), slow: ask.is_slow() }
             .Art { base, dir, want } => {
                 let found: Option<Pixels> = .None
                 if dir is .Some(d) { found = art_from_dir(d, want) }
@@ -308,8 +306,8 @@ priv fn browse(
             let .Ok(result) = done.try_recv() else { break }
             a.due -= 1
             match move result {
-                .Reply { reply, slow: about } => {
-                    if about is .Some(topic) { a.free_place(topic) }
+                .Reply { reply, slow: was_slow } => {
+                    if was_slow { a.under_way -= 1 }
                     if reply is .Synced || (reply is .Failed { topic, .. } && topic is .Sync) { a.syncs -= 1 }
                     let _ = r.send(mut a, ui.app.MAIN, AppMsg.Brain { reply }, { mut a, move m, mut c => a.update(move m, mut c) })
                 }
@@ -371,8 +369,8 @@ fn App.queue(mut a: App, jobs: std.sync.Channel<Job>, move job: Job) {
     if jobs.send(move job).is_ok() { a.due += 1; if sync { a.syncs += 1 } }
 }
 
-/// Sends requests: the quick ones at once, and slow ones as far as there are places for them. The latest
-/// page's lookups go first, and those of a page that was left meanwhile not at all.
+/// Sends requests: the quick ones at once, and slow ones as far as there are places for them. Those of a
+/// page that was left meanwhile aren't sent at all.
 fn App.send(mut a: App, jobs: std.sync.Channel<Job>, slow: std.sync.Channel<Job>, asks: Vec<BrainAsk>) {
     let lookups: Vec<Slow> = []
     for ask in asks {
@@ -381,11 +379,11 @@ fn App.send(mut a: App, jobs: std.sync.Channel<Job>, slow: std.sync.Channel<Job>
     }
     lookups.append_move(std.mem.take(mut a.waiting))
     a.waiting = [x.clone() for x in lookups if !a.state.is_past(x.ask)]
-    while a.under_way.len() < SLOW_AT_ONCE {
-        let room = a.under_way.count({ t => t.is_long() }) < LISTS_AT_ONCE
-        let .Some(ix) = a.waiting.find_index({ x => room || !x.ask.topic().is_long() }) else { return }
-        let .Some(next) = a.waiting.try_remove(ix) else { return }
-        a.under_way.push(next.ask.topic())
+    while a.under_way < SLOW_AT_ONCE {
+        let first: u64 = 0
+        for i in 0..a.waiting.len() { if a.state.turn_of(a.waiting[i].ask) < a.state.turn_of(a.waiting[first].ask) { first = i } }
+        let .Some(next) = a.waiting.try_remove(first) else { return }
+        a.under_way += 1
         a.queue(slow, .Ask { base: next.base.clone(), ask: next.ask.clone() })
     }
 }
@@ -393,19 +391,11 @@ fn App.send(mut a: App, jobs: std.sync.Channel<Job>, slow: std.sync.Channel<Job>
 /// Whether to open a connection for the next slow request, which would otherwise take a round trip
 /// longer than over one that Home has open. Asked only when something is sent, so an idle app stays idle.
 fn App.needs_connection(mut a: App, now: u64) -> bool {
-    if !(a.state.brain is .Online) || !a.under_way.is_empty() { return false }
+    if !(a.state.brain is .Online) || a.under_way > 0 { return false }
     if a.apart_at is .Some(at) && now - at < APART_NS { return false }
     a.apart_at = .Some(now)
     true
 }
-
-/// A slow request about `topic` was answered.
-fn App.free_place(mut a: App, topic: Topic) {
-    if a.under_way.find_index({ t => t == topic }) is .Some(ix) { let _ = a.under_way.try_remove(ix) }
-}
-
-/// Whether a request about this can take as long as the slowest addon, or longer.
-fn Topic.is_long(t: Topic) -> bool { t is .Streams || t is .Sync }
 
 /// `progress`, from where the player is now. With its controls hidden the screen doesn't follow the
 /// film, and may have last looked in the opening seconds.
