@@ -1,6 +1,6 @@
 /// The running app: one window that browses and plays, and the workers that fetch for it. The
-/// window's loop sleeps until input, an answer it is waiting for, or the next minute; with a film
-/// up and its controls hidden, it does not wake at all.
+/// window's loop sleeps until input, an answer it is waiting for, the next minute, or the next look
+/// for a brain that isn't there; with a film up and its controls hidden, it does not wake at all.
 namespace keeno.mac
 
 /// How often to look for answers while some are due.
@@ -95,6 +95,8 @@ pub fn App.shell(a: App, mut sh: ui.app.Shell<ui.app.Main, AppMsg>) {
     if a.due > a.syncs { sh.every("answers", std.time.millis(ANSWER_POLL_MS), .Poll) }
     else if a.syncs > 0 && browsing { sh.every("sync", std.time.seconds(SYNC_POLL_S), .Poll) }
     if browsing && !(a.state.brain is .Sample) { sh.every("minute", std.time.seconds(CLOCK_POLL_S), .Clock) }
+    // Never beside a film. The timer is gone while a try is out, so each wait starts when one failed.
+    if a.film.is_none() && a.state.looks_again_in() is .Some(wait) { sh.every("brain", std.time.seconds(wait.to_i64()), .FindBrain) }
     // No timer: a film with its controls hidden sleeps until a phone really asks for something.
     if a.bell is .Some(fd) { sh.fd(fd, .Poll) }
     if a.film is .Some(f) { f.wake_ups(mut sh, a.event_fd, { m => AppMsg.Player { msg: m } }) }
@@ -137,16 +139,31 @@ fn hang(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, AppMsg>, want: ArtWan
     }
 }
 
-/// Notes the window's size and how far its lists are scrolled, which says what pictures are in view.
+/// Notes what the window shows, and asks for a new frame once the wall needs rows that aren't drawn.
+/// It runs between the input and its frame, so scrolling shows no gap.
 fn look_at(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, AppMsg>) -> () needs { ui.WindowHost } {
-    if r.window(ui.app.MAIN) is .Some(w) { s.window_w = w.w; s.window_h = w.h }
+    let window = if r.window(ui.app.MAIN) is .Some(w) { ui.Size { w: w.w, h: w.h } } else { s.window() }
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
     let slot = r.take_slot(ix)
+    let stale = false
     if move slot is .Some(lw) {
-        s.wall_scroll = lw.session.scene.scroll_of(wall_id(s.discover.gen))
-        s.rows_scroll = lw.session.scene.scroll_of(library_id())
+        stale = s.look(lw.session.scene, window, lw.sh.window_display())
         r.restore_slot(ix, move lw)
     }
+    if stale { r.invalidate(ui.app.MAIN) }
+}
+
+/// Notes the size of the window and of its screen, and how far its lists are scrolled, which says what
+/// pictures are in view. True if only part of the wall is drawn, and for another width or other rows.
+fn AppState.look(mut s: AppState, scene: ui.Scene<AppMsg>, window: ui.Size, screen: Option<ui.DisplayMetrics>) -> bool {
+    let (was, drawn) = (s.window_w, s.wall_rows(s.window()))
+    if screen is .Some(m) { s.screen_h = std.simd.f32x4.to_array(m.frame)[3] }
+    s.window_w = window.w
+    s.window_h = window.h
+    s.wall_scroll = scene.scroll_of(wall_id(s.discover.gen))
+    s.rows_scroll = scene.scroll_of(library_id())
+    let needs = s.wall_rows(window)
+    s.tab is .Discover && (needs != drawn || needs is .Some(_) && window.w != was)
 }
 
 // ---------------------------------------------------------------- live

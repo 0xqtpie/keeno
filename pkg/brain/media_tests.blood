@@ -1,0 +1,603 @@
+/// Reading ahead of players: what is sent, how much is held, and players and files that go away.
+namespace keeno.brain.media
+
+priv bundle Bench = { std.sys.Host, std.tasks.PoolTasks }
+
+/// `size` bytes that differ from place to place.
+priv fn film_bytes(size: u64) -> Vec<u8> { [((i * 7 + i / 251) % 256).to_u8() for i in 0..size] }
+
+/// Has `request_id` send the file at `path` from its start up to `end`, with nothing read so far.
+priv fn seat(readers: Readers, request_id: u64, path: str, drive: u64, end: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadNonBlock)?
+    readers.desk.with { mut d =>
+        d.readers.push_linear(Reader {
+            request_id, path: path.clone(), drive, file: .Some(move file), sending: std.bytes.Bytes.new(), sent: 0
+            ahead: std.bytes.Bytes.new(), is_due: true, is_broken: false, at: 0, end, used_ns: 0
+        })
+        d.due.push(request_id)
+    }
+}
+
+/// Bytes held for `request_id`.
+priv fn held(readers: Readers, request_id: u64) -> u64 {
+    readers.desk.with { d =>
+        let i = position(d.readers, request_id) ?? return 0
+        d.readers[i].sending.len() + d.readers[i].ahead.len()
+    }
+}
+
+/// Sends until there is nothing left in memory or it ends.
+priv fn send_all(readers: Readers, request_id: u64, mut sent: std.bytes.Bytes) -> http.PullStep needs { std.sys.Clock } {
+    while true {
+        let step = next_chunk(readers, request_id, mut sent)
+        if step != .More { return step }
+    }
+    .Abort
+}
+
+/// Which requests fillers would take now, in turn, without any of them coming back.
+priv fn take_all(readers: Readers) -> Vec<u64> needs { std.sys.Fs } {
+    let ids: Vec<u64> = []
+    while true {
+        let taken: Option<Errand> = readers.desk.with { mut d => take_due(mut d) }
+        let .Some(errand) = move taken else { break }
+        let Errand { request_id, file, at: _, len: _ } = move errand
+        std.sys.Fs.close_quiet(move file)
+        ids.push(request_id)
+    }
+    ids
+}
+
+test "a film is sent byte for byte, with two pieces of it in memory at most" {
+    provide { Bench } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-media")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let film = film_bytes(AHEAD * 3 + 12_345)
+        std.sys.Fs.write(temp.join("film"), film)?
+        let readers = Readers.new()
+        defer Readers.close(move readers)
+        seat(readers, 1, temp.join("film"), 1, film.len())?
+        let sent = std.bytes.Bytes.new()
+        // Nothing is read on the network thread.
+        assert next_chunk(readers, 1, mut sent) == .Wait && sent.is_empty()
+        assert fill_next(readers) && !fill_next(readers)
+        assert next_chunk(readers, 1, mut sent) == .More && sent.len() == CHUNK
+        // It is due again as soon as there is room, but a player that stops gets no more than that.
+        assert fill_next(readers) && !fill_next(readers)
+        assert held(readers, 1) == AHEAD * 2
+        let steps: u64 = 0
+        while send_all(readers, 1, mut sent) == .Wait { assert fill_next(readers); steps += 1; assert steps < 10 }
+        assert sent.view_of() == film.view_of()
+    }
+}
+
+test "a file that became shorter breaks off, and one that was deleted plays on" {
+    provide { Bench } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-media")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let film = film_bytes(200_000)
+        for name in ["short", "gone"] { std.sys.Fs.write(temp.join(name), film)? }
+        let readers = Readers.new()
+        defer Readers.close(move readers)
+        seat(readers, 1, temp.join("short"), 1, film.len() + 50_000)?
+        seat(readers, 2, temp.join("gone"), 1, film.len())?
+        std.sys.Fs.remove(temp.join("gone"))?
+        while fill_next(readers) {}
+        let (short, gone) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        // What there was is sent, and then it doesn't end as if that had been everything.
+        assert send_all(readers, 1, mut short) == .Wait && fill_next(readers)
+        assert send_all(readers, 1, mut short) == .Abort && short.view_of() == film.view_of()
+        assert !fill_next(readers)
+        assert send_all(readers, 2, mut gone) == .Done && gone.view_of() == film.view_of()
+    }
+}
+
+test "reads that hang leave fillers for other films and other drives" {
+    provide { Bench } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-media")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for name in ["a", "b", "c", "d"] { std.sys.Fs.write(temp.join(name), film_bytes(100))? }
+        let readers = Readers.new()
+        defer Readers.close(move readers)
+        // One film sought in over and over, two more from its drive, and one from another.
+        for id in 1u64..=5 { seat(readers, id, temp.join("a"), 1, 100)? }
+        for id in 6u64..=7 { seat(readers, id, temp.join("b"), 1, 100)? }
+        seat(readers, 8, temp.join("c"), 1, 100)?
+        seat(readers, 9, temp.join("d"), 2, 100)?
+        assert take_all(readers) == [1, 2, 6, 7, 9]
+        // Hanging up doesn't bring back the filler. The read has to end first.
+        finish(readers, 1)
+        assert take_all(readers).is_empty()
+        readers.desk.with { mut d => d.reading.retain { r => r.request_id != 1 } }
+        assert take_all(readers) == [3]
+        // One that hung up while it waited is passed over.
+        finish(readers, 4)
+        readers.desk.with { mut d => d.reading.clear() }
+        assert take_all(readers) == [5, 8]
+    }
+}
+
+test "many readers at once each read less ahead" {
+    provide { Bench } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-media")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.write(temp.join("film"), film_bytes(AHEAD * 2))?
+        let readers = Readers.new()
+        defer Readers.close(move readers)
+        for id in 1..=MAX_READERS { seat(readers, id, temp.join("film"), 1, AHEAD * 2)? }
+        while fill_next(readers) {}
+        assert held(readers, 1) == AHEAD / 4 && held(readers, MAX_READERS) == AHEAD / 4
+        for id in FEW_READERS..MAX_READERS { finish(readers, id + 1) }
+        assert readers.count() == FEW_READERS
+        let sent = std.bytes.Bytes.new()
+        assert next_chunk(readers, 1, mut sent) == .More && fill_next(readers)
+        assert held(readers, 1) == AHEAD / 4 + AHEAD
+    }
+}
+
+/// Reads from an offset past zero wait until `gate` is open, as from a drive that spins up.
+priv layer SlowDrive(move is_reading: std.sync.Shared<std.sync.Atomic<bool>>, move gate: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Fs needs { std.sys.Clock, std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        is_reading.with { b => b.store(true, .Release) }
+        while !gate.with({ b => b.load(.Acquire) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+
+    ..
+}
+
+priv fn hang_up_meanwhile(readers: Readers, is_reading: std.sync.Shared<std.sync.Atomic<bool>>, gate: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs {
+    std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+} {
+    scope {
+        let filling = fork { fill_next(readers) }
+        while !is_reading.with({ b => b.load(.Acquire) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+        // Neither the network thread nor a hang-up waits for the drive.
+        let sent = std.bytes.Bytes.new()
+        let is_waiting = next_chunk(readers, 1, mut sent) == .Wait
+        finish(readers, 1)
+        let is_gone = readers.count() == 0 && next_chunk(readers, 1, mut sent) == .Abort
+        gate.with { b => b.store(true, .Release) }
+        std.tasks.Task.join_ok(move filling) && is_waiting && is_gone
+    }
+}
+
+test "a player can hang up while its film is being read" {
+    let is_reading = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move is_reading)
+    let gate = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move gate)
+    provide { Bench, SlowDrive(is_reading.share(), gate.share()) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-media")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.write(temp.join("film"), film_bytes(1_000))?
+        let readers = Readers.new()
+        defer Readers.close(move readers)
+        seat(readers, 1, temp.join("film"), 1, 1_000)?
+        assert hang_up_meanwhile(readers, is_reading, gate)
+        assert readers.desk.with { d => d.reading.is_empty() && d.due.is_empty() }
+    }
+}
+
+/// Answers with the film at `path`. The request's id is what the `Id` header says, as `http.TestServer`
+/// gives every request the same one.
+priv layer Cinema(readers: Readers, path: str): http.Exchange needs { std.sys.Clock, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/film", 0)? }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let request_id: u64 = std.num.parse_u64(req.header("id") ?? "") ?? 0
+        readers.answer(http.RequestMeta { request_id, ..meta }, req, path) ?? .Abort
+    }
+}
+
+/// What the network thread does when the connection of `request_id` closes.
+priv fn hang_up(readers: Readers, request_id: u64) needs { std.sys.Clock, std.sys.Fs } {
+    note_left(readers, request_id)
+    finish(readers, request_id)
+}
+
+priv fn drag_through(readers: Readers, path: str, is_reading: std.sync.Shared<std.sync.Atomic<bool>>, gate: std.sync.Shared<std.sync.Atomic<bool>>) needs {
+    std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+} fails { http.RouteConflict } {
+    provide { Cinema(readers, path) } {
+        let server = http.TestServer.new(http.Config {})?
+        // Gone before a worker had time for it: the drive is left alone.
+        hang_up(readers, 1)
+        let _ = server.call(http.TestReq.get("/film").header("Id", "1"))
+        assert !is_reading.with({ b => b.load(.Acquire) }) && readers.count() == 0
+
+        // Gone while the drive wakes up.
+        scope {
+            let leaving = fork {
+                while !is_reading.with({ b => b.load(.Acquire) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+                hang_up(readers, 2)
+                gate.with { b => b.store(true, .Release) }
+            }
+            let _ = server.call(http.TestReq.get("/film").header("Id", "2"))
+            std.tasks.Task.join_ok(move leaving)
+        }
+        assert readers.count() == 0 && !fill_next(readers)
+
+        // One that stays is read ahead for once the server sends it something, and not before.
+        let _ = server.call(http.TestReq.get("/film").header("Id", "3"))
+        assert readers.count() == 1 && !fill_next(readers)
+        let sent = std.bytes.Bytes.new()
+        assert next_chunk(readers, 3, mut sent) == .More && fill_next(readers)
+        assert held(readers, 3) == CHUNK + AHEAD
+        hang_up(readers, 3)
+        assert readers.count() == 0 && !has_left(readers, 3)
+    }
+}
+
+test "a player that hangs up before its film is open leaves no reader behind" {
+    let is_reading = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move is_reading)
+    let gate = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move gate)
+    provide { Bench, SlowDrive(is_reading.share(), gate.share()) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-media")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.write(temp.join("film"), film_bytes(MAX_WHOLE + AHEAD))?
+        let readers = Readers.new()
+        defer Readers.close(move readers)
+        drag_through(readers, temp.join("film"), is_reading, gate)?
+    }
+}
+
+/// Closing a file waits until `gate` is open, as on a drive that hangs.
+priv layer SlowClose(move is_closing: std.sync.Shared<std.sync.Atomic<bool>>, move gate: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Fs needs { std.sys.Clock, std.sys.Fs } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        is_closing.with { b => b.store(true, .Release) }
+        while !gate.with({ b => b.load(.Acquire) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+        std.sys.Fs.close(move fd)?
+    }
+
+    ..
+}
+
+/// Asks for the film as `request_id`, which is refused, and says whether others get to the desk while
+/// its file is being closed.
+priv fn is_desk_free(readers: Readers, path: str, request_id: u64, is_closing: std.sync.Shared<std.sync.Atomic<bool>>, gate: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs {
+    std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+} fails { http.RouteConflict } {
+    let is_free = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move is_free)
+    provide { Cinema(readers, path) } {
+        let server = http.TestServer.new(http.Config {})?
+        scope {
+            let looking = fork {
+                while !is_closing.with({ b => b.load(.Acquire) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+                let _ = readers.count()
+                is_free.with { b => b.store(true, .Release) }
+            }
+            let timing = fork {
+                while !is_closing.with({ b => b.load(.Acquire) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+                let deadline = std.sys.Clock.now() + 3_000_000_000
+                while !is_free.with({ b => b.load(.Acquire) }) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(1)) }
+                let was_free = is_free.with { b => b.load(.Acquire) }
+                gate.with { b => b.store(true, .Release) }
+                was_free
+            }
+            let _ = server.call(http.TestReq.get("/film").header("Id", "$request_id"))
+            std.tasks.Task.join_ok(move looking)
+            std.tasks.Task.join_ok(move timing)
+        }
+    }
+}
+
+/// The same for a player that hangs up during the first read.
+priv fn is_desk_free_after_leaving(
+    readers: Readers, path: str, is_reading: std.sync.Shared<std.sync.Atomic<bool>>, has_read: std.sync.Shared<std.sync.Atomic<bool>>
+    is_closing: std.sync.Shared<std.sync.Atomic<bool>>, gate: std.sync.Shared<std.sync.Atomic<bool>>
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { http.RouteConflict } {
+    scope {
+        let leaving = fork {
+            while !is_reading.with({ b => b.load(.Acquire) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+            hang_up(readers, 100)
+            has_read.with { b => b.store(true, .Release) }
+        }
+        let was_free = try { is_desk_free(readers, path, 100, is_closing, gate)? }
+        std.tasks.Task.join_ok(move leaving)
+        was_free?
+    }
+}
+
+test "a file that is slow to close holds up nobody else" {
+    let is_reading = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move is_reading)
+    let has_read = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move has_read)
+    let is_closing = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move is_closing)
+    let gate = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move gate)
+    provide { Bench, SlowDrive(is_reading.share(), has_read.share()), SlowClose(is_closing.share(), gate.share()) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-media")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.write(temp.join("film"), film_bytes(MAX_WHOLE + AHEAD))?
+        let readers = Readers.new()
+        defer Readers.close(move readers)
+        let after_leaving = is_desk_free_after_leaving(readers, temp.join("film"), is_reading, has_read, is_closing, gate)?
+
+        // One more than there is room for.
+        for id in 1..=MAX_READERS { seat(readers, id, temp.join("film"), 1, AHEAD)? }
+        is_closing.with { b => b.store(false, .Release) }
+        gate.with { b => b.store(false, .Release) }
+        let when_full = is_desk_free(readers, temp.join("film"), 101, is_closing, gate)?
+        assert after_leaving
+        assert when_full
+        assert readers.count() == MAX_READERS
+    }
+}
+
+test "only so many players that hung up are remembered" {
+    let readers = Readers.new()
+    for id in 1..=MAX_LEFT + 1 { note_left(readers, id) }
+    assert !has_left(readers, 1) && has_left(readers, 2) && has_left(readers, MAX_LEFT + 1)
+    provide { std.sys.MemFs } { readers.close() }
+}
+
+// ---------------------------------------------------------------- a storm of players
+
+/// Films of the storm, which are also their first bytes: one that is fine, one with a spot that can't be
+/// read, one on a drive that fails now and then, one that is cut short meanwhile, and one that is deleted.
+priv const FINE: u64 = 0
+priv const SPOILED: u64 = 1
+priv const FLAKY: u64 = 2
+priv const SHRINKING: u64 = 3
+priv const DELETED: u64 = 4
+
+/// Bytes of each. A range is long, and read ahead, if it starts in the first million.
+priv const FILM_LEN: u64 = MAX_WHOLE + 1_000_003
+
+/// Where [[SPOILED]] can't be read, and how long [[SHRINKING]] still is afterwards.
+priv const BAD_SPOT: u64 = 6_000_000
+priv const SHRUNK: u64 = 7_000_000
+
+/// A drive that is slow now and then, and fails where or when the film it reads does.
+priv layer Rough(move count: std.sync.Shared<std.sync.Atomic<u64>>, seed: u64): std.sys.Fs needs { std.sys.Clock, std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let luck = std.rand.splitmix_word(seed, count.with({ c => c.fetch_add(1, .Relaxed) }))
+        if luck % 8 == 0 { std.sys.Clock.sleep(std.time.millis((luck / 8 % 4).to_i64())) }
+        let label = std.bytes.Bytes.new()
+        std.sys.Fs.read_at(fd, 0, 1, mut label)?
+        let film = label.view_of()[0].to_u64()
+        let is_spoiled = film == SPOILED && at <= BAD_SPOT && at + len > BAD_SPOT
+        if is_spoiled || (film == FLAKY && luck / 64 % 12 == 0) { fail std.sys.IoError { path: "", kind: .Denied } }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+
+    ..
+}
+
+/// Answers with the film whose number the `Film` header says.
+priv layer Projector(readers: Readers, paths: Vec<str>): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let film: u64 = std.num.parse_u64(req.header("film") ?? "") ?? 0
+        readers.answer(meta, req, paths.get_cloned(film) ?? "") ?? .Reply(http.Response.status(404))
+    }
+}
+
+priv layer Screen: http.Exchange needs { http.WorkerHandler } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add_with_plan(.Get, "/film", 0, http.BodyPlan.Worker { max_bytes: .Some(0) })? }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome { http.WorkerHandler.handle(meta, mut req, body) }
+}
+
+/// What a player asks for. It hangs up after `patience` bytes.
+priv struct Wish { film: u64, range: str, from: u64, to: u64, patience: u64 }
+
+priv fn a_wish(mut luck: std.rand.Rng) -> Wish {
+    let film = luck.below(5)
+    // Mostly from the part where the rest is long.
+    let from = if luck.below(4) == 0 { luck.below(FILM_LEN) } else { luck.below(FILM_LEN - MAX_WHOLE) }
+    let patience = match luck.below(4) { 0 => luck.below(3) * 1_000, 1 => luck.below(4_000_000), _ => FILM_LEN * 2 }
+    match luck.below(6) {
+        0 => Wish { film, range: "", from: 0, to: FILM_LEN, patience }
+        1 => Wish { film, range: "Range: bytes=-${FILM_LEN - from}\r\n", from, to: FILM_LEN, patience }
+        2 => {
+            let to = std.num.min(from + 1 + luck.below(300_000), FILM_LEN)
+            Wish { film, range: "Range: bytes=$from-${to - 1}\r\n", from, to, patience }
+        }
+        _ => Wish { film, range: "Range: bytes=$from-\r\n", from, to: FILM_LEN, patience }
+    }
+}
+
+/// How much of a long answer main would send of [[SPOILED]]: every piece before the one with the spot.
+priv fn before_the_spot(from: u64) -> u64 { if from > BAD_SPOT { FILM_LEN - from } else { (BAD_SPOT - from) / CHUNK * CHUNK } }
+
+/// Asks for it, and says what is wrong with the answer.
+priv fn watch_one(port: u16, films: Vec<Vec<u8>>, wish: Wish, pause: std.sync.WaitFlag) -> str needs { std.sys.Clock, std.sys.Net } {
+    let seen = std.bytes.Bytes.new()
+    let has_ended = false
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.send(fd, "GET /film HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nFilm: ${wish.film}\r\n${wish.range}\r\n")?
+        let deadline = std.sys.Clock.now() + 30_000_000_000
+        while seen.len() < wish.patience {
+            let got: u64 = std.sys.Net.recv_upto(fd, mut seen, 65_536) catch {
+                io => if io.kind is .WouldBlock {
+                    if std.sys.Clock.now() > deadline { return "stuck after ${seen.len()} bytes" }
+                    let _ = pause.wait_timeout(1_000_000)
+                    continue
+                } else { 0 }
+            }
+            if got == 0 { has_ended = true; break }
+        }
+    } catch { std.sys.IoError { kind, .. } => return "no connection: $kind" }
+    if !has_ended { flaw_so_far(seen.view_of(), films, wish) } else { flaw_at_the_end(seen.view_of(), films, wish) }
+}
+
+/// The head and the body so far, without the lengths of its chunks, and whether the body is complete.
+priv struct Got { head: str, body: std.bytes.Bytes, is_whole: bool }
+
+priv fn parse(seen: [u8]) -> Option<Got> {
+    let at = std.bytes.find(seen, 0, seen.len, b"\r\n\r\n")
+    if at == seen.len { return .None }
+    let head = std.text.ascii_lower_str(std.text.from_utf8_lossy(seen[0..at + 2]))
+    let body = std.bytes.Bytes.new()
+    let next = at + 4
+    if head.contains("\r\ncontent-length: ") {
+        let len: u64 = std.num.parse_u64(((head.split_once("\r\ncontent-length: ") ?? return .None).after.split_once("\r\n") ?? return .None).before) ?? return .None
+        body.push_bytes(seen[next..])
+        return .Some(Got { head, body, is_whole: seen.len - next == len })
+    }
+    while next < seen.len {
+        let line = std.bytes.find(seen, next, seen.len, b"\r\n")
+        if line == seen.len { break }
+        let len: u64 = std.num.parse_u64_radix(std.text.from_utf8_lossy(seen[next..line]), 16) ?? return .None
+        if len == 0 { return .Some(Got { head, body, is_whole: true }) }
+        let from = std.num.min(line + 2, seen.len)
+        body.push_bytes(seen[from..std.num.min(from + len, seen.len)])
+        next = from + len + 2
+    }
+    .Some(Got { head, body, is_whole: false })
+}
+
+/// What is wrong with the bytes that came, whether or not more were to come.
+priv fn flaw_so_far(seen: [u8], films: Vec<Vec<u8>>, wish: Wish) -> str {
+    let .Some(got) = parse(seen) else { return "" }
+    let (from, _) = promise_of(got.head, wish) ?? return ""
+    let film = films.get_view(wish.film) ?? return "no such film"
+    if from + got.body.len() > film.len() { return "too much" }
+    if got.body.view_of() != film[from..from + got.body.len()] { return "wrong bytes" }
+    ""
+}
+
+/// Which bytes the head announces. `.None` if it announces no film.
+priv fn promise_of(head: str, wish: Wish) -> Option<(u64, u64)> {
+    let size = if wish.film == SHRINKING && !head.contains("/$FILM_LEN\r\n") && head.contains("/$SHRUNK\r\n") { SHRUNK } else { FILM_LEN }
+    if head.starts_with("http/1.1 200 ") { return .Some((0, size)) }
+    if !head.starts_with("http/1.1 206 ") { return .None }
+    let range = (head.split_once("\r\ncontent-range: bytes ") ?? return .None).after.split_once("/") ?? return .None
+    let ends = range.before.split_once("-") ?? return .None
+    .Some((std.num.parse_u64(ends.before) ?? return .None, (std.num.parse_u64(ends.after) ?? return .None) + 1))
+}
+
+/// What is wrong with an answer that the server ended.
+priv fn flaw_at_the_end(seen: [u8], films: Vec<Vec<u8>>, wish: Wish) -> str {
+    let flaw = flaw_so_far(seen, films, wish)
+    if !flaw.is_empty() { return flaw }
+    let .Some(got) = parse(seen) else { return "no answer" }
+    let is_long = wish.to - wish.from > MAX_WHOLE
+    let len = got.body.len()
+    let .Some((from, to)) = promise_of(got.head, wish) else {
+        // Only a film that can't be read may be refused.
+        let first = std.num.min(wish.to, if is_long { wish.from + CHUNK } else { wish.to })
+        let is_fair = match wish.film { SPOILED => wish.from <= BAD_SPOT && first > BAD_SPOT, FINE => false, _ => true }
+        return if is_fair { "" } else { "refused: ${got.head}" }
+    }
+    let is_cut = wish.film == SHRINKING && to <= SHRUNK
+    if !is_cut && wish.film != SHRINKING && (from != wish.from || to != wish.to) { return "another range: $from to $to" }
+    // One that breaks off mustn't look complete.
+    if got.is_whole { return if len == to - from || wish.film == SHRINKING && from == 0 && len == SHRUNK { "" } else { "$len bytes passed off as ${to - from}" } }
+    match wish.film {
+        FINE | DELETED => "broke off after $len of ${to - from} bytes"
+        SPOILED => if len == before_the_spot(from) { "" } else { "$len bytes before the bad spot, not ${before_the_spot(from)}" }
+        _ => ""
+    }
+}
+
+/// Asks for it and is gone before the answer, as somebody is who drags through a film. The network
+/// thread learns of that at once, because an answer that came before was never read.
+priv fn drag_past(port: u16, wish: Wish, pause: std.sync.WaitFlag) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET /film HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-9\r\n\r\nGET /film HTTP/1.1\r\nHost: localhost\r\nFilm: ${wish.film}\r\n${wish.range}\r\n")?
+    let _ = pause.wait_timeout(1_000_000)
+}
+
+/// One player after another on the same sofa. The first of them all damages two films along the way.
+priv fn sit_through(port: u16, films: Vec<Vec<u8>>, paths: Vec<str>, seed: u64, who: u64, pause: std.sync.WaitFlag) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let luck = std.rand.seeded(std.rand.splitmix_word(seed, who))
+    for round in 0u64..6 {
+        if who == 0 && round == 2 {
+            try {
+                let cut = std.sys.Fs.open(paths.get_cloned(SHRINKING) ?? "", .WriteOnly)?
+                defer std.sys.Fs.close_quiet(move cut)
+                std.sys.Fs.truncate(cut, SHRUNK)?
+                std.sys.Fs.remove(paths.get_cloned(DELETED) ?? "")?
+            } catch { std.sys.IoError { kind, .. } => return "can't damage them: $kind" }
+        }
+        let wish = a_wish(mut luck)
+        for _ in 0..luck.below(4) {
+            drag_past(port, a_wish(mut luck), pause) catch { std.sys.IoError { kind, .. } => return "can't drag past it: $kind" }
+        }
+        let flaw = watch_one(port, films, wish, pause)
+        if !flaw.is_empty() { return "seed $seed, player $who, round $round, film ${wish.film}, ${wish.from} to ${wish.to}: $flaw" }
+    }
+    ""
+}
+
+/// Everybody watches at once. Returns the first thing that went wrong.
+priv fn fill_the_house(port: u16, films: Vec<Vec<u8>>, paths: Vec<str>, seed: u64) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    let pause = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move pause)
+    let flaw = ""
+    scope {
+        let players = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+        for who in 0u64..24 { players.push_linear(fork { sit_through(port, films, paths, seed, who, pause) }) }
+        for player in move players {
+            let found = std.tasks.Task.join_ok<str>(move player)
+            if flaw.is_empty() { flaw = found }
+        }
+    }
+    flaw
+}
+
+priv fn storm(readers: Readers, films: Vec<Vec<u8>>, paths: Vec<str>, seed: u64) -> str needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks
+} fails { http.WorkerLimitExceeded, std.sys.IoError } {
+    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 64 }, workers: 4, max_response_bytes: FILM_LEN })?
+    defer pool.release()
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { port: 0 })?
+    defer handle.release()
+    let port = server.port()
+    let flaw = ""
+    provide { http.SseHub.None, Projector(readers, paths) } {
+        scope {
+            let working = fork { pool.run() }
+            let filling = fork { fill(readers, handle) }
+            let watching = fork {
+                let found = fill_the_house(port, films, paths, seed)
+                handle.shutdown()
+                found
+            }
+            let served: Option<()> = try {
+                provide { http.WorkerLane.FromPool(pool), http.PipeLane.None, http.Ticker.None, Screen, Files(readers, 0) } { (move server).run()? }
+            }
+            pool.close()
+            readers.stop_filling()
+            flaw = std.tasks.Task.join_ok<str>(move watching)
+            std.tasks.Task.join_ok<()>(move working)
+            std.tasks.Task.join_ok<()>(move filling)
+            if served is .None { flaw = "the server failed" }
+        }
+    }
+    if !flaw.is_empty() { return flaw }
+    readers.desk.with { d => if d.readers.len_linear() == 0 && d.due.is_empty() && d.reading.is_empty() { "" } else { "seed $seed: something is left" } }
+}
+
+test "two dozen players get the film's own bytes or are cut off, whatever its drive does" {
+    for seed in [11u64, 12] {
+        let count = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move count)
+        provide { Bench, Rough(count.share(), seed) } {
+            let temp = std.r#test.TempDir.with_prefix("keeno-media")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let films: Vec<Vec<u8>> = []
+            let paths: Vec<str> = []
+            for film in FINE..=DELETED {
+                let bytes = std.rand.stream_bytes(seed * 100 + film, FILM_LEN)
+                bytes[0] = film.to_u8()
+                paths.push(temp.join("$film.mkv")?)
+                std.sys.Fs.write(temp.join("$film.mkv")?, bytes)?
+                films.push(move bytes)
+            }
+            let readers = Readers.new()
+            defer Readers.close(move readers)
+            assert storm(readers, films, paths, seed)? == ""
+        }
+    }
+}
