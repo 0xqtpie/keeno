@@ -836,47 +836,88 @@ pub fn sync_letterboxd_to_store(mut store: keeno.store.Store, profile_id: str, t
 }
 
 priv fn sync_films(mut store: keeno.store.Store, profile_id: str, together_id: str, films: LetterboxdFilms, now_ms: i64) -> LetterboxdSync needs { std.sys.Fs } fails { keeno.store.Error } {
-    let wished = if films.watchlist.any({ item => item.year is .None }) { wished_titles(mut store)? } else { [] }
-    let current: Vec<str> = []
-    for item in films.watchlist {
-        let film = Film { kind: .Movie, title: item.title.clone(), year: film_year(item.title, item.year, item.slug), tmdb_id: .None }
-        let id = place_film(mut store, wished, film, now_ms)?
-        let entry = letterboxd_entry(mut store, profile_id, id)?
-        entry.in_watchlist = true
-        entry.synced_at = now_ms
-        store.upsert_letterboxd_entry(entry)?
-        current.push(id)
-    }
-    // Feeds run newest first and a film can appear twice, so end on its latest viewing. Entries
-    // without a date come from `ratings.csv`, which holds the current rating.
-    let logged: Vec<keeno.net.letterboxd.DiaryEntry> = []
-    for i in 0..films.logged.len() { logged.push(films.logged[films.logged.len() - 1 - i].clone()) }
-    logged.sort_by({ a, b => std.text.cmp(a.watched_date ?? "9999", b.watched_date ?? "9999") })
-    for viewing in logged {
-        let id = place_film(mut store, wished, film_of(viewing), now_ms)?
-        let entry = letterboxd_entry(mut store, profile_id, id)?
-        entry.watched = true
-        if viewing.rating_half_stars is .Some(rating) { entry.rating_half_stars = .Some(rating.to_i64()) }
-        entry.synced_at = now_ms
-        store.upsert_letterboxd_entry(entry)?
-    }
-    let dropped: u64 = 0
-    if films.whole_watchlist {
-        for film in store.list_watchlist(profile_id)? {
-            if current.contains(film.id) { continue }
-            let entry = letterboxd_entry(mut store, profile_id, film.id)?
-            entry.in_watchlist = false
-            entry.synced_at = now_ms
-            store.upsert_letterboxd_entry(entry)?
-            dropped += 1
-        }
-    }
+    let intake = LetterboxdIntake.new(mut store, profile_id, now_ms)?
+    let _ = intake.add_wishes(mut store, films.watchlist)?
+    intake.add_viewings(mut store, films.logged)?
     LetterboxdSync {
         stored: films.watchlist.len() + films.logged.len()
-        dropped
+        dropped: if films.whole_watchlist { intake.drop_others(mut store)? } else { 0 }
         overlap: store.list_watchlist_overlap(together_id)?
         now_in_4k: radar(mut store, profile_id, [])?
     }
+}
+
+/// One member's films on their way into the store, piece by piece, so that the first ones can be shown
+/// while the rest is still being read.
+pub struct LetterboxdIntake {
+    priv profile_id: str
+    priv now_ms: i64
+    /// What was on any watchlist before, see [[wished_titles]].
+    priv wished: Vec<(str, str)>
+    /// Whether the site left out the year of any film on the watchlist, as far as it has been read.
+    priv has_yearless: bool
+    /// Ids that the films on the watchlist got, as far as it has been read.
+    priv current: Set<str>
+}
+
+pub fn LetterboxdIntake.new(mut store: keeno.store.Store, profile_id: str, now_ms: i64) -> LetterboxdIntake needs { std.sys.Fs } fails { keeno.store.Error } {
+    LetterboxdIntake { profile_id: profile_id.clone(), now_ms, wished: wished_titles(mut store)?, has_yearless: false, current: [] }
+}
+
+/// Puts films on the watchlist. Returns whether any of them wasn't there.
+pub fn LetterboxdIntake.add_wishes(mut intake: LetterboxdIntake, mut store: keeno.store.Store, wishes: Vec<keeno.net.letterboxd.WatchlistItem>) -> bool needs { std.sys.Fs } fails { keeno.store.Error } {
+    let has_new = false
+    for item in wishes {
+        if item.year is .None { intake.has_yearless = true }
+        let film = Film { kind: .Movie, title: item.title.clone(), year: film_year(item.title, item.year, item.slug), tmdb_id: .None }
+        let id = place_film(mut store, intake.wished, film, intake.now_ms)?
+        let entry = letterboxd_entry(mut store, intake.profile_id, id)?
+        if !entry.in_watchlist { has_new = true }
+        entry.in_watchlist = true
+        entry.synced_at = intake.now_ms
+        store.upsert_letterboxd_entry(entry)?
+        let _ = intake.current.insert(id)
+    }
+    has_new
+}
+
+/// Notes what was watched, and its ratings.
+pub fn LetterboxdIntake.add_viewings(intake: LetterboxdIntake, mut store: keeno.store.Store, viewings: Vec<keeno.net.letterboxd.DiaryEntry>) needs { std.sys.Fs } fails { keeno.store.Error } {
+    // Feeds run newest first and a film can appear twice, so end on its latest viewing. Entries
+    // without a date come from `ratings.csv`, which holds the current rating.
+    let logged: Vec<keeno.net.letterboxd.DiaryEntry> = []
+    for i in 0..viewings.len() { logged.push(viewings[viewings.len() - 1 - i].clone()) }
+    logged.sort_by({ a, b => std.text.cmp(a.watched_date ?? "9999", b.watched_date ?? "9999") })
+    // A viewing without a year only counts for a film on a watchlist if the site leaves out years there too.
+    let wished = if intake.has_yearless { intake.wished.clone() } else { [] }
+    for viewing in logged {
+        let id = place_film(mut store, wished, film_of(viewing), intake.now_ms)?
+        let entry = letterboxd_entry(mut store, intake.profile_id, id)?
+        entry.watched = true
+        if viewing.rating_half_stars is .Some(rating) { entry.rating_half_stars = .Some(rating.to_i64()) }
+        entry.synced_at = intake.now_ms
+        store.upsert_letterboxd_entry(entry)?
+    }
+}
+
+/// Takes films off the watchlist that were not in [[LetterboxdIntake.add_wishes]]. Only right once the
+/// whole list was. Returns how many.
+pub fn LetterboxdIntake.drop_others(intake: LetterboxdIntake, mut store: keeno.store.Store) -> u64 needs { std.sys.Fs } fails { keeno.store.Error } {
+    let gone = [film.id.clone() for film in store.list_watchlist(intake.profile_id)? if !intake.current.contains(film.id)]
+    if gone.is_empty() { return 0 }
+    // Reading the list takes a while, in which a film may have turned out to be one with another id.
+    let renamed: Set<str> = []
+    for id in intake.current.items_view() { if store.get_media(id)? is .Some(m) { let _ = renamed.insert(m.id.clone()) } }
+    let dropped: u64 = 0
+    for id in gone {
+        if renamed.contains(id) { continue }
+        let entry = letterboxd_entry(mut store, intake.profile_id, id)?
+        entry.in_watchlist = false
+        entry.synced_at = intake.now_ms
+        store.upsert_letterboxd_entry(entry)?
+        dropped += 1
+    }
+    dropped
 }
 
 priv fn letterboxd_entry(mut store: keeno.store.Store, profile_id: str, id: str) -> keeno.store.LetterboxdEntry needs { std.sys.Fs } fails { keeno.store.Error } {
@@ -981,7 +1022,8 @@ priv fn place_film(mut store: keeno.store.Store, wished: Vec<(str, str)>, film: 
         for wish in wished {
             if wish.0 == key && !matches.contains(wish.1) { matches.push(wish.1.clone()) }
         }
-        if matches.len() == 1 { return matches[0].clone() }
+        // It may have another id by now.
+        if matches.len() == 1 && store.get_media(matches[0])? is .Some(row) { return row.id.clone() }
     }
     // Two films can share a title and a year, but not a TMDb id.
     if taken && film.tmdb_id is .Some(tmdb_id) { id = "$id:tmdb$tmdb_id" }

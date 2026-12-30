@@ -428,6 +428,121 @@ test "a whole watchlist drops films that left it, and a partial one doesn't" {
     }
 }
 
+test "a film that turns out to be another while the list is read stays on the watchlist" {
+    provide { std.sys.Host } {
+        let store = a_store()?
+        defer keeno.store.Store.close(move store)
+        // On the list before: one by its name in the catalog, one by its own, and one that has left it.
+        for (id, title, year) in [("imdb:tt1", "Heat", 1900u32), ("film:ronin:1998", "Ronin", 1998), ("film:alien:1979", "Alien", 1979)] {
+            store.upsert_media(placeholder(id, .Movie, title, .Some(year), 1))?
+            store.upsert_letterboxd_entry(keeno.store.LetterboxdEntry { profile_id: "you", media_id: id.clone(), in_watchlist: true, watched: false, rating_half_stars: .None, lists_json: "[]", synced_at: 1 })?
+        }
+        let intake = LetterboxdIntake.new(mut store, "you", 2)?
+        assert intake.add_wishes(mut store, [a_wish("Heat", .Some(1995))])? && !intake.add_wishes(mut store, [a_wish("Heat", .Some(1995))])?
+        assert store.merge_media("film:heat:1995", "imdb:tt1")?
+        // The site gives no year for this one, so it is found by what the list held before.
+        store.upsert_media(placeholder("imdb:tt3", .Movie, "Ronin", .Some(1998), 1))?
+        assert store.merge_media("film:ronin:1998", "imdb:tt3")?
+        assert !intake.add_wishes(mut store, [a_wish("Ronin", .None)])?
+        assert intake.drop_others(mut store)? == 1
+        assert store.list_watchlist("you")?.map({ m => m.id.clone() }) == ["imdb:tt1", "imdb:tt3"]
+    }
+}
+
+test "a viewing without a year doesn't rate another film with the same title" {
+    provide { std.sys.Host } {
+        let store = a_store()?
+        defer keeno.store.Store.close(move store)
+        let films = LetterboxdFilms { watchlist: [a_wish("Heat", .Some(1995))], logged: [keeno.net.letterboxd.DiaryEntry { title: "Heat", year: .Some(1995), rating_half_stars: .Some(7), tmdb_movie_id: .Some(1) }] }
+        let _ = sync_letterboxd_to_store(mut store, "you", "us", films, 1)?
+        films.logged = [keeno.net.letterboxd.DiaryEntry { title: "Heat", rating_half_stars: .Some(9), tmdb_movie_id: .Some(110) }]
+        let _ = sync_letterboxd_to_store(mut store, "you", "us", films, 2)?
+        assert store.get_letterboxd_entry("you", "film:heat:1995")? is .Some(entry) && entry.rating_half_stars == .Some(7)
+        assert store.get_letterboxd_entry("you", "film:heat")? is .Some(other) && other.watched && !other.in_watchlist && other.rating_half_stars == .Some(9)
+    }
+}
+
+test "a series that was watched doesn't mark a film with the same title" {
+    provide { std.sys.Host } {
+        let store = a_store()?
+        defer keeno.store.Store.close(move store)
+        let films = LetterboxdFilms { watchlist: [a_wish("Heat", .Some(1995))] }
+        let _ = sync_letterboxd_to_store(mut store, "you", "us", films, 1)?
+        films.logged = [keeno.net.letterboxd.DiaryEntry { title: "Heat", rating_half_stars: .Some(9), tmdb_tv_id: .Some(110) }]
+        let _ = sync_letterboxd_to_store(mut store, "you", "us", films, 2)?
+        assert store.get_letterboxd_entry("you", "film:heat:1995")? is .Some(entry) && !entry.watched && entry.rating_half_stars is .None
+        assert store.get_letterboxd_entry("you", "series:heat")? is .Some(other) && other.watched && other.rating_half_stars == .Some(9)
+    }
+}
+
+/// A number below `limit` that depends on nothing but what `state` was at first.
+priv fn draw(mut state: u64, limit: u64) -> u64 {
+    state = (state * 48_271) % 2_147_483_647
+    state % limit
+}
+
+/// Has two members sync a few times what `seed` stands for, and shows all that is stored then. There are
+/// few titles, so that films share them, come twice, or lack a year.
+priv fn stored_from(seed: u64, by_page: bool) -> str needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error, Error } {
+    let store = a_store()?
+    defer keeno.store.Store.close(move store)
+    let state = seed * 7_919 + 1
+    let names = ["Heat", "Ronin", "Alien", "Solaris"]
+    let years = [Option<u32>.Some(1972), .Some(1995), .Some(2002)]
+    for round in 1i64..7 {
+        let who = if round % 2 == 0 { "you" } else { "partner" }
+        // Mostly the site gives every year.
+        let has_yearless = draw(mut state, 3) == 0
+        let films = LetterboxdFilms { whole_watchlist: draw(mut state, 2) == 0 }
+        for _ in 0..draw(mut state, 7) {
+            let year = if has_yearless && draw(mut state, 2) == 0 { Option<u32>.None } else { years[draw(mut state, 3)] }
+            films.watchlist.push(a_wish(names[draw(mut state, 4)], year))
+        }
+        for _ in 0..draw(mut state, 6) {
+            let tmdb: Option<u64> = if draw(mut state, 3) == 0 { .None } else { .Some(1 + draw(mut state, 5)) }
+            let is_tv = draw(mut state, 4) == 0
+            films.logged.push(keeno.net.letterboxd.DiaryEntry {
+                title: names[draw(mut state, 4)].clone(), year: if draw(mut state, 2) == 0 { .None } else { years[draw(mut state, 3)] }
+                rating_half_stars: if draw(mut state, 4) == 0 { .None } else { .Some((1 + draw(mut state, 10)).to_u8()) }
+                watched_date: if draw(mut state, 3) == 0 { .None } else { .Some("2024-02-0${1 + draw(mut state, 9)}") }
+                tmdb_movie_id: if is_tv { .None } else { tmdb }, tmdb_tv_id: if is_tv { tmdb } else { .None }
+            })
+        }
+        if by_page {
+            let intake = LetterboxdIntake.new(mut store, who, round * 1_000)?
+            let at: u64 = 0
+            while at < films.watchlist.len() {
+                let next = std.num.min(at + 2, films.watchlist.len())
+                let _ = intake.add_wishes(mut store, [item.clone() for item in films.watchlist.slice(at, next)])?
+                at = next
+            }
+            intake.add_viewings(mut store, films.logged)?
+            if films.whole_watchlist { let _ = intake.drop_others(mut store)? }
+        } else {
+            let _ = sync_letterboxd_to_store(mut store, who, "us", films, round)?
+        }
+    }
+    let rows = [ "$m" for m in store.list_media()? ]
+    for member in ["you", "partner"] { for entry in store.list_letterboxd_entries(member)? { rows.push("$entry") } }
+    std.text.join(rows, "\n")
+}
+
+/// A short stand-in for `text`.
+priv fn digest(text: str) -> u64 {
+    let sum: u64 = 7
+    for byte in std.bytes.of_str(text) { sum = (sum * 65_599 + byte.to_u64()) % 1_000_000_007 }
+    sum
+}
+
+test "films stored page by page end up as they did when all of them came in one piece" {
+    provide { std.sys.Host } {
+        for seed in 0u64..12 { assert stored_from(seed, true)? == stored_from(seed, false)? }
+        // What was stored before there were pages, at commit 40a1e3b.
+        let known = [605_595_099u64, 571_655_626, 678_060_419, 236_668_673, 286_017_384, 811_628_620, 119_936_977, 168_943_398]
+        assert [digest(stored_from(seed, false)?) for seed in 0u64..8] == known
+    }
+}
+
 test "the latest viewing sets the rating and a watchlist sync keeps it" {
     provide { std.sys.Host } {
         let store = a_store()?
