@@ -609,6 +609,11 @@ pub struct AppState {
     pub now_sec: i64 = 0
     pub brain: BrainLink = .Sample
     pub brain_url: str = DEFAULT_BRAIN
+    /// The app is asking whether a brain is there. One that hangs takes seconds to fail, and the next
+    /// try waits for that.
+    pub looking: bool = false
+    /// Tries that failed since a brain last answered.
+    pub missed: u64 = 0
     /// What the screen the window is on can show.
     pub caps: keeno.core.models.ClientCaps = keeno.core.models.ClientCaps.dell_sdr()
     /// What Play is waiting for. Without a path, for a version to play; without a `media_id` either,
@@ -736,6 +741,8 @@ pub enum AppMsg {
     Poll
     /// The minute on the clock changed.
     Clock
+    /// Time to look for the brain again.
+    FindBrain
     Brain { reply: BrainReply }
     /// The brain's event feed asks for something. The running app takes what is for the player.
     Feed { event: FeedEvent }
@@ -762,7 +769,25 @@ pub fn AppState.opening(brain_url: str) -> AppState {
     s.brain = .Connecting
     s.brain_url = clean_base(brain_url)
     s.outbox = [Effect.Ask { ask: .Profiles }]
+    s.looking = true
     s
+}
+
+/// The longest wait between two looks for a brain, in seconds.
+const LONGEST_LOOK_S: u64 = 5
+
+/// Seconds until the app looks for a brain again, or nothing if it has no reason to. Every second at
+/// first, since one that is starting up is there soon, and less often the longer there is none.
+fn AppState.looks_again_in(s: AppState) -> Option<u64> {
+    if !(s.brain is .Offline) || s.setup.is_some() || s.looking { return .None }
+    .Some(std.num.min(1 + s.missed / 5, LONGEST_LOOK_S))
+}
+
+/// Asks whether a brain is there by now. Setup finds its own.
+fn AppState.look(mut s: AppState) {
+    if s.looks_again_in().is_none() { return }
+    s.looking = true
+    s.outbox.push(.Ask { ask: .Profiles })
 }
 
 pub fn AppState.home(s: AppState) -> view HomeData { s.homes[s.profile.index()] }
@@ -1166,10 +1191,11 @@ pub fn update(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
             s.now_min = now_min
             s.now_sec = now_sec
             s.no_room = []
-            // A brain that starts later is found within a minute.
-            if s.brain is .Offline && s.setup.is_none() { s.outbox.push(.Ask { ask: .Profiles }) }
+            // Beside a small film nothing else looks for a brain.
+            s.look()
             if s.dossier.clone() is .Some(d) && d.cache is .Copying { s.ask(.CheckCache { media_id: d.film.id.clone(), gen: s.dossier_gen }) }
         }
+        .FindBrain => s.look()
         .ClearNotice { seq } => { if seq == s.notice_seq { s.notice = "" } }
         .Brain { reply } => s.heard(move reply, mut c)
         .Feed { event } => s.told(event, mut c)

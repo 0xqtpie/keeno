@@ -816,7 +816,7 @@ test "a missing, refusing or confused brain is told apart, and never trusted" {
             assert reason == want.message()
         }
     }
-    // Without a brain the sample library is up, and every minute asks again.
+    // Without a brain the sample library is up, and the app looks again.
     let s = AppState.opening(" http://b:1/ ")
     assert s.brain_url == "http://b:1" && s.home().heroes.is_empty() && s.channels.is_empty() && s.outbox.len() == 1
     s.outbox = []
@@ -963,6 +963,93 @@ test "a film from the library leaves on Esc, and with its controls hidden nothin
         assert timers(a) == 1
         a.state.brain = .Sample
         assert timers(a) == 0
+    }
+}
+
+/// The answer that no brain is there.
+const NOBODY: BrainReply = .Failed { topic: .Profiles, reason: "", gen: 0 }
+
+/// The seconds until this app looks for a brain again, as its timers have it.
+priv fn looks_in(a: App) -> Option<u64> {
+    let sh = ui.app.Shell.new<ui.app.Main, AppMsg>()
+    a.shell(mut sh)
+    for e in sh.everies { if sh.msgs[e.msg_idx] is .FindBrain { return .Some(e.interval_ns / 1_000_000_000) } }
+    .None
+}
+
+test "without a brain the app looks again every second, then less often, one try at a time" {
+    let a = App { state: AppState.opening(BRAIN) }
+    assert asked(mut a.state).len() == 1
+    // The first try may hang for seconds. Neither the timer nor the clock starts another.
+    assert looks_in(a).is_none()
+    send(mut a.state, [.FindBrain, .Minute { now_min: 1, now_sec: 60 }])
+    assert a.state.outbox.is_empty()
+    let waits: Vec<u64> = []
+    for _i in 0..30 {
+        send(mut a.state, [.Brain { reply: NOBODY }])
+        waits.push(looks_in(a) ?? fail std.NotFound {})
+        // Both fall due together, and still one try goes out.
+        send(mut a.state, [.FindBrain, .FindBrain, .Minute { now_min: 2, now_sec: 120 }])
+        assert asked(mut a.state).len() == 1 && looks_in(a).is_none()
+    }
+    assert waits[..4] == [1u64, 1, 1, 1] && waits[29] == 5
+    for i in 1..30 { assert waits[i] >= waits[i - 1] && waits[i] <= waits[i - 1] + 1 }
+    // It is there: no timer, and the next absence starts from a second again.
+    send(mut a.state, [.Brain { reply: .Profiles { people: at_home([]).people } }])
+    assert a.state.brain is .Online && looks_in(a).is_none()
+    let _ = asked(mut a.state)
+    send(mut a.state, [.FindBrain])
+    assert a.state.outbox.is_empty()
+    a.state.brain = .Offline
+    assert looks_in(a) == .Some(1)
+}
+
+test "looking for a brain leaves the sample library as it was put, and rests during Setup" {
+    let a = App { state: AppState.opening(BRAIN) }
+    send(mut a.state, [.Brain { reply: NOBODY }, .Go { tab: .Channels }, .DeleteChannel, .FindBrain])
+    let left = a.state.channels.len()
+    send(mut a.state, [.Brain { reply: NOBODY }])
+    assert left > 0 && a.state.channels.len() == left && a.state.tab is .Channels && asked(mut a.state).len() == 2
+    // A try goes out just before Setup opens, and fails while the form is on its way.
+    send(mut a.state, [.FindBrain, .OpenSetup])
+    assert looks_in(a).is_none() && asked(mut a.state).len() == 1
+    let edits: Vec<AppMsg> = [.SetupType { field: .YourName, text: "Ada" }, .SetupType { field: .TheirName, text: "Bo" }, .SaveSetup]
+    send(mut a.state, edits)
+    assert a.state.brain is .Connecting && asked(mut a.state).len() == 1
+    send(mut a.state, [.Brain { reply: NOBODY }])
+    assert a.state.brain is .Connecting && looks_in(a).is_none()
+    // Setup fails too. The form stays, and looking goes on once it is closed.
+    send(mut a.state, [.Brain { reply: .Failed { topic: .Setup, reason: "No.", gen: 0 } }, .FindBrain])
+    assert a.state.brain is .Offline && looks_in(a).is_none() && a.state.outbox.is_empty()
+    send(mut a.state, [.Back])
+    assert looks_in(a).is_some()
+    // Setup finds the brain while an older try is still out. That one's failure is old news.
+    send(mut a.state, [.FindBrain, .Brain { reply: .SetUp { people: at_home([]).people } }, .Brain { reply: NOBODY }])
+    assert a.state.brain is .Online && looks_in(a).is_none()
+}
+
+@target(os: "macos")
+test "a film without a brain is never woken to look for one" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let a = App { state: AppState.opening(BRAIN) }
+        send(mut a.state, [.Brain { reply: NOBODY }])
+        assert looks_in(a) == .Some(1)
+        let film = preview_screen(false)
+        a.film = .Some(film.clone())
+        assert looks_in(a).is_none()
+        // With the controls gone there is no timer of any kind.
+        let c = ui.Cmds.new<AppMsg>()
+        a.update(.Player { msg: .HideOsd }, mut c)
+        a.update(.Player { msg: .Sweep }, mut c)
+        assert timers(a) == 0
+        // Nor beside a small film, where only the clock ticks.
+        film.mini = true
+        film.osd = false
+        film.stirred = false
+        a.film = .Some(film)
+        assert looks_in(a).is_none() && timers(a) == 1
+        a.film = .None
+        assert looks_in(a) == .Some(1)
     }
 }
 
