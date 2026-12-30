@@ -513,30 +513,55 @@ priv struct Video {
 
 /// The names of the catalog's titles, for files whose title isn't in the library under their own name.
 priv struct CatalogNames {
-    /// By [[name_key]].
+    /// By id, as last read.
+    priv known: Vec<keeno.store.CatalogName>
+    /// The same by [[name_key]].
     priv titles: Map<str, Vec<keeno.store.CatalogName>>
     priv is_loaded: bool
-    /// The latest one read.
-    priv last_row: i64
 }
 
-priv fn no_names() -> CatalogNames { CatalogNames { titles: [], is_loaded: false, last_row: 0 } }
+priv fn no_names() -> CatalogNames { CatalogNames { known: [], titles: [], is_loaded: false } }
 
 /// Two titles that `keeno.brain.enrich.same_title` calls the same have the same key.
 priv fn name_key(kind: keeno.core.MediaKind, title: str) -> str { media_id(kind, keeno.brain.enrich.plain(title), .None) }
 
-/// Read the titles added since the last time. The first time that is the whole catalog.
+priv fn name_keys(name: keeno.store.CatalogName) -> Vec<str> {
+    let keys: Vec<str> = [name_key(name.kind, name.title)]
+    if name.original_title is .Some(t) && t != "" && name_key(name.kind, t) != keys[0] { keys.push(name_key(name.kind, t)) }
+    keys
+}
+
+/// Bring `names` up to date with whatever was added, renamed, merged or removed. Reading the names is
+/// quick and working out their keys is not, so only those that changed get new ones.
 priv fn refresh_names(mut names: CatalogNames, mut store: keeno.store.Store) needs { std.sys.Fs } fails { keeno.store.Error } {
-    for name in store.list_catalog_names(names.last_row)? {
-        let keys: Vec<str> = [name_key(name.kind, name.title)]
-        if name.original_title is .Some(t) && t != "" && name_key(name.kind, t) != keys[0] { keys.push(name_key(name.kind, t)) }
-        for key in keys {
-            let same = names.titles.remove(key) ?? []
-            same.push(name.clone())
-            names.titles.insert(key.clone(), move same)
+    let now = store.list_catalog_names()?
+    let (i, j) = (0u64, 0u64)
+    // Both are in the order of their ids.
+    while i < names.known.len() || j < now.len() {
+        let order = if i == names.known.len() { std.Ordering.Greater } else if j == now.len() { std.Ordering.Less } else { std.text.cmp(names.known[i].id, now[j].id) }
+        if order is .Equal && names.known[i] == now[j] {
+            i += 1
+            j += 1
+            continue
         }
-        names.last_row = name.row
+        if !(order is .Greater) {
+            let old = names.known[i].clone()
+            for key in name_keys(old) {
+                let left = [n.clone() for n in names.titles.remove(key) ?? [] if n.id != old.id]
+                if !left.is_empty() { names.titles.insert(key.clone(), move left) }
+            }
+            i += 1
+        }
+        if !(order is .Less) {
+            for key in name_keys(now[j]) {
+                let same = names.titles.remove(key) ?? []
+                same.push(now[j].clone())
+                names.titles.insert(key.clone(), move same)
+            }
+            j += 1
+        }
     }
+    names.known = now
     names.is_loaded = true
 }
 
@@ -704,7 +729,7 @@ priv fn let_others_write() {
 priv fn store_some(mut store: keeno.store.Store, mut names: CatalogNames, source_id: str, videos: Vec<Video>, from: u64, limit: u64, now_ms: i64) -> (u64, ScanSummary) needs { std.sys.Fs } fails { keeno.store.Error } {
     let began = std.perf.now_ns()
     let summary = ScanSummary {}
-    // What was known before the lock may have changed since.
+    // What was known before the lock may have changed since, the catalog's names too.
     let shelf = Shelf.new()
     let is_catalog_current = false
     let next = from
@@ -722,6 +747,7 @@ priv fn store_some(mut store: keeno.store.Store, mut names: CatalogNames, source
     (next, summary)
 }
 
+/// Store one video, given the catalog's names as they are now.
 priv fn store_video(mut store: keeno.store.Store, mut shelf: Shelf, names: CatalogNames, source_id: str, video: Video, now_ms: i64) -> Outcome needs { std.sys.Fs } fails { keeno.store.Error } {
     let known = shelf.files.find_index({ file => file.id == video.id })
     if video.is_gone {
@@ -733,9 +759,9 @@ priv fn store_video(mut store: keeno.store.Store, mut shelf: Shelf, names: Catal
     if known is .Some(i) && is_unchanged(shelf.files[i], video) { return .Skipped }
     let parsed = video.parsed
     if !shelf.is_in_library {
-        if find_in_catalog(mut store, names, video)? is .Some(m) {
-            store.add_media_alias(video.key, m.id)?
-            shelf.fill(mut store, m.id)?
+        if names.find(parsed) is .Some(id) {
+            store.add_media_alias(video.key, id)?
+            shelf.fill(mut store, id)?
             known = shelf.files.find_index({ file => file.id == video.id })
         } else {
             store.upsert_media(placeholder(video.key, parsed.kind, parsed.title, parsed.year, now_ms))?
@@ -757,13 +783,6 @@ priv fn store_video(mut store: keeno.store.Store, mut shelf: Shelf, names: Catal
     if known is .Some(i) { shelf.files[i] = file; return .Updated }
     shelf.files.push(file)
     .Added
-}
-
-/// The catalog's title that `video` belongs to, as it is now.
-priv fn find_in_catalog(mut store: keeno.store.Store, names: CatalogNames, video: Video) -> Option<keeno.store.MediaItem> needs { std.sys.Fs } fails { keeno.store.Error } {
-    let id = names.find(video.parsed) ?? return .None
-    let m = store.get_media(id)? ?? return .None
-    if is_named(m, video.parsed.title, video.parsed.year) { .Some(m) } else { .None }
 }
 
 /// Id of an episode of the loaded series, storing a placeholder for it if it's new.

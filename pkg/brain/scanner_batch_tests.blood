@@ -90,31 +90,87 @@ test "a file that the library refuses doesn't cost the others in its batch" {
     }
 }
 
-test "a title that joins or leaves the catalog during a scan is not doubled" {
-    provide { std.sys.Host } {
-        let temp = std.r#test.TempDir.with_prefix("keeno-meanwhile")?
-        defer std.r#test.TempDir.close_quiet(move temp)
-        let root = temp.join("films")?
-        for name in ["Amelie.2001.mkv", "Ronin.1998.mkv", "Heat.1995.mkv", "Alien.1979.mkv"] { put(root, name, "film")? }
-        let store = a_shared_store(temp.join("keeno.db")?)?
-        defer keeno.store.Store.close(move store)
-        let other = keeno.store.Store.open(temp.join("keeno.db")?)?
-        defer keeno.store.Store.close(move other)
-        other.upsert_media(a_catalog_film("tt3", "Heat", 1995))?
-        // Named alike in both languages, which is still one title.
-        other.upsert_media(keeno.store.MediaItem { original_title: .Some("ALIEN"), ..a_catalog_film("tt4", "Alien", 1979) })?
+/// Scans one film called `file`, while `change` is made to a catalog of `titles` by another connection
+/// after the scan has read their names. Returns the title that the film ends up with.
+priv fn film_joins(titles: Vec<keeno.store.MediaItem>, file: str, change: (mut keeno.store.Store) -> () from { change } fails E) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error, E, keeno.store.Error, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("keeno-meanwhile")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let root = temp.join("films")?
+    put(root, file, "film")?
+    let store = a_shared_store(temp.join("keeno.db")?)?
+    defer keeno.store.Store.close(move store)
+    let other = keeno.store.Store.open(temp.join("keeno.db")?)?
+    defer keeno.store.Store.close(move other)
+    for m in titles { other.upsert_media(m)? }
+    let names = no_names()
+    refresh_names(mut names, mut store)?
+    change(mut other)?
+    let _ = store_videos(mut store, mut names, "ssd", [look(root, file)?], 2)?
+    let files = store.list_matched_files()?
+    if files.len() == 1 { (files[0].media_id ?? "").clone() } else { "${files.len()} files" }
+}
 
+test "a title added to the catalog during a scan is found" {
+    provide { std.sys.Host } {
+        assert film_joins([], "Amelie.2001.mkv", { mut s => s.upsert_media(a_catalog_film("tt1", "Amélie", 2001))? })? == "imdb:tt1"
+        assert film_joins([], "Ronin.1998.mkv", { mut s => s.upsert_media(placeholder("film:ronin:1998", .Movie, "Ronin", .Some(1998), 1))? })? == "film:ronin:1998"
+        // Named alike in both languages, which is still one title.
+        assert film_joins([keeno.store.MediaItem { original_title: .Some("ALIEN"), ..a_catalog_film("tt4", "Alien", 1979) }], "Alien.1979.mkv", { mut _ => {} })? == "imdb:tt4"
+    }
+}
+
+test "a title that gets the file's name or year during a scan is found" {
+    provide { std.sys.Host } {
+        let lives = a_catalog_film("tt1", "The Lives of Others", 2006)
+        assert film_joins([lives.clone()], "Das.Leben.der.Anderen.2006.mkv", { mut s => s.upsert_media(keeno.store.MediaItem { original_title: .Some("Das Leben der Anderen"), ..lives.clone() })? })? == "imdb:tt1"
+        let zorro = a_catalog_film("tt4", "Zorro", 1998)
+        assert film_joins([keeno.store.MediaItem { year: .None, ..zorro.clone() }], "Zorro.1998.mkv", { mut s => s.upsert_media(zorro)? })? == "imdb:tt4"
+    }
+}
+
+test "a title is not chosen once a second one has the same name" {
+    provide { std.sys.Host } {
+        let prime = a_catalog_film("tt3", "Zeta Prime", 1998)
+        assert film_joins([a_catalog_film("tt2", "Zeta", 1998), prime.clone()], "Zeta.1998.mkv", { mut s => s.upsert_media(keeno.store.MediaItem { original_title: .Some("Zeta"), ..prime.clone() })? })? == "film:zeta:1998"
+    }
+}
+
+test "a title that loses the file's name or year during a scan is not chosen" {
+    provide { std.sys.Host } {
+        let heat = a_catalog_film("tt3", "Heat", 1995)
+        assert film_joins([heat.clone()], "Heat.1995.mkv", { mut s => s.upsert_media(keeno.store.MediaItem { title: "Heat Wave", ..heat.clone() })? })? == "film:heat:1995"
+        assert film_joins([heat.clone()], "Heat.1995.mkv", { mut s => s.upsert_media(keeno.store.MediaItem { year: .Some(1986), ..heat.clone() })? })? == "film:heat:1995"
+        // That leaves only the other one of that name.
+        assert film_joins([heat.clone(), a_catalog_film("tt5", "Heat", 1995)], "Heat.1995.mkv", { mut s => s.upsert_media(keeno.store.MediaItem { year: .Some(1986), ..heat.clone() })? })? == "imdb:tt5"
+    }
+}
+
+test "titles merged during a scan count as one" {
+    provide { std.sys.Host } {
+        // Two of one name could be either, until they turn out to be the same.
+        let twin = keeno.store.MediaItem { imdb_id: .None, ..a_catalog_film("tt8", "Solaris", 1972) }
+        assert film_joins([a_catalog_film("tt7", "Solaris", 1972), twin], "Solaris.1972.mkv", { mut s => { let _ = s.merge_media("imdb:tt8", "imdb:tt7")? } })? == "imdb:tt7"
+        // The file's own title has gone into one of another name.
+        assert film_joins([a_catalog_film("tt9", "Stalker", 1979), placeholder("film:сталкер:1979", .Movie, "Сталкер", .Some(1979), 1)], "Сталкер.1979.mkv", { mut s => { let _ = s.merge_media("film:сталкер:1979", "imdb:tt9")? } })? == "imdb:tt9"
+    }
+}
+
+test "names read again are the same as names read once" {
+    provide { std.sys.Host } {
+        let store = a_store()?
+        defer keeno.store.Store.close(move store)
         let names = no_names()
+        // Added in front, between and behind, changed in place, and taken away.
+        for (imdb, title, year) in [("tt5", "Heat", 1995u32), ("tt1", "Heat", 1995), ("tt3", "Ronin", 1998), ("tt9", "Alien", 1979), ("tt3", "Heat", 1995), ("tt1", "Ronin", 1998), ("tt9", "Aliens", 1986), ("tt5", "Heat", 1986)] {
+            store.upsert_media(keeno.store.MediaItem { imdb_id: .None, ..a_catalog_film(imdb, title, year) })?
+            refresh_names(mut names, mut store)?
+        }
+        assert store.merge_media("imdb:tt1", "imdb:tt9")? && store.merge_media("imdb:tt3", "imdb:tt5")?
         refresh_names(mut names, mut store)?
-        // While the scan looks at files, somebody opens one film, another is found to have been called
-        // something else, and a third is stored under its file's name.
-        other.upsert_media(a_catalog_film("tt1", "Amélie", 2001))?
-        other.upsert_media(a_catalog_film("tt3", "Heat Wave", 1995))?
-        other.upsert_media(placeholder("film:ronin:1998", .Movie, "Ronin", .Some(1998), 1))?
-        let videos = [look(root, name)? for name in ["Amelie.2001.mkv", "Ronin.1998.mkv", "Heat.1995.mkv", "Alien.1979.mkv"]]
-        assert store_videos(mut store, mut names, "ssd", videos, 2)?.added == 4
-        for id in ["imdb:tt1", "film:ronin:1998", "film:heat:1995", "imdb:tt4"] { assert files_of(mut store, id)?.len() == 1 }
-        assert store.list_media()?.len() == 5
+        let once = no_names()
+        refresh_names(mut once, mut store)?
+        assert names.known == once.known && names.titles.len() == once.titles.len() && names.known.len() == 2
+        for n in once.known { for key in name_keys(n) { assert names.titles.get_cloned(key) == once.titles.get_cloned(key) } }
     }
 }
 
