@@ -1,0 +1,112 @@
+/// The phone app's script in the JavaScript engine that comes with macOS, with just enough of a browser
+/// around it. Its clock moves only when a test says so, so that a minute of silence takes no time.
+namespace keeno.brain.pwa
+
+priv const JSC: str = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
+
+/// `sources` are the open event streams, newest last. `net` answers requests: it gets the path, the options
+/// and how often that path was asked for, and returns `[status, body]`, `'fail'` or `'hang'`.
+priv const BROWSER: str = r#"'use strict';
+let clockMs = 1.8e12, timerId = 0, hidden = false;
+const timers = new Map(), sources = [], asked = [], shown = new Map(), heardBy = {};
+let net = () => [200, {}];
+Date.now = () => clockMs;
+globalThis.setTimeout = (act, ms = 0) => { timers.set(++timerId, { act, at: clockMs + ms }); return timerId; };
+globalThis.setInterval = (act, ms) => { timers.set(++timerId, { act, at: clockMs + ms, every: ms }); return timerId; };
+globalThis.clearTimeout = globalThis.clearInterval = id => { timers.delete(id); };
+/** Lets `ms` go by. */
+function pass(ms) {
+  const end = clockMs + ms;
+  drainMicrotasks();
+  for (;;) {
+    let next = null, id = 0;
+    for (const [key, timer] of timers) if (timer.at <= end && (!next || timer.at < next.at)) [next, id] = [timer, key];
+    if (!next) break;
+    clockMs = Math.max(clockMs, next.at);
+    if (next.every) next.at += next.every; else timers.delete(id);
+    next.act();
+    drainMicrotasks();
+  }
+  clockMs = end;
+}
+class Element {
+  constructor(name) {
+    const classes = new Set(), traits = new Map();
+    Object.assign(this, { name, children: [], textContent: '', hidden: false, value: '', dataset: {}, on: {}, style: { setProperty() {} } });
+    this.classList = { add: c => classes.add(c), remove: c => classes.delete(c), contains: c => classes.has(c), toggle: (c, on = !classes.has(c)) => { if (on) classes.add(c); else classes.delete(c); } };
+    this.setAttribute = (key, value) => traits.set(key, value);
+    this.getAttribute = key => traits.get(key) ?? null;
+    this.removeAttribute = key => { traits.delete(key); if (key === 'src') this.src = ''; };
+  }
+  addEventListener(kind, act) { this.on[kind] = act; }
+  append(...parts) { this.children.push(...parts); }
+  replaceChildren(...parts) { this.children = parts; }
+  querySelector() { return new Element(''); }
+  querySelectorAll(what) { return what === 'button' ? this.children : []; }
+  click() { this.on.click({ preventDefault() {} }); drainMicrotasks(); }
+  scrollIntoView() {}
+  focus() {}
+  pause() {}
+  load() {}
+  play() { return Promise.resolve(); }
+  canPlayType() { return 'maybe'; }
+  setPointerCapture() {}
+}
+globalThis.document = {
+  get hidden() { return hidden; },
+  getElementById(id) { if (!shown.has(id)) shown.set(id, new Element(id)); return shown.get(id); },
+  createElement: tag => new Element(tag), querySelector: () => new Element(''), querySelectorAll: () => [],
+  addEventListener(kind, act) { heardBy[kind] = act; },
+};
+globalThis.addEventListener = (kind, act) => { heardBy[kind] = act; };
+globalThis.location = { pathname: '/remote', search: '', host: 'keeno.test', origin: 'http://keeno.test', protocol: 'http:' };
+globalThis.history = { replaceState() {} };
+globalThis.navigator = {};
+const kept = new Map();
+globalThis.localStorage = { getItem: key => kept.get(key) ?? null, setItem: (key, value) => kept.set(key, String(value)) };
+globalThis.URLSearchParams = class { get() { return null; } };
+let salt = 0;
+globalThis.crypto = { getRandomValues: bytes => { salt++; return bytes.fill(salt); } };
+globalThis.AbortController = class {
+  constructor() { const waiting = []; this.signal = { aborted: false, onabort: act => waiting.push(act) }; this.abort = () => { this.signal.aborted = true; for (const act of waiting.splice(0)) act(); }; }
+};
+globalThis.EventSource = class {
+  static CLOSED = 2;
+  constructor() { this.readyState = 0; this.on = {}; sources.push(this); }
+  addEventListener(name, act) { this.on[name] = act; }
+  close() { this.readyState = 2; }
+  /** What the network does to it. A closed one hears nothing. */
+  open() { if (this.readyState === 2) return; this.readyState = 1; this.onopen(); drainMicrotasks(); }
+  fail() { if (this.readyState === 2) return; this.onerror(); drainMicrotasks(); }
+  say(name, data = {}) { if (this.readyState === 1 && this.on[name]) this.on[name]({ data: JSON.stringify(data) }); drainMicrotasks(); }
+};
+globalThis.fetch = (path, options = {}) => new Promise((done, fail) => {
+  const { signal } = options, times = asked.filter(a => a.path === path).length + 1;
+  asked.push({ path, method: options.method || 'GET', at: clockMs, headers: options.headers || {}, body: options.body && JSON.parse(options.body), signal });
+  const answer = net(path, options, times);
+  if (signal) { if (signal.aborted) return fail(new Error('aborted')); signal.onabort(() => fail(new Error('aborted'))); }
+  if (answer === 'fail') return fail(new TypeError('network'));
+  if (answer === 'hang') return;
+  const [status, body, after = 0] = answer;
+  const reply = { ok: status < 300, status, json: async () => body, headers: { get: () => null } };
+  if (after) setTimeout(() => done(reply), after); else done(reply);
+});
+const line = () => sources[sources.length - 1];
+const asksFor = part => asked.filter(a => a.path.includes(part));
+const text = id => document.getElementById(id).textContent;
+function check(what, is, should) {
+  if (JSON.stringify(is) !== JSON.stringify(should)) { print(what + ': ' + JSON.stringify(is) + ', not ' + JSON.stringify(should)); quit(0); }
+}
+"#
+
+/// Runs `daemon`, which sets up `net`, then the app and then `steps` in the browser. Returns `ok`, or the first thing that isn't as it should be.
+priv fn browse(daemon: str, steps: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError, std.sys.Nonzero } {
+    let temp = std.r#test.TempDir.with_prefix("keeno-pwa")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let path = std.path.join(temp.path(), "page.js")
+    // The app gets a scope of its own, as some of its names are also the tests'.
+    std.sys.Fs.write(path, std.bytes.of_str("$BROWSER\n$daemon\n{\n$SCRIPT\n}\n$steps\nprint('ok');\n"))?
+    let run = std.sys.command(JSC)
+    run.args = [path]
+    std.text.trim(std.sys.Process.run(run)?.stdout)
+}

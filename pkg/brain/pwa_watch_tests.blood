@@ -1,0 +1,171 @@
+/// Watch Here on the phone's page: what it offers while sources are still answering, and how soon it
+/// starts the player.
+namespace keeno.brain.pwa
+
+/// A daemon with one film. `list` and `quick` answer the search for every stream and the one that ends at the first good
+/// one, and `playlist` answers for a session's playlist.
+priv const WATCH: str = r#"
+let list = () => [200, { streams: [] }], quick = () => 'hang', playlist = () => [200, {}], tongue = 'en';
+net = (path, options, times) => {
+  if (path.endsWith('/profiles')) return [200, { profiles: [{ id: 'ana', name: 'Ana', kind: 'solo', created_at: 1 }] }];
+  if (path.includes('/home')) return [200, { hero: [], shelves: [{ items: [{ id: 'film', title: 'Film', kind: 'movie' }, { id: 'other', title: 'Other', kind: 'movie' }] }] }];
+  if (path.includes('/media/')) return [200, { episodes: [], local_files: [], original_language: tongue }];
+  if (path.endsWith('/streams/resolve')) { const asked = JSON.parse(options.body); return asked.fast === false ? list(asked, times) : quick(asked, times); }
+  if (path.endsWith('/hls/start')) return [201, { session_id: 'one', playlist: '/api/v1/hls/one/index.m3u8' }];
+  if (path.endsWith('/index.m3u8')) return playlist(times);
+  return [204, null];
+};
+const stream = (name, more = {}) => ({ token: name, title: "", summary: name + "|", source: 'stremio_addon', playable: true, instant: true, watch_here_ready: true, width: 1920, height: 1080, quality: 'webdl', languages: ['en'], multi_audio: false, ...more });
+const after = (ms, ...streams) => [200, { streams }, ms];
+const words = part => part.textContent + part.children.map(words).join('');
+const button = part => part.on.click ? part : part.children.map(button).find(Boolean);
+const rows = id => document.getElementById(id).children;
+const offers = () => rows("ways").map(row => { const all = words(row); return all.includes("Look for") ? "Look" : all.split("|")[0]; });
+const note = () => text('ways-note');
+const press = row => button(row).click();
+const searches = () => asksFor('/streams/resolve').map(a => a.body.fast === false ? 'all' : 'quick');
+const open = (at = 0) => { pass(0); press(rows('library')[at]); pass(0); };
+/** Opens the film and presses Search. */
+const look = () => { open(); press(rows('ways')[0]); pass(0); };
+"#
+
+priv fn watching(steps: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError, std.sys.Nonzero } { browse(WATCH, steps)? }
+
+test "sources that all answer within half a second are asked once, and nothing else changes" {
+    provide { std.sys.Host } {
+        assert watching(r#"
+            list = () => after(499, stream('a'), stream('b')); look();
+            check('looking', [note(), offers()], ['Looking for streams', ['Look']]);
+            pass(499);
+            check('all there', [note(), offers(), searches()], ['', ['a', 'b'], ['all']]);
+            pass(60000);
+            check('asked once', searches(), ['all']);
+        "#)? == "ok"
+    }
+}
+
+test "a good version is offered after a second, while a slow source is still being asked" {
+    provide { std.sys.Host } {
+        assert watching(r#"
+            list = () => after(2500, stream('better'), stream('good'), stream('small', { width: 1280, height: 720 }));
+            quick = () => after(100, stream('hidden', { watch_here_ready: false }), stream('good')); look();
+            pass(999); check('not yet', offers(), ['Look']);
+            pass(1); check('one', [offers(), note()], [['good'], 'Still asking the other sources']);
+            const caps = asksFor('/streams/resolve').map(a => a.body.client_caps);
+            check('for the same phone', [searches(), caps[1]], [['all', 'quick'], caps[0]]);
+            pass(1500); check('all, best first', [offers(), note()], [['better', 'good', 'small'], '']);
+        "#)? == "ok"
+        assert watching(r#"
+            list = () => after(800, stream('better'), stream('good')); quick = () => after(100, stream('good')); look();
+            pass(799); check('a whole list within the second goes first', offers(), ['Look']);
+            pass(1); check('there', offers(), ['better', 'good']);
+            pass(5000); check('and stays', offers(), ['better', 'good']);
+        "#)? == "ok"
+        assert watching(r#"
+            list = () => after(2500, stream('good')); quick = () => after(1200, stream('good')); look();
+            pass(1699); check('not yet', offers(), ['Look']);
+            pass(1); check('as soon as it is known', offers(), ['good']);
+            const [row] = rows('ways'); pass(5000);
+            check('the same row, for a finger on its way', [rows('ways')[0] === row, note()], [true, '']);
+        "#)? == "ok"
+    }
+}
+
+test "a version the whole list could better waits for it" {
+    provide { std.sys.Host } {
+        assert watching(r#"
+            const lesser = [stream('small', { width: 1280, height: 720 }), stream('cam', { quality: 'cam' }), stream('dub', { languages: ['it'] })];
+            for (const one of lesser) {
+              list = () => after(2500, stream('best'), one); quick = () => after(0, one, stream('best')); look();
+              pass(2499); check(one.token, [offers(), note()], [['Look'], 'Looking for streams']);
+              pass(1); check(one.token + ' in its place', offers(), ['best', one.token]);
+            }
+            const fine = [stream('wide', { height: 800 }), stream('square', { width: 1440 }), stream('several', { languages: ['it'], multi_audio: true }), stream('unnamed', { languages: [] })];
+            for (const one of fine) {
+              list = () => after(2500, one); quick = () => after(0, one); look();
+              pass(1000); check(one.token, offers(), [one.token]); pass(2000);
+            }
+            tongue = 'it';
+            list = () => after(2500, lesser[2]); quick = () => after(0, lesser[2]); look();
+            pass(1000); check('its own language', offers(), ['dub']);
+        "#)? == "ok"
+    }
+}
+
+test "a copy on the SSD is offered without the second, as it comes first in any case" {
+    provide { std.sys.Host } {
+        assert watching(r#"
+            const copy = stream('copy', { source: 'ssd_cache', width: 1280, height: 720 });
+            list = () => after(2500, copy, stream('a')); quick = () => after(5, copy); look();
+            pass(505); check('there', offers(), ['copy']);
+            pass(1995); check('all', offers(), ['copy', 'a']);
+        "#)? == "ok"
+    }
+}
+
+test "what was offered early stays when the whole list has nothing or fails" {
+    provide { std.sys.Host } {
+        assert watching(r#"
+            for (const answer of [after(2500), [500, { error: 'busy' }, 2500]]) {
+              list = () => answer; quick = () => after(100, stream('good')); look();
+              pass(2500); check('kept', [offers(), note()], [['good'], '']);
+            }
+            // As without an early answer.
+            for (const answer of ['fail', after(100), [503, { error: 'busy' }], after(100, stream('hidden', { watch_here_ready: false }))]) {
+              list = () => after(2500); quick = () => answer; look();
+              pass(2499); check('nothing', [offers(), note()], [['Look'], 'Looking for streams']);
+              pass(1); check('nothing at all', [offers(), note()], [['Look'], 'No stream that a phone can play is ready.']);
+            }
+            // Pressed again, now that a source is back.
+            list = () => after(2500, stream('b'), stream('a')); quick = () => after(100, stream('a'));
+            press(rows('ways')[0]); pass(1000); check('again', offers(), ['a']);
+        "#)? == "ok"
+    }
+}
+
+test "an early answer never lands on another film or over the whole list" {
+    provide { std.sys.Host } {
+        assert watching(r#"
+            list = () => after(4000, stream('late')); quick = () => after(100, stream('good')); look();
+            pass(700); open(1); pass(300);
+            check('the other film', [offers(), note()], [['Look'], '']);
+            pass(5000); check('still', offers(), ['Look']);
+            // Nor does the first film's list end the search for the other one.
+            look(); pass(1000); check('offered', offers(), ['good']);
+            open(1); press(rows('ways')[0]); pass(3000);
+            check('still looking', note(), 'Still asking the other sources');
+            pass(5000);
+            // Pressed twice: the first press gets its list, the second one its early answer after that.
+            let n = 0;
+            list = () => after(++n === 1 ? 1100 : 3000, stream('better'), stream('good'));
+            open(); press(rows('ways')[0]); pass(200); press(rows('ways')[0]);
+            pass(900); check('the list', offers(), ['better', 'good']);
+            pass(1500); check('stays', offers(), ['better', 'good']);
+        "#)? == "ok"
+    }
+}
+
+test "the player starts within a tenth of a second of the first segment, and waits for it for 40 s" {
+    provide { std.sys.Host } {
+        assert watching(r#"
+            const video = document.getElementById('video'), tries = () => asksFor('/index.m3u8').length;
+            list = () => after(0, stream('a')); look();
+            let ready = 730, tapped = clockMs;
+            playlist = () => clockMs - tapped < ready ? [503, {}] : [200, {}];
+            press(rows('ways')[0]);
+            pass(729); check('not yet', [video.src, text('watch-note')], ['', 'Getting the film ready']);
+            pass(100); check('playing', [video.src, text('watch-note')], ['/api/v1/hls/one/index.m3u8', '']);
+            // One that never comes is given up as late as ever, and is asked for less and less often.
+            ready = Infinity; tapped = clockMs; const before = tries();
+            press(rows('ways')[0]); pass(0);
+            pass(5000); const soon = tries() - before; pass(34900);
+            check('waits', [text('watch-note'), document.getElementById('player').hidden], ['Getting the film ready', false]);
+            check('gently', [soon <= 52, tries() - before <= 121], [true, true]);
+            pass(200); check('gives up', [document.getElementById('player').hidden, text('toast')], [true, 'The film took too long to get ready.']);
+            // Stopped while it waits.
+            tapped = clockMs; press(rows('ways')[0]); pass(300); const then = tries();
+            document.getElementById('stop').click(); pass(5000);
+            check('no more', [tries() - then, video.src], [0, '']);
+        "#)? == "ok"
+    }
+}
