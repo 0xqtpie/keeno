@@ -1069,10 +1069,10 @@ priv fn overwrite(path: str, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { 
     let _ = std.sys.Fs.write_at(fd, at, bytes)?
 }
 
-/// What a request for one file gets from the library at `path`.
+/// What a lookup of one file gets from the library at `path`.
 priv fn look_up(path: str, id: str) -> Result<bool, Error> needs { std.sys.Clock, std.sys.Fs } {
     try {
-        let s = Store.reopen(path)?
+        let s = Store.open_to_read(path)?
         defer Store.close(move s)
         s.get_matched_file(id)?.is_some()
     }
@@ -1080,7 +1080,7 @@ priv fn look_up(path: str, id: str) -> Result<bool, Error> needs { std.sys.Clock
 
 priv fn is_damage<T>(found: Result<T, Error>) -> bool { found is .Err(.Engine { .. }) }
 
-test "a page damaged while the library is in use fails what reads it, and the next full open" {
+test "a page damaged while the library is in use fails what reads it, and whoever would write" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -1098,7 +1098,7 @@ test "a page damaged while the library is in use fails what reads it, and the ne
                 assert is_damage(look_up(path, "file-7"))
                 assert refused_open(path, 0).0 is .Some(.Engine { .. })
                 {
-                    let other = Store.reopen(path)?
+                    let other = Store.open_to_read(path)?
                     defer Store.close(move other)
                     assert other.list_profiles()?.len() == 3
                 }
@@ -1128,7 +1128,7 @@ test "a file cut short while the library is in use is an error" {
     }
 }
 
-test "an index that lost its entries is refused before anything trusts it" {
+test "a write is refused where an index lost its entries" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -1145,6 +1145,70 @@ test "an index that lost its entries is refused before anything trusts it" {
             // Every page is sound by itself, but the index no longer knows of the row.
             overwrite(path, at, empty)?
         }
-        assert refused_open(path, 0).0 is .Some(.Engine { error: .Corrupt })
+        let s = Store.open(path)?
+        defer Store.close(move s)
+        assert (try s.upsert_watch_state(a_watch("heat", 90, false, 2))) is .Err(.Engine { error: .Corrupt })
+        assert number(mut s, "SELECT count(*) FROM watch_state")? == 1
+    }
+}
+
+test "a connection for reading sees every commit and can't write" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.path())
+        let writer = Store.open(path)?
+        defer Store.close(move writer)
+        seed(mut writer)?
+        let reader = Store.open_to_read(path)?
+        defer Store.close(move reader)
+        for at in 1..=20i64 {
+            writer.upsert_watch_state(a_watch("heat", at, false, at))?
+            assert reader.get_watch_state("you", "heat", .None)? == .Some(a_watch("heat", at, false, at))
+            let later = Store.open_to_read(path)?
+            defer Store.close(move later)
+            assert later.get_watch_state("you", "heat", .None)? == .Some(a_watch("heat", at, false, at))
+        }
+        assert (try reader.upsert_watch_state(a_watch("heat", 90, false, 99))) is .Err(.Engine { error: .Transaction })
+        assert (try reader.record_enrichment("heat", true, 1)) is .Err(.Engine { error: .Transaction })
+        assert (try run_script(mut reader.db, "DROP TABLE watch_state")) is .Err(_)
+        assert writer.get_watch_state("you", "heat", .None)? == .Some(a_watch("heat", 20, false, 20))
+    }
+}
+
+test "reading never makes a library, and leaves one from a newer build alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.join("new/data")?)
+        assert is_damage(look_up(path, "file-7"))
+        assert !std.sys.Fs.exists(tmp.join("new")?)?
+        {
+            let s = Store.open(path)?
+            defer Store.close(move s)
+            run_script(mut s.db, "INSERT INTO schema_migrations (version, applied_at) VALUES (99, 1)")?
+        }
+        assert look_up(path, "file-7") == .Err(.NewerSchema { found: 99 })
+    }
+}
+
+test "a library from an older build that is put in place is upgraded before it is read" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.path())
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            run_script(mut db, "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)")?
+            for i in 0..3u64 {
+                run_script(mut db, migrations()[i])?
+                run_script(mut db, "INSERT INTO schema_migrations (version, applied_at) VALUES (${i + 1}, 1)")?
+            }
+        }
+        let s = Store.open_to_read(path)?
+        defer Store.close(move s)
+        assert s.schema_version()? == SCHEMA_VERSION && s.list_profiles()?.is_empty()
+        assert (try s.upsert_profile(a_profile("you", .Solo, 1))) is .Err(.Engine { error: .Transaction })
     }
 }
