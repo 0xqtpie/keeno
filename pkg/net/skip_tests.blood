@@ -1,0 +1,118 @@
+namespace keeno.net.skip
+
+const EPISODE_URL: str = "https://api.introdb.app/segments?imdb_id=tt0944947&season=1&episode=2"
+const FILM_URL: str = "https://api.introdb.app/segments?imdb_id=tt0848228&is_movie=true"
+const ANIME_URL: str = "https://api.aniskip.com/v2/skip-times/40028/2?types=op&types=ed&types=recap&episodeLength=0"
+
+// Shaped like real answers.
+const INTRODB: str = "{\"imdb_id\":\"tt0944947\",\"media_type\":\"tv\",\"is_movie\":false,\"season\":1,\"episode\":2,\"intro\":{\"start_sec\":6,\"end_sec\":105,\"start_ms\":6000,\"end_ms\":105000,\"confidence\":1,\"submission_count\":2},\"recap\":null,\"outro\":{\"start_sec\":3252,\"end_sec\":3320,\"start_ms\":3252000,\"end_ms\":3320000,\"confidence\":1},\"post_credits\":null,\"no_intro\":false}"
+const ANISKIP: str = "{\"found\":true,\"results\":[{\"interval\":{\"startTime\":1377,\"endTime\":1420.25},\"skipType\":\"ed\",\"skipId\":\"x\",\"episodeLength\":1435.0758},{\"interval\":{\"startTime\":208,\"endTime\":298.556},\"skipType\":\"op\"},{\"interval\":{\"startTime\":0,\"endTime\":40},\"skipType\":\"recap\"}],\"statusCode\":200}"
+
+priv fn reply(url: str, status: u16, body: str) -> keeno.net.Canned {
+    keeno.net.Canned { url: url.clone(), response: keeno.net.Response { status, body: std.bytes.of_str(body) } }
+}
+
+priv fn at(kind: SkipKind, start_ms: i64, end_ms: i64, source: str) -> SkipSegment {
+    SkipSegment { kind, start_ms, end_ms, source: source.clone() }
+}
+
+/// What the two services together say about an episode of an anime.
+priv fn episode_segments(introdb: keeno.net.Canned, aniskip: keeno.net.Canned) -> Vec<SkipSegment> {
+    provide { keeno.net.FakeHttps([introdb.clone(), aniskip.clone()]) } { fetch_skip_segments("tt0944947", .Some(1), .Some(2), .Some(40028)) }
+}
+
+test "IntroDB knows an episode's intro and credits" {
+    provide { keeno.net.FakeHttps([reply(EPISODE_URL, 200, INTRODB)]) } {
+        assert fetch_skip_segments("tt0944947", .Some(1), .Some(2), .None) == [at(.Intro, 6_000, 105_000, "introdb"), at(.Credits, 3_252_000, 3_320_000, "introdb")]
+    }
+}
+
+test "AniSkip's seconds become milliseconds, in order" {
+    provide { keeno.net.FakeHttps([reply(ANIME_URL, 200, ANISKIP)]) } {
+        assert fetch_skip_segments("", .Some(1), .Some(2), .Some(40028)) == [at(.Recap, 0, 40_000, "aniskip"), at(.Intro, 208_000, 298_556, "aniskip"), at(.Credits, 1_377_000, 1_420_250, "aniskip")]
+    }
+}
+
+test "a film's credits end where the scene after them starts" {
+    let film: fn(str) -> Vec<SkipSegment> = { scene =>
+        let body = "{\"is_movie\":true,\"intro\":null,\"outro\":{\"start_ms\":8000000,\"end_ms\":8580000},\"post_credits\":$scene}"
+        provide { keeno.net.FakeHttps([reply(FILM_URL, 200, body)]) } { fetch_skip_segments("tt0848228", .None, .None, .None) }
+    }
+    assert film("null") == [at(.Credits, 8_000_000, 8_580_000, "introdb")]
+    assert film("{\"start_ms\":8120000,\"end_ms\":8200000}") == [at(.Credits, 8_000_000, 8_120_000, "introdb")]
+    assert film("{\"start_ms\":8580000,\"end_ms\":8600000}") == [at(.Credits, 8_000_000, 8_580_000, "introdb")]
+}
+
+test "what both services know is listed once" {
+    let introdb = reply(EPISODE_URL, 200, "{\"intro\":{\"start_ms\":207000,\"end_ms\":297000},\"recap\":{\"start_ms\":60000,\"end_ms\":70000}}")
+    assert episode_segments(introdb, reply(ANIME_URL, 200, ANISKIP)) == [
+        at(.Recap, 0, 40_000, "aniskip"), at(.Recap, 60_000, 70_000, "introdb"), at(.Intro, 207_000, 298_556, "introdb+aniskip"), at(.Credits, 1_377_000, 1_420_250, "aniskip")
+    ]
+}
+
+test "overlapping segments merge unless that makes one nobody would believe" {
+    assert merge([at(.Intro, 50_000, 90_000, "a"), at(.Intro, 0, 60_000, "a"), at(.Intro, 10_000, 20_000, "a")]) == [at(.Intro, 0, 90_000, "a")]
+    // Another kind stays apart, and so do neighbours.
+    let apart: Vec<SkipSegment> = [at(.Recap, 0, 60_000, "a"), at(.Intro, 30_000, 90_000, "a"), at(.Intro, 90_000, 95_000, "a")]
+    assert merge(apart) == apart
+    assert merge([at(.Intro, 0, 400_000, "a"), at(.Intro, 300_000, 900_000, "b")]) == [at(.Intro, 0, 400_000, "a")]
+    assert merge([]).is_empty()
+}
+
+test "one service that is down doesn't silence the other" {
+    let down = reply(EPISODE_URL, 503, INTRODB)
+    assert episode_segments(down, reply(ANIME_URL, 200, ANISKIP)).len() == 3
+    assert episode_segments(reply(EPISODE_URL, 200, INTRODB), reply(ANIME_URL, 404, "{\"found\":false,\"results\":[],\"statusCode\":404}")).len() == 2
+    for error in [keeno.net.HttpsError.TimedOut, .Unreachable, .InvalidUrl, .InvalidHeader, .BodyTooLarge] {
+        provide { keeno.net.FakeHttpsError(error) } { assert fetch_skip_segments("tt0944947", .Some(1), .Some(2), .Some(40028)).is_empty() }
+    }
+}
+
+test "malformed answers give nothing, and never trap" {
+    for body in ["", "<html>", "{", "[]", "null", "7", "{}", "{\"intro\":7,\"recap\":[],\"outro\":\"x\",\"results\":{}}", "{\"results\":[7,null,[],{},{\"skipType\":7},{\"skipType\":\"op\",\"interval\":null},{\"skipType\":\"mixed-op\",\"interval\":{\"startTime\":1,\"endTime\":9}}]}"] {
+        assert episode_segments(reply(EPISODE_URL, 200, body), reply(ANIME_URL, 200, body)).is_empty()
+    }
+    // Cut an ordinary answer at every length.
+    for whole in [INTRODB, ANISKIP] {
+        let bytes = std.bytes.of_str(whole)
+        for end in 0..bytes.len() { assert read_introdb(bytes.view_of()[0..end]).is_empty() && read_aniskip(bytes.view_of()[0..end]).is_empty() }
+    }
+}
+
+test "times that make no sense are dropped" {
+    let times: Vec<(str, str)> = [
+        ("-1", "60"), ("60", "60"), ("90", "60"), ("0", "0.5"), ("0", "601"), ("86390", "86401"), ("0", "1e400"), ("-1e400", "60"), ("1e300", "2e300"), ("9223372036854775807", "9223372036854775808"), ("null", "60"), ("\"0\"", "60"), ("0", "true")
+    ]
+    for (start, end) in times {
+        assert read_aniskip(std.bytes.of_str("{\"results\":[{\"skipType\":\"op\",\"interval\":{\"startTime\":$start,\"endTime\":$end}}]}")).is_empty()
+        assert read_introdb(std.bytes.of_str("{\"intro\":{\"start_ms\":$start,\"end_ms\":$end}}")).is_empty()
+    }
+    // Credits may be longer than an intro.
+    assert read_introdb(std.bytes.of_str("{\"outro\":{\"start_ms\":0,\"end_ms\":900000},\"intro\":{\"start_ms\":0,\"end_ms\":900000}}")) == [at(.Credits, 0, 900_000, "introdb")]
+}
+
+test "nobody is asked about what they can't know" {
+    for id in ["", "tt", "tt123", "tt123456789", "nm0944947", "tt09449&7", "tt0944947&x=1", "ttééé7"] { assert introdb_url(id, .Some(1), .Some(1)) is .None }
+    // Specials, and half an episode.
+    let halves: Vec<(Option<i32>, Option<i32>)> = [(.Some(0), .Some(1)), (.Some(1), .None), (.None, .Some(1)), (.Some(-1), .Some(1)), (.Some(1), .Some(0))]
+    for (season, episode) in halves { assert introdb_url("tt0944947", season, episode) is .None }
+    assert aniskip_url(.None, .Some(1), .Some(1)) is .None && aniskip_url(.Some(0), .Some(1), .Some(1)) is .None && aniskip_url(.Some(1), .Some(1), .Some(0)) is .None && aniskip_url(.Some(1), .Some(1), .None) is .None
+    // A film is its own first episode.
+    assert (aniskip_url(.Some(199), .None, .None) ?? "").contains("/199/1?")
+}
+
+test "chapter titles tell what can be skipped" {
+    let cases: Vec<(str, SkipKind)> = [
+        ("Intro", .Intro), ("Opening", .Intro), ("OP", .Intro), ("OP1", .Intro), ("op 2", .Intro), ("NCOP", .Intro), ("Theme", .Intro), ("Theme Song", .Intro), ("Opening Credits", .Intro), ("Chapter 02: Intro", .Intro), ("Opening – Part 1", .Intro), ("[Intro]", .Intro), ("Title Theme", .Intro)
+        ("Recap", .Recap), ("Previously On", .Recap), ("Previously on Game of Thrones", .Recap), ("PREVIOUSLY ON…", .Recap), ("Previously", .Recap)
+        ("Credits", .Credits), ("End Credits", .Credits), ("Closing Credits", .Credits), ("Outro", .Credits), ("Ending", .Credits), ("ED", .Credits), ("ED2", .Credits), ("Ending Theme", .Credits), ("End Titles", .Credits), ("The End Credits", .Credits)
+    ]
+    for (title, wanted) in cases { assert classify_chapter_title(title) == .Some(wanted) }
+}
+
+test "chapters that only sound like it stay" {
+    for title in [
+        "", " ", "1", "Chapter 1", "Part 2", "Title", "The End", "End", "Intro End", "End of Intro", "Opening Night", "The Ending of Things", "Post-Credits Scene", "Mid Credits", "After Credits", "Operation", "Ed Meets Al"
+        "Education", "Introducing Tyrion", "Themes", "Not Previously On", "Recap Island", "Opening Scene", "Cold Open", "オープニング", "Épilogue", "Intro é", "🎬", "00:01:02.000"
+    ] { assert classify_chapter_title(title) is .None }
+}

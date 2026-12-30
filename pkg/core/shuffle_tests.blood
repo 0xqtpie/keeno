@@ -2,6 +2,8 @@ namespace keeno.core.shuffle
 
 const DAY: i64 = 86_400
 const NOW: i64 = 1_800_000_000
+const TODAY: str = "2027-01-15"
+const TOMORROW: str = "2027-01-16"
 
 priv fn show_of(id: str, weight: u32) -> ShowWeight {
     ShowWeight { series_id: id.clone(), weight, allowed_seasons: [], blocked_seasons: [] }
@@ -53,6 +55,7 @@ priv fn draw_channel(mut t: std.Tape) -> Channel {
             series_id: "show${t.pick(5)}"
             season: t.pick(4).to_u32()
             episode: i.to_u32()
+            air_date: match t.pick(4) { 0 => .Some(TOMORROW), 1 => .Some(TODAY), 2 => .Some("soon"), _ => .None }
         })
     }
     let history: Vec<PlayRecord> = []
@@ -69,6 +72,7 @@ priv fn draw_channel(mut t: std.Tape) -> Channel {
         repeat_window_pct: t.pick(121).to_u8()
         repeat_window_days: t.pick(45).to_u32()
         avoid_back_to_back_show: t.bool()
+        include_specials: t.bool()
     }
     Channel { shows, episodes, history, config, seed: t.pick_any() }
 }
@@ -83,6 +87,8 @@ priv fn oracle_eligible(c: Channel, entry: EpisodeEntry) -> bool {
     for s in c.shows {
         if s.series_id == entry.series_id {
             if s.weight == 0 || s.blocked_seasons.contains(entry.season) { return false }
+            if entry.season == 0 && !c.config.include_specials { return false }
+            if entry.air_date is .Some(date) && date == TOMORROW { return false }
             return s.allowed_seasons.is_empty() || s.allowed_seasons.contains(entry.season)
         }
     }
@@ -207,7 +213,56 @@ test "the defaults are 60 percent, 30 days, and no back-to-back show" {
         repeat_window_pct: 60
         repeat_window_days: 30
         avoid_back_to_back_show: true
+        include_specials: false
     }
+}
+
+/// `entries` with an air date.
+priv fn aired_on(entries: Vec<EpisodeEntry>, date: str) -> Vec<EpisodeEntry> {
+    [EpisodeEntry { air_date: .Some(date.clone()), ..e.clone() } for e in entries]
+}
+
+test "a channel plays neither specials nor what hasn't aired" {
+    // Like Game of Thrones: nearly as many specials as episodes.
+    let specials = aired_on(season_of("got", 0, 51), "2014-02-09")
+    let regular: Vec<EpisodeEntry> = []
+    for season in 1u32..=8 { regular.append_cloned(aired_on(season_of("got", season, 8), "2011-04-17")) }
+    let unaired = aired_on(season_of("got", 9, 5), TOMORROW)
+    let all = both(both(specials, unaired), regular)
+    assert all.len() == 120 && regular.len() == 64
+    let shows: Vec<ShowWeight> = [show_of("got", 1)]
+
+    let seen: Set<str> = []
+    for seed in 0u64..200 {
+        let .Some(pick) = pick_next(shows, all, [], Config {}, NOW, seed) else { fail NotFound {} }
+        assert pick.episode.season >= 1 && pick.episode.season <= 8
+        seen.insert(pick.episode.episode_id.clone())
+    }
+    assert seen.len() > 50
+    // One long run, in which the anti-repeat window has to do with only 64 episodes.
+    let run = pick_sequence(shows, all, [], Config {}, NOW, 7, 200)
+    assert run.len() == 200 && run.all({ p => p.episode.season >= 1 && p.episode.season <= 8 })
+    // The day they air, they are in.
+    assert pick_sequence(shows, all, [], Config {}, NOW + DAY, 7, 200).any({ p => p.episode.season == 9 })
+}
+
+test "specials play only when they are asked for" {
+    let specials = season_of("got", 0, 5)
+    let allowing: Vec<ShowWeight> = [ShowWeight { series_id: "got", weight: 1, allowed_seasons: [0], blocked_seasons: [] }]
+    assert pick_next(allowing, specials, [], Config {}, NOW, 1).is_none()
+    assert pick_next(allowing, specials, [], Config { include_specials: true }, NOW, 1).is_some()
+    assert pick_next([show_of("got", 1)], aired_on(specials, TOMORROW), [], Config { include_specials: true }, NOW, 1).is_none()
+}
+
+test "an episode airs at the start of its UTC day, and an unreadable date holds nothing back" {
+    let midnight = NOW - NOW % DAY
+    let plays: fn(str, i64) -> bool = { date, now => pick_next([show_of("a", 1)], aired_on(season_of("a", 1, 1), date), [], Config {}, now, 1).is_some() }
+    assert utc_date(NOW) == TODAY
+    assert plays(TODAY, midnight) && !plays(TODAY, midnight - 1) && plays(TODAY, NOW)
+    assert plays("${TODAY}T23:00:00Z", NOW) && !plays("${TOMORROW}T00:00:00.000Z", NOW)
+    for odd in ["", "2099", "2099-1-1", "tomorrow!!", "2099/01/01", "ééééé", "20é9-01-01"] { assert plays(odd, NOW) }
+    // `é` starts within the tenth byte.
+    assert plays("2099-01-0é", NOW)
 }
 
 test "empty and switched-off channels answer None" {

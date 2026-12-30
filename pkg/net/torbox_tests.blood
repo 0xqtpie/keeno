@@ -125,3 +125,107 @@ test "the key is never sent without TLS" {
         assert (try list_cloud(config)) == .Err(Error.BadBaseUrl)
     }
 }
+
+const LIBRARY_URL: str = "https://api.torbox.app/v1/api/torrents/mylist"
+const FRESH_LIBRARY_URL: str = "https://api.torbox.app/v1/api/torrents/mylist?bypass_cache=true"
+const CREATE_URL: str = "https://api.torbox.app/v1/api/torrents/createtorrent"
+const LINK_URL: str = "https://api.torbox.app/v1/api/torrents/requestdl?token=hunter2%2B&torrent_id=42&file_id=1"
+const LINK: str = "{\"success\":true,\"data\":\"https://cdn.test/s3cret\"}"
+const NO_LIBRARY: str = "{\"success\":true,\"data\":null}"
+const REFUSED: str = "{\"success\":false,\"error\":\"DOWNLOAD_NOT_CACHED\",\"detail\":\"Torrent not found in cache.\",\"data\":null}"
+
+priv fn canned(url: str, status: u16, body: str) -> keeno.net.Canned {
+    keeno.net.Canned { url: url.clone(), response: keeno.net.Response { status, body: std.bytes.of_str(body) } }
+}
+
+priv fn cache_answer(is_cached: bool) -> keeno.net.Canned {
+    canned("https://api.torbox.app/v1/api/torrents/checkcached?hash=$HASH_A&format=list", 200, if is_cached { "{\"success\":true,\"data\":[{\"hash\":\"$HASH_A\"}]}" } else { NO_LIBRARY })
+}
+
+/// Torrent 42 as TorBox describes it, with a sample and the film.
+priv fn described(is_ready: bool) -> str {
+    "{\"id\":42,\"hash\":\"$HASH_A\",\"name\":\"Dune\",\"size\":900,\"download_finished\":$is_ready,\"download_present\":$is_ready,\"files\":[{\"id\":0,\"name\":\"sample.mkv\",\"size\":9},{\"id\":1,\"name\":\"Dune.mkv\",\"size\":890}]}"
+}
+
+priv fn added(details: str) -> str { "{\"success\":true,\"data\":{\"hash\":\"$HASH_A\",\"torrent_id\":42,\"auth_id\":\"x\"$details}}" }
+
+/// Resolves `HASH_A` to its largest file.
+priv fn resolve(replies: Vec<keeno.net.Canned>) -> Result<str, Error> {
+    provide { keeno.net.FakeHttps(replies) } {
+        try {
+            let link = resolve_cached_hash(account(), std.text.ascii_upper_str(HASH_A), { files =>
+                let best: Option<CloudFile> = .None
+                for f in files { if best is .None || best is .Some(b) && f.size_bytes > b.size_bytes { best = .Some(f.clone()) } }
+                match best { .Some(f) => .Some(f.id), .None => .None }
+            })?
+            link.expose().to_owned()
+        }
+    }
+}
+
+/// Accepts one well-formed request to add a torrent.
+priv layer CreateHttps(status: u16, body: str): keeno.net.HttpsClient {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        if !std.Redacted.eq_str(req.url, CREATE_URL) || req.method != .Post { fail .Unreachable }
+        let is_form = req.headers.any({ h => h.name == "Content-Type" && h.value.expose() == "multipart/form-data; boundary=$FORM_BOUNDARY" })
+        let has_key = req.headers.any({ h => h.name == "Authorization" && std.Redacted.eq_str(h.value, "Bearer hunter2+") })
+        let sent = std.text.from_utf8_lossy(req.body)
+        let has_magnet = sent.contains("name=\"magnet\"\r\n\r\nmagnet:?xt=urn:btih:$HASH_A\r\n--$FORM_BOUNDARY\r\n")
+        let is_cached_only = sent.contains("name=\"add_only_if_cached\"\r\n\r\ntrue\r\n") && !sent.contains("as_queued")
+        if !is_form || !has_key || !has_magnet || !is_cached_only || !sent.ends_with("\r\n--$FORM_BOUNDARY--\r\n") { fail .Unreachable }
+        keeno.net.Response { status, body: std.bytes.of_str(body) }
+    }
+}
+
+test "adding a torrent asks only for what is cached" {
+    provide { CreateHttps(200, added("")) } { assert create_torrent(account(), std.text.ascii_upper_str(HASH_A))? == 42 }
+    let cases: Vec<(u16, str, Error)> = [
+        (404, REFUSED, .NotCached), (404, "<html>", .Status { code: 404 }), (404, "{\"error\":\"ENDPOINT_NOT_FOUND\"}", .Status { code: 404 }), (403, REFUSED, .Status { code: 403 }), (429, "", .Status { code: 429 })
+        (200, "{\"success\":false}", .Rejected), (200, "{\"success\":true,\"data\":null}", .BadJson), (200, "{\"success\":true,\"data\":{\"queued_id\":7}}", .BadJson), (200, "{\"success\":true,\"data\":{\"torrent_id\":-1}}", .BadJson), (200, "", .BadJson)
+    ]
+    for (status, body, wanted) in cases {
+        provide { CreateHttps(status, body) } { assert (try create_torrent(account(), HASH_A)).err() == .Some(wanted) }
+    }
+    // An invalid hash is never sent, so nothing can be smuggled into the form.
+    provide { keeno.net.FakeHttpsError(.Unreachable) } {
+        for bad in ["", "abc", "$HASH_A&dn=x", "${HASH_A[1..]}\n"] { assert (try create_torrent(account(), bad)).err() == .Some(Error.NotCached) }
+    }
+}
+
+test "a torrent in the library plays without being added" {
+    // TorBox isn't asked for anything else: those requests would fail.
+    let library = canned(LIBRARY_URL, 200, "{\"success\":true,\"data\":[${described(true)}]}")
+    assert resolve([library, canned(LINK_URL, 200, LINK)]) == .Ok("https://cdn.test/s3cret")
+}
+
+test "a torrent that TorBox holds is added and then plays" {
+    let waiting = canned(LIBRARY_URL, 200, "{\"success\":true,\"data\":[${described(false)}]}")
+    let link = canned(LINK_URL, 200, LINK)
+    let detailed = canned(CREATE_URL, 200, added(",\"details\":${described(true)}"))
+    for library in [canned(LIBRARY_URL, 200, NO_LIBRARY), waiting] {
+        assert resolve([library.clone(), cache_answer(true), detailed.clone(), link.clone()]) == .Ok("https://cdn.test/s3cret")
+    }
+    // Without details, or without files in them, the files come from the library as it is now.
+    for details in ["", ",\"details\":null", ",\"details\":{\"id\":42,\"files\":null}"] {
+        let fresh = canned(FRESH_LIBRARY_URL, 200, "{\"success\":true,\"data\":[${described(true)}]}")
+        assert resolve([canned(LIBRARY_URL, 200, NO_LIBRARY), cache_answer(true), canned(CREATE_URL, 200, added(details)), fresh, link.clone()]) == .Ok("https://cdn.test/s3cret")
+    }
+}
+
+test "a torrent that would have to download is refused" {
+    let empty = canned(LIBRARY_URL, 200, NO_LIBRARY)
+    // Nothing is added: that request would fail as `Unreachable`.
+    assert resolve([empty.clone(), cache_answer(false)]) == .Err(Error.NotCached)
+    // TorBox may have let go of it since it was asked.
+    assert resolve([empty.clone(), cache_answer(true), canned(CREATE_URL, 404, REFUSED)]) == .Err(Error.NotCached)
+    assert resolve([empty, canned("https://a.test", 200, "")]) == .Err(Error.Unreachable)
+}
+
+test "a torrent without the wanted file is no link to another" {
+    let library = canned(LIBRARY_URL, 200, "{\"success\":true,\"data\":[${described(true)}]}")
+    provide { keeno.net.FakeHttps([library]) } {
+        assert (try resolve_cached_hash(account(), HASH_A, { _files => .None })).err() == .Some(Error.NoSuchFile)
+        assert (try resolve_cached_hash(account(), "nope", { _files => .Some(1) })).err() == .Some(Error.NotCached)
+    }
+    assert resolve([canned(LIBRARY_URL, 200, NO_LIBRARY), cache_answer(true), canned(CREATE_URL, 200, added("")), canned(FRESH_LIBRARY_URL, 200, NO_LIBRARY)]) == .Err(Error.NoSuchFile)
+}

@@ -4,6 +4,9 @@ namespace keeno.core.shuffle
 
 const SECONDS_PER_DAY: i64 = 86_400
 
+/// 9999-12-31, in days after 1970-01-01.
+const LAST_DAY: i64 = 2_932_896
+
 /// One show in a channel. A zero `weight` switches the show off. An empty `allowed_seasons`
 /// allows every season; `blocked_seasons` always wins over it.
 pub struct ShowWeight {
@@ -16,8 +19,12 @@ pub struct ShowWeight {
 pub struct EpisodeEntry {
     pub episode_id: str
     pub series_id: str
+    /// Season 0 holds specials.
     pub season: u32
     pub episode: u32
+    /// ISO 8601 date, such as `2005-03-24`. Anything else counts as unknown, and an episode whose
+    /// date is unknown as aired.
+    pub air_date: Option<str> = .None
 }
 
 pub struct PlayRecord {
@@ -28,11 +35,14 @@ pub struct PlayRecord {
 
 /// The anti-repeat rules. An episode is held back if either window covers it; zero turns a window
 /// off, and a `repeat_window_pct` above 100 counts as 100.
+///
+/// Season 0 is left out unless `include_specials` is set, even if a show's `allowed_seasons` names it.
 @derive(Copy, std.Eq, std.Show)
 pub struct Config {
     pub repeat_window_pct: u8 = 60
     pub repeat_window_days: u32 = 30
     pub avoid_back_to_back_show: bool = true
+    pub include_specials: bool = false
 }
 
 /// `fallback_used` says every eligible episode was inside the anti-repeat window. Pass `next_seed`
@@ -66,9 +76,33 @@ priv fn admits(show: ShowWeight, season: u32) -> bool {
         && !show.blocked_seasons.contains(season)
 }
 
+/// The UTC date at `now_sec`, as `2005-03-24`. A clock outside the years 1970 to 9999 gives the
+/// nearest day in them, so that dates compare as text.
+priv fn utc_date(now_sec: i64) -> str {
+    let days = std.num.clamp(now_sec / SECONDS_PER_DAY, 0, LAST_DAY)
+    std.time.format_date(std.time.civil_from_days(days))
+}
+
+/// Whether `text` starts with a date such as `2005-03-24`, which a time may follow.
+priv fn starts_with_date(text: str) -> bool {
+    if text.len() < 10 { return false }
+    for i in 0..10 {
+        let fits = if i == 4 || i == 7 { text.byte(i) == '-' } else { std.text.is_ascii_digit(text.byte(i)) }
+        if !fits { return false }
+    }
+    true
+}
+
+/// Whether the episode first airs after `today`, a [[utc_date]].
+priv fn is_unaired(entry: EpisodeEntry, today: str) -> bool {
+    let .Some(date) = entry.air_date else { return false }
+    starts_with_date(date) && date[..10] > today
+}
+
 /// The channel's eligible episodes in catalog order. The first entry wins when a show or an
 /// episode id is listed twice.
-priv fn eligible_slots(shows: Vec<ShowWeight>, episodes: Vec<EpisodeEntry>) -> Vec<Slot> {
+priv fn eligible_slots(shows: Vec<ShowWeight>, episodes: Vec<EpisodeEntry>, config: Config, now_sec: i64) -> Vec<Slot> {
+    let today = utc_date(now_sec)
     let show_at: Map<str, u64> = []
     for i in 0..shows.len() {
         if shows.get_view(i) is .Some(show) { let _ = show_at.ensure(show.series_id.clone(), i) }
@@ -77,6 +111,8 @@ priv fn eligible_slots(shows: Vec<ShowWeight>, episodes: Vec<EpisodeEntry>) -> V
     let slots: Vec<Slot> = []
     for i in 0..episodes.len() {
         let .Some(entry) = episodes.get_view(i) else { continue }
+        if entry.season == 0 && !config.include_specials { continue }
+        if is_unaired(entry, today) { continue }
         let .Some(at) = show_at.get_cloned(entry.series_id) else { continue }
         let .Some(show) = shows.get_view(at) else { continue }
         if admits(show, entry.season) && seen.insert(entry.episode_id.clone()) {
@@ -168,7 +204,8 @@ priv fn stalest(pool: Vec<Slot>) -> Option<Slot> {
     best
 }
 
-/// Picks the channel's next episode, or `.None` when no episode is eligible.
+/// Picks the channel's next episode, or `.None` when no episode is eligible. Specials aren't, unless
+/// `config` includes them, nor are episodes that air after today's UTC date.
 ///
 /// An episode is held back if it is among the most recent `repeat_window_pct` percent of eligible
 /// episodes played, or was played in the last `repeat_window_days`. History for other shows or
@@ -184,7 +221,7 @@ pub fn pick_next(
     now_sec: i64,
     seed: u64,
 ) -> Option<Pick> {
-    let slots = eligible_slots(shows, episodes)
+    let slots = eligible_slots(shows, episodes, config, now_sec)
     let order = recent_first(history)
     mark_plays(mut slots, episodes, history, order)
 
