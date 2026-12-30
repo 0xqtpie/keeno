@@ -510,3 +510,124 @@ test "a film's last stretch is announced once, and again only after going well b
         assert settles(p) { s => !s.seeking && near(s.time_pos, 40.0, 0.2) }? && announced(p)? == 1
     }
 }
+
+/// Gives the film time to do what it shouldn't, or gets in its way at another moment.
+priv fn a_moment(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+@target(os: "macos")
+test "a scrub far from a keyframe ends exactly where it was meant to, and says nothing of the way there" {
+    provide { std.sys.Host, Mpv } {
+        let dir = std.r#test.TempDir.with_prefix("keeno-player")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        make_film(dir.path())?
+        let film = dir.join("film.mkv")?
+        let p = Player.headless()?
+        defer p.close()
+        p.pause()?
+        p.load_url(film)?
+        assert sees(p) { e => e is .PlaybackRestart }?
+        assert settles(p) { s => s.paused && !s.seeking }?
+        // The film's only keyframe is its first frame.
+        for to in [5.0f64, 3.0, 6.5] {
+            while p.next_event()? is .Some(_) {}
+            p.scrub_to(to)?
+            let strayed = false
+            assert settles(p) { s =>
+                if !near(s.time_pos, to, 0.1) { strayed = true }
+                !s.seeking
+            }?
+            assert !strayed && settles(p) { s => near(s.time_pos, to, 0.05) }?
+            let shown: u64 = 0
+            while p.next_event()? is .Some(e) { if e is .PlaybackRestart { shown += 1 } }
+            assert shown == 1
+        }
+        // A skip in the middle of it goes from the place that was asked for, and the last wish counts.
+        for wait in 0..30i64 {
+            p.scrub_to(5.0)?
+            a_moment(wait)
+            p.seek_rel(-2.0)?
+            assert settles(p) { s => !s.seeking && near(s.time_pos, 3.0, 0.1) }?
+            p.scrub_to(6.5)?
+            a_moment(wait)
+            p.scrub_to(5.0)?
+            assert settles(p) { s => !s.seeking }? && near(p.playback()?.time_pos, 5.0, 0.1)
+        }
+        for to in [1.0f64, 6.0, 2.5, 4.0] { p.scrub_to(to)? }
+        assert settles(p) { s => !s.seeking && near(s.time_pos, 4.0, 0.1) }?
+        a_moment(200)
+        assert near(p.playback()?.time_pos, 4.0, 0.1) && !p.playback()?.seeking
+        // It plays from there, and not from the keyframe.
+        p.scrub_to(5.0)?
+        p.play()?
+        assert settles(p) { s => !s.seeking && !s.paused }? && near(p.playback()?.time_pos, 5.2, 0.4)
+        // At the very end there is no picture left to arrive at, and it can go back from there.
+        for end in [8.0f64, 60.0] {
+            p.scrub_to(end)?
+            assert settles(p) { s => !s.seeking && (s.time_pos ?? 0.0) > 7.5 }?
+            p.scrub_to(3.0)?
+            assert settles(p) { s => !s.seeking && !s.ended && near(s.time_pos, 3.0, 0.3) }?
+        }
+        // Another film has nothing to do with it.
+        p.pause()?
+        p.scrub_to(6.0)?
+        p.load_url(film)?
+        assert sees(p) { e => e is .FileLoaded }? && settles(p) { s => !s.seeking && near(s.time_pos, 0.0, 0.1) }?
+        p.scrub_to(6.0)?
+        p.stop()?
+        assert settles(p) { s => s.idle && !s.seeking && s.time_pos.is_none() }?
+        // Nothing to scrub in is an error, and leaves nothing behind.
+        assert (try p.scrub_to(3.0)).is_err() && !p.playback()?.seeking && (try p.scrub_to(std.f64.NAN)) == Result.Err(Error.BadArgument)
+    }
+}
+
+@target(os: "macos")
+test "a film goes on at the keyframe before the saved place, never after it, and so does a scrub near one" {
+    provide { std.sys.Host, Mpv } {
+        let dir = std.r#test.TempDir.with_prefix("keeno-player")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        make_film(dir.path())?
+        // The same film with a keyframe every 2 s.
+        let cmd = std.sys.command(FFMPEG)
+        cmd.args = ["-v", "error", "-i", dir.join("film.mkv")?, "-map", "0:v", "-map", "0:a:0", "-c:v", "libx264", "-preset", "ultrafast", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-c:a", "copy", dir.join("keys.mkv")?]
+        let _ = std.sys.Process.run_status(cmd)?
+        let p = Player.headless()?
+        defer p.close()
+        p.pause()?
+        p.load_url(dir.join("keys.mkv")?)?
+        assert sees(p) { e => e is .PlaybackRestart }?
+        for (saved, key) in [(5.0f64, 4.0f64), (3.9, 2.0), (7.5, 6.0), (1.0, 0.0)] {
+            while p.next_event()? is .Some(_) {}
+            p.resume_from(saved)?
+            assert sees(p) { e => e is .PlaybackRestart }?
+            assert settles(p) { s => !s.seeking && near(s.time_pos, key, 0.1) }?
+        }
+        // The position says where the film really is, not where the viewer let go.
+        for (to, key) in [(5.5f64, 4.0f64), (2.1, 2.0), (7.9, 6.0)] {
+            while p.next_event()? is .Some(_) {}
+            p.scrub_to(to)?
+            assert sees(p) { e => e is .PlaybackRestart }? && !p.playback()?.seeking && near(p.playback()?.time_pos, key, 0.1)
+            a_moment(100)
+            assert near(p.playback()?.time_pos, key, 0.1)
+            while p.next_event()? is .Some(e) { assert e is .PropertyChanged }
+        }
+    }
+}
+
+@target(os: "macos")
+test "a request during a scrub wins, and a scrub that goes nowhere ends where the film is" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("keeno-player")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        make_film(dir.path())?
+        // Both take a player that is stopped at the wrong moment, or a stream from a pipe.
+        let build = std.sys.command("/usr/bin/clang")
+        build.args = [
+            "pkg/player/c/seek_check.m", "-o", dir.join("seek_check")?, "-w", "-fobjc-arc", "-I/opt/homebrew/include/mpv", "-L/opt/homebrew/lib", "-lmpv", "-Wl,-w,-rpath,/opt/homebrew/lib",
+            "-framework", "Cocoa", "-framework", "QuartzCore", "-framework", "Metal", "-framework", "CoreAudio", "-framework", "AVFoundation",
+        ]
+        let _ = std.sys.Process.run(build)?
+        let check = std.sys.command(dir.join("seek_check")?)
+        check.args = [dir.join("film.mkv")?]
+        let _ = std.sys.Process.run(check)?
+    }
+}
