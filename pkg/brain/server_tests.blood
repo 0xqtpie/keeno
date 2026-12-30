@@ -10,7 +10,13 @@ priv const HASH: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 priv const LISTENER: http.ConnId = http.ConnId { slot: 1, gen: 1 }
 
 /// Without Cinemeta, which `search_tests.blood` switches on.
-priv fn config_for(dir: str) -> Config needs { std.sys.Clock } {
+/// Makes the library if there is none, as the daemon does before it listens.
+priv fn config_for(dir: str) -> Config needs { std.sys.Clock, std.sys.Fs } {
+    match move (try keeno.store.Store.open(keeno.store.db_path(dir))) {
+        .Ok(store) => keeno.store.Store.close(move store)
+        // The first request says what is wrong.
+        .Err(_) => {}
+    }
     Config { enable_cinemeta: false, data_dir: dir.clone(), started_ns: std.sys.Clock.now(), token_key: [7; 32], tmdb: .None, ffmpeg: "/opt/homebrew/bin/ffmpeg", cache_bytes: 1_000_000 }
 }
 
@@ -516,6 +522,8 @@ priv fn drive(port: u16) -> str needs { http.SseHub, std.sys.Clock, std.sys.Net 
         std.sys.Net.send(listener, "GET /api/v1/events HTTP/1.1\r\nHost: localhost\r\n\r\n")?
         if !wait_for(listener, mut heard, "text/event-stream")? { return "no stream" }
         if http.SseHub.subscriber_count(keeno.brain.sse.TOPIC) != 1 { return "not subscribed" }
+        // Long before the first one that everybody gets.
+        if !wait_for(listener, mut heard, "event: beat\n")? { return "not greeted" }
 
         let reporter = connect(port)?
         defer std.sys.Net.close_quiet(move reporter)
@@ -565,5 +573,38 @@ test "a live client hears progress from another, and is forgotten when it hangs 
             match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => "the client task died" }
         }
         assert outcome == "ok"
+    }
+}
+
+test "a library damaged while the daemon runs is an error for what needs that part, and nothing else" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-api")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let path = keeno.store.db_path(temp.path())
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                assert server.get("/api/v1/media/heat").status == 200
+                let sound = std.sys.Fs.read(path)?
+                let title = std.bytes.of_str("Fa yeung nin wah")
+                let damaged = sound.clone()
+                // The start of whichever page holds the films.
+                for page in 0..sound.len() / 4_096 {
+                    let from = page * 4_096
+                    let holds_film = std.bytes.rfind(sound.slice(from, from + 4_096), title) is .Some
+                    if holds_film { for i in from..from + 16 { damaged[i] = 0xff } }
+                }
+                assert damaged != sound
+                std.sys.Fs.write(path, damaged)?
+                assert is_error(server.get("/api/v1/media/heat"), 500)
+                assert server.get("/api/v1/health").status == 200
+                // Nothing is written to a damaged library.
+                assert is_error(post(server, "/api/v1/profiles", "{\"name\":\"Ana\"}"), 500)
+                assert std.sys.Fs.read(path)? == damaged
+                std.sys.Fs.write(path, sound)?
+                assert server.get("/api/v1/media/heat").status == 200
+            }
+        }
     }
 }

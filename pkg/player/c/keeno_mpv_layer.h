@@ -53,6 +53,7 @@ enum {
     // The viewer left Picture in Picture with one of its own buttons; the video is already back.
     KEENO_MPV_EVENT_PIP_RETURNED = 7, // to go on watching: the app's window is in front again
     KEENO_MPV_EVENT_PIP_CLOSED = 8,   // to stop watching: playback goes on until the app stops it
+    KEENO_MPV_EV_NEARLY_OVER = 9,     // the last 90 s began; again only after going back a minute more
 };
 
 typedef struct {
@@ -77,7 +78,17 @@ int32_t keeno_mpv_set_flag(keeno_mpv_t id, const uint8_t *name, size_t name_n, u
 // playback. Say so if the graph looks ahead, that is, buffers audio before it plays.
 int32_t keeno_mpv_set_audio(keeno_mpv_t id, const uint8_t *graph, size_t graph_n, uint32_t looks_ahead);
 int32_t keeno_mpv_toggle_pause(keeno_mpv_t id);
-int32_t keeno_mpv_seek(keeno_mpv_t id, double seconds, uint32_t absolute);
+// Decoding from a keyframe to an exact place can take seconds, so where a rough place will do, or will
+// do for a moment, say so.
+enum {
+    KEENO_MPV_SEEK_BY = 0,     // exactly `seconds` further, or back when negative
+    KEENO_MPV_SEEK_TO = 1,     // exactly `seconds` from the start
+    KEENO_MPV_SEEK_SCRUB = 2,  // the keyframe before `seconds` if it is within 2 s, else as SEEK_TO, with
+                               // that keyframe on screen until the exact place is ready. As SEEK_TO in a
+                               // stream that can only be played on
+    KEENO_MPV_SEEK_RESUME = 3, // the keyframe before `seconds`, or on it
+};
+int32_t keeno_mpv_seek(keeno_mpv_t id, double seconds, uint32_t how);
 int32_t keeno_mpv_set_sub_scale(keeno_mpv_t id, double scale);
 int32_t keeno_mpv_set_ass_override(keeno_mpv_t id, uint32_t on);
 

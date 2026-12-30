@@ -9,6 +9,12 @@ priv const MAX_LOCAL: u64 = 40
 priv const MAX_RESULTS: u64 = 100
 priv const RESULTS: u64 = 50
 
+/// How long what a search found is good for: 15 minutes.
+priv const SEARCH_NS: u64 = 900_000_000_000
+
+/// Searches kept at a time.
+priv const MAX_SEARCHES: u64 = 64
+
 @derive(std.Json)
 priv struct SearchReply {
     /// What was looked for, after trimming.
@@ -21,7 +27,7 @@ priv struct SearchReply {
 
 /// Answers `GET /api/v1/search?q=heat&kind=all&limit=50`. `kind` may also be `movie` or `series`.
 priv fn get_search(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
-    keeno.net.HttpsClient, std.sys.Fs, std.tasks.Tasks
+    keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
 } fails { Refusal, keeno.store.Error } {
     let only: Option<keeno.core.MediaKind> = match query_param(req, "kind") ?? "all" {
         "all" => .None
@@ -38,11 +44,11 @@ priv fn get_search(config: Config, state: State, mut store: keeno.store.Store, r
     let results = [card(m, .None, .None) for m in local_matches(library, query, only)]
     let shown: Set<str> = []
     for c in results { let _ = shown.insert(c.id.clone()) }
-    let found = ask_catalog(config, state, query, only)
+    let found = ask_catalog(config, state.catalog, asker_of(req), query, only)
     for c in catalog_cards(best_first(query, found.films, found.series), library) { if shown.insert(c.id.clone()) { results.push(c.clone()) } }
     results.truncate(limit)
     http.Response.json(200, SearchReply {
-        query, results, note: if found.failed { .Some("The online catalog didn't answer. More titles may exist.") } else { .None }
+        query, results, note: if found.failed { .Some("The online catalog didn't answer. Search again in a moment for more titles.") } else { .None }
     })
 }
 
@@ -70,26 +76,68 @@ priv fn local_matches(library: Vec<keeno.store.MediaItem>, query: str, only: Opt
 /// `failed` if any list is missing.
 priv struct CatalogHits { films: Vec<keeno.net.cinemeta.CinemetaMeta>, series: Vec<keeno.net.cinemeta.CinemetaMeta>, failed: bool }
 
-/// Asks Cinemeta for films and series at the same time.
-priv fn ask_catalog(config: Config, state: State, query: str, only: Option<keeno.core.MediaKind>) -> CatalogHits needs { keeno.net.HttpsClient, std.tasks.Tasks } {
-    if !config.enable_cinemeta { return CatalogHits { films: [], series: [], failed: false } }
-    let (films, series) = scope {
-        let asked = fork { ask_for(config, .Movie, query, only) }
-        let series = ask_for(config, .Series, query, only)
-        ((move asked).join_ok(), series)
+/// The cache for searches, or nothing if it refused its bounds, and then Cinemeta is asked every time.
+fn new_searches() -> Vec<cache.Cache<str, CatalogHits>> {
+    let searches: Vec<cache.Cache<str, CatalogHits>> = []
+    searches.push(cache.Cache.new<str, CatalogHits>(cache.Config { max_entries: MAX_SEARCHES, max_weight: 0, ttl_ns: SEARCH_NS, tti_ns: 0, policy: .Lru }) catch { cache.Error.InvalidConfig => return searches })
+    searches
+}
+
+fn Catalog.kept_search(catalog: Catalog, key: str, now_ns: u64) -> Option<CatalogHits> {
+    catalog.searches.with { mut searches =>
+        for kept in mut searches { return kept.get_at(key, now_ns) }
+        .None
     }
-    let failed = films is .None || series is .None
-    let hits = CatalogHits { films: films.clone() ?? [], series: series.clone() ?? [], failed }
+}
+
+fn Catalog.keep_search(catalog: Catalog, key: str, hits: CatalogHits, now_ns: u64) {
+    catalog.searches.with { mut searches => for kept in mut searches { let _ = kept.put_at(key.clone(), hits.clone(), now_ns) } }
+}
+
+/// What Cinemeta finds, from the cache if it was asked lately. A search that failed isn't kept, so that
+/// trying again helps, if need be after the pause that [[Catalog.ask]] starts.
+priv fn ask_catalog(config: Config, catalog: Catalog, asker: str, query: str, only: Option<keeno.core.MediaKind>) -> CatalogHits needs {
+    keeno.net.HttpsClient, std.sys.Clock, std.tasks.Tasks
+} {
+    if !config.enable_cinemeta { return CatalogHits { films: [], series: [], failed: false } }
+    // The kind comes first, since a query may hold anything.
+    let key = "${if only is .Some(kind) { media_kind_name(kind) } else { "all" }}/$query"
+    let kept = catalog.kept_search(key, std.sys.Clock.now())
+    let is_new = kept is .None
+    let hits = (kept ?? fetch_hits(config, catalog, asker, query, only)).clone()
+    if is_new && !hits.failed { catalog.keep_search(key, hits, std.sys.Clock.now()) }
+    // Again for a search from the cache, since its pictures may be forgotten by now.
     let all = hits.films.clone()
     all.append_cloned(hits.series)
-    state.catalog.remember(all)
+    catalog.remember(all)
     hits
 }
 
+/// Asks Cinemeta for films and series at the same time.
+priv fn fetch_hits(config: Config, catalog: Catalog, asker: str, query: str, only: Option<keeno.core.MediaKind>) -> CatalogHits needs {
+    keeno.net.HttpsClient, std.sys.Clock, std.tasks.Tasks
+} {
+    let place = catalog.take_place(catalog.searching, asker) ?? return CatalogHits { films: [], series: [], failed: true }
+    defer leave_place(catalog.searching, place)
+    let (films, series) = scope {
+        let token = std.tasks.scope_token()
+        let watch = fork { watch_place(catalog.searching, place, token) }
+        let asked = fork { ask_for(config, catalog, token, .Movie, query, only) }
+        let series = ask_for(config, catalog, token, .Series, query, only)
+        let films = (move asked).join_ok()
+        token.cancel()
+        let _ = (move watch).join()
+        (films, series)
+    }
+    CatalogHits { films: films.clone() ?? [], series: series.clone() ?? [], failed: films is .None || series is .None }
+}
+
 /// `.None` if Cinemeta didn't answer. A kind that isn't wanted has no titles.
-priv fn ask_for(config: Config, kind: keeno.core.MediaKind, query: str, only: Option<keeno.core.MediaKind>) -> Option<Vec<keeno.net.cinemeta.CinemetaMeta>> needs { keeno.net.HttpsClient } {
+priv fn ask_for(
+    config: Config, catalog: Catalog, token: std.tasks.CancelToken, kind: keeno.core.MediaKind, query: str, only: Option<keeno.core.MediaKind>
+) -> Option<Vec<keeno.net.cinemeta.CinemetaMeta>> needs { keeno.net.HttpsClient, std.sys.Clock, std.tasks.Tasks } {
     if only is .Some(wanted) && wanted != kind { return .Some([]) }
-    match try keeno.net.cinemeta.search(config.cinemeta, kind, query) { .Ok(titles) => .Some(titles), .Err(_) => .None }
+    catalog.ask(token, { => try keeno.net.cinemeta.search(config.cinemeta, kind, query) })
 }
 
 /// Films and series in turn, each in Cinemeta's order, after the titles that are exactly the query.

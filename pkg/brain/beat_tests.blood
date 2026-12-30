@@ -1,0 +1,38 @@
+/// The daemon's sign of life on the event feed.
+namespace keeno.brain.api
+
+/// Listens to the feed of a daemon whose beats are close together.
+priv fn hear_beats(port: u16) -> str needs { std.sys.Clock, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+    let listener = connect(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Net.send(listener, "GET /api/v1/events HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    let heard = std.bytes.Bytes.new()
+    if wait_for(listener, mut heard, "data: {}\n\nevent: beat\ndata: {}\n\nevent: beat\ndata: {}\n\n")? { "ok" } else { "no more beats" }
+}
+
+test "everybody who listens hears the daemon beat" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-beat")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let signals = std.sys.Signals.open([])?
+        defer { signals.close() ?? () }
+        let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
+        let port = bound.port()
+        let outcome: str = scope {
+            let token = std.tasks.scope_token()
+            let client = fork {
+                let result = hear_beats(port) catch {
+                    std.sys.IoError { kind, .. } => "the connection failed: $kind"
+                    std.Malformed { .. } => "the server sent something other than text"
+                }
+                std.tasks.CancelToken.cancel(token)
+                result
+            }
+            let _ = try (move bound).serve(Config { beat_ns: 200_000_000, ..config_for(temp.path()) }, signals)
+            match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => "the client task died" }
+        }
+        assert outcome == "ok"
+    }
+}

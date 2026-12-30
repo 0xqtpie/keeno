@@ -65,7 +65,7 @@ test "nothing loaded means normal speed and subtitles on, and each raw flag has 
 test "leaving Picture in Picture by its buttons is an event" {
     assert Event.from_raw(RawEvent { kind: 7 }) == .Some(Event.PipReturned)
     assert Event.from_raw(RawEvent { kind: 8 }) == .Some(Event.PipClosed)
-    assert Event.from_raw(RawEvent { kind: 9 }).is_none()
+    assert Event.from_raw(RawEvent { kind: 10 }).is_none()
 }
 
 @target(os: "macos")
@@ -316,7 +316,8 @@ test "audio presets switch while playing without a pause, a seek or lost time" {
         }
         let wall = (std.sys.Clock.now() - clock_start).to_f64() / 1.0e9
         assert near(p.playback()?.time_pos, media_start + wall, 0.12)
-        while p.next_event()? is .Some(e) { assert e is .PropertyChanged }
+        // The film lasts 8 s, so its last stretch begins at once.
+        while p.next_event()? is .Some(e) { assert e is .PropertyChanged || e is .NearlyOver }
 
         p.pause()?
         assert settles(p) { s => s.paused }? && !plays_on(p, 0.0)?
@@ -461,5 +462,172 @@ test "a missing or unplayable file ends with an error and the player stays usabl
         }
         p.load_url(dir.join("film.mkv")?)?
         assert sees(p) { e => e is .FileLoaded }?
+    }
+}
+
+/// Gives the film time to do what it shouldn't, or gets in its way at another moment.
+priv fn a_moment(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+@target(os: "macos")
+test "a scrub far from a keyframe ends exactly where it was meant to, and says nothing of the way there" {
+    provide { std.sys.Host, Mpv } {
+        let dir = std.r#test.TempDir.with_prefix("keeno-player")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        make_film(dir.path())?
+        let film = dir.join("film.mkv")?
+        let p = Player.headless()?
+        defer p.close()
+        p.pause()?
+        p.load_url(film)?
+        assert sees(p) { e => e is .PlaybackRestart }?
+        assert settles(p) { s => s.paused && !s.seeking }?
+        // The film's only keyframe is its first frame.
+        for to in [5.0f64, 3.0, 6.5] {
+            while p.next_event()? is .Some(_) {}
+            p.scrub_to(to)?
+            let strayed = false
+            assert settles(p) { s =>
+                if !near(s.time_pos, to, 0.1) { strayed = true }
+                !s.seeking
+            }?
+            assert !strayed && settles(p) { s => near(s.time_pos, to, 0.05) }?
+            let shown: u64 = 0
+            while p.next_event()? is .Some(e) { if e is .PlaybackRestart { shown += 1 } }
+            assert shown == 1
+        }
+        // A skip in the middle of it goes from the place that was asked for, and the last wish counts.
+        for wait in 0..30i64 {
+            p.scrub_to(5.0)?
+            a_moment(wait)
+            p.seek_rel(-2.0)?
+            assert settles(p) { s => !s.seeking && near(s.time_pos, 3.0, 0.1) }?
+            p.scrub_to(6.5)?
+            a_moment(wait)
+            p.scrub_to(5.0)?
+            assert settles(p) { s => !s.seeking }? && near(p.playback()?.time_pos, 5.0, 0.1)
+        }
+        for to in [1.0f64, 6.0, 2.5, 4.0] { p.scrub_to(to)? }
+        assert settles(p) { s => !s.seeking && near(s.time_pos, 4.0, 0.1) }?
+        a_moment(200)
+        assert near(p.playback()?.time_pos, 4.0, 0.1) && !p.playback()?.seeking
+        // It plays from there, and not from the keyframe.
+        p.scrub_to(5.0)?
+        p.play()?
+        assert settles(p) { s => !s.seeking && !s.paused }? && near(p.playback()?.time_pos, 5.2, 0.4)
+        // At the very end there is no picture left to arrive at, and it can go back from there.
+        for end in [8.0f64, 60.0] {
+            p.scrub_to(end)?
+            assert settles(p) { s => !s.seeking && (s.time_pos ?? 0.0) > 7.5 }?
+            p.scrub_to(3.0)?
+            assert settles(p) { s => !s.seeking && !s.ended && near(s.time_pos, 3.0, 0.3) }?
+        }
+        // Another film has nothing to do with it.
+        p.pause()?
+        p.scrub_to(6.0)?
+        p.load_url(film)?
+        assert sees(p) { e => e is .FileLoaded }? && settles(p) { s => !s.seeking && near(s.time_pos, 0.0, 0.1) }?
+        p.scrub_to(6.0)?
+        p.stop()?
+        assert settles(p) { s => s.idle && !s.seeking && s.time_pos.is_none() }?
+        // Nothing to scrub in is an error, and leaves nothing behind.
+        assert (try p.scrub_to(3.0)).is_err() && !p.playback()?.seeking && (try p.scrub_to(std.f64.NAN)) == Result.Err(Error.BadArgument)
+    }
+}
+
+@target(os: "macos")
+test "a film goes on at the keyframe before the saved place, never after it, and so does a scrub near one" {
+    provide { std.sys.Host, Mpv } {
+        let dir = std.r#test.TempDir.with_prefix("keeno-player")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        make_film(dir.path())?
+        // The same film with a keyframe every 2 s.
+        let cmd = std.sys.command(FFMPEG)
+        cmd.args = ["-v", "error", "-i", dir.join("film.mkv")?, "-map", "0:v", "-map", "0:a:0", "-c:v", "libx264", "-preset", "ultrafast", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-c:a", "copy", dir.join("keys.mkv")?]
+        let _ = std.sys.Process.run_status(cmd)?
+        let p = Player.headless()?
+        defer p.close()
+        p.pause()?
+        p.load_url(dir.join("keys.mkv")?)?
+        assert sees(p) { e => e is .PlaybackRestart }?
+        for (saved, key) in [(5.0f64, 4.0f64), (3.9, 2.0), (7.5, 6.0), (1.0, 0.0)] {
+            while p.next_event()? is .Some(_) {}
+            p.resume_from(saved)?
+            assert sees(p) { e => e is .PlaybackRestart }?
+            assert settles(p) { s => !s.seeking && near(s.time_pos, key, 0.1) }?
+        }
+        // The position says where the film really is, not where the viewer let go.
+        for (to, key) in [(5.5f64, 4.0f64), (2.1, 2.0), (7.9, 6.0)] {
+            while p.next_event()? is .Some(_) {}
+            p.scrub_to(to)?
+            assert sees(p) { e => e is .PlaybackRestart }? && !p.playback()?.seeking && near(p.playback()?.time_pos, key, 0.1)
+            a_moment(100)
+            assert near(p.playback()?.time_pos, key, 0.1)
+            while p.next_event()? is .Some(e) { assert e is .PropertyChanged }
+        }
+    }
+}
+
+@target(os: "macos")
+test "a request during a scrub wins, and a scrub that goes nowhere ends where the film is" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("keeno-player")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        make_film(dir.path())?
+        // Both take a player that is stopped at the wrong moment, or a stream from a pipe.
+        let build = std.sys.command("/usr/bin/clang")
+        build.args = [
+            "pkg/player/c/seek_check.m", "-o", dir.join("seek_check")?, "-w", "-fobjc-arc", "-I/opt/homebrew/include/mpv", "-L/opt/homebrew/lib", "-lmpv", "-Wl,-w,-rpath,/opt/homebrew/lib",
+            "-framework", "Cocoa", "-framework", "QuartzCore", "-framework", "Metal", "-framework", "CoreAudio", "-framework", "AVFoundation",
+        ]
+        let _ = std.sys.Process.run(build)?
+        let check = std.sys.command(dir.join("seek_check")?)
+        check.args = [dir.join("film.mkv")?]
+        let _ = std.sys.Process.run(check)?
+    }
+}
+
+/// How often the film's last stretch was announced since the last look.
+priv fn announced(p: Player) -> u64 needs { Mpv } fails { Error } {
+    let n: u64 = 0
+    while p.next_event()? is .Some(e) { if e is .NearlyOver { n += 1 } }
+    n
+}
+
+@target(os: "macos")
+test "a film's last stretch is announced once, and again only after going well back" {
+    provide { std.sys.Host, Mpv } {
+        let dir = std.r#test.TempDir.with_prefix("keeno-player")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (long, short) = (std.path.join(dir.path(), "long.mka"), std.path.join(dir.path(), "short.mka"))
+        for (seconds, path) in [(200u32, long.clone()), (120, short.clone())] {
+            let cmd = std.sys.command(FFMPEG)
+            cmd.args = ["-v", "error", "-f", "lavfi", "-i", "sine=f=440:r=8000:d=$seconds", "-c:a", "aac", path.clone()]
+            let _ = std.sys.Process.run_status(cmd)?
+        }
+        let p = Player.headless()?
+        defer p.close()
+        p.pause()?
+        p.load_url(long)?
+        assert settles(p) { s => near(s.time_pos, 0.0, 0.1) && near(s.duration, 200.0, 0.5) }?
+        assert announced(p)? == 0
+        // 60 s back is not enough to announce it again, and 100 s are.
+        for (to, want) in [(100.0f64, 0u64), (115.0, 1), (150.0, 0), (195.0, 0), (60.0, 0), (115.0, 0), (10.0, 0), (115.0, 1)] {
+            p.seek_abs(to)?
+            assert settles(p) { s => !s.seeking && near(s.time_pos, to, 0.2) }?
+            assert announced(p)? == want
+        }
+        // By playing into it, too.
+        p.seek_abs(10.0)?
+        assert settles(p) { s => !s.seeking && near(s.time_pos, 10.0, 0.2) }?
+        p.seek_abs(109.0)?
+        assert settles(p) { s => !s.seeking && near(s.time_pos, 109.0, 0.2) }? && announced(p)? == 0
+        p.play()?
+        assert settles(p) { s => (s.time_pos ?? 0.0) > 111.0 }? && announced(p)? == 1
+        // The next film has a last stretch of its own, however short it is.
+        p.load_url(short)?
+        p.pause()?
+        assert settles(p) { s => (s.time_pos ?? 99.0) < 5.0 && near(s.duration, 120.0, 0.5) }? && announced(p)? == 0
+        p.seek_abs(40.0)?
+        assert settles(p) { s => !s.seeking && near(s.time_pos, 40.0, 0.2) }? && announced(p)? == 1
     }
 }

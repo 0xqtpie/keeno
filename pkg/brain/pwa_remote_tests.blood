@@ -1,0 +1,344 @@
+/// The phone as a remote when its connection breaks: it says so, comes back by itself, shows what
+/// happened meanwhile, and never sends an order twice.
+namespace keeno.brain.pwa
+
+/// A daemon with one film, and the page open and connected to it for ten seconds. `place` is how far the film was watched, at
+/// `at` by the daemon's clock. `throws` answers orders.
+priv const REMOTE: str = r#"
+let place = 1000, at = 5, throws = () => [200, { command: '', listeners: 2 }], home = () => null, up = true;
+net = (path, options, times) => {
+  if (!up) return 'fail';
+  if (path.endsWith('/profiles')) return [200, { profiles: [{ id: 'ana', name: 'Ana', kind: 'solo', created_at: 1 }] }];
+  if (path.includes('/home')) return home(times) || [200, { hero: [], shelves: [{ items: [{ id: 'film', title: 'Film', progress: { position_sec: place, duration_sec: 8000, episode_id: null, last_watched_at: at } }] }] }];
+  if (path.includes('/remote/throw')) return throws(JSON.parse(options.body), times);
+  return [404, { error: 'no such thing' }];
+};
+const go = id => document.getElementById(id).click();
+const orders = () => asksFor('/remote/throw');
+/** Ten seconds in which a daemon from this version or, without `beats`, an older one is there. */
+function arrive(beats = true) { pass(0); line().open(); if (beats) line().say('beat'); pass(10000); }
+"#
+
+priv fn remote(steps: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError, std.sys.Nonzero } { browse(REMOTE, steps)? }
+
+test "a page whose connection drops connects again by itself, and shows what it missed" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive();
+            check('at first', [text('link'), text('now-at'), asksFor('/home').length], ['Live', '16:40', 1]);
+            line().fail();
+            check('dropped', text('link'), 'Offline');
+            [place, at] = [5000, 9];
+            pass(1300);
+            check('a second one within 1.3 s', sources.length, 2);
+            line().open(); pass(0);
+            check('back', [text('link'), text('now-at'), asksFor('/home').length], ['Live', '1:23:20', 2]);
+            line().say('beat'); pass(5000);
+            check('loaded once', asksFor('/home').length, 2);
+        "#)? == "ok"
+    }
+}
+
+test "phones that lose the daemon together don't come back together" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive();
+            const found = new Set();
+            for (let i = 0; i < 20; i++) { const from = clockMs; line().fail(); while (line().readyState === 2) pass(1); found.add(clockMs - from); check('soon', clockMs - from >= 300 && clockMs - from <= 1301, true); line().open(); pass(6000); }
+            check('at moments of their own', found.size > 10, true);
+            // One that doesn't come back is asked for less often.
+            line().fail(); pass(60000);
+            const before = sources.length;
+            for (let i = 0; i < 60; i++) { line().fail(); pass(1000); }
+            check('tries in a minute', sources.length - before >= 20 && sources.length - before <= 30, true);
+        "#)? == "ok"
+    }
+}
+
+test "silence is noticed while somebody looks, and only from a daemon that beats" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive(); line().say('beat');
+            pass(20000);
+            check('one beat late is no reason', [sources.length, text('link')], [1, 'Live']);
+            pass(1000);
+            check('silent', text('link'), 'Offline');
+            pass(1300); check('another', sources.length, 2);
+            // The browser put the call on a dead connection.
+            pass(4300); pass(1300); check('and another', sources.length, 3);
+            [place, at] = [5000, 9];
+            line().open(); line().say('beat'); pass(0);
+            check('right', [text('link'), text('now-at')], ['Live', '1:23:20']);
+            for (let i = 0; i < 20; i++) { pass(15000); line().say('beat'); }
+            check('nothing more', [sources.length, asksFor('/home').length], [3, 2]);
+            // In a pocket.
+            hidden = true; pass(600000); check('nothing while hidden', sources.length, 3);
+            [place, at] = [6000, 12];
+            hidden = false; heardBy.visibilitychange();
+            check('at once', sources.length, 4);
+            line().open(); pass(0); check('right again', text('now-at'), '1:40:00');
+        "#)? == "ok"
+        assert remote(r#"
+            arrive(false); pass(3600000);
+            check('an older daemon says nothing for an hour', [sources.length, text('link')], [1, 'Live']);
+            hidden = true; pass(60000); hidden = false; heardBy.visibilitychange();
+            check('but a phone that wakes up asks', sources.length, 2);
+        "#)? == "ok"
+    }
+}
+
+test "a connection lost while what was missed is still loading isn't taken for up to date" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive(); line().fail(); pass(1300);
+            home = times => times === 2 ? [200, { hero: [], shelves: [] }, 3000] : null;
+            line().open(); pass(1000);
+            line().fail(); [place, at] = [5000, 9];
+            pass(1300); line().open(); pass(3000);
+            check('loaded again', [asksFor('/home').length, text('now-at')], [3, '1:23:20']);
+        "#)? == "ok"
+    }
+}
+
+test "a phone that wakes up while it waits to connect doesn't connect twice" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive(); line().fail(); heardBy.online();
+            check('at once', sources.length, 2);
+            line().open(); line().say('beat'); pass(10000);
+            check('and that is all', [sources.length, text('link')], [2, 'Live']);
+        "#)? == "ok"
+    }
+}
+
+test "a phone that was away for a moment keeps its connection" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive(); line().say('beat'); hidden = true; pass(10000); hidden = false; heardBy.visibilitychange(); heardBy.online(); pass(1000);
+            check('same', [sources.length, asksFor('/home').length], [1, 1]);
+        "#)? == "ok"
+    }
+}
+
+test "what was missed is loaded even if that fails at first" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive(); line().fail(); pass(1300);
+            home = times => times === 2 ? 'hang' : times === 3 ? [503, { error: 'busy' }] : null;
+            [place, at] = [5000, 9];
+            line().open(); line().say('beat'); pass(4100);
+            check('two tries', [asksFor('/home').length, text('now-at')], [3, '16:40']);
+            pass(11000); line().say('beat'); pass(0);
+            check('the next beat', [asksFor('/home').length, text('now-at')], [4, '1:23:20']);
+        "#)? == "ok"
+        // So is what a page asked for first, when it was opened.
+        assert browse(std.text.replace(REMOTE, "home = () => null", "home = times => times === 1 ? [503, { error: 'busy' }] : null"), r#"
+            pass(0); line().open(); line().say('beat'); pass(0);
+            check('loaded', [asksFor('/home').length, text('now-at')], [2, '16:40']);
+        "#)? == "ok"
+        // A page opened while the daemon was down has nothing at all.
+        assert browse(std.text.replace(REMOTE, "up = true", "up = false"), r#"
+            up = true; pass(100); line().fail(); pass(2300); line().open(); pass(0);
+            check('everything', [document.getElementById('profiles').children.length, document.getElementById('shelf').children.length, text('now-at')], [1, 1, '16:40']);
+        "#)? == "ok"
+    }
+}
+
+test "a place that was heard live isn't undone by an older one, whatever the phone's clock says" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive();
+            line().say('watch_progress', { media_id: 'film', episode_id: null, position_sec: 3000, duration_sec: 8000, completed: false, watched_at: 50 });
+            line().say('remote_command', { command: 'pause' });
+            line().say('remote_command', { command: 'seek', seek_by_sec: 100 });
+            [place, at] = [3000, 50];
+            line().fail(); pass(1300); line().open(); pass(0);
+            check('kept', text('now-at'), '51:40');
+            [place, at] = [4000, 51];
+            line().fail(); pass(2300); line().open(); pass(0);
+            check('news', [text('now-at'), text('now-label')], ['1:06:40', 'Paused']);
+        "#)? == "ok"
+    }
+}
+
+test "an order without an answer is never sent again by itself, and the page says so" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive(); line().say('beat');
+            throws = (order, times) => times === 1 ? 'hang' : [200, { command: 'next', listeners: 2 }];
+            go('next'); pass(3999);
+            check('not yet', [orders().length, sources.length, orders()[0].signal.aborted], [1, 1, false]);
+            pass(1); check('says so, and dials again', [orders()[0].signal.aborted, text('toast'), sources.length], [true, 'The Mac may not have got that. If nothing happened, press again.', 2]);
+            line().open(); line().say('beat');
+            // Asleep, awake, dropped and back.
+            hidden = true; pass(60000); hidden = false; heardBy.visibilitychange(); line().open(); pass(5000); line().fail(); pass(1300); line().open(); pass(60000);
+            check('once', orders().length, 1);
+            go('next'); pass(0);
+            check('pressed again', [orders().length, orders().map(o => o.body.action)], [2, ['next', 'next']]);
+        "#)? == "ok"
+        // Three presses that all hang make one new connection, and one that others still use is left alone.
+        assert remote(r#"
+            arrive(); line().say('beat'); throws = () => 'hang';
+            go('ahead'); pass(500); go('next'); pass(500); go('ahead'); pass(3000);
+            check('one', sources.length, 2); line().open(); line().say('beat'); pass(5000);
+            check('still one', [sources.length, orders().map(o => o.body.action)], [2, ['seek', 'next', 'seek']]);
+            go('ahead'); pass(1000); line().say('beat'); pass(3000);
+            check('the daemon is only slow', [sources.length, text('toast').startsWith('The Mac may')], [2, true]);
+        "#)? == "ok"
+        // To send a film may take a while.
+        assert remote(r#"
+            arrive(); throws = () => 'hang';
+            const film = document.getElementById('shelf').children[0].children[0]; film.click();
+            for (let i = 0; i < 19; i++) { pass(1000); line().say('beat'); }
+            check('waits', [orders()[0].body.media_id, orders()[0].signal.aborted], ['film', false]);
+            pass(1000); check('gives up', [orders().length, orders()[0].signal.aborted], [1, true]);
+        "#)? == "ok"
+        // An answer is an answer, also a refusal, and a phone without a network says that at once.
+        assert remote(r#"
+            arrive(); throws = () => [400, { error: 'no' }]; go('ahead'); pass(9000);
+            check('refused', [orders().length, text('toast'), sources.length], [1, 'No.', 1]);
+            throws = () => 'fail'; go('ahead'); pass(0);
+            check('offline', [orders().length, text('toast').startsWith("Keeno isn't answering")], [2, true]);
+        "#)? == "ok"
+    }
+}
+
+test "the play button only ever toggles, since nobody says when the Mac is paused at its own keyboard" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive();
+            for (const word of ['play', 'pause', 'toggle_pause']) { line().say('remote_command', { command: word }); go('toggle'); pass(100); }
+            line().say('now_playing', { media_id: 'film', episode_id: null }); go('toggle'); pass(100);
+            check('always', orders().map(o => o.body.action), ['toggle_pause', 'toggle_pause', 'toggle_pause', 'toggle_pause']);
+        "#)? == "ok"
+    }
+}
+
+/// Two profiles, `ana` first, whose Home takes `lag` and shows one film each.
+priv const TWO: str = r#"
+const lag = { ana: 0, ben: 0 }, places = { ana: [1000, 5], ben: [2000, 4] };
+const usual = net;
+net = (path, options, times) => {
+  if (path.endsWith('/profiles')) return [200, { profiles: [{ id: 'ana', name: 'Ana', kind: 'solo', created_at: 1 }, { id: 'ben', name: 'Ben', kind: 'solo', created_at: 2 }] }];
+  const who = path.includes('/home') && (path.includes('ben') ? 'ben' : 'ana');
+  if (!who) return usual(path, options, times);
+  return [200, { hero: [], shelves: [{ items: [{ id: 'film-' + who, title: 'Film of ' + who, progress: { position_sec: places[who][0], duration_sec: 8000, episode_id: null, last_watched_at: places[who][1] } }] }] }, lag[who]];
+};
+const words = part => part.textContent + part.children.map(words).join('');
+const shelf = () => document.getElementById('shelf').children.map(words).join().match(/Film of [a-z]{3}/)[0];
+const choose = nth => document.getElementById('profiles').children[nth].click();
+/** The Mac says how far it is. */
+const saw = (who, place, at) => line().say('watch_progress', { profile_id: who, media_id: 'film-' + who, episode_id: null, position_sec: place, duration_sec: 8000, completed: false, watched_at: at });
+const mac = () => [text('now-title'), text('now-at')];
+const away = () => { line().fail(); pass(1300); line().open(); line().say('beat'); };
+"#
+
+test "Home that belongs to another profile never lands on this one" {
+    provide { std.sys.Host } {
+        assert browse("$REMOTE\n$TWO", r#"
+            arrive(); check('at first', shelf(), 'Film of ana');
+            // Switched while the page catches up.
+            lag.ana = 2000; line().fail(); pass(1300); line().open(); pass(500);
+            choose(1); pass(0); check('switched', shelf(), 'Film of ben');
+            pass(3000); check('stays', shelf(), 'Film of ben');
+            document.getElementById('shelf').children[0].children[0].click();
+            const sent = orders()[0].body; check('sent', [sent.media_id, sent.profile_id], ['film-ben', 'ben']);
+            // What was dropped doesn't count as caught up.
+            const before = asksFor('/home').length; line().say('beat'); pass(0);
+            check('asks for this one', asksFor('/home').slice(before).map(a => a.path.includes('ben')), [true]);
+            // Back again: the answer for the first time is as old as it is.
+            lag.ana = 3000; choose(0); pass(100); choose(1); pass(100); lag.ana = 0; choose(0); pass(0);
+            pass(5000); check('ana', shelf(), 'Film of ana');
+            // Nor does it show for a moment, before the right one is there.
+            choose(1); pass(0); [lag.ana, lag.ben] = [500, 1000]; choose(0); pass(100); choose(1); pass(600);
+            check('still ben', shelf(), 'Film of ben');
+        "#)? == "ok"
+    }
+}
+
+test "an older answer for Home never replaces a newer one" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive();
+            home = times => [200, { hero: [], shelves: [{ items: [{ id: 'film', title: 'Home ' + times }] }] }, times === 2 ? 3000 : 0];
+            line().say('sync_complete'); pass(100); line().say('sync_complete'); pass(0);
+            const shelf = () => document.getElementById('shelf').children[0].children[0].children[0].textContent;
+            check('the newer one', shelf(), 'Home 3'); pass(5000); check('stays', shelf(), 'Home 3');
+            // A newer one that hangs doesn't make a good answer useless.
+            home = times => times === 5 ? 'hang' : [200, { hero: [], shelves: [{ items: [{ id: 'film', title: 'Home ' + times }] }] }, 500];
+            line().say('sync_complete'); pass(100); line().say('sync_complete'); pass(1000); check('what there is', shelf(), 'Home 4');
+        "#)? == "ok"
+    }
+}
+
+test "what another profile watched long ago isn't news about the Mac" {
+    provide { std.sys.Host } {
+        assert browse("$REMOTE\n$TWO", r#"
+            places.ben = [2000, 9]; arrive();
+            line().say('now_playing', { media_id: 'film-ana', episode_id: null }); pass(0);
+            const title = () => text('now-title');
+            check('ana', title(), 'Film of ana');
+            choose(1); pass(0); check('switched', title(), 'Film of ana');
+            line().fail(); pass(1300); line().open(); pass(0); check('back', title(), 'Film of ana');
+            choose(0); pass(0); line().fail(); pass(1300); choose(1); line().open(); pass(0); check('switched while it was away', title(), 'Film of ana');
+            // But what this one watched meanwhile is.
+            pass(6000); line().fail(); places.ben = [3000, 12]; pass(1300); line().open(); pass(0);
+            check('news', title(), 'Film of ben');
+        "#)? == "ok"
+        // Nor if this page sees the other profile for the first time while it isn't connected.
+        assert browse("$REMOTE\n$TWO", r#"
+            places.ben = [2000, 9]; arrive();
+            line().say('now_playing', { media_id: 'film-ana', episode_id: null }); pass(0);
+            line().fail(); choose(1); pass(1300); line().open(); pass(0); check('ana', text('now-title'), 'Film of ana');
+        "#)? == "ok"
+    }
+}
+
+test "what another profile watched while the phone was away is news, also when somebody switches meanwhile" {
+    provide { std.sys.Host } {
+        // Ben watched and stopped while the phone slept, and it is switched to Ben while it still asks for Ana.
+        assert browse("$REMOTE\n$TWO", r#"
+            arrive(); saw('ana', 1000, 50);
+            places.ben = [3000, 95]; lag.ana = 1500; away(); pass(200); choose(1); pass(0);
+            check('at once', [shelf(), ...mac()], ['Film of ben', 'Film of ben', '50:00']);
+            pass(1750); for (let i = 0; i < 8; i++) { pass(15000); line().say('beat'); }
+            check('for good', mac(), ['Film of ben', '50:00']);
+            // Ana's own place is older, whoever looks, and a later one is news again.
+            choose(0); pass(2000); check('older', [shelf(), ...mac()], ['Film of ana', 'Film of ben', '50:00']);
+            places.ana = [1500, 96]; away(); pass(2000); check('later', mac(), ['Film of ana', '25:00']);
+        "#)? == "ok"
+        // Also if both have been looked at before.
+        assert browse("$REMOTE\n$TWO", r#"
+            arrive(); choose(1); pass(0); saw('ben', 2000, 50); choose(0); pass(0); check('ben', mac(), ['Film of ben', '33:20']);
+            places.ben = [3000, 95]; lag.ana = 1500; away(); pass(200); choose(1); pass(0);
+            check('at once', mac(), ['Film of ben', '50:00']);
+        "#)? == "ok"
+        // The Mac doesn't say when it was told to play a film, so only its next place tells what is later.
+        assert browse("$REMOTE\n$TWO", r#"
+            arrive(); saw('ana', 1000, 50); places.ana = [1000, 50]; places.ben = [3000, 95];
+            line().say('remote_command', { command: 'throw', media_id: 'film-ana', episode_id: null }); pass(0);
+            choose(1); pass(0); check('may be older', mac()[0], 'Film of ana');
+            away(); pass(0); check('still', mac()[0], 'Film of ana');
+            line().say('now_playing', { media_id: 'film', episode_id: null }); pass(0);
+            choose(0); pass(0); check('nor what was heard before', mac()[0], 'A stream');
+            saw('ana', 1100, 100); places.ben = [3100, 101]; away(); choose(1); pass(0);
+            check('later', mac(), ['Film of ben', '51:40']);
+        "#)? == "ok"
+        // Once it has a time again, from the Mac or from Home, a profile that wasn't looked at yet counts too.
+        assert browse("$REMOTE\n$TWO", r#"
+            arrive(); line().say('now_playing', { media_id: 'film-ana', episode_id: null }); saw('ana', 1000, 50);
+            places.ben = [3000, 95]; away(); choose(1); pass(0); check('from the Mac', mac(), ['Film of ben', '50:00']);
+        "#)? == "ok"
+        assert browse("$REMOTE\n$TWO", r#"
+            arrive(); line().say('now_playing', { media_id: 'film-ana', episode_id: null });
+            [places.ana, places.ben] = [[1500, 50], [3000, 95]]; away(); pass(0); check('ana', mac(), ['Film of ana', '25:00']);
+            choose(1); pass(0); check('from Home', mac(), ['Film of ben', '50:00']);
+        "#)? == "ok"
+        // Nor is a place news that was on screen before.
+        assert browse("$REMOTE\n$TWO", r#"
+            arrive(); choose(1); pass(0); check('ben', mac()[0], 'Film of ben');
+            line().say('remote_command', { command: 'pause' }); choose(0); pass(0);
+            check('still', mac()[0], 'Film of ben');
+        "#)? == "ok"
+    }
+}

@@ -136,6 +136,9 @@ static bool has_our_range(const char *range, int64_t size) {
 
 @end
 
+static const double kNearS = 2.0; // on the scrub bar of a long film one point is more than this
+static const double kNearlyOverS = 90; // enough to find the next episode, and for leaving during the credits
+
 // ------------------------------------------------------------------ video view
 
 @interface KeenoVideoView : NSView
@@ -777,6 +780,7 @@ static NSScreen *screen_under(NSRect frame) {
     keeno_mpv_event_t events[MAX_EVENTS];
     unsigned event_head, event_n;
     int wake[2]; // a pipe that holds one byte while events are unread
+    bool nearly_over; // announced for this file
     double sub_scale;
     bool ass_override;
     char *audio;      // the filter graph asked for, NULL when none
@@ -807,6 +811,15 @@ static NSScreen *screen_under(NSRect frame) {
     double stuck_since; // on `clock_now`, as the next two; 0 while nothing is waited for
     double heard_at, looked_at;
     uint64_t heard; // `bytes_received` at `heard_at`
+    // Going where the viewer dragged. In a film where that is possible all seeks are sent under the
+    // lock, and to mpv's queue: a call that waits for mpv could overtake them. So the last one wins.
+    double scrub_to;     // from KEENO_MPV_SEEK_SCRUB until it shows, else NaN
+    bool exact_due;      // only its keyframe was asked for so far
+    uint64_t scrub;      // number of the last one, which its requests carry
+    unsigned unanswered; // how many of them mpv still has to read
+    bool begun;          // mpv has set off for the last of them: the next picture is from there
+    bool idle_seen;      // the last time we looked, mpv was going nowhere
+    bool can_scrub;      // mpv can go anywhere in this film, and not only within its cache
 }
 @end
 
@@ -822,6 +835,7 @@ static NSScreen *screen_under(NSRect frame) {
     }
     sub_scale = 1.0;
     patience = kPatienceS;
+    scrub_to = NAN;
     state = (keeno_mpv_snapshot_t){.time_pos = NAN, .duration = NAN, .fps = NAN, .volume = NAN,
                                    .sub_delay = 0, .sub_scale = 1, .speed = 1, .cache_percent = 100,
                                    .flags = KEENO_MPV_IDLE | KEENO_MPV_SUB_VISIBLE};
@@ -886,6 +900,7 @@ static int32_t end_call(KeenoPlayer *p, int32_t result) {
 
 // Failures of these requests are expected and not reported.
 #define QUIET_REQUEST 1
+#define FIRST_SCRUB 2 // from here on they belong to scrubs, see `scrub`
 
 // Routes a look-ahead graph's output from its filters or from its untouched input. Fails harmlessly
 // while no audio plays; mpv reports MPV_EVENT_AUDIO_RECONFIG once it does, and we ask again.
@@ -978,6 +993,16 @@ static bool of_the_film(int kind, size_t at) {
 static void try_afresh_locked(KeenoPlayer *p);
 static uint32_t shown_flags_locked(KeenoPlayer *p);
 
+// Rides on the position updates that come anyway, so that nobody needs a timer. A live stream's end
+// moves along with it: without the extra minute one could announce its end again and again.
+static void watch_for_end_locked(KeenoPlayer *p) {
+    const double left = p->state.duration - p->state.time_pos; // NaN, which changes nothing, while either is unknown
+    if (left > kNearlyOverS + 60) p->nearly_over = false;
+    if (left > kNearlyOverS || isnan(left) || p->nearly_over) return;
+    p->nearly_over = true;
+    push_event_locked(p, KEENO_MPV_EV_NEARLY_OVER, 0, 0);
+}
+
 static void property_changed(KeenoPlayer *p, uint64_t index, const mpv_event_property *prop) {
     if (index >= WATCHED_N) return;
     const size_t at = kWatched[index].at;
@@ -993,6 +1018,7 @@ static void property_changed(KeenoPlayer *p, uint64_t index, const mpv_event_pro
     }
     if (kind == AS_DOUBLE) {
         *(double *)field = data ? *(const double *)data : kWatched[index].missing;
+        if (field == (char *)&p->state.time_pos) watch_for_end_locked(p);
     } else if (kind == AS_INT) {
         *(int64_t *)field = data ? *(const int64_t *)data : (int64_t)kWatched[index].missing;
     } else if (kind == AS_FLAG) {
@@ -1106,14 +1132,21 @@ static bool stuck_locked(KeenoPlayer *p) {
 static bool is_channel_locked(KeenoPlayer *p) { return p->seen && !(p->state.duration <= p->length + 1); }
 
 // Whether the film, asked for again, must go on in the middle.
-static bool keeps_place_locked(KeenoPlayer *p) { return p->seen && !p->cannot_move && !is_channel_locked(p) && p->state.time_pos > 0; }
+static bool keeps_place_locked(KeenoPlayer *p) { return p->seen && !p->cannot_move && !is_channel_locked(p) && fmax(p->state.time_pos, p->scrub_to) > 0; }
 
 static void check_first_locked(KeenoPlayer *p) {
     const Expected expected = {.playlist = p->playlist, .ranges = keeps_place_locked(p), .size = is_channel_locked(p) ? 0 : p->size};
     p->check = [[KeenoCheck alloc] initWithAddress:p->url expected:expected seconds:kOpeningWait * p->patience];
 }
 
+// mpv won't get to where the viewer dragged, but that is still where the film must go on.
+static void end_scrub_locked(KeenoPlayer *p) {
+    if (!isnan(p->scrub_to)) p->state.time_pos = p->scrub_to;
+    p->scrub_to = NAN;
+}
+
 static void ask_again_locked(KeenoPlayer *p) {
+    end_scrub_locked(p);
     char at[64] = "", *options = NULL;
     double place = is_channel_locked(p) ? 0 : p->state.time_pos;
     if (place > 0 && !p->cannot_move) snprintf(at, sizeof at, "start=%.3f,", place);
@@ -1130,6 +1163,7 @@ static void ask_again_locked(KeenoPlayer *p) {
 }
 
 static void give_up_locked(KeenoPlayer *p, int32_t error) {
+    end_scrub_locked(p);
     p->given_up = p->told = true;
     p->recovering = p->late = false;
     push_event_locked(p, KEENO_MPV_EV_END_FILE, MPV_END_FILE_REASON_ERROR, error);
@@ -1269,6 +1303,7 @@ static bool film_ended(KeenoPlayer *p, const mpv_event_end_file *end) {
 
 static void film_started(KeenoPlayer *p) {
     pthread_mutex_lock(&p->mu);
+    if (!p->replacing) p->nearly_over = false; // the same film, opened again, has announced it
     p->replacing = false;
     pthread_mutex_unlock(&p->mu);
 }
@@ -1293,36 +1328,136 @@ static void video_reconfigured(KeenoPlayer *p) {
     });
 }
 
+static int32_t scrub_request_locked(KeenoPlayer *p, const char *how) {
+    char at[32];
+    snprintf(at, sizeof at, "%.3f", p->scrub_to);
+    int32_t r = mpv_command_async(p->mpv, FIRST_SCRUB + p->scrub, (const char *[]){"seek", at, how, NULL});
+    p->begun = p->idle_seen = false;
+    if (r >= 0) p->unanswered++;
+    else p->scrub_to = NAN;
+    return r;
+}
+
+static void scrub_answered(KeenoPlayer *p, const mpv_event *e) {
+    pthread_mutex_lock(&p->mu);
+    if (e->reply_userdata == FIRST_SCRUB + p->scrub) {
+        if (p->unanswered) p->unanswered--;
+        if (e->error < 0) p->scrub_to = NAN;
+    }
+    pthread_mutex_unlock(&p->mu);
+}
+
+// mpv goes somewhere. It answers a request before it follows it.
+static void set_off(KeenoPlayer *p) {
+    pthread_mutex_lock(&p->mu);
+    if (!p->unanswered) p->begun = true;
+    pthread_mutex_unlock(&p->mu);
+}
+
+static void film_left(KeenoPlayer *p) {
+    pthread_mutex_lock(&p->mu);
+    p->scrub_to = NAN;
+    p->can_scrub = false;
+    pthread_mutex_unlock(&p->mu);
+}
+
+static void learn_can_scrub(KeenoPlayer *p) {
+    int can_seek = 0, only_cached = 0;
+    (void)mpv_get_property(p->mpv, "seekable", MPV_FORMAT_FLAG, &can_seek);
+    (void)mpv_get_property(p->mpv, "partially-seekable", MPV_FORMAT_FLAG, &only_cached);
+    pthread_mutex_lock(&p->mu);
+    p->can_scrub = can_seek && !only_cached;
+    pthread_mutex_unlock(&p->mu);
+}
+
+// A picture shows after a seek. Returns whether the viewer has arrived. A keyframe shortly before the
+// place they asked for will do; from one further off, which stays on screen meanwhile, we go on.
+static bool arrived(KeenoPlayer *p) {
+    int seeking = 0;
+    double at = NAN;
+    (void)mpv_get_property(p->mpv, "seeking", MPV_FORMAT_FLAG, &seeking);
+    (void)mpv_get_property(p->mpv, "time-pos", MPV_FORMAT_DOUBLE, &at);
+    bool there = true;
+    pthread_mutex_lock(&p->mu);
+    const double to = p->scrub_to;
+    if (!isnan(to)) {
+        if (seeking || !p->begun) {
+            there = false; // that was the picture of an earlier seek
+        } else if (p->exact_due && !(at <= to + 0.1 && to - at < kNearS)) {
+            p->exact_due = false;
+            there = scrub_request_locked(p, "absolute+exact") < 0;
+        } else {
+            p->state.time_pos = isnan(at) ? to : at;
+            p->scrub_to = NAN;
+        }
+    }
+    pthread_mutex_unlock(&p->mu);
+    return there;
+}
+
+// How long mpv_wait_event may sleep, -1 for ever. mpv doesn't say when it can't go somewhere, so
+// during a scrub we look now and then whether it is still on its way.
+static double scrub_wait(KeenoPlayer *p) {
+    pthread_mutex_lock(&p->mu);
+    double wait = isnan(p->scrub_to) ? -1 : 0.1;
+    pthread_mutex_unlock(&p->mu);
+    return wait;
+}
+
+// Nothing happened for a while. Ends a scrub that mpv has read but isn't following, twice in a row
+// since it may just be about to. The film then is where it was. Returns whether it did.
+static bool scrub_failed(KeenoPlayer *p) {
+    int seeking = 0;
+    (void)mpv_get_property(p->mpv, "seeking", MPV_FORMAT_FLAG, &seeking);
+    pthread_mutex_lock(&p->mu);
+    bool idle = !isnan(p->scrub_to) && !p->unanswered && !seeking, failed = idle && p->idle_seen;
+    p->idle_seen = idle;
+    if (failed) p->scrub_to = NAN;
+    pthread_mutex_unlock(&p->mu);
+    return failed;
+}
+
 static void *event_loop(void *arg) {
     KeenoPlayer *p = (__bridge_transfer KeenoPlayer *)arg;
     pthread_setname_np("keeno.mpv.events");
     for (;;) {
         @autoreleasepool {
-            mpv_event *e = mpv_wait_event(p->mpv, watch_stream(p));
+            const double check_in = watch_stream(p), look = scrub_wait(p); // -1 is for ever
+            mpv_event *e = mpv_wait_event(p->mpv, check_in < 0 ? look : look < 0 ? check_in : MIN(check_in, look));
             pthread_mutex_lock(&p->mu);
             bool closing = p->closing;
             pthread_mutex_unlock(&p->mu);
             if (closing) return NULL;
             switch (e->event_id) {
+            case MPV_EVENT_NONE:
+                // The app waits for this one to believe the position again.
+                if (scrub_failed(p)) push_event(p, KEENO_MPV_EV_PLAYBACK_RESTART, 0, 0);
+                break;
             case MPV_EVENT_PROPERTY_CHANGE: property_changed(p, e->reply_userdata, e->data); break;
             case MPV_EVENT_VIDEO_RECONFIG: video_reconfigured(p); break;
             case MPV_EVENT_AUDIO_RECONFIG: route_look_ahead(p); break;
+            case MPV_EVENT_SEEK:
+                set_off(p);
+                break;
             case MPV_EVENT_START_FILE: film_started(p); break;
             case MPV_EVENT_FILE_LOADED:
+                learn_can_scrub(p);
                 if (film_opened(p)) push_event(p, KEENO_MPV_EV_FILE_LOADED, 0, 0);
                 video_reconfigured(p);
                 break;
             case MPV_EVENT_END_FILE: {
+                film_left(p);
                 const mpv_event_end_file *end = e->data;
                 if (film_ended(p, end)) push_event(p, KEENO_MPV_EV_END_FILE, end->reason, end->error);
                 break;
             }
             case MPV_EVENT_PLAYBACK_RESTART:
                 film_plays(p);
-                push_event(p, KEENO_MPV_EV_PLAYBACK_RESTART, 0, 0);
+                if (arrived(p)) push_event(p, KEENO_MPV_EV_PLAYBACK_RESTART, 0, 0);
                 break;
             case MPV_EVENT_SET_PROPERTY_REPLY:
             case MPV_EVENT_COMMAND_REPLY:
+                scrub_answered(p, e);
                 if (e->error < 0 && e->reply_userdata != QUIET_REQUEST) push_event(p, KEENO_MPV_EV_REQUEST_FAILED, 0, e->error);
                 break;
             case MPV_EVENT_SHUTDOWN:
@@ -1584,6 +1719,7 @@ int32_t keeno_mpv_command(keeno_mpv_t id, const uint8_t *a, size_t an, const uin
     if (args[0] && args[1] && args[2] && an) {
         if (!strcmp(args[0], "loadfile") || !strcmp(args[0], "stop")) {
             drop_idle_look_ahead(p);
+            film_left(p);
             pthread_mutex_lock(&p->mu);
             film_changed_locked(p, args[0][0] == 'l' && bn ? args[1] : NULL);
             pthread_mutex_unlock(&p->mu);
@@ -1660,6 +1796,7 @@ static bool seek_by_opening(KeenoPlayer *p, double seconds, bool absolute) {
     if (open) {
         double from = p->state.time_pos > 0 ? p->state.time_pos : 0, to = MAX(absolute ? seconds : from + seconds, 0);
         p->state.time_pos = p->state.duration > 0 ? MIN(to, p->state.duration) : to;
+        p->scrub_to = NAN;
         p->now = true;
         push_event_locked(p, KEENO_MPV_EV_PROPERTY_CHANGED, 0, 0);
     }
@@ -1668,19 +1805,39 @@ static bool seek_by_opening(KeenoPlayer *p, double seconds, bool absolute) {
     return open;
 }
 
-int32_t keeno_mpv_seek(keeno_mpv_t id, double seconds, uint32_t absolute) {
-    if (!isfinite(seconds)) return KEENO_MPV_E_ARGUMENT;
+int32_t keeno_mpv_seek(keeno_mpv_t id, double seconds, uint32_t how) {
+    if (!isfinite(seconds) || how > KEENO_MPV_SEEK_RESUME) return KEENO_MPV_E_ARGUMENT;
     KeenoPlayer *p = begin_call(id);
     if (!p) return KEENO_MPV_E_HANDLE;
-    if (seek_by_opening(p, seconds, absolute != 0)) return end_call(p, 0);
-    char *at = NULL;
-    // mpv reads a negative absolute time as "from the end".
-    if (asprintf(&at, "%.3f", absolute && seconds < 0 ? 0.0 : seconds) < 0) return end_call(p, KEENO_MPV_E_CREATE);
+    if (seek_by_opening(p, seconds, how != KEENO_MPV_SEEK_BY)) return end_call(p, 0);
     drop_idle_look_ahead(p);
+    pthread_mutex_lock(&p->mu);
+    if (how == KEENO_MPV_SEEK_SCRUB && p->can_scrub) {
+        p->scrub++;
+        p->unanswered = 0;
+        p->scrub_to = MAX(seconds, 0);
+        p->exact_due = true;
+        int32_t r = scrub_request_locked(p, "absolute+keyframes");
+        pthread_mutex_unlock(&p->mu);
+        return end_call(p, r);
+    }
+    // On its way to a place, a skip starts from there and not from the keyframe on screen.
+    bool by = how == KEENO_MPV_SEEK_BY;
+    if (by && !isnan(p->scrub_to)) {
+        seconds += p->scrub_to;
+        by = false;
+    }
+    p->scrub_to = NAN;
+    char at[32];
+    // mpv reads a negative absolute time as "from the end".
+    snprintf(at, sizeof at, "%.3f", !by && seconds < 0 ? 0.0 : seconds);
     // By default a relative seek goes on to the next keyframe, often seconds too far.
-    int32_t r = run_command(p, (const char *[]){"seek", at, absolute ? "absolute" : "relative+exact", NULL});
-    free(at);
-    return end_call(p, r);
+    const char *exactly = by ? "relative+exact" : "absolute+exact";
+    const char *args[] = {"seek", at, how == KEENO_MPV_SEEK_RESUME ? "absolute+keyframes" : exactly, NULL};
+    bool queued = p->can_scrub;
+    int32_t r = queued ? mpv_command_async(p->mpv, 0, args) : 0;
+    pthread_mutex_unlock(&p->mu);
+    return end_call(p, queued ? r : run_command(p, args));
 }
 
 // mpv applies sub-scale to ASS subtitles only in the `scale` and `force` modes. `scale` keeps the
@@ -1717,6 +1874,10 @@ int32_t keeno_mpv_snapshot(keeno_mpv_t id, keeno_mpv_snapshot_t *out) {
     pthread_mutex_lock(&p->mu);
     *out = p->state;
     out->flags = shown_flags_locked(p);
+    if (!isnan(p->scrub_to)) {
+        out->time_pos = p->scrub_to;
+        out->flags |= KEENO_MPV_SEEKING;
+    }
     pthread_mutex_unlock(&p->mu);
     return 0;
 }
