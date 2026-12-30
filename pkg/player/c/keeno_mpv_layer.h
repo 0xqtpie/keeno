@@ -53,6 +53,7 @@ enum {
     // The viewer left Picture in Picture with one of its own buttons; the video is already back.
     KEENO_MPV_EVENT_PIP_RETURNED = 7, // to go on watching: the app's window is in front again
     KEENO_MPV_EVENT_PIP_CLOSED = 8,   // to stop watching: playback goes on until the app stops it
+    KEENO_MPV_EV_NEARLY_OVER = 9,     // the last 90 s began; again only after going back a minute more
 };
 
 typedef struct {

@@ -1,0 +1,416 @@
+namespace keeno.brain.scanner
+
+// Many files at once, and what may happen in the middle. The fixtures are in `scanner_tests.blood`.
+
+priv fn look(root: str, name: str) -> Video needs { std.sys.Fs } fails { std.sys.IoError } {
+    look_at("ssd", root, std.path.join(root, name))? ?? a_gone_video("ssd", root, name)
+}
+
+priv fn store_now(mut store: keeno.store.Store, videos: Vec<Video>) -> ScanSummary needs { std.sys.Fs } fails { Error } {
+    let names = no_names()
+    store_videos(mut store, mut names, "ssd", videos, 1)?
+}
+
+/// A store on disk with the source `ssd`, so that a second connection can join it.
+priv fn a_shared_store(path: str) -> keeno.store.Store needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+    let store = keeno.store.Store.open(path)?
+    errdefer keeno.store.Store.close(move store)
+    use_folder(mut store, "/films", true)?
+    move store
+}
+
+priv fn a_catalog_film(imdb: str, title: str, year: u32) -> keeno.store.MediaItem {
+    keeno.store.MediaItem { imdb_id: .Some(imdb.clone()), ..placeholder("imdb:$imdb", .Movie, title, .Some(year), 1) }
+}
+
+test "a drive with more files than one batch is indexed whole, and only once" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-many")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let count = BATCH_FILES + 44
+        for i in 0..count { std.sys.write_text(std.path.join(root, if i % 3 == 0 { "Rome.S01E$i.mkv" } else { "Film $i (1990).mkv" }), "film")? }
+        let store = a_store()?
+        defer keeno.store.Store.close(move store)
+        assert scan_directory(mut store, "ssd", root, 1)? == ScanSummary { added: count }
+        assert store.list_matched_files()?.len() == count && files_of(mut store, "series:rome")?.len() == 100
+        assert store.list_episodes("series:rome")?.len() == 100
+        assert scan_directory(mut store, "ssd", root, 2)? == ScanSummary { skipped: count }
+
+        // The same through events, which may name a file more than once.
+        let other = a_store()?
+        defer keeno.store.Store.close(move other)
+        let events: Vec<WatchEvent> = []
+        for i in 0..count {
+            let path = std.path.join(root, if i % 3 == 0 { "Rome.S01E$i.mkv" } else { "Film $i (1990).mkv" })
+            events.push(.Added { path: path.clone() })
+            events.push(.Modified { path })
+        }
+        let found = apply_watch_events(mut other, "ssd", root, events, 1)?
+        assert (found.added, found.updated) == (count, 0)
+        assert other.list_matched_files()?.len() == count && other.list_media()?.len() == count - 99
+    }
+}
+
+test "a scan told to stop keeps what it has found" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-stop")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for i in 0..5u64 { put(temp.path(), "Film $i (1990).mkv", "film")? }
+        let store = a_store()?
+        defer keeno.store.Store.close(move store)
+        let calls = std.sync.Atomic.new(0u64)
+        let found = scan_directory_until(mut store, "ssd", temp.path(), 1, { => calls.fetch_add(1, .Relaxed) >= 3 })?
+        assert found.added == store.list_matched_files()?.len() && found.added > 0 && found.added < 5
+        assert scan_directory(mut store, "ssd", temp.path(), 2)? == ScanSummary { added: 5 - found.added, skipped: found.added }
+    }
+}
+
+test "a file that the library refuses doesn't cost the others in its batch" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-refused")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let names = ["Heat.1995.mkv", "Ronin.1998.mkv", "Rome.S01E01.mkv"]
+        for name in names { put(root, name, "film")? }
+        let store = a_store()?
+        defer keeno.store.Store.close(move store)
+        // A row of another id has the path of the second one.
+        let ronin = std.path.join(root, names[1])
+        let odd = keeno.store.LocalFile { id: "odd", source_id: "ssd", path: ronin.clone(), size_bytes: 1, mtime: 1, media_id: .None, episode_id: .None, video_codec: .None, hdr_format: .None, audio_codec: .None, width: .None, height: .None }
+        store.upsert_local_file(odd)?
+        let videos = [look(root, name)? for name in names]
+        assert (try store_now(mut store, videos)) is .Err(.Store { .. })
+        assert files_of(mut store, "film:heat:1995")?.len() == 1
+        // Not even its title is left behind.
+        assert store.get_media("film:ronin:1998")? == .None && store.get_media("series:rome")? == .None
+
+        store.upsert_local_file(keeno.store.LocalFile { path: "/elsewhere.mkv", ..odd.clone() })?
+        assert scan_directory(mut store, "ssd", root, 2)? == ScanSummary { added: 2, skipped: 1 }
+    }
+}
+
+/// Scans one film called `file`, while `change` is made to a catalog of `titles` by another connection
+/// after the scan has read their names. Returns the title that the film ends up with.
+priv fn film_joins(titles: Vec<keeno.store.MediaItem>, file: str, change: (mut keeno.store.Store) -> () from { change } fails E) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error, E, keeno.store.Error, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("keeno-meanwhile")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let root = temp.join("films")?
+    put(root, file, "film")?
+    let store = a_shared_store(temp.join("keeno.db")?)?
+    defer keeno.store.Store.close(move store)
+    let other = keeno.store.Store.open(temp.join("keeno.db")?)?
+    defer keeno.store.Store.close(move other)
+    for m in titles { other.upsert_media(m)? }
+    let names = no_names()
+    refresh_names(mut names, store.list_catalog_names()?)
+    change(mut other)?
+    let _ = store_videos(mut store, mut names, "ssd", [look(root, file)?], 2)?
+    let files = store.list_matched_files()?
+    if files.len() == 1 { (files[0].media_id ?? "").clone() } else { "${files.len()} files" }
+}
+
+test "a title added to the catalog during a scan is found" {
+    provide { std.sys.Host } {
+        assert film_joins([], "Amelie.2001.mkv", { mut s => s.upsert_media(a_catalog_film("tt1", "Amélie", 2001))? })? == "imdb:tt1"
+        assert film_joins([], "Ronin.1998.mkv", { mut s => s.upsert_media(placeholder("film:ronin:1998", .Movie, "Ronin", .Some(1998), 1))? })? == "film:ronin:1998"
+        // Named alike in both languages, which is still one title.
+        assert film_joins([keeno.store.MediaItem { original_title: .Some("ALIEN"), ..a_catalog_film("tt4", "Alien", 1979) }], "Alien.1979.mkv", { mut _ => {} })? == "imdb:tt4"
+    }
+}
+
+test "a title that gets the file's name or year during a scan is found" {
+    provide { std.sys.Host } {
+        let lives = a_catalog_film("tt1", "The Lives of Others", 2006)
+        assert film_joins([lives.clone()], "Das.Leben.der.Anderen.2006.mkv", { mut s => s.upsert_media(keeno.store.MediaItem { original_title: .Some("Das Leben der Anderen"), ..lives.clone() })? })? == "imdb:tt1"
+        let zorro = a_catalog_film("tt4", "Zorro", 1998)
+        assert film_joins([keeno.store.MediaItem { year: .None, ..zorro.clone() }], "Zorro.1998.mkv", { mut s => s.upsert_media(zorro)? })? == "imdb:tt4"
+    }
+}
+
+test "a title is not chosen once a second one has the same name" {
+    provide { std.sys.Host } {
+        let prime = a_catalog_film("tt3", "Zeta Prime", 1998)
+        assert film_joins([a_catalog_film("tt2", "Zeta", 1998), prime.clone()], "Zeta.1998.mkv", { mut s => s.upsert_media(keeno.store.MediaItem { original_title: .Some("Zeta"), ..prime.clone() })? })? == "film:zeta:1998"
+    }
+}
+
+test "a title that loses the file's name or year during a scan is not chosen" {
+    provide { std.sys.Host } {
+        let heat = a_catalog_film("tt3", "Heat", 1995)
+        assert film_joins([heat.clone()], "Heat.1995.mkv", { mut s => s.upsert_media(keeno.store.MediaItem { title: "Heat Wave", ..heat.clone() })? })? == "film:heat:1995"
+        assert film_joins([heat.clone()], "Heat.1995.mkv", { mut s => s.upsert_media(keeno.store.MediaItem { year: .Some(1986), ..heat.clone() })? })? == "film:heat:1995"
+        // That leaves only the other one of that name.
+        assert film_joins([heat.clone(), a_catalog_film("tt5", "Heat", 1995)], "Heat.1995.mkv", { mut s => s.upsert_media(keeno.store.MediaItem { year: .Some(1986), ..heat.clone() })? })? == "imdb:tt5"
+    }
+}
+
+test "titles merged during a scan count as one" {
+    provide { std.sys.Host } {
+        // Two of one name could be either, until they turn out to be the same.
+        let twin = keeno.store.MediaItem { imdb_id: .None, ..a_catalog_film("tt8", "Solaris", 1972) }
+        assert film_joins([a_catalog_film("tt7", "Solaris", 1972), twin], "Solaris.1972.mkv", { mut s => { let _ = s.merge_media("imdb:tt8", "imdb:tt7")? } })? == "imdb:tt7"
+        // The file's own title has gone into one of another name.
+        assert film_joins([a_catalog_film("tt9", "Stalker", 1979), placeholder("film:сталкер:1979", .Movie, "Сталкер", .Some(1979), 1)], "Сталкер.1979.mkv", { mut s => { let _ = s.merge_media("film:сталкер:1979", "imdb:tt9")? } })? == "imdb:tt9"
+    }
+}
+
+test "names read again are the same as names read once" {
+    provide { std.sys.Host } {
+        let store = a_store()?
+        defer keeno.store.Store.close(move store)
+        let names = no_names()
+        // Added in front, between and behind, changed in place, and taken away.
+        for (imdb, title, year) in [("tt5", "Heat", 1995u32), ("tt1", "Heat", 1995), ("tt3", "Ronin", 1998), ("tt9", "Alien", 1979), ("tt3", "Heat", 1995), ("tt1", "Ronin", 1998), ("tt9", "Aliens", 1986), ("tt5", "Heat", 1986)] {
+            store.upsert_media(keeno.store.MediaItem { imdb_id: .None, ..a_catalog_film(imdb, title, year) })?
+            refresh_names(mut names, store.list_catalog_names()?)
+        }
+        assert store.merge_media("imdb:tt1", "imdb:tt9")? && store.merge_media("imdb:tt3", "imdb:tt5")?
+        refresh_names(mut names, store.list_catalog_names()?)
+        let once = no_names()
+        refresh_names(mut once, store.list_catalog_names()?)
+        assert names.known == once.known && names.titles.len() == once.titles.len() && names.known.len() == 2
+        for n in once.known { for key in name_keys(n) { assert names.titles.get_cloned(key) == once.titles.get_cloned(key) } }
+    }
+}
+
+// Batches against one file at a time. Both see the same made-up drive and the same changes to the catalog.
+
+/// What another part of Keeno does to the catalog while a drive is scanned.
+priv enum CatalogChange {
+    /// Adds a title, or gives one other names or another year.
+    Put { title: keeno.store.MediaItem }
+    /// The first one goes and the second stays.
+    Merge { from: str, into: str }
+}
+
+priv const MADE_UP_NAMES: [str; 7] = ["Heat", "Zeta", "Zeta Prime", "Amélie", "Amelie", "Rome", "Сталкер"]
+
+priv fn a_name(mut r: std.rand.Rng) -> str { MADE_UP_NAMES[r.below(MADE_UP_NAMES.len())].clone() }
+
+/// Few names, so that most files have a title in the catalog and many have two.
+priv fn a_made_up_change(mut r: std.rand.Rng, there: Vec<keeno.store.MediaItem>) -> CatalogChange {
+    if there.len() > 1 && r.below(3) == 0 {
+        return .Merge { from: there[r.below(there.len())].id.clone(), into: there[r.below(there.len())].id.clone() }
+    }
+    let n = r.below(9)
+    let year: Option<u32> = if r.below(5) == 0 { .None } else { .Some(1998 + r.below(2).to_u32()) }
+    let title = placeholder("imdb:tt$n", if n < 6 { .Movie } else { .Series }, a_name(mut r), year, 1)
+    if r.below(2) == 0 { title.original_title = .Some(a_name(mut r)) }
+    .Put { title }
+}
+
+priv fn a_made_up_video(mut r: std.rand.Rng) -> Video {
+    let name = a_name(mut r)
+    let year = if r.below(5) == 0 { "" } else { ".${1998 + r.below(2)}" }
+    let part = if r.below(3) == 0 { ".S01E0${1 + r.below(3)}" } else { "" }
+    let quality = if r.below(2) == 0 { "1080p" } else { "2160p" }
+    let video = a_gone_video("ssd", "/films", "/films/$name$year$part.$quality.mkv")
+    if r.below(8) == 0 { video } else { Video { is_gone: false, size_bytes: 1 + r.below(2).to_i64(), mtime: 1, ..video } }
+}
+
+priv fn change_catalog(mut store: keeno.store.Store, change: CatalogChange) needs { std.sys.Fs } fails { keeno.store.Error } {
+    match change {
+        .Put { title } => store.upsert_media(title)?
+        .Merge { from, into } => { let _ = store.merge_media(from, into)? }
+    }
+}
+
+/// Every file with what it is linked to, and every title with its names and episodes.
+priv fn whole_library(mut store: keeno.store.Store) -> Vec<str> needs { std.sys.Fs } fails { keeno.store.Error } {
+    let all = ["${f.path} ${f.size_bytes} is ${f.media_id} ${f.episode_id}" for f in store.list_matched_files()?]
+    for m in store.list_media()? {
+        all.push("${m.id} ${m.kind} ${m.title} ${m.original_title} ${m.year}")
+        for e in store.list_episodes(m.id)? { all.push("${e.id} ${e.series_id} ${e.season} ${e.episode}") }
+    }
+    all.sort()
+    all
+}
+
+/// Store one video as it was done before there were batches: with [[find_title]], which reads the
+/// catalog there and then. Returns whether the scanner's own search finds the same title.
+priv fn store_alone(mut store: keeno.store.Store, video: Video) -> bool needs { std.sys.Fs } fails { Error, keeno.store.Error } {
+    let agrees = true
+    if !video.is_gone && store.get_media(video.key)? is .None {
+        let names = no_names()
+        refresh_names(mut names, store.list_catalog_names()?)
+        let found = find_name(names, video.parsed)
+        let title = find_title(mut store, video.key, video.parsed.kind, video.parsed.title, video.parsed.year)?
+        agrees = found == (if title is .Some(m) { Option.Some(m.id.clone()) } else { .None })
+    }
+    let _ = store_now(mut store, [video.clone()])?
+    agrees
+}
+
+test "a scan in batches ends like one file at a time, whatever happens to the catalog" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let linked: u64 = 0
+        for seed in 0..60u64 {
+            let r = std.rand.seeded(seed)
+            let alone = a_store()?
+            defer keeno.store.Store.close(move alone)
+            let batched = a_store()?
+            defer keeno.store.Store.close(move batched)
+            // A scan keeps these from its first batch to its last.
+            let names = no_names()
+            for batch in 0..8u64 {
+                let videos = [a_made_up_video(mut r) for _ in 0..1 + r.below(12)]
+                // Looked at first, then the catalog changes, then they are stored.
+                let shelf = Shelf { key: "", media_id: "", is_in_library: false, files: [], episodes: [] }
+                let waiting: Vec<Video> = []
+                for video in videos {
+                    let is_stored = !video.is_gone && is_stored_already(mut shelf, mut batched, mut names, video)?
+                    // As for events, which may name a file twice.
+                    if !is_stored || waiting.any({ v => v.id == video.id }) { waiting.push(video.clone()) }
+                }
+                for _ in 0..r.below(4) {
+                    let change = a_made_up_change(mut r, alone.list_media()?)
+                    change_catalog(mut alone, change)?
+                    change_catalog(mut batched, change)?
+                }
+                for video in videos { assert "seed $seed, batch $batch, ${video.path}: ${store_alone(mut alone, video)?}" == "seed $seed, batch $batch, ${video.path}: true" }
+                let _ = store_videos(mut batched, mut names, "ssd", waiting, 1)?
+                let (ours, theirs) = (whole_library(mut batched)?, whole_library(mut alone)?)
+                let ours_only = std.text.join([x.clone() for x in ours if !theirs.contains(x)], "; ")
+                let theirs_only = std.text.join([x.clone() for x in theirs if !ours.contains(x)], "; ")
+                assert "seed $seed, batch $batch: [$ours_only] [$theirs_only]" == "seed $seed, batch $batch: [] []"
+            }
+            linked += [f.id.clone() for f in alone.list_matched_files()? if (f.media_id ?? "").starts_with("imdb:")].len()
+        }
+        // Otherwise this would say little about matching.
+        assert linked > 200
+    }
+}
+
+test "a scan cut off in the middle of a batch is completed by the next one" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-cut")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("films")?
+        let files = [if i % 4 == 0 { "Rome.S01E$i.mkv" } else { "Film $i (1990).mkv" } for i in 0..40u64]
+        for file in files { put(root, file, "film")? }
+        let (path, copy) = (temp.join("keeno.db")?, temp.join("cut.db")?)
+        let store = a_shared_store(path)?
+        defer keeno.store.Store.close(move store)
+        store.upsert_media(a_catalog_film("tt1", "Film 21", 1990))?
+        let videos = [look(root, file)? for file in files]
+        let names = no_names()
+        let _ = store_videos(mut store, mut names, "ssd", [videos[i].clone() for i in 0..20u64], 1)?
+        let half = whole_library(mut store)?
+
+        // The disk as a crash leaves it once the second batch is stored but not yet kept.
+        let copied = store.transaction({ mut s =>
+            let _ = store_some(mut s, mut names, "ssd", videos, 20, 20, 1)?
+            try { for end in ["", "-wal"] { let _ = std.sys.Fs.copy_file("$path$end", "$copy$end")? } }
+        })?
+        assert copied.is_ok()
+        let cut = keeno.store.Store.open(copy)?
+        defer keeno.store.Store.close(move cut)
+        assert whole_library(mut cut)? == half
+        assert scan_directory(mut cut, "ssd", root, 1)? == ScanSummary { added: 20, skipped: 20 }
+        assert whole_library(mut cut)? == whole_library(mut store)?
+    }
+}
+
+test "a batch gives way on time, however many files are waiting" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let store = a_store()?
+        defer keeno.store.Store.close(move store)
+        let videos = [Video { is_gone: false, ..a_gone_video("ssd", "/films", "/films/Film $i (1990).mkv") } for i in 0..5000u64]
+        let names = no_names()
+        let (end, found) = store.transaction({ mut s => store_some(mut s, mut names, "ssd", videos, 0, videos.len(), 1)? })?
+        assert end > 0 && end < videos.len() && found.added == end
+    }
+}
+
+/// Saves one title after another until `over`. Returns how many it got to save.
+priv fn save_until(path: str, over: std.sync.Atomic<bool>) -> u64 needs { std.sys.Clock, std.sys.Fs } {
+    let saved: u64 = 0
+    let _ = try {
+        let store = keeno.store.Store.open(path)?
+        defer keeno.store.Store.close(move store)
+        while !over.load(.Acquire) {
+            store.upsert_media(a_catalog_film("tt1", "Take $saved", 1990))?
+            saved += 1
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+    saved
+}
+
+test "others get to save while many files are stored" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-turns")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("keeno.db")?
+        let store = a_shared_store(path)?
+        defer keeno.store.Store.close(move store)
+        let videos = [Video { is_gone: false, ..a_gone_video("ssd", "/films", "/films/Film $i (1990).mkv") } for i in 0..BATCH_FILES * 6]
+        let names = no_names()
+        refresh_names(mut names, store.list_catalog_names()?)
+        let over = std.sync.Atomic.new(false)
+        scope {
+            let saver = fork { save_until(path, over) }
+            let found = try store_videos(mut store, mut names, "ssd", videos, 1)
+            over.store(true, .Release)
+            let saved = std.tasks.Task.join_ok(move saver)
+            assert found == .Ok(ScanSummary { added: BATCH_FILES * 6 })
+            // At least one in each pause.
+            assert saved >= 5
+        }
+    }
+}
+
+test "looking at unchanged files waits for nobody" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-readers")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("films")?
+        a_library(root)?
+        let store = a_shared_store(temp.join("keeno.db")?)?
+        defer keeno.store.Store.close(move store)
+        let other = keeno.store.Store.open(temp.join("keeno.db")?)?
+        defer keeno.store.Store.close(move other)
+        let _ = scan_directory(mut store, "ssd", root, 1)?
+        let again = other.transaction({ mut o =>
+            o.upsert_media(a_catalog_film("tt1", "Amélie", 2001))?
+            try scan_directory(mut store, "ssd", root, 2)
+        })?
+        assert again == .Ok(ScanSummary { skipped: 5 })
+    }
+}
+
+test "changes to one file in one batch end as they did on the drive" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-order")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        put(root, "Heat.1995.mkv", "heat")?
+        let store = a_store()?
+        defer keeno.store.Store.close(move store)
+        let here = look(root, "Heat.1995.mkv")?
+        let gone = Video { is_gone: true, ..here.clone() }
+        // Gone and back, then back and gone.
+        assert store_now(mut store, [here.clone(), gone.clone(), here.clone()])? == ScanSummary { added: 2, updated: 1 }
+        assert files_of(mut store, "film:heat:1995")?.len() == 1
+        assert store_now(mut store, [gone.clone(), here.clone(), gone.clone()])? == ScanSummary { added: 1, updated: 2 }
+        assert files_of(mut store, "film:heat:1995")?.is_empty()
+    }
+}
+
+test "files that vanish with their drive are not taken for removed" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-vanish")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        // Its files can be asked for, and aren't there, but it can't be listed: the moment of an unmount.
+        let root = temp.join("LaCie")?
+        std.sys.Fs.create_dir_mode(root, 0o300)?
+        let store = a_store()?
+        defer keeno.store.Store.close(move store)
+        let path = std.path.join(std.sys.Fs.resolve(root)?, "Heat.1995.mkv")
+        let _ = store_now(mut store, [Video { is_gone: false, ..a_gone_video("ssd", root, path) }])?
+        assert std.sys.Fs.exists(path)? == false
+        assert (try apply_watch_events(mut store, "ssd", root, [WatchEvent.Removed { path }], 2)) == .Err(Error.FolderUnavailable)
+        assert files_of(mut store, "film:heat:1995")?.len() == 1
+    }
+}

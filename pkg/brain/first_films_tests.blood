@@ -1,0 +1,165 @@
+/// How soon films from Letterboxd show, and how often clients hear of them.
+namespace keeno.brain.api
+
+/// Plays Letterboxd and TMDb, and has trouble when told to.
+struct Site {
+    /// Films on everybody's watchlist, 28 a page.
+    films: std.sync.Atomic<u64>
+    /// Holds back every page of a watchlist but the first.
+    is_page_held: std.sync.Atomic<bool>
+    /// The page that breaks the connection. 0 for none.
+    broken_page: std.sync.Atomic<u64>
+}
+
+fn new_site(films: u64) -> std.sync.Shared<Site> {
+    std.sync.Shared.new(Site { films: std.sync.Atomic.new<u64>(films), is_page_held: std.sync.Atomic.new<bool>(false), broken_page: std.sync.Atomic.new<u64>(0) })
+}
+
+priv layer SiteHttps(move site: std.sync.Shared<Site>): keeno.net.HttpsClient needs { std.tasks.Tasks } {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } { site_reply(site, std.Redacted.expose(req.url))? }
+}
+
+/// The same on a clock that stands still otherwise: a page takes 3 seconds, and an answer from TMDb 100 ms.
+priv layer SlowSiteHttps(move site: std.sync.Shared<Site>): keeno.net.HttpsClient needs { std.sys.Clock.TestControl, std.tasks.Tasks } {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        let url = std.Redacted.expose(req.url)
+        std.sys.Clock.Test.advance(std.time.millis(if url.starts_with(TMDB) { 100 } else if url.ends_with("/rss/") { 0 } else { 3_000 }))
+        site_reply(site, url)?
+    }
+}
+
+fn said(text: str) -> keeno.net.Response { keeno.net.Response { status: 200, body: std.bytes.of_str(text) } }
+
+fn site_reply(site: std.sync.Shared<Site>, url: str) -> keeno.net.Response needs { std.tasks.Tasks } fails { keeno.net.HttpsError } {
+    // Whoever has this name has seen a film.
+    if url.ends_with("/seen/rss/") { return said("<rss><channel><item><letterboxd:filmTitle>Film 700</letterboxd:filmTitle><letterboxd:filmYear>1990</letterboxd:filmYear></item></channel></rss>") }
+    if url.ends_with("/rss/") { return said("<rss><channel></channel></rss>") }
+    if url.starts_with("https://letterboxd.com/") {
+        let parts = url.split("/")
+        let number = std.num.parse_u64(parts.get_view(parts.len() - 2) ?? "") ?? 1
+        while number > 1 && site.with({ s => s.is_page_held.load(.Acquire) }) { std.tasks.sleep(std.time.millis(2)) catch { std.tasks.Cancelled {} => fail .TimedOut } }
+        if site.with({ s => s.broken_page.load(.Acquire) }) == number { fail .Unreachable }
+        let total = site.with({ s => s.films.load(.Acquire) })
+        let next = if number * 28 >= total { "<span class=\"next\">Older</span>" } else { "<a class=\"next\" href=\"/x/\">Older</a>" }
+        return said(watchlist_page(total, posters((number - 1) * 28, std.num.min(number * 28, total)), next))
+    }
+    if !url.starts_with(TMDB) { fail .Unreachable }
+    let at = url.find("query=Film%20") ?? url.len()
+    if at < url.len() {
+        let n = std.num.parse_u64(url[at + 13..]) ?? 0
+        return said("{\"results\":[{\"id\":${n + 1},\"media_type\":\"movie\",\"title\":\"Film $n\",\"release_date\":\"1990-01-01\"}]}")
+    }
+    let rest = url[TMDB.len() + 7..]
+    let id = std.num.parse_u64(rest[..rest.find("?") ?? rest.len()]) ?? 0
+    said("{\"id\":$id,\"title\":\"Film ${id - 1}\",\"release_date\":\"1990-01-01\",\"external_ids\":{\"imdb_id\":\"tt${1_000_000 + id}\"}}")
+}
+
+/// Waits until `is_so`, for ten seconds at most. Returns whether it came to that.
+fn comes_true(is_so: () -> bool) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < until {
+        if is_so() { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+/// Ana, a member with an account at Letterboxd if `handle` is one.
+fn add_ana(mut store: keeno.store.Store, handle: Option<str>) needs { std.sys.Fs } fails { keeno.store.Error } {
+    store.upsert_profile(keeno.store.Profile { id: "ana", name: "Ana", kind: .Solo, letterboxd_handle: handle.clone(), avatar_color: "#ffffff", created_at: 1 })?
+}
+
+fn add_wish(mut store: keeno.store.Store, n: u64) needs { std.sys.Fs } fails { keeno.store.Error } {
+    let id = "film:film-$n:1990"
+    store.upsert_media(keeno.store.MediaItem { year: .Some(1990), ..film(id, "Film $n") })?
+    store.upsert_letterboxd_entry(keeno.store.LetterboxdEntry {
+        profile_id: "ana", media_id: id, in_watchlist: true, watched: false, rating_half_stars: .None, lists_json: "[]", synced_at: 1
+    })?
+}
+
+priv fn sync_reply(server: http.TestServer) -> SyncReply needs { http.Exchange } fails { std.json.Bad, std.Malformed } { post(server, "/api/v1/sources/sync", "{}").json<SyncReply>()? }
+
+test "the first films of a watchlist show while the rest is being read" {
+    let site = new_site(100)
+    defer std.sync.Shared.release(move site)
+    provide { Bench, SiteHttps(site.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-first")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+        defer keeno.store.Store.close(move store)
+        add_ana(mut store, .Some("ana"))?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+                site.with({ s => s.is_page_held.store(true, .Release) })
+                scope {
+                    let syncing = fork { let answer: Option<SyncReply> = try sync_reply(server); answer }
+                    let heard = comes_true({ => events().any({ e => e.starts_with("sync_complete") }) })
+                    let shown: Option<u64> = try { store.list_watchlist("ana")?.len() }
+                    site.with({ s => s.is_page_held.store(false, .Release) })
+                    let reply = (move syncing).join_ok()
+                    assert heard && shown == .Some(28)
+                    assert (reply ?? fail std.NotFound {}).letterboxd.map({ a => (a.status.clone(), a.stored) }) == [("ok", 100u64)]
+                }
+                assert store.list_watchlist("ana")?.len() == 100 && events().len() == 1
+            }
+        }
+    }
+}
+
+test "clients hear of new films only, and less and less often" {
+    let site = new_site(100)
+    defer std.sync.Shared.release(move site)
+    provide { Bench } {
+        provide { std.sys.Clock.Test, SlowSiteHttps(site.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+            let temp = std.r#test.TempDir.with_prefix("keeno-first")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            add_ana(mut store, .Some("ana"))?
+            provide { Api(Config { tmdb: .Some(tmdb_config()), ..config_for(temp.path()) }) } {
+                provide { keeno.brain.server.ApiExchange } {
+                    let server = http.TestServer.new(keeno.brain.server.http_config())?
+                    assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+                    // Four pages in 12 seconds, then 200 answers from TMDb in 20: after 3, 9 and 19 seconds, and
+                    // at the end.
+                    assert sync_reply(server)?.metadata.enriched == 100 && events().len() == 4
+                    // Nothing is new the second time, which takes as long.
+                    assert sync_reply(server)?.letterboxd.map({ a => a.stored }) == [100] && events().len() == 1
+                    // What a folder brings waits for the end, however long TMDb takes.
+                    add_ana(mut store, .None)?
+                    for n in 200..320 { store.upsert_media(keeno.store.MediaItem { year: .Some(1990), ..film("film:film-$n:1990", "Film $n") })? }
+                    assert sync_reply(server)?.metadata.enriched == 120 && events().len() == 1
+                }
+            }
+        }
+    }
+}
+
+test "a connection that breaks halfway through a watchlist keeps what came before and drops nothing" {
+    let site = new_site(100)
+    defer std.sync.Shared.release(move site)
+    provide { Bench, SiteHttps(site.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-first")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+        defer keeno.store.Store.close(move store)
+        add_ana(mut store, .Some("seen"))?
+        // One is on a page that doesn't arrive, and the other has left the list.
+        for n in [99u64, 500] { add_wish(mut store, n)? }
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                site.with({ s => s.broken_page.store(3, .Release) })
+                assert sync_reply(server)?.letterboxd.map({ a => (a.status.clone(), a.stored, a.dropped) }) == [("unreachable", 57u64, 0u64)]
+                let kept = store.list_watchlist("ana")?.map({ m => m.id.clone() })
+                assert kept.len() == 58 && kept.contains("film:film-0:1990") && kept.contains("film:film-55:1990") && kept.contains("film:film-99:1990") && kept.contains("film:film-500:1990")
+                assert (store.get_letterboxd_entry("ana", "film:film-700:1990")? ?? fail std.NotFound {}).watched
+                site.with({ s => s.broken_page.store(0, .Release) })
+                assert sync_reply(server)?.letterboxd.map({ a => (a.status.clone(), a.stored, a.dropped) }) == [("ok", 101u64, 1u64)]
+                assert store.list_watchlist("ana")?.len() == 100
+            }
+        }
+    }
+}

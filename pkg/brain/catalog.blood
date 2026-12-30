@@ -25,6 +25,21 @@ priv const QUIET_WAIT_MS: u32 = 10_000
 /// the episodes that are there already are worth showing.
 priv const MORE_WAIT_MS: u32 = 4_000
 
+/// Searches that may ask Cinemeta at a time, and as many pages of Discover. Together they leave half the
+/// server's workers to Home and the player, however long Cinemeta takes. They also fit into the six
+/// connections macOS opens to one host, since a search asks twice.
+priv const MAX_ASKING: u64 = 2
+
+/// How soon one that has to give way does: 50 milliseconds.
+priv const WATCH_NS: u64 = 50_000_000
+
+/// How long to do without searches and pages, from the start of a request that Cinemeta left without an
+/// answer: 15 seconds. Longer, and searching again after an outage wouldn't help for too long.
+priv const PAUSE_NS: u64 = 15_000_000_000
+
+/// What [[Catalog.miss]] calls Cinemeta as a whole.
+priv const ONLINE: str = "online"
+
 /// How often the popular titles are looked at when nobody asks for them: every 5 seconds.
 priv const LOOK_NS: u64 = 5_000_000_000
 
@@ -38,6 +53,9 @@ priv struct Popular { films: PopularList = PopularList {}, series: PopularList =
 
 /// What a list said about a title, so that its picture and details need no further question.
 priv struct Glimpse { kind: keeno.core.MediaKind, poster_url: Option<str>, backdrop_url: Option<str> }
+
+/// A search or a page that is asking now. No other has the same `number`.
+priv struct Asking { asker: str, number: u64 }
 
 /// Why adding a title failed.
 priv enum AddFailure { Refused(Refusal), Library(keeno.store.Error) }
@@ -53,28 +71,49 @@ pub struct Catalog {
     priv hydrated: std.sync.Mutex<Map<str, u64>>
     /// Pages of Discover, in at most one cache.
     priv pages: std.sync.Mutex<Vec<cache.Cache<str, DiscoverPage>>>
+    /// What searches found, in at most one cache.
+    priv searches: std.sync.Mutex<Vec<cache.Cache<str, CatalogHits>>>
+    /// The searches that are asking now, oldest first, and the pages of Discover.
+    priv searching: std.sync.Mutex<Vec<Asking>>
+    priv browsing: std.sync.Mutex<Vec<Asking>>
+    /// How many have asked so far.
+    priv asked: std.sync.Atomic<u64>
+    /// When Cinemeta last answered one of them.
+    priv answered_ns: std.sync.Atomic<u64>
     /// Holds a permit when [[run_catalog]] should look now.
     priv wanted: std.sync.Semaphore
     /// Requests for the same thing at the same time ask once.
     priv flights: std.sync.SingleFlight<str, (), AddFailure>
+    /// Holds a permit for each picture that may be downloaded now.
+    priv downloads: std.sync.Semaphore
+    priv stopping: std.sync.Atomic<bool>
 }
+
+/// Pictures downloaded at once. The brain has twice as many workers, so the others go on answering.
+priv const MAX_DOWNLOADS: u64 = 8
 
 pub fn Catalog.new() -> Catalog {
     Catalog {
         popular: std.sync.Mutex.new(Popular {}), known: std.sync.Mutex.new<Map<str, Glimpse>>([])
         misses: std.sync.Mutex.new<Map<str, u64>>([]), hydrated: std.sync.Mutex.new<Map<str, u64>>([])
-        pages: std.sync.Mutex.new(new_pages())
+        pages: std.sync.Mutex.new(new_pages()), searches: std.sync.Mutex.new(new_searches())
+        searching: std.sync.Mutex.new<Vec<Asking>>([]), browsing: std.sync.Mutex.new<Vec<Asking>>([])
+        asked: std.sync.Atomic.new<u64>(0), answered_ns: std.sync.Atomic.new<u64>(0)
         wanted: std.sync.Semaphore.new(0), flights: std.sync.SingleFlight.new()
+        downloads: std.sync.Semaphore.new(MAX_DOWNLOADS), stopping: std.sync.Atomic.new<bool>(false)
     }
 }
 
 pub fn Catalog.close(move catalog: Catalog) {
-    let Catalog { popular, known, misses, hydrated, pages, wanted: _, flights } = move catalog
+    let Catalog { popular, known, misses, hydrated, pages, searches, searching, browsing, asked: _, answered_ns: _, wanted: _, flights, downloads: _, stopping: _ } = move catalog
     let _ = std.sync.Mutex.into_inner(move popular)
     let _ = std.sync.Mutex.into_inner(move known)
     let _ = std.sync.Mutex.into_inner(move misses)
     let _ = std.sync.Mutex.into_inner(move hydrated)
     let _ = std.sync.Mutex.into_inner(move pages)
+    let _ = std.sync.Mutex.into_inner(move searches)
+    let _ = std.sync.Mutex.into_inner(move searching)
+    let _ = std.sync.Mutex.into_inner(move browsing)
     std.sync.SingleFlight.release(move flights)
 }
 
@@ -92,7 +131,7 @@ priv fn Catalog.glimpse(catalog: Catalog, imdb_id: str) -> Option<Glimpse> { cat
 
 priv fn Catalog.is_missed(catalog: Catalog, what: str, now_ns: u64) -> bool { catalog.misses.with { misses => (misses.get_cloned(what) ?? 0) > now_ns } }
 
-priv fn Catalog.miss(catalog: Catalog, what: str, until_ns: u64) {
+fn Catalog.miss(catalog: Catalog, what: str, until_ns: u64) {
     catalog.misses.with { mut misses =>
         if misses.len() >= MAX_KNOWN { misses.clear() }
         misses.insert(what.clone(), until_ns)
@@ -110,6 +149,70 @@ fn Catalog.hydrate(catalog: Catalog, series_id: str, now_ns: u64) {
 
 /// Has [[run_catalog]] look at once, whether there is something to ask for or it should stop.
 fn Catalog.wake(catalog: Catalog) { if catalog.wanted.available_permits() == 0 { catalog.wanted.release(1) } }
+
+// ---------------------------------------------------------------- lists somebody waits for
+
+/// Who sent `req`: the name that every running app gives itself, or else the profile it is for.
+fn asker_of(req: http.Request) -> str { req.header("X-Keeno-App") ?? query_param(req, "profile_id") ?? "" }
+
+/// A place for `asker` among those `asking` Cinemeta for something, as a number for [[leave_place]].
+/// There always is one at once: the last thing somebody typed or chose is what they want to see. If too
+/// many are asking, one gives way and does without Cinemeta's titles. `.None` during the pause that
+/// [[Catalog.ask]] starts.
+fn Catalog.take_place(catalog: Catalog, asking: std.sync.Mutex<Vec<Asking>>, asker: str) -> Option<u64> needs { std.sys.Clock } {
+    if catalog.is_missed(ONLINE, std.sys.Clock.now()) { return .None }
+    let number = catalog.asked.fetch_add(1, .Relaxed)
+    asking.with { mut all =>
+        if all.len() >= MAX_ASKING { let _ = all.try_remove(giving_way(all, asker)) }
+        all.push(Asking { asker: asker.clone(), number })
+    }
+    .Some(number)
+}
+
+/// The position of the one that gives way to a new one of `asker`: their own oldest, which they no
+/// longer wait for. Without one, the oldest of all: with two places, that is the older of one person's
+/// two, or else this is a third person at the same time.
+priv fn giving_way(all: Vec<Asking>, asker: str) -> u64 {
+    for i in 0..all.len() { if all.get_view(i) is .Some(a) && a.asker == asker { return i } }
+    0
+}
+
+/// Gives the place back, if it still is there.
+fn leave_place(asking: std.sync.Mutex<Vec<Asking>>, number: u64) { asking.with { mut all => all.retain { a => a.number != number } } }
+
+/// Cancels the requests under `token` once their place went to another. Returns when `token` is
+/// cancelled, by whoever.
+fn watch_place(asking: std.sync.Mutex<Vec<Asking>>, number: u64, token: std.tasks.CancelToken) needs { std.tasks.Tasks } {
+    while !token.wait_timeout(WATCH_NS) {
+        let is_there = asking.with { all => all.any { a => a.number == number } }
+        if !is_there { token.cancel() }
+    }
+}
+
+/// What one request got, or `.None`. One that Cinemeta left without an answer for as long as it may take
+/// starts a pause, unless Cinemeta answered another one meanwhile: then it is only slow.
+fn Catalog.ask(
+    catalog: Catalog, token: std.tasks.CancelToken, request: () -> Result<Vec<keeno.net.cinemeta.CinemetaMeta>, keeno.net.cinemeta.Error>
+) -> Option<Vec<keeno.net.cinemeta.CinemetaMeta>> needs { std.sys.Clock, std.tasks.Tasks } {
+    let started = std.sys.Clock.now()
+    match request() {
+        .Ok(titles) => { catalog.answered_ns.store(std.sys.Clock.now(), .Relaxed); .Some(titles.clone()) }
+        .Err(why) => {
+            let is_silent = why == .Network { error: .TimedOut } && !token.is_cancelled()
+            if is_silent && catalog.answered_ns.load(.Relaxed) <= started { catalog.miss(ONLINE, started + PAUSE_NS) }
+            .None
+        }
+    }
+}
+
+/// Lets the downloads under way finish, and turns away those that wait for their turn.
+pub fn Catalog.stop_downloads(catalog: Catalog) {
+    catalog.stopping.store(true, .SeqCst)
+    catalog.downloads.release(MAX_WAITING)
+}
+
+/// More than ever wait for a turn at once: each of them holds a worker.
+priv const MAX_WAITING: u64 = 1_000
 
 // ---------------------------------------------------------------- ids
 
@@ -273,8 +376,12 @@ priv fn add_title(config: Config, state: State, imdb_id: str, kind: Option<keeno
     let stored = try {
         let store = keeno.store.Store.open(keeno.store.db_path(config.data_dir))?
         defer keeno.store.Store.close(move store)
-        let row = adopt(mut store, found)? ?? row_of(found, now_ms())
-        store.add_title(row, episode_rows(row, found))?
+        // Under one lock, or a scan could store the same film under its file's name in between.
+        let row = store.transaction({ mut s =>
+            let row = adopt(mut s, found)? ?? row_of(found, now_ms())
+            s.add_title(row, episode_rows(row, found))?
+            row
+        })?
         if !found.episodes.is_empty() { state.catalog.hydrate(row.id, std.sys.Clock.now()) }
     }
     match stored { .Ok(_) => .Ok(()), .Err(error) => .Err(.Library(error)) }
@@ -415,14 +522,20 @@ priv fn pictures_of(config: Config, state: State, imdb_id: str, kind: Option<kee
 
 // ---------------------------------------------------------------- pictures of titles nobody opened
 
+/// Whether Cinemeta may have this picture, as far as is known without asking.
+priv fn can_fetch_art(config: Config, state: State, id: str, variant: keeno.brain.artwork.ArtVariant) -> bool needs { std.sys.Clock } {
+    config.enable_cinemeta && variant != .StillMd && imdb_id_in(id) is .Some(_) && !state.catalog.is_missed("art $id $variant", std.sys.Clock.now())
+}
+
 /// Caches one picture of a title from Cinemeta. False if there is none, or none now.
 priv fn fetch_art(config: Config, state: State, id: str, variant: keeno.brain.artwork.ArtVariant) -> bool needs {
     keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
 } {
     let imdb_id = imdb_id_in(id) ?? return false
     let what = "art $id $variant"
-    if !config.enable_cinemeta || variant == .StillMd || state.catalog.is_missed(what, std.sys.Clock.now()) { return false }
-    let done = state.catalog.flights.run_cloned(what, { =>
+    if !can_fetch_art(config, state, id, variant) { return false }
+    let done = state.catalog.flights.run_cloned(what, { => state.catalog.downloads.with_permit(1, { =>
+        if state.catalog.stopping.load(.SeqCst) { return .Err(.Refused(missing("artwork"))) }
         let made = try {
             let seen = pictures_of(config, state, imdb_id, .None) ?? fail std.NotFound {}
             let bytes = keeno.brain.enrich.fetch_image(if variant == .BackdropHd { seen.backdrop_url } else { seen.poster_url }) ?? fail std.NotFound {}
@@ -431,7 +544,7 @@ priv fn fetch_art(config: Config, state: State, id: str, variant: keeno.brain.ar
         if made is .Ok(_) { return .Ok(()) }
         state.catalog.miss(what, std.sys.Clock.now() + RETRY_NS)
         .Err(.Refused(missing("artwork")))
-    }) catch { std.tasks.Cancelled {} => return false }
+    }) }) catch { std.tasks.Cancelled {} => return false }
     done is .Ok(_)
 }
 

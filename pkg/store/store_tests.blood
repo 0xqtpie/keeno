@@ -933,6 +933,88 @@ test "a second connection sees each commit, and never an open transaction" {
     }
 }
 
+test "a transaction keeps everything or nothing, also around one inside it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-together")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let writer = Store.open(db_path(tmp.path()))?
+        defer Store.close(move writer)
+        let reader = Store.open(db_path(tmp.path()))?
+        defer Store.close(move reader)
+        let undone = try writer.transaction({ mut s =>
+            s.add_title(a_film("heat", "Heat", 1), [])?
+            s.upsert_media(a_film("ronin", "Ronin", 2))?
+            // Nobody sees half of it, and TMDb ids are unique.
+            assert reader.get_media("heat")? == .None
+            s.upsert_media(a_film("copy", "Copy", 1))?
+        })
+        assert undone is .Err(.Constraint { .. })
+        assert !writer.db.is_in_transaction() && writer.list_media()?.is_empty()
+
+        assert writer.transaction({ mut s => { s.add_title(a_film("heat", "Heat", 1), [])?; 7u64 } })? == 7
+        assert reader.list_media()?.len() == 1
+    }
+}
+
+test "catalog names are those of titles with an IMDb id for an id" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        assert s.list_catalog_names()?.is_empty()
+        s.upsert_media(a_film("imdb:tt2", "Ronin", 2))?
+        s.upsert_media(a_film("film:heat:1995", "Heat", 1))?
+        s.upsert_media(MediaItem { original_title: .Some("Roma"), ..a_series("imdb:tt1", "Rome", 3) })?
+        assert [(n.id.clone(), n.kind, n.title.clone(), n.original_title.clone()) for n in s.list_catalog_names()?] == [("imdb:tt1", keeno.core.MediaKind.Series, "Rome", Option.Some("Roma")), ("imdb:tt2", .Movie, "Ronin", .None)]
+    }
+}
+
+test "what was seen before the lock is still true under it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-look")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("keeno.db")?
+        let s = Store.open(path)?
+        defer Store.close(move s)
+        let other = Store.open(path)?
+        defer Store.close(move other)
+        // The other one stores a title after so many of the looks.
+        for (busy, looks) in [(0u64, 1u64), (1, 2), (2, 3), (3, 4)] {
+            let count: u64 = 0
+            let began = std.perf.now_ns()
+            let (seen, there) = s.transaction_after({ mut s =>
+                let seen = s.list_media()?.len()
+                count += 1
+                if count <= busy { other.upsert_media(a_film("film:$busy:$count", "Heat", (busy * 10 + count).to_i64()))? }
+                seen
+            }, { mut s, seen =>
+                // Now nobody else can.
+                s.upsert_media(a_film("film:ours:$busy", "Ronin", 100 + busy.to_i64()))?
+                (seen, s.list_media()?.len() - 1)
+            })?
+            assert (count, seen) == (looks, there)
+            // It doesn't wait for a lock that nobody holds.
+            assert std.perf.now_ns() - began < 2_000_000_000
+        }
+        assert other.list_media()?.len() == 4 + 6
+    }
+}
+
+test "a look or a change that fails leaves nothing behind" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        assert (try s.transaction_after({ mut _ => fail Error.File }, { mut s, _ => s.upsert_media(a_film("film:heat:1995", "Heat", 1))? })) == .Err(.File)
+        let half = try s.transaction_after({ mut _ => {} }, { mut s, _ =>
+            s.upsert_media(a_film("film:heat:1995", "Heat", 1))?
+            fail Error.File
+        })
+        assert half == .Err(.File)
+        assert s.list_media()?.is_empty()
+        s.transaction({ mut s => s.transaction_after({ mut _ => {} }, { mut s, _ => s.upsert_media(a_film("film:heat:1995", "Heat", 1))? })? })?
+        assert s.list_media()?.len() == 1
+    }
+}
+
 /// A clock whose first `sleep` makes `peer` give up its exclusive lock, so waiting pays off.
 priv layer Clock.PeerYields(peer: std.sync.Shared<std.sync.Mutex<Store>>): std.sys.Clock needs { std.sys.Clock, std.sys.Fs } {
     fn sleep(d: std.time.Duration) {
@@ -1003,6 +1085,11 @@ test "whole-library and per-profile listings" {
             })?
         }
         assert s.list_matched_files()?.map({ f => f.id.clone() }) == ["c", "b", "a"]
+        assert s.get_matched_file("b")? is .Some(b) && b.path == "/b.mkv"
+        assert s.get_matched_file("d")? is .None
+        // A file that lost its title is no longer matched.
+        run_script(mut s.db, "UPDATE local_files SET media_id = NULL WHERE id = 'b'")?
+        assert s.get_matched_file("b")? is .None
 
         s.upsert_watch_state(WatchState { episode_id: .Some("tng-1-1"), ..a_watch("tng", 60, false, 1) })?
         s.upsert_watch_state(a_watch("heat", 60, false, 1))?
@@ -1030,5 +1117,180 @@ test "a channel can be looked up and its plays counted" {
         assert s.count_channel_plays("trek")? == 0
         for at in 1..=3i64 { s.record_channel_play(ChannelPlay { channel_id: "trek", episode_id: "tng-1-1", played_at: at })? }
         assert s.count_channel_plays("trek")? == 3
+    }
+}
+
+/// Every library file `file-0` to `file-399`, all of `heat`: enough for tables and indexes of many pages.
+priv fn seed_files(mut s: Store) needs { std.sys.Fs } fails { Error } {
+    seed(mut s)?
+    s.upsert_source(Source {
+        id: "ssd", kind: .Local, name: "SSD", config_json: std.Redacted.new("{}"), enabled: true, priority: 0, created_at: 1
+    })?
+    run_script(mut s.db, "BEGIN")?
+    for i in 0..400u64 {
+        s.upsert_local_file(LocalFile {
+            id: "file-$i", source_id: "ssd", path: "/films/$i.mkv", size_bytes: 1, mtime: 1, media_id: .Some("heat"),
+            episode_id: .None, video_codec: .None, hdr_format: .None, audio_codec: .None, width: .None, height: .None,
+        })?
+    }
+    run_script(mut s.db, "COMMIT")?
+    // Into the main file, which is the one the tests damage.
+    run_script(mut s.db, "PRAGMA wal_checkpoint(TRUNCATE)")?
+}
+
+/// Where the first page of a table or index starts in the file.
+priv fn root_of(mut s: Store, name: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let root = number(mut s, "SELECT rootpage FROM sqlite_schema WHERE name = '$name'")?
+    ((root - 1) * number(mut s, "PRAGMA page_size")?).to_u64()
+}
+
+/// Write over part of `path` in place, as a failing disk or a careless program would.
+priv fn overwrite(path: str, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, at, bytes)?
+}
+
+/// What a lookup of one file gets from the library at `path`.
+priv fn look_up(path: str, id: str) -> Result<bool, Error> needs { std.sys.Clock, std.sys.Fs } {
+    try {
+        let s = Store.open_to_read(path)?
+        defer Store.close(move s)
+        s.get_matched_file(id)?.is_some()
+    }
+}
+
+priv fn is_damage<T>(found: Result<T, Error>) -> bool { found is .Err(.Engine { .. }) }
+
+test "a page damaged while the library is in use fails what reads it, and whoever would write" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.path())
+        // Held open throughout, as the daemon does.
+        let s = Store.open(path)?
+        defer Store.close(move s)
+        seed_files(mut s)?
+        assert look_up(path, "file-7") == .Ok(true)
+        let sound = std.sys.Fs.read(path)?
+        for name in ["local_files", "sqlite_autoindex_local_files_1"] {
+            let at = root_of(mut s, name)?
+            for (from, bytes) in [(at, [0xffu8; 16]), (at + 8, [0xffu8; 16])] {
+                overwrite(path, from, bytes)?
+                assert is_damage(look_up(path, "file-7"))
+                assert refused_open(path, 0).0 is .Some(.Engine { .. })
+                {
+                    let other = Store.open_to_read(path)?
+                    defer Store.close(move other)
+                    assert other.list_profiles()?.len() == 3
+                }
+                overwrite(path, from, sound.slice(from, from + 16))?
+                assert look_up(path, "file-7") == .Ok(true)
+            }
+        }
+    }
+}
+
+test "a file cut short while the library is in use is an error" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.path())
+        let s = Store.open(path)?
+        defer Store.close(move s)
+        seed_files(mut s)?
+        let sound = std.sys.Fs.read(path)?
+        for left in [sound.len() / 2, sound.len() / 2 + 1_234, 4_096, 100] {
+            let fd = std.sys.Fs.open(path, .Truncate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, sound.slice(0, left))?
+            assert is_damage(look_up(path, "file-399"))
+            assert refused_open(path, 0).0 is .Some(.Engine { .. })
+        }
+    }
+}
+
+test "a write is refused where an index lost its entries" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.path())
+        {
+            let s = Store.open(path)?
+            defer Store.close(move s)
+            seed(mut s)?
+            run_script(mut s.db, "PRAGMA wal_checkpoint(TRUNCATE)")?
+            let at = root_of(mut s, "sqlite_autoindex_watch_state_1")?
+            let empty = std.sys.Fs.read(path)?.slice(at, at + number(mut s, "PRAGMA page_size")?.to_u64())
+            s.upsert_watch_state(a_watch("heat", 60, false, 1))?
+            run_script(mut s.db, "PRAGMA wal_checkpoint(TRUNCATE)")?
+            // Every page is sound by itself, but the index no longer knows of the row.
+            overwrite(path, at, empty)?
+        }
+        let s = Store.open(path)?
+        defer Store.close(move s)
+        assert (try s.upsert_watch_state(a_watch("heat", 90, false, 2))) is .Err(.Engine { error: .Corrupt })
+        assert number(mut s, "SELECT count(*) FROM watch_state")? == 1
+    }
+}
+
+test "a connection for reading sees every commit and can't write" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.path())
+        let writer = Store.open(path)?
+        defer Store.close(move writer)
+        seed(mut writer)?
+        let reader = Store.open_to_read(path)?
+        defer Store.close(move reader)
+        for at in 1..=20i64 {
+            writer.upsert_watch_state(a_watch("heat", at, false, at))?
+            assert reader.get_watch_state("you", "heat", .None)? == .Some(a_watch("heat", at, false, at))
+            let later = Store.open_to_read(path)?
+            defer Store.close(move later)
+            assert later.get_watch_state("you", "heat", .None)? == .Some(a_watch("heat", at, false, at))
+        }
+        assert (try reader.upsert_watch_state(a_watch("heat", 90, false, 99))) is .Err(.Engine { error: .Transaction })
+        assert (try reader.record_enrichment("heat", true, 1)) is .Err(.Engine { error: .Transaction })
+        assert (try run_script(mut reader.db, "DROP TABLE watch_state")) is .Err(_)
+        assert writer.get_watch_state("you", "heat", .None)? == .Some(a_watch("heat", 20, false, 20))
+    }
+}
+
+test "reading never makes a library, and leaves one from a newer build alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.join("new/data")?)
+        assert is_damage(look_up(path, "file-7"))
+        assert !std.sys.Fs.exists(tmp.join("new")?)?
+        {
+            let s = Store.open(path)?
+            defer Store.close(move s)
+            run_script(mut s.db, "INSERT INTO schema_migrations (version, applied_at) VALUES (99, 1)")?
+        }
+        assert look_up(path, "file-7") == .Err(.NewerSchema { found: 99 })
+    }
+}
+
+test "a library from an older build that is put in place is upgraded before it is read" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.path())
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            run_script(mut db, "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)")?
+            for i in 0..3u64 {
+                run_script(mut db, migrations()[i])?
+                run_script(mut db, "INSERT INTO schema_migrations (version, applied_at) VALUES (${i + 1}, 1)")?
+            }
+        }
+        let s = Store.open_to_read(path)?
+        defer Store.close(move s)
+        assert s.schema_version()? == SCHEMA_VERSION && s.list_profiles()?.is_empty()
+        assert (try s.upsert_profile(a_profile("you", .Solo, 1))) is .Err(.Engine { error: .Transaction })
     }
 }
