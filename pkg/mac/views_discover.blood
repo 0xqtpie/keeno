@@ -17,6 +17,49 @@ pub fn poster_columns(w: f32) -> (u64, f32) {
 /// From the top of one row of posters to the next.
 fn poster_row_height(poster_w: f32) -> f32 { std.f32.round(poster_w * 1.5) + POSTER_CAPTION }
 
+/// The least height of rows to build, in points. While a window is dragged taller nothing is drawn anew,
+/// so there must be enough for any screen.
+priv const WALL_REACH: f32 = 2200.0
+
+/// The window's size as last seen.
+fn AppState.window(s: AppState) -> ui.Size { ui.Size { w: s.window_w, h: s.window_h } }
+
+/// The rows of posters to build in a window of this size, as runs from the top down: those in view, a
+/// window's worth above and below, and the row with the keyboard, which would lose it.
+fn AppState.wall_rows(s: AppState, window: ui.Size) -> Vec<(u64, u64)> {
+    let (n, poster_w) = poster_columns(window.w - COLUMN - MARGIN)
+    let row_h = poster_row_height(poster_w)
+    let films: u64 = 0
+    for f in s.discover.items { if s.discover.shows(f) { films += 1 } }
+    let rows = (films + n - 1) / n
+    let (from, first, near) = rows_near(rows, row_h, s.wall_scroll, window.h)
+    let reach = (WALL_REACH / row_h).to_u64() + 1
+    let end = std.num.min(std.num.max(near, first + reach), rows)
+    // At its end the wall comes down as the window grows, and shows what is above.
+    from = std.num.min(from, rows - std.num.min(rows, reach))
+    let out: Vec<(u64, u64)> = [(from, end)]
+    if s.wall_focus is .Some(row) && row < rows {
+        if row < from { out = [(row, row + 1), (from, end)] }
+        if row >= end { out.push((row, row + 1)) }
+    }
+    out
+}
+
+/// Which of the `built` rows holds the poster `id`.
+fn AppState.wall_row_of(s: AppState, id: ui.Id, built: Vec<(u64, u64)>) -> Option<u64> {
+    if id.is_none() || !(s.tab is .Discover) { return .None }
+    let (n, _) = poster_columns(s.window_w - COLUMN - MARGIN)
+    let wall = wall_id(s.discover.gen)
+    let i: u64 = 0
+    for f in s.discover.items {
+        if !s.discover.shows(f) { continue }
+        let row = i / n
+        i += 1
+        if built.any({ run => run.0 <= row && row < run.1 }) && wall.index(row).child(f.id) == id { return .Some(row) }
+    }
+    .None
+}
+
 /// The wall's scroll view, for `ui.Scene.scroll_of`.
 fn wall_id(gen: u64) -> ui.Id { ui.key("app").child("page").child("discover").child("wall").child("posters-$gen") }
 
@@ -31,7 +74,7 @@ fn draw_discover(s: AppState, t: Theme, mut v: ui.View<AppMsg>) {
             masthead(d, films.len(), t, w, mut v)
             rule(mut v, "line", t)
             // Another list starts at its top.
-            v.scroll("posters-${d.gen}", ui.Box { h: .Fill }) { mut v => wall(s, d, films, t, w, mut v) }
+            v.scroll("posters-${d.gen}", ui.Box { h: .Fill }) { mut v => wall(s, d, films, t, vp, mut v) }
         }
     }
 }
@@ -110,19 +153,27 @@ priv fn kind_row(mut v: ui.View<AppMsg>, t: Theme, ix: u64, d: DiscoverState, ki
     side_row(mut v, t, ix, kind.label(), count, ui.FACE_MEDIUM, d.kind == kind, .DiscoverKindTo { to: kind })
 }
 
-priv fn wall(s: AppState, d: DiscoverState, films: Vec<FilmCard>, t: Theme, w: f32, mut v: ui.View<AppMsg>) {
+priv fn wall(s: AppState, d: DiscoverState, films: Vec<FilmCard>, t: Theme, vp: ui.Size, mut v: ui.View<AppMsg>) {
+    let w = vp.w - COLUMN - MARGIN
     let (n, poster_w) = poster_columns(w)
     let poster_h = std.f32.round(poster_w * 1.5)
     // The last poster of a full row ends where the line above it does.
     let gap = if n > 1 { (w - n.to_f32() * poster_w) / (n - 1).to_f32() } else { 0.0 }
     v.spacer("head", .Fill, .Fixed { pt: 20.0 })
-    let row: u64 = 0
-    while row * n < films.len() {
-        v.row_ix(row, ui.Box { h: .Fixed { pt: poster_row_height(poster_w) }, gap }) { mut v =>
-            for i in row * n..std.num.min((row + 1) * n, films.len()) { poster_card(s, films[i], t, poster_w, poster_h, mut v) }
+    // Rows that aren't built are air of the same height.
+    let row_h = poster_row_height(poster_w)
+    let at: u64 = 0
+    for (from, end) in s.wall_rows(vp) {
+        if from > at { v.spacer("rows-$at", .Fill, .Fixed { pt: (from - at).to_f32() * row_h }) }
+        for row in from..end {
+            v.row_ix(row, ui.Box { h: .Fixed { pt: row_h }, gap }) { mut v =>
+                for i in row * n..std.num.min((row + 1) * n, films.len()) { poster_card(s, films[i], t, poster_w, poster_h, mut v) }
+            }
         }
-        row += 1
+        at = end
     }
+    let rows = (films.len() + n - 1) / n
+    if rows > at { v.spacer("rows-$at", .Fill, .Fixed { pt: (rows - at).to_f32() * row_h }) }
     let say = if !d.note.is_empty() { d.note.clone() } else if d.loading { if films.is_empty() { "Looking through the catalog." } else { "" } } else if films.is_empty() {
         if d.query.is_empty() { "Nothing here fits. Try another genre or year." } else { "Nothing matches “${std.text.trim(d.query)}”." }
     } else { "" }
