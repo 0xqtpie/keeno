@@ -212,8 +212,24 @@ priv struct SyncReply {
     streams_checked: u64
 }
 
+/// Tells clients that there is more to see while a long sync goes on: at once, then after 5 seconds, and
+/// after twice as long each time. Every client loads Home again each time.
+priv struct News {
+    /// 0 until something was told.
+    next_ns: u64 = 0
+    gap_ns: u64 = 5_000_000_000
+}
+
+priv fn News.tell(mut news: News) needs { http.SseHub, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now < news.next_ns { return }
+    keeno.brain.sse.publish(.SyncComplete(keeno.brain.sse.SyncComplete { files_added: 0, files_updated: 0, letterboxd_stored: 0, failures: 0 }))
+    news.next_ns = now + news.gap_ns
+    news.gap_ns *= 2
+}
+
 /// Scans folders and Letterboxd, looks up what is new, and answers when that is done. One sync runs
-/// at a time.
+/// at a time. Films from Letterboxd that are new are announced as soon as they are stored.
 priv fn sync_sources(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
     http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
 } fails { Refusal, keeno.store.Error } {
@@ -232,17 +248,23 @@ priv fn sync_sources(config: Config, state: State, mut store: keeno.store.Store,
 
     let reply = SyncReply { sources: [], letterboxd: [], metadata: keeno.brain.enrich.Summary { status: "not_configured" }, streams_checked: 0 }
     for source in folders { reply.sources.push(sync_folder(mut store, source)?) }
+    let news = News {}
     if only is .None {
         let profiles = store.list_profiles()?
         for profile in profiles {
             let .Some(handle) = profile.letterboxd_handle else { continue }
-            reply.letterboxd.push(sync_account(mut store, profile.id, handle)?)
+            reply.letterboxd.push(sync_account(mut store, profile.id, handle, mut news)?)
         }
     }
     // Titles that got two rows before Keeno knew better.
     let _ = store.unite_split_titles()?
     if config.tmdb is .Some(tmdb) {
-        reply.metadata = keeno.brain.enrich.enrich_library(mut store, config.data_dir, tmdb, now_ms())?
+        let told: u64 = 0
+        reply.metadata = keeno.brain.enrich.enrich_library(mut store, config.data_dir, tmdb, now_ms(), { enriched =>
+            // Pictures of films that clients show already.
+            if news.next_ns > 0 && enriched > told { news.tell() }
+            told = enriched
+        })?
     }
     if only is .None {
         // After TMDb, which is where most IMDb ids come from.
@@ -288,31 +310,39 @@ priv fn sync_folder(mut store: keeno.store.Store, source: keeno.store.Source) ->
 /// Most watchlist pages read, at 28 films each.
 priv const MAX_WATCHLIST_PAGES: u32 = 200
 
-/// Reads one member's feed and watchlist, and stores whatever arrived.
-priv fn sync_account(mut store: keeno.store.Store, profile_id: str, handle: str) -> AccountSync needs { keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+/// Reads one member's feed and watchlist, and stores whatever arrives. Films that are new are `news`.
+priv fn sync_account(mut store: keeno.store.Store, profile_id: str, handle: str, mut news: News) -> AccountSync needs {
+    http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs
+} fails { keeno.store.Error } {
     let films = keeno.brain.scanner.LetterboxdFilms {}
-    let status = match move (try fetch_films(handle, mut films)) {
-        .Ok(_) => "ok"
-        .Err(error) => letterboxd_failure(error)
+    let intake = keeno.brain.scanner.LetterboxdIntake.new(mut store, profile_id, now_ms() / 1_000 * 1_000)?
+    let status = try {
+        fetch_films(handle, mut films, mut store, mut intake, mut news)?
+        "ok"
+    } catch {
+        keeno.net.letterboxd.Error.InvalidHandle | keeno.net.letterboxd.Error.NotFound => "account_not_found"
+        keeno.net.letterboxd.Error.Blocked => "blocked"
+        keeno.net.letterboxd.Error.BadStatus { .. } | keeno.net.letterboxd.Error.Malformed => "unexpected_answer"
+        keeno.net.letterboxd.Error.Network { .. } => "unreachable"
+        _ => ?
     }
-    // Only the counts are reported, so the household's overlap is left for Home to work out.
-    let result = keeno.brain.scanner.sync_letterboxd_to_store(mut store, profile_id, "", films, now_ms() / 1_000) catch {
-        keeno.brain.scanner.Error.Store { error } => fail error
-        keeno.brain.scanner.Error.FolderUnavailable | keeno.brain.scanner.Error.WatchFailed => return AccountSync { profile_id: profile_id.clone(), status: "unavailable", stored: 0, dropped: 0, now_in_4k: 0 }
-    }
-    AccountSync {
-        profile_id: profile_id.clone(), status, stored: result.stored, dropped: result.dropped, now_in_4k: 0
-    }
+    intake.add_viewings(mut store, films.logged)?
+    let dropped = if films.whole_watchlist { intake.drop_others(mut store)? } else { 0 }
+    AccountSync { profile_id: profile_id.clone(), status, stored: films.watchlist.len() + films.logged.len(), dropped, now_in_4k: 0 }
 }
 
-/// Fills `films` page by page, so that a failure keeps the pages before it.
-priv fn fetch_films(handle: str, mut films: keeno.brain.scanner.LetterboxdFilms) needs { keeno.net.HttpsClient } fails { keeno.net.letterboxd.Error } {
+/// Fills `films`, and stores each page of the watchlist at once, so that a failure keeps the pages
+/// before it.
+priv fn fetch_films(
+    handle: str, mut films: keeno.brain.scanner.LetterboxdFilms, mut store: keeno.store.Store, mut intake: keeno.brain.scanner.LetterboxdIntake, mut news: News
+) needs { http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs } fails { keeno.net.letterboxd.Error, keeno.store.Error } {
     films.logged = keeno.net.letterboxd.fetch_rss(handle)?
     // The length every page so far has given for the whole list, if they agree.
     let agreed: Option<u64> = .None
     for page in 1..=MAX_WATCHLIST_PAGES {
         let found = keeno.net.letterboxd.fetch_watchlist_page(handle, page)?
         films.watchlist.append_cloned(found.items)
+        if intake.add_wishes(mut store, found.items)? { news.tell() }
         if page == 1 { agreed = found.total } else if found.total != agreed { agreed = .None }
         if found.next == .Last {
             // Films that don't add up to Letterboxd's own count mean one was missed: the site has been
@@ -331,13 +361,4 @@ priv fn count_distinct(items: Vec<keeno.net.letterboxd.WatchlistItem>) -> u64 {
     names.sort_unstable()
     names.dedup()
     names.len()
-}
-
-priv fn letterboxd_failure(error: keeno.net.letterboxd.Error) -> str {
-    match error {
-        .InvalidHandle | .NotFound => "account_not_found"
-        .Blocked => "blocked"
-        .BadStatus { .. } | .Malformed => "unexpected_answer"
-        .Network { .. } => "unreachable"
-    }
 }
