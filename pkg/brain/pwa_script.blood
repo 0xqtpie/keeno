@@ -15,12 +15,11 @@ const within = async (ms, work) => {
   const limit = new AbortController(), timer = setTimeout(() => limit.abort(), ms);
   try { return await work(limit.signal); } finally { clearTimeout(timer); }
 };
-const number = () => [...crypto.getRandomValues(new Uint8Array(8))].map(b => b.toString(16).padStart(2, '0')).join('');
 const sentence = text => text.charAt(0).toUpperCase() + text.slice(1) + (/[.!?]$/.test(text) ? '' : '.');
 
-async function api(path, body, signal, headers) {
+async function api(path, body, signal) {
   const options = { method: body === undefined ? 'GET' : 'POST', signal };
-  if (body !== undefined) { options.headers = { 'Content-Type': 'application/json', ...headers }; options.body = JSON.stringify(body); }
+  if (body !== undefined) { options.headers = { 'Content-Type': 'application/json' }; options.body = JSON.stringify(body); }
   let answer;
   try { answer = await fetch('/api/v1' + path, options); } catch { throw new Error("Keeno isn't answering. Check that this phone is on the home network"); }
   const data = answer.status === 204 ? null : await answer.json().catch(() => null);
@@ -122,13 +121,21 @@ async function loadProfiles(signal) {
   }));
 }
 
+/** Counts the requests for Home, and says which one is on screen and for whom. */
+let homes = 0, shown = { nth: 0, who: null };
+/** Returns whether the answer was still wanted: not if the profile was switched, or a newer one came first. */
 async function loadHome(signal) {
   if (!profile) {
     fill($('shelf'), [], 'Add a profile in Keeno on the Mac to see your films here.');
     fill($('library'), [], 'Add a profile in Keeno on the Mac to see your films here.');
-    return;
+    return true;
   }
-  const home = await api('/home?profile_id=' + encodeURIComponent(profile), undefined, signal);
+  const who = profile, nth = ++homes;
+  const home = await api('/home?profile_id=' + encodeURIComponent(who), undefined, signal);
+  if (who !== profile || nth < shown.nth) return false;
+  // Once the Mac has been heard of, only a later place is news, and not one from another profile's past.
+  const known = !now.live ? -1 : who === shown.who ? now.told : Infinity;
+  shown = { nth, who };
   const seen = new Set(), items = [];
   for (const item of [...home.shelves.flatMap(shelf => shelf.items), ...home.hero]) {
     films.set(item.id, item);
@@ -138,11 +145,12 @@ async function loadHome(signal) {
   fill($('shelf'), items.slice(0, 12).map(item => row(item.title, line(item), 'Play', () => playOnMac(item))), 'Your library is empty. Add a folder or an addon in Keeno on the Mac.');
   fill($('library'), items.map(item => row(item.title, about(item), item.kind === 'series' ? 'Series' : '', () => pick(item))), 'Your library is empty. Add a folder or an addon in Keeno on the Mac.');
   const last = items.find(item => item.progress);
-  // Once the Mac has been heard of, only what it said while this page wasn't listening is news.
-  if (last && (!now.live || last.progress.last_watched_at > now.told)) {
+  if (last && last.progress.last_watched_at > known) {
     const p = last.progress;
     setNow({ media_id: last.id, episode_id: p.episode_id, position_sec: p.position_sec, duration_sec: p.duration_sec, playing: isPlaying(), told: p.last_watched_at }, false);
   }
+  if (last) now.told = Math.max(now.told, last.progress.last_watched_at);
+  return true;
 }
 
 async function filmOf(id) {
@@ -152,16 +160,12 @@ async function filmOf(id) {
 
 // ---- remote
 
-/**
- * What the Mac is doing, as far as it has said. `live` is false until the first event. `told` is the
- * daemon's time of the latest position, and `sure` this phone's time of the latest word on whether it plays.
- */
-const now = { media_id: null, position_sec: 0, duration_sec: 0, playing: false, live: false, heard: 0, told: 0, sure: 0 };
+/** What the Mac is doing, as far as it has said. `live` is false until the first event, and `told` is the daemon's time of the latest position. */
+const now = { media_id: null, position_sec: 0, duration_sec: 0, playing: false, live: false, heard: 0, told: 0 };
 
 async function setNow(change, live) {
   Object.assign(now, change, { heard: Date.now() });
   if (live) now.live = true;
-  if (live && 'playing' in change) now.sure = Date.now();
   const id = now.media_id;
   if (!id) return drawNow();
   try {
@@ -178,8 +182,6 @@ async function setNow(change, live) {
 }
 /** A player that stops reporting has stopped, so guesses end after a minute and a half. */
 const isPlaying = () => now.playing && Date.now() - now.heard < 90000;
-/** Whether `now.playing` can be relied on: the Mac doesn't say when somebody pauses it there. */
-const isSure = () => Date.now() - now.sure < 90000;
 function drawNow() {
   const playing = isPlaying(), at = Math.min(now.position_sec + (playing ? (Date.now() - now.heard) / 1000 : 0), now.duration_sec || Infinity);
   $('toggle').classList.toggle('playing', playing);
@@ -194,26 +196,26 @@ function drawNow() {
 
 /** The connection that events come over, when anything last came, and when it was opened. */
 let line = null, heard = 0, opened = 0, redialing = 0, failures = 0;
-/** Whether the daemon beats. One that does also knows an order that it gets twice. */
+/** Whether the daemon beats. An older one doesn't. */
 let listening = false, beats = false;
 /** Whether events may have been missed, and whether that is being made up for. */
 let behind = false, catching = false;
 
 /**
- * Sends an order for the Mac. Connections can be dead without the phone knowing, so an order that gets no
- * answer is sent once more, on a new one. Its number keeps the daemon from doing it twice.
+ * Sends an order for the Mac, once. Nobody knows what became of one that got no answer, so whoever pressed
+ * decides whether to press again, on a new connection. A button is answered at once. For a film, the daemon may
+ * first look it up online, twice for 5 s, and wait 5 s for the library: a limit below that would call lost what
+ * is still to come.
  */
-async function send(body) {
-  const patience = body.action ? 10000 : 30000, pressed = Date.now(), headers = { 'Keeno-Order': number() };
-  if (!beats) return within(patience, signal => api('/remote/throw', body, signal));
-  try { return await within(2500, signal => api('/remote/throw', body, signal, headers)); } catch (error) { if (error.status) throw error; }
-  if (heard < pressed) {
-    // First, or this page wouldn't hear its own order.
-    redial(true);
-    for (let i = 0; i < 10 && !listening; i++) await wait(100);
-  }
-  return within(patience, signal => api('/remote/throw', body, signal, { ...headers, 'Keeno-Again': '1' }));
-}
+const send = body => within(body.action ? 4000 : 20000, async signal => {
+  const pressed = Date.now();
+  let answer;
+  try { answer = await api('/remote/throw', body, signal); } catch (error) { if (!signal.aborted) throw error; }
+  if (answer) return answer;
+  // Not if another press has done so, or the daemon is only slow.
+  if (heard <= pressed) redial(true);
+  throw new Error('The Mac may not have got that. If nothing happened, press again');
+});
 async function order(body, done) {
   const { listeners } = await send({ target: 'mac', ...(profile ? { profile_id: profile } : {}), ...body });
   if (listeners <= (listening ? 1 : 0)) say('Open Keeno on the Mac first. Nothing there is listening');
@@ -233,7 +235,6 @@ function redial(atOnce) {
   line = null;
   listening = beats = false;
   behind = true;
-  now.sure = 0;
   $('link').textContent = 'Offline';
   $('link').classList.remove('on');
   if (atOnce) connect(); else redialing = setTimeout(connect, (failures > 1 ? 2000 : 300) + Math.random() * 1000);
@@ -248,9 +249,8 @@ async function catchUp() {
     try {
       await within(ms, async signal => {
         if (!$('profiles').children.length) await loadProfiles(signal);
-        await loadHome(signal);
+        if (await loadHome(signal) && line === mine) behind = false;
       });
-      if (line === mine) behind = false;
       break;
     } catch { /* once more */ }
   }
@@ -288,13 +288,11 @@ function connect() {
   });
   on('now_playing', e => setNow({ media_id: e.media_id, episode_id: e.episode_id, position_sec: 0, duration_sec: 0, playing: true }, true));
   on('remote_command', e => {
-    const sure = now.sure, at = isPlaying() ? now.position_sec + (Date.now() - now.heard) / 1000 : now.position_sec;
+    const at = isPlaying() ? now.position_sec + (Date.now() - now.heard) / 1000 : now.position_sec;
     if (e.command === 'pause') setNow({ position_sec: at, playing: false }, true);
     if (e.command === 'play') setNow({ playing: true }, true);
     // However long ago the player was last heard of.
     if (e.command === 'toggle_pause') setNow({ position_sec: now.playing ? now.position_sec + (Date.now() - now.heard) / 1000 : now.position_sec, playing: !now.playing }, true);
-    // The opposite of a guess is a guess.
-    if (e.command === 'toggle_pause') now.sure = sure;
     if (e.command === 'throw' && e.media_id) setNow({ media_id: e.media_id, episode_id: e.episode_id, ...(e.media_id === now.media_id ? {} : { position_sec: 0, duration_sec: 0 }), playing: true }, true);
     if (e.command === 'seek') setNow({ position_sec: Math.max(0, at + e.seek_by_sec) }, now.live);
     if (e.command === 'audio_preset') choose($('clarity'), $('clarity').querySelector('[data-preset=' + e.audio_preset + ']'));
@@ -308,7 +306,7 @@ function connect() {
 let room = null, deck = [], socket = null, retry = 0;
 /** Counts every entering and leaving. An answer that arrives after it moved is about a room the user has left. */
 let roomGen = 0;
-const me = memory.get('me') || 'phone-' + number();
+const me = memory.get('me') || 'phone-' + [...crypto.getRandomValues(new Uint8Array(8))].map(b => b.toString(16).padStart(2, '0')).join('');
 memory.set('me', me);
 
 const isOn = name => document.querySelector('[data-filter=' + name + ']').getAttribute('aria-pressed') === 'true';
@@ -669,7 +667,7 @@ addEventListener('pagehide', event => { if (!event.persisted) stop(); });
 for (const button of document.querySelectorAll('.rail button')) button.addEventListener('click', () => show(button.dataset.view));
 $('back').addEventListener('click', attempt(() => order({ action: 'seek', value: -10 })));
 $('ahead').addEventListener('click', attempt(() => order({ action: 'seek', value: 10 })));
-$('toggle').addEventListener('click', attempt(() => isSure() ? order({ action: now.playing ? 'pause' : 'play' }) : order({ action: 'toggle_pause' })));
+$('toggle').addEventListener('click', attempt(() => order({ action: 'toggle_pause' })));
 $('next').addEventListener('click', attempt(() => order({ action: 'next' })));
 for (const button of $('clarity').children) button.addEventListener('click', attempt(async () => {
   await order({ action: 'audio_preset', value: button.dataset.preset });
