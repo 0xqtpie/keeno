@@ -30,6 +30,7 @@
 #define MAX_EVENTS 64
 static const NSSize kMinMpvWindow = {160, 90}; // mpv ignores smaller frames
 static const double kTeardownWaitS = 2.0;
+static const double kNearlyOverS = 90; // enough to find the next episode, and for leaving during the credits
 
 // ------------------------------------------------------------------ video view
 
@@ -672,6 +673,7 @@ static NSScreen *screen_under(NSRect frame) {
     keeno_mpv_event_t events[MAX_EVENTS];
     unsigned event_head, event_n;
     int wake[2]; // a pipe that holds one byte while events are unread
+    bool nearly_over; // announced for this file
     double sub_scale;
     bool ass_override;
     char *audio;      // the filter graph asked for, NULL when none
@@ -837,6 +839,16 @@ static void push_event(KeenoPlayer *p, uint32_t kind, int32_t detail, int32_t er
     pthread_mutex_unlock(&p->mu);
 }
 
+// Rides on the position updates that come anyway, so that nobody needs a timer. A live stream's end
+// moves along with it: without the extra minute one could announce its end again and again.
+static void watch_for_end_locked(KeenoPlayer *p) {
+    const double left = p->state.duration - p->state.time_pos; // NaN, which changes nothing, while either is unknown
+    if (left > kNearlyOverS + 60) p->nearly_over = false;
+    if (left > kNearlyOverS || isnan(left) || p->nearly_over) return;
+    p->nearly_over = true;
+    push_event_locked(p, KEENO_MPV_EV_NEARLY_OVER, 0, 0);
+}
+
 static void property_changed(KeenoPlayer *p, uint64_t index, const mpv_event_property *prop) {
     if (index >= WATCHED_N) return;
     const size_t at = kWatched[index].at;
@@ -846,6 +858,7 @@ static void property_changed(KeenoPlayer *p, uint64_t index, const mpv_event_pro
     pthread_mutex_lock(&p->mu);
     if (kind == AS_DOUBLE) {
         *(double *)field = data ? *(const double *)data : kWatched[index].missing;
+        if (field == (char *)&p->state.time_pos) watch_for_end_locked(p);
     } else if (kind == AS_INT) {
         *(int64_t *)field = data ? *(const int64_t *)data : (int64_t)kWatched[index].missing;
     } else if (kind == AS_FLAG) {
@@ -896,6 +909,11 @@ static void *event_loop(void *arg) {
             case MPV_EVENT_PROPERTY_CHANGE: property_changed(p, e->reply_userdata, e->data); break;
             case MPV_EVENT_VIDEO_RECONFIG: video_reconfigured(p); break;
             case MPV_EVENT_AUDIO_RECONFIG: route_look_ahead(p); break;
+            case MPV_EVENT_START_FILE:
+                pthread_mutex_lock(&p->mu);
+                p->nearly_over = false;
+                pthread_mutex_unlock(&p->mu);
+                break;
             case MPV_EVENT_FILE_LOADED:
                 push_event(p, KEENO_MPV_EV_FILE_LOADED, 0, 0);
                 video_reconfigured(p);

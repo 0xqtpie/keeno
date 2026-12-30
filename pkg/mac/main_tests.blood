@@ -1903,7 +1903,8 @@ test "a film that comes into focus is warmed, once in a while" {
     send(mut s, [.OpenHero, .Back, .OpenFilm { id: "b" }])
     assert warming(mut s).is_empty()
     send(mut s, [.NextHero, .NextHero, .OpenFilm { id: "a" }, .NextHero])
-    assert warming(mut s) == ["c", "a"]
+    // Which episode of a series plays isn't known yet, and the brain can't look for all of it.
+    assert warming(mut s) == ["a"]
     // Later it may have cooled, and a clock set back doesn't keep it warm for ever.
     s.now_sec = 1000 + WARM_S
     send(mut s, [.OpenFilm { id: "b" }])
@@ -1921,10 +1922,70 @@ test "a film that comes into focus is warmed, once in a while" {
     provide { std.sys.Host, Recorder(log, []) } {
         // An older brain refuses, and nobody notices.
         prewarm(BRAIN, Prewarm { media_id: "a", series: false, imdb_id: "tt1" })
-        prewarm(BRAIN, Prewarm { media_id: "c", series: true, imdb_id: "" })
+        prewarm(BRAIN, Prewarm { media_id: "c", episode_id: .Some("c:1:2"), series: true, imdb_id: "" })
         let sent = wire(log)
+        assert !sent[0].contains("episode_id")
         assert sent[0].starts_with("POST /api/v1/streams/prewarm {\"media_id\":\"a\",\"kind\":\"movie\",\"imdb_id\":\"tt1\",\"client_caps\":{\"max_width\":3840,")
-        assert sent[1].starts_with("POST /api/v1/streams/prewarm {\"media_id\":\"c\",\"kind\":\"series\",\"client_caps\":")
+        assert sent[1].starts_with("POST /api/v1/streams/prewarm {\"media_id\":\"c\",\"kind\":\"series\",\"episode_id\":\"c:1:2\",\"client_caps\":")
+    }
+}
+
+/// The episodes the app asks the brain to have ready, and for whom.
+priv fn readied(mut s: AppState) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in std.mem.take(mut s.outbox) { if e is .Prewarm { want } { out.push("${want.media_id} ${want.episode_id ?? ""} ${want.profile_id}") } }
+    out
+}
+
+test "a channel's next episode is had ready for this screen as soon as it is known" {
+    let s = at_home([show("s1")])
+    s.caps = keeno.core.models.ClientCaps.macbook_xdr()
+    s.channels = [ChannelItem { id: "c1", name: "C", shows: [ShowMix { series_id: "s1", title: "Show" }] }]
+    send(mut s, [.TuneIn { ix: 0 }, .Brain { reply: .OnAir { channel_id: "c1", on_air: airing(1), up_next: [airing(2), airing(3)], gen: s.tune_gen + 1 } }])
+    for e in s.outbox { if e is .Prewarm { want } { assert want.caps == s.caps && want.series } }
+    assert readied(mut s) == ["s1 e2 p2"]
+    // The last one there is has none after it.
+    send(mut s, [.ShuffleNext, .Brain { reply: .OnAir { channel_id: "c1", on_air: airing(2), up_next: [], gen: s.tune_gen + 1 } }])
+    assert readied(mut s).is_empty()
+}
+
+@target(os: "macos")
+test "shortly before an episode ends the next one is had ready, once, and without a timer" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let p = keeno.player.Player.headless()?
+        defer p.close()
+        p.pause()?
+        let _ = load(p, tone(160))?
+        assert rests_at(p, 0.0)?
+        let film = Screen.new("Show S01E01")
+        film.player = .Some(p)
+        film.osd = false
+        film.stirred = false
+        let s = at_home([show("s1")])
+        s.channels = [ChannelItem { id: "c1", name: "C", up_next: [airing(3), airing(4)] }]
+        let from_page = Playable { path: "x", media_id: "s1", episode_id: .Some("e1"), next_episode: .Some("e2"), title: "Show", profile_id: "p0" }
+        let from_channel = Playable { next_episode: .None, channel: "c1", profile_id: "p2", ..from_page.clone() }
+        let c = ui.Cmds.new<AppMsg>()
+        for (on, want) in [
+            (from_page.clone(), ["s1 e2 p0"].to_vec()), (from_channel.clone(), ["s1 e3 p2"])
+            // The last episode, a film, and a channel that was deleted meanwhile have nothing after them.
+            (Playable { next_episode: .None, ..from_page }, []), (Playable { channel: "gone", ..from_channel }, [])
+        ] {
+            let a = App { state: s.clone(), film: .Some(film.clone()), playing: .Some(on.clone()) }
+            p.seek_abs(5.0)?
+            assert rests_at(p, 5.0)?
+            a.update(.Player { msg: .News }, mut c)
+            assert readied(mut a.state).is_empty()
+            for at in [75.0f64, 80.0, 120.0] {
+                p.seek_abs(at)?
+                assert rests_at(p, at)?
+                a.update(.Player { msg: .News }, mut c)
+                let asked = readied(mut a.state)
+                assert if at == 75.0 { asked == want } else { asked.is_empty() }
+            }
+            a.film = .Some(Screen { osd: false, stirred: false, fading: false, ..a.film.clone() ?? fail std.NotFound {} })
+            assert timers(a) == 0
+        }
     }
 }
 
