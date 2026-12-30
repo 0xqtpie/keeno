@@ -8,9 +8,9 @@ namespace keeno.net.torbox
 /// Hashes asked about in one request. TorBox takes them in the URL, which must stay short.
 const HASHES_PER_REQUEST: u64 = 100
 
-/// Cache checks at the same time, for everybody who waits for streams together. macOS opens at most six
-/// connections to a host, so half of them are left when TorBox hangs.
-const CHECKS_AT_ONCE: u64 = 3
+/// Cache checks beyond one at a time for each lookup, for everybody together. They go out as slow requests,
+/// so however long TorBox takes, they keep no connection from anything else.
+const EXTRA_CHECKS: u64 = 2
 
 @derive(std.Show)
 pub struct TorBoxConfig {
@@ -59,7 +59,7 @@ pub struct CloudTorrent {
 
 /// Which of `hashes` TorBox can play at once. Every valid hash is in the result, in lowercase;
 /// anything that is not 40 hex digits is left out.
-pub fn check_cached(config: TorBoxConfig, hashes: Vec<str>) -> std.SecureMap<str, bool>
+pub fn check_cached(config: TorBoxConfig, hashes: Vec<str>, is_slow: bool = false) -> std.SecureMap<str, bool>
     needs { keeno.net.HttpsClient } fails { Error } {
     let cached = keyed_map<bool>(config.api_key.expose())
     let wanted: Vec<str> = []
@@ -73,7 +73,7 @@ pub fn check_cached(config: TorBoxConfig, hashes: Vec<str>) -> std.SecureMap<str
     while from < wanted.len() {
         let to = std.num.min(from + HASHES_PER_REQUEST, wanted.len())
         let batch = std.text.join(wanted.slice(from, to), ",")
-        let body = fetch(config, "torrents/checkcached?hash=$batch&format=list")?
+        let body = fetch(config, "torrents/checkcached?hash=$batch&format=list", is_slow)?
         let doc = read_json(body)?
         // `data` is null when nothing is cached.
         if doc.root().get("data") is .Some(data) {
@@ -96,8 +96,7 @@ pub struct CacheCheck {
     pub failure: Option<Error>
 }
 
-/// Counts the lookups that are asking TorBox and the batches they send beyond one at a time. Has to be
-/// released.
+/// Counts the [[EXTRA_CHECKS]] that are out. Has to be released.
 pub struct Turns { priv taken: std.sync.Shared<std.sync.Atomic<u64>> }
 
 pub fn Turns.new() -> Turns { Turns { taken: std.sync.Shared.new_atomic<u64>(0) } }
@@ -109,20 +108,17 @@ pub fn Turns.release(move turns: Turns) {
     std.sync.Shared.release_atomic(move taken)
 }
 
-/// For a lookup, which never waits: takes a turn even if there is none left. Goes with one `give_back`.
-pub fn Turns.take(turns: Turns) { let _ = turns.taken.with { n => n.fetch_add(1, .Relaxed) } }
-
-pub fn Turns.give_back(turns: Turns) { let _ = turns.taken.with { n => n.fetch_sub(1, .Relaxed) } }
-
-/// For one more batch of a lookup. False if there is no turn left.
+/// False if there is no turn left.
 priv fn Turns.try_take(turns: Turns) -> bool {
-    if turns.taken.with({ n => n.fetch_add(1, .Relaxed) }) < CHECKS_AT_ONCE { return true }
+    if turns.taken.with({ n => n.fetch_add(1, .Relaxed) }) < EXTRA_CHECKS { return true }
     turns.give_back()
     false
 }
 
-/// [[check_cached]] with several batches at the same time, and what TorBox said until one failed. The
-/// caller has taken a turn, which the first worker uses.
+priv fn Turns.give_back(turns: Turns) { let _ = turns.taken.with { n => n.fetch_sub(1, .Relaxed) } }
+
+/// [[check_cached]] with several batches at the same time, and what TorBox said until one failed. The first
+/// worker does what [[check_cached]] would, and the others only help.
 pub fn check_overlapping(config: TorBoxConfig, hashes: Vec<str>, turns: Turns) -> CacheCheck
     needs { keeno.net.HttpsClient, std.tasks.Tasks } {
     let seen = keyed_map<bool>(config.api_key.expose())
@@ -137,7 +133,7 @@ pub fn check_overlapping(config: TorBoxConfig, hashes: Vec<str>, turns: Turns) -
     let next = std.sync.Atomic.new<u64>(0)
     let has_failed = std.sync.Atomic.new<bool>(false)
     let check = std.sync.Mutex.new(CacheCheck { cached: keyed_map<bool>(config.api_key.expose()), failure: .None })
-    let _ = std.tasks.for_n_bounded(std.num.min(batches, CHECKS_AT_ONCE), CHECKS_AT_ONCE, { worker =>
+    let _ = std.tasks.for_n_bounded(std.num.min(batches, 1 + EXTRA_CHECKS), 1 + EXTRA_CHECKS, { worker =>
         while !has_failed.load(.Relaxed) && check_next(config, wanted, turns, worker == 0, next, has_failed, check) {}
     })
     std.sync.Mutex.into_inner(move check)
@@ -157,7 +153,7 @@ priv fn check_next(
     defer { if !is_first { turns.give_back() } }
     let from = next.fetch_add(1, .Relaxed) * HASHES_PER_REQUEST
     if from >= wanted.len() { return false }
-    let answer = try check_cached(config, wanted.slice(from, std.num.min(from + HASHES_PER_REQUEST, wanted.len())))
+    let answer = try check_cached(config, wanted.slice(from, std.num.min(from + HASHES_PER_REQUEST, wanted.len())), !is_first)
     if answer is .Err(_) { has_failed.store(true, .Relaxed) }
     check.with { mut check =>
         match answer {
@@ -216,13 +212,14 @@ pub fn keyed_map<V>(secret: str) -> std.SecureMap<str, V> {
 }
 
 /// Sends an authorized GET for `resource`, a path under `/v1/api/`.
-priv fn fetch(config: TorBoxConfig, resource: str) -> Vec<u8>
+priv fn fetch(config: TorBoxConfig, resource: str, is_slow: bool = false) -> Vec<u8>
     needs { keeno.net.HttpsClient } fails { Error } {
     let base = config.base_url.strip_suffix("/") ?? config.base_url.clone()
     if !base.starts_with("https://") { fail .BadBaseUrl }
     let bearer = "Bearer ${config.api_key.expose()}"
     let request = keeno.net.Request {
         headers: [keeno.net.Header { name: "Authorization", value: std.Redacted.new(bearer) }]
+        is_slow
         ..keeno.net.Request.get("$base/v1/api/$resource")
     }
     let response = keeno.net.HttpsClient.send(request) catch {

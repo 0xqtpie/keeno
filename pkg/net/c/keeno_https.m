@@ -131,10 +131,10 @@ static BOOL is_public_header(NSString *name) {
 
 @end
 
-// One session for the whole process, so connections and TLS sessions are reused. It keeps no
-// cookies, cache or credentials.
-static NSURLSession *shared_session(void) {
-    static NSURLSession *session;
+// One session for the whole process, and one for slow requests, so connections and TLS sessions are
+// reused. They keep no cookies, cache or credentials.
+static NSURLSession *shared_session(BOOL is_slow) {
+    static NSURLSession *session, *slow_session;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
       NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
@@ -148,8 +148,9 @@ static NSURLSession *shared_session(void) {
       // Each request sets its own shorter deadline; see `keeno_https_wait`.
       config.timeoutIntervalForResource = UINT32_MAX / 1000.0;
       session = [NSURLSession sessionWithConfiguration:config];
+      slow_session = [NSURLSession sessionWithConfiguration:config];
     });
-    return session;
+    return is_slow ? slow_session : session;
 }
 
 static BOOL is_hex(uint8_t c) {
@@ -237,7 +238,8 @@ static KeenoHttpsRequest *borrow(const keeno_https_request *request) {
 keeno_https_request *keeno_https_start(int32_t method, const uint8_t *url, size_t url_len,
                                        const uint8_t *headers, size_t headers_len,
                                        const uint8_t *body, size_t body_len, uint32_t timeout_ms,
-                                       uint64_t max_bytes, int32_t follow_redirects) {
+                                       uint64_t max_bytes, int32_t follow_redirects,
+                                       int32_t is_slow) {
     @autoreleasepool {
         KeenoHttpsRequest *request = [KeenoHttpsRequest new];
         NSURL *target = parse_url(url, url_len);
@@ -263,7 +265,7 @@ keeno_https_request *keeno_https_start(int32_t method, const uint8_t *url, size_
             request->_body = [NSMutableData data];
             request->_settled = dispatch_semaphore_create(0);
             request->_deadline_ns = now_ns() + (uint64_t)timeout_ms * NSEC_PER_MSEC;
-            request->_task = [shared_session() dataTaskWithRequest:message];
+            request->_task = [shared_session(is_slow != 0) dataTaskWithRequest:message];
             request->_task.delegate = request;
             [request->_task resume];
         }
