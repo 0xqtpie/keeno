@@ -316,8 +316,9 @@ priv fn sync_account(mut store: keeno.store.Store, profile_id: str, handle: str,
 } fails { keeno.store.Error } {
     let films = keeno.brain.scanner.LetterboxdFilms {}
     let intake = keeno.brain.scanner.LetterboxdIntake.new(mut store, profile_id, now_ms() / 1_000 * 1_000)?
+    let unstored: Vec<keeno.net.letterboxd.WatchlistItem> = []
     let status = try {
-        fetch_films(handle, mut films, mut store, mut intake, mut news)?
+        fetch_films(handle, mut films, mut unstored, mut store, mut intake, mut news)?
         "ok"
     } catch {
         keeno.net.letterboxd.Error.InvalidHandle | keeno.net.letterboxd.Error.NotFound => "account_not_found"
@@ -326,23 +327,34 @@ priv fn sync_account(mut store: keeno.store.Store, profile_id: str, handle: str,
         keeno.net.letterboxd.Error.Network { .. } => "unreachable"
         _ => ?
     }
+    // Also after a failure.
+    if intake.add_wishes(mut store, unstored)? { news.tell() }
     intake.add_viewings(mut store, films.logged)?
     let dropped = if films.whole_watchlist { intake.drop_others(mut store)? } else { 0 }
     AccountSync { profile_id: profile_id.clone(), status, stored: films.watchlist.len() + films.logged.len(), dropped, now_in_4k: 0 }
 }
 
-/// Fills `films`, and stores each page of the watchlist at once, so that a failure keeps the pages
-/// before it.
+/// Fills `films`. Stores the first page of the watchlist at once, and what has come since after 5 seconds
+/// and after twice as long each time, about when clients would hear of it. Storing every page by itself
+/// takes the disk longer. `unstored` is what is left to store.
 priv fn fetch_films(
-    handle: str, mut films: keeno.brain.scanner.LetterboxdFilms, mut store: keeno.store.Store, mut intake: keeno.brain.scanner.LetterboxdIntake, mut news: News
+    handle: str, mut films: keeno.brain.scanner.LetterboxdFilms, mut unstored: Vec<keeno.net.letterboxd.WatchlistItem>
+    mut store: keeno.store.Store, mut intake: keeno.brain.scanner.LetterboxdIntake, mut news: News
 ) needs { http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs } fails { keeno.net.letterboxd.Error, keeno.store.Error } {
     films.logged = keeno.net.letterboxd.fetch_rss(handle)?
     // The length every page so far has given for the whole list, if they agree.
     let agreed: Option<u64> = .None
+    let (store_at, gap_ns) = (0u64, 5_000_000_000u64)
     for page in 1..=MAX_WATCHLIST_PAGES {
         let found = keeno.net.letterboxd.fetch_watchlist_page(handle, page)?
         films.watchlist.append_cloned(found.items)
-        if intake.add_wishes(mut store, found.items)? { news.tell() }
+        unstored.append_cloned(found.items)
+        if std.sys.Clock.now() >= store_at {
+            if intake.add_wishes(mut store, unstored)? { news.tell() }
+            unstored.clear()
+            store_at = std.sys.Clock.now() + gap_ns
+            gap_ns *= 2
+        }
         if page == 1 { agreed = found.total } else if found.total != agreed { agreed = .None }
         if found.next == .Last {
             // Films that don't add up to Letterboxd's own count mean one was missed: the site has been
