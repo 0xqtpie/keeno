@@ -79,6 +79,13 @@ pub struct FilmCard {
 /// The brain's name for what `f` is.
 fn FilmCard.kind(f: FilmCard) -> str { if f.series { "series" } else { "movie" } }
 
+/// Whether the brain may ask the online catalog before it tells about `f`: it adds a title that isn't in
+/// the library yet, and looks for a series' further episodes and for pictures it lacks. It has made no
+/// colours for a title without pictures.
+fn FilmCard.is_far(f: FilmCard) -> bool {
+    !f.in_library || f.series || f.world == keeno.core.color_world.default_world()
+}
+
 /// The original title when it says something `title` does not.
 pub fn FilmCard.pairing(f: FilmCard) -> Option<str> {
     let .Some(name) = f.original_title.clone() else { return .None }
@@ -293,6 +300,9 @@ pub struct EpisodeItem {
 /// `S01E04`
 pub fn EpisodeItem.code(e: EpisodeItem) -> str { episode_code(e.season, e.episode) }
 
+/// Where it comes in its series, for comparing two.
+fn EpisodeItem.place(e: EpisodeItem) -> u64 { (e.season.to_u64() << 32) | e.episode.to_u64() }
+
 /// Episodes to show at first, and to add each time more are asked for.
 const EPISODE_PAGE: u64 = 60
 
@@ -352,6 +362,17 @@ fn DossierState.next_up(d: DossierState) -> Option<EpisodeItem> {
     for e in regular { if !d.film.episode.is_empty() && d.film.episode.starts_with(e.code()) { return .Some(e.clone()) } }
     for e in regular { if e.progress > 0.0 { return .Some(e.clone()) } }
     d.first_of(start)
+}
+
+/// The id of the episode after `e`: the season's next, or else the first of the season after it.
+/// Specials only follow specials.
+fn DossierState.after(d: DossierState, e: EpisodeItem) -> Option<str> {
+    let next: Option<EpisodeItem> = .None
+    for x in d.episodes {
+        if (x.season == 0) != (e.season == 0) || x.place() <= e.place() { continue }
+        if next is .None || (next is .Some(n) && x.place() < n.place()) { next = .Some(x.clone()) }
+    }
+    if next is .Some(n) { .Some(n.id.clone()) } else { .None }
 }
 
 /// Opens an episode's season, far enough down to see the episode.
@@ -432,12 +453,17 @@ pub struct DiscoverState {
 }
 
 /// The posters to show.
-pub fn DiscoverState.shown(d: DiscoverState) -> Vec<FilmCard> { [f.clone() for f in d.items if d.query.is_empty() || d.kind.admits(f)] }
+pub fn DiscoverState.shown(d: DiscoverState) -> Vec<FilmCard> { [f.clone() for f in d.items if d.shows(f)] }
+
+fn DiscoverState.shows(d: DiscoverState, f: FilmCard) -> bool { d.query.is_empty() || d.kind.admits(f) }
 
 /// `Popular Movies`, `Top Rated Series` or `Movies of 2024`.
 pub fn DiscoverState.title(d: DiscoverState) -> str {
     if d.list is .ByYear && !d.genre.is_empty() { "${d.kind.label()} of ${d.genre}" } else { "${d.list.label()} ${d.kind.label()}" }
 }
+
+/// Whether the catalog's first page didn't come. `items` are then the library's, or nothing.
+fn DiscoverState.lacks_start(d: DiscoverState) -> bool { d.query.is_empty() && d.skip == 0 && !d.note.is_empty() }
 
 /// Adds titles that aren't there yet. A catalog that changes between two pages repeats some.
 fn DiscoverState.add(mut d: DiscoverState, films: Vec<FilmCard>) {
@@ -563,6 +589,8 @@ pub struct Playable {
     pub resume_at: f64 = 0.0
     /// The channel it came from, which goes on when it ends. Empty for a film.
     pub channel: str = ""
+    /// The episode after this one, for one played from its series' dossier. A channel knows its own.
+    pub next_episode: Option<str> = .None
     /// Whose evening it was when Play was pressed. Progress goes to them, whoever is chosen later.
     pub profile_id: str = ""
     /// The language the film was made in, empty if unknown.
@@ -594,6 +622,10 @@ pub struct Warmed { pub id: str, pub at: i64, pub who: str = "" }
 /// How long a title counts as warm.
 const WARM_S: i64 = 180
 
+/// How long an episode has to stay chosen before the brain gets it ready. Clicking through a season so
+/// asks for nothing more, nor does an episode whose versions are all listed by then.
+const EPISODE_REST_MS: i64 = 400
+
 /// Library rows to show at first, and to add each time more are asked for. Each brings a picture.
 const LIBRARY_PAGE: u64 = 200
 
@@ -621,6 +653,14 @@ pub struct AppState {
     pub now_sec: i64 = 0
     pub brain: BrainLink = .Sample
     pub brain_url: str = DEFAULT_BRAIN
+    /// The app is asking whether a brain is there. One that hangs takes seconds to fail, and the next
+    /// try waits for that.
+    pub looking: bool = false
+    /// Counts those tries, and saves of Setup, so that an answer to an earlier one, perhaps from
+    /// another address, is told from the current one's.
+    pub look_gen: u64 = 0
+    /// Tries that failed since a brain last answered.
+    pub missed: u64 = 0
     /// What the screen the window is on can show.
     pub caps: keeno.core.models.ClientCaps = keeno.core.models.ClientCaps.dell_sdr()
     /// What Play is waiting for. Without a path, for a version to play; without a `media_id` either,
@@ -650,6 +690,8 @@ pub struct AppState {
     /// The window's size, for lists that are scrolled from here and for which pictures are in view.
     pub window_w: f32 = 1280.0
     pub window_h: f32 = 800.0
+    /// The height of the screen it is on, or 0 until that is known.
+    pub screen_h: f32 = 0.0
     /// How far Discover's wall and the Library's rows are scrolled, in points.
     pub wall_scroll: f32 = 0.0
     pub rows_scroll: f32 = 0.0
@@ -682,6 +724,8 @@ pub enum AppMsg {
     MoreEpisodes
     /// Makes an episode the one Play starts, and looks for its versions.
     PickEpisode { id: str }
+    /// The choice has stood for a while: has the episode ready, unless `gen` is no longer the dossier's.
+    RestOnEpisode { gen: u64 }
     PlayEpisode { id: str }
 
     /// One tap: opens the channel and plays it.
@@ -752,6 +796,8 @@ pub enum AppMsg {
     Poll
     /// The minute on the clock changed.
     Clock
+    /// Time to look for the brain again.
+    FindBrain
     Brain { reply: BrainReply }
     /// The brain's event feed asks for something. The running app takes what is for the player.
     Feed { event: FeedEvent }
@@ -777,8 +823,29 @@ pub fn AppState.opening(brain_url: str) -> AppState {
     s.channels = []
     s.brain = .Connecting
     s.brain_url = clean_base(brain_url)
-    s.outbox = [Effect.Ask { ask: .Profiles }]
+    s.start_look()
     s
+}
+
+/// The longest wait between two looks for a brain, in seconds.
+const LONGEST_LOOK_S: u64 = 5
+
+/// Seconds until the app looks for a brain again, or nothing if it has no reason to. Every second at
+/// first, since one that is starting up is there soon, and less often the longer there is none.
+fn AppState.looks_again_in(s: AppState) -> Option<u64> {
+    if !(s.brain is .Offline) || s.setup.is_some() || s.looking { return .None }
+    .Some(std.num.min(1 + s.missed / 5, LONGEST_LOOK_S))
+}
+
+/// Asks whether a brain is there by now. Setup finds its own.
+fn AppState.look_for_brain(mut s: AppState) {
+    if s.looks_again_in().is_some() { s.start_look() }
+}
+
+fn AppState.start_look(mut s: AppState) {
+    s.looking = true
+    s.look_gen += 1
+    s.outbox.push(.Ask { ask: .Profiles { gen: s.look_gen } })
 }
 
 pub fn AppState.home(s: AppState) -> view HomeData { s.homes[s.profile.index()] }
@@ -976,7 +1043,7 @@ priv fn apply(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
             s.rows = LIBRARY_PAGE
             if tab is .Discover {
                 // The rail leads to the catalog, where it was left. A finished search is no place to land.
-                if !s.discover.query.is_empty() { s.browse_catalog() } else if !s.discover.begun { s.load_grid() }
+                if !s.discover.query.is_empty() { s.browse_catalog() } else if !s.discover.begun || (s.can_ask() && s.discover.lacks_start()) { s.load_grid() }
             }
         }
         .SwitchProfile { to } => {
@@ -1009,10 +1076,11 @@ priv fn apply(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
         .ShuffleSeries { id } => s.shuffle_series(id, mut c)
         .PickSeason { season } => {
             // Play goes along to the new season, and never starts an episode that is out of sight.
-            if s.dossier is .Some(d) && season != d.season && d.first_of(season) is .Some(e) { s.pick_episode(e.id) }
+            if s.dossier is .Some(d) && season != d.season && d.first_of(season) is .Some(e) { s.pick_episode(e.id); s.rest_on_episode(mut c) }
         }
         .MoreEpisodes => { if s.dossier is .Some(d) { s.dossier = .Some(DossierState { rows: d.rows + EPISODE_PAGE, ..d.clone() }) } }
-        .PickEpisode { id } => s.pick_episode(id)
+        .PickEpisode { id } => { s.pick_episode(id); s.rest_on_episode(mut c) }
+        .RestOnEpisode { gen } => { if gen == s.dossier_gen { s.warm_chosen() } }
         .PlayEpisode { id } => s.play_episode(id, mut c)
 
         .TuneIn { ix } => {
@@ -1146,7 +1214,8 @@ priv fn apply(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
         .DiscoverGenre { to } => { if to != s.discover.genre { s.discover.genre = to; s.load_grid() } }
         .DiscoverMore => {
             if s.discover.loading { return }
-            if s.discover.items.is_empty() { s.load_grid() } else if s.discover.more { s.ask_page() }
+            // From the top, so that the catalog takes the place of what stood in for it.
+            if s.discover.items.is_empty() || s.discover.lacks_start() { s.load_grid() } else if s.discover.more { s.ask_page() }
         }
         .GridType { text } => s.type_in_grid(text, mut c)
         // Enter asks at once, and the pause after typing doesn't ask again.
@@ -1192,10 +1261,11 @@ priv fn apply(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
             s.now_min = now_min
             s.now_sec = now_sec
             s.no_room = []
-            // A brain that starts later is found within a minute.
-            if s.brain is .Offline && s.setup.is_none() { s.outbox.push(.Ask { ask: .Profiles }) }
+            // Beside a small film nothing else looks for a brain.
+            s.look_for_brain()
             if s.dossier.clone() is .Some(d) && d.cache is .Copying { s.ask(.CheckCache { media_id: d.film.id.clone(), gen: s.dossier_gen }) }
         }
+        .FindBrain => s.look_for_brain()
         .ClearNotice { seq } => { if seq == s.notice_seq { s.notice = "" } }
         .PlayWaits { gen } => { if s.pending_play is .Some(p) && p.gen == gen { s.tell(still_looking(p.title), mut c) } }
         .ListLate { gen } => {
@@ -1227,6 +1297,31 @@ fn AppState.ask(mut s: AppState, move ask: BrainAsk) {
     if s.brain is .Online || s.brain is .Connecting { s.outbox.push(.Ask { ask: move ask }) }
 }
 
+/// Whether the answer to a lookup would be dropped, because whatever asked has been left or changed.
+/// `heard` drops it by the same rules, so not asking leaves nothing waiting. A new title's details
+/// always count: asking for them is what adds it to the library.
+fn AppState.is_past(s: AppState, ask: BrainAsk) -> bool {
+    match ask {
+        .Streams { quick: true, gen, .. } => !(s.pending_play is .Some(p) && p.gen == gen)
+        .Streams { gen, .. } => s.dossier.is_none() || gen != s.dossier_gen
+        .Search { gen, .. } => s.search.is_none() || gen != s.search_gen
+        .SearchAll { gen, .. } => gen != s.discover.gen
+        .Discover { gen, .. } => gen != s.discover.gen
+        _ => false
+    }
+}
+
+/// Whose turn it is among lookups that wait, the lowest first: Play, then what the screen is empty
+/// without, and lists. Last are details that no open page waits for.
+fn AppState.turn_of(s: AppState, ask: BrainAsk) -> u64 {
+    match ask {
+        .Streams { quick: true, .. } => 0
+        .Media { gen, .. } => if s.dossier.is_some() && gen == s.dossier_gen { 1 } else { 3 }
+        .Search { .. } | .SearchAll { .. } | .Discover { .. } => 1
+        _ => 2
+    }
+}
+
 fn AppState.next_hero(mut s: AppState) {
     let n = s.homes[s.profile.index()].heroes.len()
     if n == 0 { return }
@@ -1234,15 +1329,50 @@ fn AppState.next_hero(mut s: AppState) {
     if s.featured() is .Some(f) { s.warm(f) }
 }
 
-/// Has the brain get a title ready, unless it did so lately.
-fn AppState.warm(mut s: AppState, f: FilmCard) {
+/// Has the brain get a film ready, or this episode of a series, unless it did so lately.
+fn AppState.warm(mut s: AppState, f: FilmCard, episode_id: Option<str> = .None) {
     if !(s.brain is .Online) || f.place is .Live { return }
+    // The brain can't look for a series, only for its episodes.
+    if f.series && episode_id is .None { return }
+    let id = episode_id ?? f.id
     // A clock set back would otherwise keep a title warm for ever.
     s.warmed = [w.clone() for w in s.warmed if w.at <= s.now_sec && s.now_sec - w.at < WARM_S]
     let who = s.who()
-    if s.warmed.any({ w => w.id == f.id && w.who == who }) { return }
-    s.warmed.push(Warmed { id: f.id.clone(), at: s.now_sec, who: who.clone() })
-    s.outbox.push(.Prewarm { want: Prewarm { media_id: f.id.clone(), series: f.series, imdb_id: f.imdb_id.clone(), caps: s.caps, profile_id: who } })
+    if s.warmed.any({ w => w.id == id && w.who == who }) { return }
+    s.warmed.push(Warmed { id: id.clone(), at: s.now_sec, who: who.clone() })
+    s.outbox.push(.Prewarm { want: Prewarm { media_id: f.id.clone(), episode_id: episode_id.clone(), series: f.series, imdb_id: f.imdb_id.clone(), caps: s.caps, profile_id: who } })
+}
+
+/// Has the dossier's episode ready while its versions are still being listed, which takes as long as
+/// the slowest source. Once they are listed, Play has no need of it.
+fn AppState.warm_chosen(mut s: AppState) {
+    let .Some(d) = s.dossier.clone() else { return }
+    if d.seeking_streams && d.chosen() is .Some(e) { s.warm(d.film, .Some(e.id.clone())) }
+}
+
+fn AppState.rest_on_episode(mut s: AppState, mut c: ui.Cmds<AppMsg>) {
+    if s.brain is .Online { c.after(std.time.millis(EPISODE_REST_MS), .RestOnEpisode { gen: s.dossier_gen }) }
+}
+
+/// Has a channel's next episode ready, for this screen and whoever is chosen.
+fn AppState.warm_up_next(mut s: AppState, ix: u64) {
+    if s.channels[ix].up_next.get_cloned(0) is .Some(a) { s.warm_next(a.series_id, a.episode_id, s.who()) }
+}
+
+/// Has what follows `on` ready, shortly before `on` ends.
+fn AppState.warm_after(mut s: AppState, on: Playable) {
+    if on.channel.is_empty() {
+        if on.next_episode is .Some(id) { s.warm_next(on.media_id, id, on.profile_id) }
+        return
+    }
+    for i in 0..s.channels.len() { if s.channels[i].id == on.channel { s.warm_up_next(i); return } }
+}
+
+/// Asks even if it did so lately: only the brain knows whether what it found is still good, and the
+/// clock here stands still during a film.
+fn AppState.warm_next(mut s: AppState, series_id: str, episode_id: str, who: str) {
+    if !(s.brain is .Online) { return }
+    s.outbox.push(.Prewarm { want: Prewarm { media_id: series_id.clone(), episode_id: .Some(episode_id.clone()), series: true, imdb_id: "", caps: s.caps, profile_id: who.clone() } })
 }
 
 /// Esc: closes the topmost layer, and otherwise returns Home.
@@ -1310,7 +1440,7 @@ fn AppState.open_film(mut s: AppState, f: FilmCard) {
     s.dossier = .Some(DossierState { film: f.clone(), streams: if live { [] } else { sample_streams(f) }, seeking_streams: live, cache: if f.kept { .Saved } else { .No } })
     if live {
         s.warm(f)
-        s.ask(.Media { media_id: id.clone(), profile_id: s.who(), gen: s.dossier_gen, kind: f.kind() })
+        s.ask(.Media { media_id: id.clone(), profile_id: s.who(), gen: s.dossier_gen, kind: f.kind(), is_far: f.is_far() })
         // Those of a series are asked for once its episodes are known, and one is chosen.
         if !f.series { s.ask(.Streams { media_id: id, episode_id: .None, quick: false, gen: s.dossier_gen, kind: f.kind(), caps: s.caps, profile_id: s.who() }) }
     } else if f.series {
@@ -1356,7 +1486,7 @@ fn AppState.play_episode(mut s: AppState, id: str, mut c: ui.Cmds<AppMsg>) {
 
 /// `e` as something to play, still without a version.
 fn episode_to_play(d: DossierState, e: EpisodeItem, who: str) -> Playable {
-    Playable { path: "", media_id: d.film.id.clone(), episode_id: .Some(e.id.clone()), title: "${d.film.title} ${e.code()}", audio: d.audio, resume_at: e.progress.to_f64(), profile_id: who.clone(), language: d.film.language.clone() }
+    Playable { path: "", media_id: d.film.id.clone(), episode_id: .Some(e.id.clone()), title: "${d.film.title} ${e.code()}", audio: d.audio, resume_at: e.progress.to_f64(), next_episode: d.after(e), profile_id: who.clone(), language: d.film.language.clone() }
 }
 
 /// Lists what matches `text` here at once, and has the online catalog asked once typing pauses.
@@ -1406,6 +1536,7 @@ pub fn AppState.discover_years(s: AppState) -> Vec<u32> {
 fn AppState.load_grid(mut s: AppState) {
     let d = s.discover.clone()
     s.discover = DiscoverState { kind: d.kind, catalog_kind: d.catalog_kind, list: d.list, genre: d.genre.clone(), query: d.query.clone(), whose: s.who(), begun: true, gen: d.gen + 1 }
+    s.wall_scroll = 0.0
     if d.query.is_empty() { s.ask_page() } else { s.ask_grid() }
 }
 
@@ -1467,6 +1598,7 @@ fn AppState.expand_search(mut s: AppState) {
     s.tab = .Discover
     let d = s.discover.clone()
     s.discover = DiscoverState { kind: .All, catalog_kind: d.catalog_kind, list: d.list, genre: d.genre.clone(), query: std.text.trim(o.query), items: films, whose: s.who(), begun: true, gen: d.gen + 1 }
+    s.wall_scroll = 0.0
     s.ask_grid()
 }
 
@@ -1478,6 +1610,7 @@ fn AppState.type_in_grid(mut s: AppState, text: str, mut c: ui.Cmds<AppMsg>) {
     if words == words_of(d.query) { s.discover.query = text.clone(); return }
     // What was found for the last query stays up as far as it fits this one. The catalog's page goes.
     s.discover = DiscoverState { kind: if d.query.is_empty() { .All } else { d.kind }, skip: 0, more: false, query: text.clone(), items: [f.clone() for f in d.items if !d.query.is_empty() && f.has_words(words)], loading: s.can_ask(), asked: false, note: "", gen: d.gen + 1, ..d }
+    s.wall_scroll = 0.0
     let here = s.known_for(text)
     s.discover.add(here)
     if s.can_ask() { c.after(std.time.millis(SEARCH_PAUSE_MS), .GridAsk { gen: s.discover.gen }) }
@@ -1488,12 +1621,12 @@ fn AppState.heard_page(mut s: AppState, films: Vec<FilmCard>, more: bool, note: 
     if gen != s.discover.gen || skip != s.discover.skip || !s.discover.loading { return }
     s.discover.add(films)
     s.discover.loading = false
-    // The catalog didn't answer: the same page can be asked for again.
-    let missed = films.is_empty() && !note.is_empty()
+    // The catalog didn't answer, whatever the library had to show instead: the same page is still to come.
+    let missed = !note.is_empty()
     // A page can end early. Going on a whole page further would pass titles over.
     let came = if films.is_empty() { DISCOVER_PAGE } else { std.num.min(films.len(), DISCOVER_PAGE) }
     if !missed { s.discover.skip = if next > skip { next } else { skip + came } }
-    s.discover.more = more || (missed && skip > 0)
+    s.discover.more = more || missed
     s.discover.note = note.clone()
 }
 
@@ -1507,6 +1640,8 @@ fn AppState.heard_all(mut s: AppState, films: Vec<FilmCard>, note: str, gen: u64
     let words = words_of(query)
     s.discover.add([f.clone() for f in before if f.in_library && f.has_words(words)])
     s.discover.loading = false
+    // With something missing, Enter asks again.
+    s.discover.asked = note.is_empty()
     s.discover.note = note.clone()
 }
 
@@ -2078,7 +2213,10 @@ fn AppState.save_setup(mut s: AppState) {
         next.saving = true
         s.brain_url = clean_base(f.brain_url)
         s.brain = .Connecting
-        s.outbox.push(.Ask { ask: .Setup { form: f.clone() } })
+        // Whatever a try that is still out hears, it is no longer about this address.
+        s.looking = false
+        s.look_gen += 1
+        s.outbox.push(.Ask { ask: .Setup { form: f.clone(), gen: s.look_gen } })
     }
     s.setup = .Some(next)
 }
