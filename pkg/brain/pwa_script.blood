@@ -10,6 +10,11 @@ const memory = {
 };
 const el = (tag, text, props) => Object.assign(document.createElement(tag), { textContent: text ?? '' }, props);
 const wait = ms => new Promise(done => setTimeout(done, ms));
+/** Gives `work` a signal that aborts after `ms`. */
+const within = async (ms, work) => {
+  const limit = new AbortController(), timer = setTimeout(() => limit.abort(), ms);
+  try { return await work(limit.signal); } finally { clearTimeout(timer); }
+};
 const sentence = text => text.charAt(0).toUpperCase() + text.slice(1) + (/[.!?]$/.test(text) ? '' : '.');
 
 async function api(path, body, signal) {
@@ -99,8 +104,8 @@ function show(view) {
 let profile = memory.get('profile');
 const films = new Map();
 
-async function loadProfiles() {
-  const { profiles } = await api('/profiles');
+async function loadProfiles(signal) {
+  const { profiles } = await api('/profiles', undefined, signal);
   profiles.sort((a, b) => (a.kind === 'together') - (b.kind === 'together') || a.created_at - b.created_at);
   if (!profiles.some(p => p.id === profile)) profile = profiles.length ? profiles[0].id : null;
   $('profiles').replaceChildren(...profiles.map(p => {
@@ -116,13 +121,20 @@ async function loadProfiles() {
   }));
 }
 
-async function loadHome() {
+/** Counts the requests for Home, says which one is on screen, and when each profile last watched something. */
+let homes = 0, shown = 0;
+const lastSeen = new Map();
+/** Returns whether the answer was still wanted: not if the profile was switched, or a newer one came first. */
+async function loadHome(signal) {
   if (!profile) {
     fill($('shelf'), [], 'Add a profile in Keeno on the Mac to see your films here.');
     fill($('library'), [], 'Add a profile in Keeno on the Mac to see your films here.');
-    return;
+    return true;
   }
-  const home = await api('/home?profile_id=' + encodeURIComponent(profile));
+  const who = profile, nth = ++homes;
+  const home = await api('/home?profile_id=' + encodeURIComponent(who), undefined, signal);
+  if (who !== profile || nth < shown) return false;
+  shown = nth;
   const seen = new Set(), items = [];
   for (const item of [...home.shelves.flatMap(shelf => shelf.items), ...home.hero]) {
     films.set(item.id, item);
@@ -132,10 +144,15 @@ async function loadHome() {
   fill($('shelf'), items.slice(0, 12).map(item => row(item.title, line(item), 'Play', () => playOnMac(item))), 'Your library is empty. Add a folder or an addon in Keeno on the Mac.');
   fill($('library'), items.map(item => row(item.title, about(item), item.kind === 'series' ? 'Series' : '', () => pick(item))), 'Your library is empty. Add a folder or an addon in Keeno on the Mac.');
   const last = items.find(item => item.progress);
-  if (last && !now.live) {
-    const p = last.progress;
-    setNow({ media_id: last.id, episode_id: p.episode_id, position_sec: p.position_sec, duration_sec: p.duration_sec }, false);
+  if (!last) return true;
+  // Once the Mac has been heard of, only a later place is news, whoever watched. If the Mac started something since
+  // the last place, nobody says when, so there it takes one that is new for this profile too.
+  const p = last.progress, known = !now.live ? -1 : now.dated ? now.told : Math.max(now.told, lastSeen.get(who) ?? Infinity);
+  lastSeen.set(who, p.last_watched_at);
+  if (p.last_watched_at > known) {
+    setNow({ media_id: last.id, episode_id: p.episode_id, position_sec: p.position_sec, duration_sec: p.duration_sec, playing: isPlaying(), told: Math.max(now.told, p.last_watched_at), dated: true }, false);
   }
+  return true;
 }
 
 async function filmOf(id) {
@@ -145,8 +162,9 @@ async function filmOf(id) {
 
 // ---- remote
 
-/** What the Mac is doing, as far as it has said. `live` is false until the first event. */
-const now = { media_id: null, position_sec: 0, duration_sec: 0, playing: false, live: false, heard: 0 };
+/** What the Mac is doing, as far as it has said. `live` is false until the first event, `told` is the daemon's time
+ * of the latest position, and `dated` is false once the Mac was given something to play after that. */
+const now = { media_id: null, position_sec: 0, duration_sec: 0, playing: false, live: false, heard: 0, told: 0, dated: false };
 
 async function setNow(change, live) {
   Object.assign(now, change, { heard: Date.now() });
@@ -179,41 +197,106 @@ function drawNow() {
   $('now-bar').style.transform = 'scaleX(' + (now.duration_sec ? at / now.duration_sec : 0) + ')';
 }
 
-let listening = false;
+/** The connection that events come over, when anything last came, and when it was opened. */
+let line = null, heard = 0, opened = 0, redialing = 0, failures = 0;
+/** Whether the daemon beats. An older one doesn't. */
+let listening = false, beats = false;
+/** Whether events may have been missed, and whether that is being made up for. */
+let behind = false, catching = false;
+
+/**
+ * Sends an order for the Mac, once. Nobody knows what became of one that got no answer, so whoever pressed
+ * decides whether to press again, on a new connection. A button is answered at once. For a film, the daemon may
+ * first look it up online, twice for 5 s, and wait 5 s for the library: a limit below that would call lost what
+ * is still to come.
+ */
+const send = body => within(body.action ? 4000 : 20000, async signal => {
+  const pressed = Date.now();
+  let answer;
+  try { answer = await api('/remote/throw', body, signal); } catch (error) { if (!signal.aborted) throw error; }
+  if (answer) return answer;
+  // Not if another press has done so, or the daemon is only slow.
+  if (heard <= pressed) redial(true);
+  throw new Error('The Mac may not have got that. If nothing happened, press again');
+});
 async function order(body, done) {
-  const { listeners } = await api('/remote/throw', { target: 'mac', ...(profile ? { profile_id: profile } : {}), ...body });
+  const { listeners } = await send({ target: 'mac', ...(profile ? { profile_id: profile } : {}), ...body });
   if (listeners <= (listening ? 1 : 0)) say('Open Keeno on the Mac first. Nothing there is listening');
   else if (done) say(done);
 }
 const playOnMac = film => order({ media_id: film.id || film.media_id }, 'Sent ' + film.title + ' to the Mac');
 
+/**
+ * Gives up on the connection and opens another one: at once if somebody is waiting for it, and otherwise at a
+ * moment of this phone's own, so that they don't all load Home together from a daemon that has just started.
+ */
+function redial(atOnce) {
+  clearTimeout(redialing);
+  // One that held for a while broke off by chance.
+  failures = atOnce || (listening && Date.now() - opened > 5000) ? 0 : failures + 1;
+  if (line) line.close();
+  line = null;
+  listening = beats = false;
+  behind = true;
+  $('link').textContent = 'Offline';
+  $('link').classList.remove('on');
+  if (atOnce) connect(); else redialing = setTimeout(connect, (failures > 1 ? 2000 : 300) + Math.random() * 1000);
+}
+/** Loads what may have changed while nobody told this page. If that fails, the next beat tries again. */
+async function catchUp() {
+  if (!behind || catching) return;
+  const mine = line;
+  catching = true;
+  // The first try may be sent over a connection that is dead.
+  for (const ms of [4000, 15000]) {
+    try {
+      await within(ms, async signal => {
+        if (!$('profiles').children.length) await loadProfiles(signal);
+        if (await loadHome(signal) && line === mine) behind = false;
+      });
+      break;
+    } catch { /* once more */ }
+  }
+  catching = false;
+  if (line !== mine && listening) catchUp();
+}
+/**
+ * Gives up on a connection that is quiet for 20 s though the daemon beats every 15, or that doesn't open. The
+ * browser may have put the call on an old one that is dead, so the first limit is short.
+ */
+function checkLine() {
+  const patience = listening ? beats ? 20000 : Infinity : Math.min(3000 * (failures + 1), 12000);
+  if (line && !document.hidden && Date.now() - heard > patience) redial(false);
+}
+/** A phone that slept, or was out of reach, doesn't wait to find out. */
+function wake() { if (!document.hidden && (!line || Date.now() - heard > 20000)) redial(true); }
+
 function connect() {
-  const events = new EventSource('/api/v1/events');
-  const on = (name, act) => events.addEventListener(name, event => { try { act(JSON.parse(event.data)); } catch { /* not for this version */ } });
+  const events = line = new EventSource('/api/v1/events');
+  heard = Date.now();
+  const on = (name, act) => events.addEventListener(name, event => { heard = Date.now(); try { act(JSON.parse(event.data)); } catch { /* not for this version */ } });
   events.onopen = () => {
     listening = true;
+    heard = opened = Date.now();
+    catchUp();
     $('link').textContent = 'Live';
     $('link').classList.add('on');
   };
-  events.onerror = () => {
-    listening = false;
-    $('link').textContent = 'Offline';
-    $('link').classList.remove('on');
-    // A browser retries a dropped connection by itself, but not one that was refused.
-    if (events.readyState === EventSource.CLOSED) setTimeout(connect, 5000);
-  };
+  // Not left to the browser, which tries again after three seconds, and never if it was refused.
+  events.onerror = () => redial(false);
+  on('beat', () => { beats = true; catchUp(); });
   on('watch_progress', e => {
     const moved = e.media_id !== now.media_id || e.position_sec !== now.position_sec;
-    setNow({ media_id: e.media_id, episode_id: e.episode_id, position_sec: e.position_sec, duration_sec: e.duration_sec, playing: moved && !e.completed }, true);
+    setNow({ media_id: e.media_id, episode_id: e.episode_id, position_sec: e.position_sec, duration_sec: e.duration_sec, playing: moved && !e.completed, told: Math.max(now.told, e.watched_at), dated: true }, true);
   });
-  on('now_playing', e => setNow({ media_id: e.media_id, episode_id: e.episode_id, position_sec: 0, duration_sec: 0, playing: true }, true));
+  on('now_playing', e => setNow({ media_id: e.media_id, episode_id: e.episode_id, position_sec: 0, duration_sec: 0, playing: true, dated: false }, true));
   on('remote_command', e => {
     const at = isPlaying() ? now.position_sec + (Date.now() - now.heard) / 1000 : now.position_sec;
     if (e.command === 'pause') setNow({ position_sec: at, playing: false }, true);
     if (e.command === 'play') setNow({ playing: true }, true);
     // However long ago the player was last heard of.
     if (e.command === 'toggle_pause') setNow({ position_sec: now.playing ? now.position_sec + (Date.now() - now.heard) / 1000 : now.position_sec, playing: !now.playing }, true);
-    if (e.command === 'throw' && e.media_id) setNow({ media_id: e.media_id, episode_id: e.episode_id, ...(e.media_id === now.media_id ? {} : { position_sec: 0, duration_sec: 0 }), playing: true }, true);
+    if (e.command === 'throw' && e.media_id) setNow({ media_id: e.media_id, episode_id: e.episode_id, ...(e.media_id === now.media_id ? {} : { position_sec: 0, duration_sec: 0 }), playing: true, dated: false }, true);
     if (e.command === 'seek') setNow({ position_sec: Math.max(0, at + e.seek_by_sec) }, now.live);
     if (e.command === 'audio_preset') choose($('clarity'), $('clarity').querySelector('[data-preset=' + e.audio_preset + ']'));
   });
@@ -501,7 +584,8 @@ let hlsGen = 0;
 const canPlay = () => video.canPlayType('application/vnd.apple.mpegurl') !== '';
 
 async function pick(film) {
-  watching = { film };
+  // The same film opened again is another page: answers for the first one aren't for it.
+  const here = watching = { film };
   $('watch-title').textContent = film.title;
   $('watch-lead').textContent = about(film);
   $('sources').hidden = false;
@@ -509,21 +593,77 @@ async function pick(film) {
   $('ways-note').textContent = '';
   $('view-watch').scrollTop = 0;
   const dossier = await api('/media/' + encodeURIComponent(film.id));
-  if (!watching || watching.film !== film) return;
+  if (watching !== here) return;
+  here.tongue = dossier.original_language || 'en';
   const episodes = new Map(dossier.episodes.map(e => [e.id, 'S' + e.season + ' E' + e.episode + ' · ' + e.title]));
   const picture = file => (file.width >= 3800 ? '4K' : file.width >= 1900 ? '1080p' : file.height ? file.height + 'p' : '') + (file.video_codec ? ' ' + file.video_codec.toUpperCase() : '');
   const rows = dossier.local_files.map(file => row(episodes.get(file.episode_id) || 'On this Mac', picture(file).trim(), 'Watch', () => watch({ local_file_id: file.id }, 0)));
-  if (film.kind !== 'series') rows.push(row('Look for streams', 'TorBox and your addons', 'Search', () => search(film)));
+  if (film.kind !== 'series') rows.push(row('Look for streams', 'TorBox and your addons', 'Search', () => look(film)));
   fill($('ways'), rows, 'No episode of this series is on the Mac.');
   if (dossier.local_files.some(file => file.video_codec === 'hevc')) $('ways-note').textContent = 'An iPhone plays only the sound of an HEVC file. H264 plays in full.';
 }
-async function search(film) {
+const canWatch = s => s.playable && s.instant && s.watch_here_ready;
+/** Whether nothing a slow source adds could be better but for the finer points. A copy on the SSD always comes first. */
+const isTop = (s, tongue) => s.source === 'ssd_cache' || ((s.width >= 1920 || s.height >= 1080) && s.quality !== 'cam' && (s.multi_audio || !s.languages.length || s.languages.includes(tongue)));
+const offer = s => row(s.summary || s.title, s.title, 'Watch', () => watch({ stream_token: s.token }, 0));
+
+/**
+ * Shows every stream once all sources have answered. If that takes a while, shows those that are there as soon
+ * as a good one is, below the rows that are there already. From then on rows are only added at the end, so that
+ * a tap never lands on another version than the one that was there.
+ */
+async function look(film) {
+  const here = watching, timer = offerEarly(film, here);
+  // Searched again: what the last search added goes now, not when somebody is about to tap on it.
+  if (here.early) $('ways').replaceChildren(...here.rows);
+  here.early = null;
+  here.listed = false;
+  try { await search(here); } catch (error) {
+    if (watching === here) $('ways-note').textContent = '';
+    throw error;
+  } finally {
+    here.listed = true;
+    clearTimeout(timer);
+  }
+}
+let asking = false;
+/** Sources that all answer within a second are asked once, or show their whole list first. */
+function offerEarly(film, here) {
+  const begun = Date.now();
+  return setTimeout(async () => {
+    // One at a time, as each keeps the daemon busy for as long as no source answers.
+    if (asking) return;
+    asking = true;
+    const answer = await api('/streams/resolve', { media_id: film.id, client_caps: { max_width: 1920, max_height: 1080, supports_hevc: false, supports_av1: false } }).catch(() => null);
+    asking = false;
+    // The files on the Mac have their rows already.
+    const some = answer ? answer.streams.filter(s => canWatch(s) && s.source !== 'local').slice(0, 12) : [];
+    if (!some.length || !isTop(some[0], here.tongue)) return;
+    if (some[0].source !== 'ssd_cache') await wait(begun + 1000 - Date.now());
+    if (here.listed || here.early || watching !== here) return;
+    here.early = some;
+    here.rows = [...$('ways').children];
+    $('ways').append(...some.map(offer));
+    $('ways-note').textContent = 'Still asking the other sources';
+  }, 500);
+}
+async function search(here) {
   $('ways-note').textContent = 'Looking for streams';
-  const answer = await api('/streams/resolve', { media_id: film.id, fast: false, client_caps: { max_width: 1920, max_height: 1080, supports_hevc: false, supports_av1: false } });
-  if (!watching || watching.film !== film) return;
-  const some = answer.streams.filter(s => s.playable && s.instant && s.watch_here_ready).slice(0, 12);
+  const answer = await api('/streams/resolve', { media_id: here.film.id, fast: false, fresh: true, client_caps: { max_width: 1920, max_height: 1080, supports_hevc: false, supports_av1: false } });
+  if (watching !== here) return;
+  const some = answer.streams.filter(canWatch).slice(0, 12), { early } = here;
+  if (early) {
+    const more = some.filter(s => s.source !== 'local' && !early.some(e => e.token === s.token));
+    early.push(...more);
+    $('ways').append(...more.map(offer));
+    $('ways-note').textContent = more.length ? more.length + ' more added at the end of the list' : '';
+    return;
+  }
+  // Two presses on Search make two lists, and the first one stays.
+  if (here.whole) return;
+  here.whole = some.length > 0;
   $('ways-note').textContent = some.length ? '' : 'No stream that a phone can play is ready.';
-  if (some.length) $('ways').replaceChildren(...some.map(s => row(s.summary || s.title, s.title, 'Watch', () => watch({ stream_token: s.token }, 0))));
+  if (some.length) $('ways').replaceChildren(...some.map(offer));
 }
 const endSession = id => fetch('/api/v1/hls/' + id, { method: 'DELETE', keepalive: true }).catch(() => {});
 
@@ -541,12 +681,13 @@ async function watch(source, from) {
     const made = await api('/hls/start', { ...source, audio_preset: preset, start_sec: start });
     if (isOvertaken()) return void await endSession(made.session_id);
     session = { id: made.session_id, playlist: made.playlist };
-    for (let tries = 0; tries < 80; tries++) {
+    // The first seconds are usually ready within one or two, so it asks more often at first. 40 s in all.
+    for (let tries = 0; tries < 120; tries++) {
       const reply = await fetch(made.playlist).catch(() => null);
       if (isOvertaken()) return;
       if (reply && reply.ok) return play(made.playlist);
       if (reply && reply.status !== 503) throw new Error('That film can not be watched here');
-      await wait(500);
+      await wait(tries < 50 ? 100 : 500);
       if (isOvertaken()) return;
     }
     throw new Error('The film took too long to get ready');
@@ -618,7 +759,9 @@ addEventListener('keydown', event => {
   if (event.key === 'ArrowRight') answer(true);
 });
 swipeable($('card'));
-setInterval(drawNow, 1000);
+setInterval(() => { drawNow(); checkLine(); }, 1000);
+document.addEventListener('visibilitychange', wake);
+addEventListener('online', wake);
 
 // Read before `show` writes the address anew.
 const invited = new URLSearchParams(location.search).get('room');
@@ -629,7 +772,7 @@ connect();
   try {
     await loadProfiles();
     await loadHome();
-  } catch (error) { say(error.message); }
+  } catch (error) { behind = true; say(error.message); }
   // Not if a room was opened or joined in the meantime.
   if (invited && gen === roomGen) await enter(invited).catch(error => say(error.status === 404 ? 'That room has ended' : error.message));
 })();

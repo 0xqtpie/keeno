@@ -352,3 +352,108 @@ test "because-you-watched rows follow the latest watches, stop at three, and sha
     assert ids(rows[1].items) == ["next3"]
     assert ids(rows[2].items) == ["next2"]
 }
+
+/// The "Because You Watched" rows by trying every candidate for every seed, which is what
+/// `build_shelves` must match however it gets there.
+priv fn plain_rows(p: Profile) -> Vec<RecShelf> {
+    let rows: Vec<RecShelf> = []
+    let standing = standings(p.signals)
+    let ranked = candidates(p.catalog, standing)
+    let used: Set<str> = []
+    for at in seed_titles(p.catalog, p.signals, standing) {
+        if rows.len() >= MAX_SEED_SHELVES { break }
+        let seed = p.catalog[at]
+        let items: Vec<ScoredTitle> = []
+        for c in ranked {
+            if c.comfort || used.contains(c.scored.media_id) { continue }
+            if tie_to_seed(seed, p.catalog[c.at], c) is .Some(item) { items.push(item.clone()) }
+        }
+        items.sort_by { a, b => rank(a, b) }
+        items.truncate(p.limit)
+        for item in items { let _ = used.insert(item.media_id.clone()) }
+        push_shelf(mut rows, .BecauseYouWatched, "Because You Watched ${seed.title}", .Some(seed.media_id.clone()), items, p.limit)
+    }
+    rows
+}
+
+priv fn seed_rows(p: Profile) -> Vec<RecShelf> {
+    [s.clone() for s in build_shelves(p.catalog, p.signals, p.partner, p.limit) if s.kind == .BecauseYouWatched]
+}
+
+priv fn same_rows(a: Vec<RecShelf>, b: Vec<RecShelf>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].title != b[i].title || a[i].seed_media_id != b[i].seed_media_id || !same_items(a[i].items, b[i].items) { return false }
+    }
+    true
+}
+
+/// A drawn profile with many watched titles and little known about any title, so that most seeds find nothing.
+priv fn draw_sparse_profile(mut t: std.Tape) -> Profile {
+    let catalog: Vec<CatalogTitle> = []
+    let signals: Vec<WatchSignal> = []
+    let names = 2 + t.pick(8)
+    for i in 0..t.pick(30) {
+        let title = film("m$i")
+        for _ in 0..t.pick(3) { title.genres.push("n${t.pick(names)}") }
+        for _ in 0..t.pick(3) { title.keywords.push("n${t.pick(names)}") }
+        if t.pick(6) == 0 { title.directors.push("n${t.pick(names)}") }
+        if t.pick(8) == 0 { title.similar_ids.push("m${t.pick(32)}") }
+        catalog.push(title)
+        if t.bool() {
+            signals.push(WatchSignal { play_count: 1 + (t.pick(5) / 4).to_u32(), last_watched_sec: t.int_span(0, 40), ..seen("m$i") })
+        }
+    }
+    Profile { catalog, signals, partner: [], limit: 1 + t.pick(3) }
+}
+
+test "because-you-watched rows are the ones that trying every candidate for every seed gives" {
+    verify.property(name: "plain_rows", seed: 690, trials: 300) { mut t =>
+        let p = draw_profile(mut t)
+        p.limit == 0 || same_rows(seed_rows(p), plain_rows(p))
+    }
+    verify.property(name: "plain_rows_sparse", seed: 691, trials: 600) { mut t =>
+        let p = draw_sparse_profile(mut t)
+        same_rows(seed_rows(p), plain_rows(p))
+    }
+}
+
+test "a seed that finds nothing never hides a later one, whatever ties that one" {
+    let blank = film("blank")
+    let ties: Vec<(CatalogTitle, CatalogTitle)> = [
+        (CatalogTitle { directors: ["Mann"], ..film("seed") }, CatalogTitle { directors: ["Mann"], ..film("next") })
+        (CatalogTitle { genres: ["Crime", "Drama"], ..film("seed") }, CatalogTitle { genres: ["Drama", "Crime"], ..film("next") })
+        (CatalogTitle { keywords: ["heist", "night"], ..film("seed") }, CatalogTitle { keywords: ["night", "heist"], ..film("next") })
+        (CatalogTitle { genres: ["Crime"], keywords: ["heist"], ..film("seed") }, CatalogTitle { genres: ["Crime"], keywords: ["heist"], ..film("next") })
+        (CatalogTitle { similar_ids: ["next"], ..film("seed") }, film("next"))
+        (film("seed"), CatalogTitle { similar_ids: ["seed"], ..film("next") })
+    ]
+    for (seed, next) in ties {
+        let signals: Vec<WatchSignal> = [WatchSignal { last_watched_sec: 2, ..seen("blank") }, WatchSignal { last_watched_sec: 1, ..seen("seed") }]
+        let rows = [s.clone() for s in build_shelves([blank.clone(), seed.clone(), next.clone()], signals, [], 10) if s.kind == .BecauseYouWatched]
+        assert rows.len() == 1
+        assert rows[0].seed_media_id == .Some("seed")
+        assert ids(rows[0].items) == ["next"]
+    }
+}
+
+/// About four times what 2,000 titles need. Trying every candidate for every seed goes far past it.
+@budget(max_steps: 60_000_000)
+priv fn rows_within_budget(catalog: Vec<CatalogTitle>, signals: Vec<WatchSignal>) -> u64 { build_shelves(catalog, signals, [], 20).len() }
+
+test "work grows with the library, not with its square, when nothing ties titles together" {
+    // Nothing known; one genre in common; genres nobody shares; one candidate every seed is tied to.
+    for shape in 0..4u64 {
+        let catalog: Vec<CatalogTitle> = []
+        let signals: Vec<WatchSignal> = []
+        for i in 0..2_000u64 {
+            let title = film("m$i")
+            if shape == 1 { title.genres.push("Drama") }
+            if shape == 2 { title.genres = ["g$i", "h$i"] }
+            if shape == 3 && (i == 0 || i % 2 == 1) { title.directors.push("Mann") }
+            catalog.push(title)
+            if i % 2 == 1 { signals.push(WatchSignal { last_watched_sec: i.to_i64(), ..seen("m$i") }) }
+        }
+        assert rows_within_budget(catalog, signals) == (if shape == 3 { 1 } else { 0 })
+    }
+}
