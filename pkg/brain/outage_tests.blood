@@ -7,6 +7,8 @@ priv const REFUSES: u64 = 1
 priv const HANGS: u64 = 2
 /// Films take longer than a quick failure, and series fail at once.
 priv const LIMPS: u64 = 3
+/// Every answer takes four seconds: whoever waits less gets none. The test doesn't wait for it.
+priv const PLODS: u64 = 4
 
 /// A Cinemeta that finds one film and one series whatever it is asked, or fails as `mode` says. When it
 /// hangs, a request takes as long as it allows. `sent` counts requests.
@@ -19,6 +21,7 @@ priv layer Moody(move mode: std.sync.Shared<std.sync.Atomic<u64>>, move sent: st
             let _ = try std.tasks.sleep(std.time.millis(req.timeout_ms.to_i64()))
             fail .TimedOut
         }
+        if now == PLODS && req.timeout_ms < 4_000 { fail .TimedOut }
         let is_film = std.Redacted.expose(req.url).contains("/movie/")
         if now == LIMPS {
             if !is_film { return keeno.net.Response { status: 503, body: [] } }
@@ -105,6 +108,32 @@ test "an outage costs one search its wait, and searching again afterwards finds 
         defer State.close(move state)
         go_through_an_outage(impatient(temp.path(), 600), state, mode, sent)?
     }
+}
+
+priv fn plod(config: Config, state: State) needs { Services } fails { std.Malformed, std.json.Bad, http.RouteConflict } {
+    provide { ApiOver(config, state) } {
+        provide { keeno.brain.server.ApiExchange } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            assert search_for(server, "heat")? == (true, true) && discover(server, "")?.note is .None
+        }
+    }
+}
+
+test "a catalog that takes four seconds for every answer still counts" {
+    let mode = std.sync.Shared.new_atomic<u64>(PLODS)
+    defer std.sync.Shared.release_atomic(move mode)
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    provide { Bench, Moody(mode.share(), sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-slow")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let state = State.new()
+        defer State.close(move state)
+        plod(online(temp.path()), state)?
+    }
+    // The second half of a page gets what the first left, so that the client is still there for it.
+    assert time_left_ms(5_000, 0) == 5_000 && time_left_ms(5_000, 4_000_000_000) == 4_000 && time_left_ms(5_000, 60_000_000_000) == 1_000 && time_left_ms(600, 0) == 600
 }
 
 /// Whether a list came that takes `ms` and then is there or isn't. `.None` if nobody asked.
