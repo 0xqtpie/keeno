@@ -33,11 +33,13 @@ typedef enum {
 // `headers` is a run of fields, name then value for each header; a field is its length as a
 // little-endian u32, then its bytes. `timeout_ms` bounds the whole exchange, redirects and body
 // included. `max_bytes` bounds the body after decompression. With `follow_redirects` 0, a redirect is
-// never followed: it is the response, and its target can be read as the location.
+// never followed: it is the response, and its target can be read as the location. Requests with
+// `is_slow` share no connections with the others.
 keeno_https_request *keeno_https_start(int32_t method, const uint8_t *url, size_t url_len,
                                        const uint8_t *headers, size_t headers_len,
                                        const uint8_t *body, size_t body_len, uint32_t timeout_ms,
-                                       uint64_t max_bytes, int32_t follow_redirects);
+                                       uint64_t max_bytes, int32_t follow_redirects,
+                                       int32_t is_slow);
 
 // Waits up to `slice_ms` and returns a `keeno_https_outcome`. Once it isn't PENDING it is final.
 int32_t keeno_https_wait(keeno_https_request *request, uint32_t slice_ms);

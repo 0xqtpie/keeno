@@ -1,0 +1,302 @@
+/// Many clients at once, some of which leave early, and a picture host that is slow, refuses, or never
+/// answers. Every request gets one answer, and afterwards no worker and no turn to download is missing.
+/// Nothing leaves the machine.
+namespace keeno.brain.api
+
+/// What the picture host has to do. Those that are held go on until `is_open`.
+@derive(Copy)
+priv struct Traffic { now: u64 = 0, most: u64 = 0, started: u64 = 0, is_open: bool = false }
+
+priv fn traffic_of(host: std.sync.Shared<std.sync.Mutex<Traffic>>) -> Traffic { std.sync.Shared.with_mutex(host, { mut t => t }) }
+
+priv fn hold(host: std.sync.Shared<std.sync.Mutex<Traffic>>, held: bool) { std.sync.Shared.with_mutex(host, { mut t => t.is_open = !held; t.most = t.now }) }
+
+/// What becomes of a title's pictures is the first digit of its number, after `tt9`.
+priv const QUICK: u64 = 0
+priv const SLOW: u64 = 1
+priv const REFUSED: u64 = 2
+priv const BROKEN: u64 = 3
+priv const HANGS: u64 = 4
+priv const HELD: u64 = 5
+
+/// Path of a picture, by its fate and a number below 1000.
+priv fn picture_path(fate: u64, n: u64) -> str { "/api/v1/art/imdb%3Att9${fate * 1_000 + n + 10_000}/poster_md" }
+
+priv layer MoodyHost(move picture: Vec<u8>, move host: std.sync.Shared<std.sync.Mutex<Traffic>>): keeno.net.HttpsClient needs { std.tasks.Tasks } {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        let url = req.url.expose()
+        if !url.contains("images.metahub.space") {
+            let after = url.split_once("/movie/") ?? return keeno.net.Response { status: 404, body: [] }
+            let id = (after.after.split_once(".") ?? fail .InvalidUrl).before
+            let meta = "{\"meta\":{\"id\":\"$id\",\"name\":\"A film\",\"poster\":\"https://images.metahub.space/poster/small/$id/img\"}}"
+            return keeno.net.Response { status: 200, body: std.bytes.of_str(meta) }
+        }
+        let number = std.num.parse_u64((url.split_once("/tt91") ?? fail .InvalidUrl).after[..4]) ?? fail .InvalidUrl
+        std.sync.Shared.with_mutex(host, { mut t => t.now += 1; t.started += 1; t.most = std.num.max(t.most, t.now) })
+        defer std.sync.Shared.with_mutex(host, { mut t => t.now -= 1 })
+        let fate = number / 1_000
+        if fate == REFUSED { fail .Unreachable }
+        if fate == BROKEN { return keeno.net.Response { status: 200, body: b"not a picture" } }
+        if fate == SLOW { std.tasks.sleep(std.time.millis(40)) catch { std.tasks.Cancelled {} => fail .TimedOut } }
+        if fate == HANGS { std.tasks.sleep(std.time.millis(150)) catch { std.tasks.Cancelled {} => fail .TimedOut }; fail .TimedOut }
+        while fate == HELD && !traffic_of(host).is_open { std.tasks.sleep(std.time.millis(2)) catch { std.tasks.Cancelled {} => fail .TimedOut } }
+        keeno.net.Response { status: 200, body: picture.clone() }
+    }
+}
+
+/// The statuses of the answers in `seen`, which has to hold nothing but whole answers.
+priv fn statuses(seen: [u8]) -> Vec<str> fails { std.Malformed } {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < seen.len() {
+        let end = at
+        while end + 4 <= seen.len() && seen[end..end + 4] != b"\r\n\r\n" { end += 1 }
+        if end + 4 > seen.len() { fail std.Malformed { at } }
+        let head = std.bytes.to_str(seen[at..end])?
+        if !head.starts_with("HTTP/1.1 ") { fail std.Malformed { at } }
+        out.push(head[9..12].clone())
+        let length: u64 = 0
+        for line in head.lines() {
+            if (try line.lower().strip_prefix("content-length: ")) is .Ok(n) { length = std.num.parse_u64(n.trim()) ?? fail std.Malformed { at } }
+        }
+        at = end + 4 + length
+    }
+    if at != seen.len() { fail std.Malformed { at } }
+    out
+}
+
+/// Reads until the server closes the connection. False if it doesn't in `within_ms`, or breaks it off.
+priv fn read_to_end(fd: std.os.Fd, mut seen: std.bytes.Bytes, within_ms: u64) -> bool needs { std.sys.Clock, std.sys.Net } {
+    let deadline = std.sys.Clock.now() + within_ms * 1_000_000
+    while std.sys.Clock.now() < deadline {
+        let got: u64 = std.sys.Net.recv_upto(fd, mut seen, 65_536) catch {
+            io => if io.kind is .WouldBlock { std.sys.Clock.sleep(std.time.millis(1)); continue } else { return false }
+        }
+        if got == 0 { return true }
+    }
+    false
+}
+
+/// A connection on which `text` was sent.
+priv fn send_all(port: u16, text: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = connect(port)?
+    std.sys.Net.send(fd, text) catch { io => { std.sys.Net.close_quiet(move fd); fail io } }
+    std.sys.Net.set_nonblocking(fd, true) catch { io => { std.sys.Net.close_quiet(move fd); fail io } }
+    move fd
+}
+
+priv fn request(target: str, is_last: bool) -> str {
+    "GET $target HTTP/1.1\r\nHost: localhost\r\n${if is_last { "Connection: close\r\n" } else { "" }}\r\n"
+}
+
+/// Something to ask for, and the statuses that may answer it.
+priv fn any_request(mut rng: std.rand.Rng) -> (str, str) {
+    let n = rng.below(12)
+    match rng.below(10) {
+        0 => ("/api/v1/home?profile_id=ada", "200")
+        1 => (picture_path(QUICK, 999), "200")
+        2 => ("${picture_path(QUICK, 999)}?cached=1", "200")
+        3 => ("/api/v1/art/imdb%3Att9/huge", "400")
+        4 => ("${picture_path(SLOW, n)}?cached=1", "200 204")
+        5 => ("${picture_path(HANGS, n)}?cached=1", "204 404")
+        6 => (picture_path(QUICK, n), "200")
+        7 => (picture_path(SLOW, n), "200")
+        8 => (picture_path([REFUSED, BROKEN][rng.below(2)], n), "404")
+        _ => (picture_path(HANGS, n), "404")
+    }
+}
+
+/// One client: up to four requests on one connection, sent together. Three in ten leave early, each at
+/// another stage. Returns what went wrong, or nothing.
+priv fn visit(port: u16, seed: u64) -> str needs { std.sys.Clock, std.sys.Net } {
+    let rng = std.rand.seeded(seed)
+    let text = ""
+    let allowed: Vec<str> = []
+    let count = 1 + rng.below(4)
+    for i in 0..count {
+        let (target, statuses) = any_request(mut rng)
+        text.push(request(target, i + 1 == count))
+        allowed.push(statuses)
+    }
+    let stage = rng.below(10)
+    // In the middle of a request, too.
+    if stage == 0 { text = text[..rng.below(text.len())].clone() }
+    let fd = send_all(port, text) catch { io => return "seed $seed: ${io.kind}" }
+    defer std.sys.Net.close_quiet(move fd)
+    let seen = std.bytes.Bytes.new()
+    if stage < 2 { std.sys.Clock.sleep(std.time.millis(rng.below(60).to_i64())); return "" }
+    if stage == 2 { let _ = read_to_end(fd, mut seen, rng.below(60)); return "" }
+    if !read_to_end(fd, mut seen, 20_000) { return "seed $seed: no end after ${seen.len()} bytes" }
+    let got = statuses(seen.view_of()) catch { std.Malformed { .. } => return "seed $seed: half an answer" }
+    if got.len() != count { return "seed $seed: $count requests, ${got.len()} answers" }
+    for i in 0..count { if !allowed[i].contains(got[i]) { return "seed $seed: ${got[i]} instead of ${allowed[i]}" } }
+    ""
+}
+
+/// Asks for `count` pictures at once that the host holds back, from the `first` on. They may come once
+/// `turned_away` of them were, all downloads are taken, and `meanwhile` is done. Returns what came of them.
+priv fn ask_held(port: u16, host: std.sync.Shared<std.sync.Mutex<Traffic>>, first: u64, count: u64, turned_away: u64, meanwhile: () -> str) -> str needs { std.sys.Clock, std.sys.Net } {
+    hold(host, true)
+    let open = Vec.new_linear<std.os.Fd>()
+    for i in 0..count {
+        let sent = try send_all(port, request(picture_path(HELD, first + i), true))
+        if move sent is .Ok(fd) { open.push_linear(move fd) }
+    }
+    let result = if open.len() == count { await_held(open, host, turned_away, meanwhile) } else { "no connection" }
+    open.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    result
+}
+
+/// The rest of [[ask_held]], once the requests are sent.
+priv fn await_held(open: Vec<std.os.Fd>, host: std.sync.Shared<std.sync.Mutex<Traffic>>, turned_away: u64, meanwhile: () -> str) -> str needs { std.sys.Clock, std.sys.Net } {
+    let count = open.len()
+    let seen: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new() for _ in 0..count]
+    // Those for whom there is no room hear it at once.
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    let early: u64 = 0
+    while early < turned_away || traffic_of(host).now < MAX_DOWNLOADS {
+        if std.sys.Clock.now() > deadline { return "$early turned away, ${traffic_of(host).now} downloads" }
+        early = 0
+        for i in 0..count { let _ = std.sys.Net.recv_upto(open[i], mut seen[i], 65_536) ?? 0; if !seen[i].is_empty() { early += 1 } }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    let wrong = meanwhile()
+    hold(host, false)
+    if !wrong.is_empty() { return wrong }
+    let (good, busy): (u64, u64) = (0, 0)
+    for i in 0..count {
+        if !read_to_end(open[i], mut seen[i], 20_000) { return "no end" }
+        let got = statuses(seen[i].view_of()) catch { std.Malformed { .. } => return "half an answer" }
+        if got == ["200"] { good += 1 } else if got == ["503"] { busy += 1 } else { return "answered $got" }
+    }
+    if traffic_of(host).most > MAX_DOWNLOADS { return "${traffic_of(host).most} downloads at once" }
+    "$good came, $busy turned away"
+}
+
+/// Everything in turn. Returns the first thing that went wrong, or "ok".
+priv fn storm(port: u16, host: std.sync.Shared<std.sync.Mutex<Traffic>>) -> str needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    if !ask(port, "GET", "${picture_path(QUICK, 999)}", "").starts_with("the server sent something other") { return "the first picture didn't come" }
+    for wrong in std.tasks.for_n_bounded(300, 12, { i => visit(port, 7_000 + i) }) { if !wrong.is_empty() { return wrong.clone() } }
+    // More than there is room for: 64 wait, and the rest are turned away.
+    let full = ask_held(port, host, 0, 100, 36, { => "" })
+    if full != "64 came, 36 turned away" { return "a full queue: $full" }
+    // Fifteen that need a download leave the last worker for everybody else. If the storm had cost a
+    // worker or a turn to download, there would be none.
+    let rest = ask_held(port, host, 200, 15, 0, { =>
+        if !ask(port, "GET", "/api/v1/home?profile_id=ada", "").starts_with("HTTP/1.1 200") { return "no Home while pictures download" }
+        if !ask(port, "GET", "${picture_path(HELD, 214)}?cached=1", "").starts_with("HTTP/1.1 204") { return "no word on a picture that isn't here yet" }
+        ""
+    })
+    if rest != "15 came, 0 turned away" { return "after the storm: $rest" }
+    "ok"
+}
+
+@timeout(ms: 90000)
+test "every request in a storm gets one answer, and no worker or download is lost" {
+    let host = std.sync.Shared.new_mutex(Traffic {})
+    defer std.sync.Shared.release_mutex(move host)
+    provide { Bench, MoodyHost(red_png(40, 60), host.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-storm")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_channel(temp.path())?
+        let signals = std.sys.Signals.open([])?
+        defer { signals.close() ?? () }
+        let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
+        let port = bound.port()
+        let outcome: str = scope {
+            let token = std.tasks.scope_token()
+            let client = fork { let result = storm(port, host); std.tasks.CancelToken.cancel(token); result }
+            let _ = try (move bound).serve(Config { enable_cinemeta: true, ..config_for(temp.path()) }, signals)
+            match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => "the client task died" }
+        }
+        assert outcome == "ok"
+    }
+}
+
+/// Thirty clients of a brain that stops at some moment, when this says so on `stop`. Returns how many connections ended as they should:
+/// with one whole answer or none.
+priv fn interrupted(port: u16, seed: u64, stop: std.sync.Channel<u64>) -> u64 needs { std.sys.Clock, std.sys.Net } {
+    let rng = std.rand.seeded(seed)
+    let open = Vec.new_linear<std.os.Fd>()
+    for i in 0..30 {
+        let target = if i % 3 == 0 { picture_path(HELD, seed * 30 + i) } else { any_request(mut rng).0 }
+        let sent = try send_all(port, request(target, true))
+        if move sent is .Ok(fd) { open.push_linear(move fd) }
+    }
+    std.sys.Clock.sleep(std.time.millis(rng.below(80).to_i64()))
+    let _ = stop.send(seed)
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    let good: u64 = 0
+    for i in 0..open.len() {
+        let seen = std.bytes.Bytes.new()
+        // The brain may break a connection off, but not leave it open.
+        let _ = read_to_end(open[i], mut seen, 10_000)
+        let answers = try statuses(seen.view_of())
+        if std.sys.Clock.now() < deadline && answers is .Ok(got) && got.len() <= 1 { good += 1 }
+    }
+    open.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    good
+}
+
+/// Serves until those clients say stop, and returns what [[interrupted]] does.
+priv fn serve_interrupted(dir: str, seed: u64) -> u64 needs { Services, std.os.Libc, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([])?
+    defer { signals.close() ?? () }
+    let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
+    let port = bound.port()
+    let stop = std.sync.Channel.unbounded<u64>()
+    defer std.sync.Channel.release(move stop)
+    let ended: u64 = 0
+    scope {
+        let token = std.tasks.scope_token()
+        let client = fork { interrupted(port, seed, stop) }
+        let stopper = fork { let _ = try stop.recv(); std.tasks.CancelToken.cancel(token) }
+        let _ = try (move bound).serve(Config { enable_cinemeta: true, ..config_for(dir) }, signals)
+        let _ = (move stopper).join()
+        ended = std.tasks.Task.join(move client).ok() ?? 0
+    }
+    ended
+}
+
+@timeout(ms: 60000)
+test "a brain that stops in the middle of a storm ends every connection" {
+    let host = std.sync.Shared.new_mutex(Traffic {})
+    defer std.sync.Shared.release_mutex(move host)
+    provide { Bench, MoodyHost(red_png(40, 60), host.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-storm")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_channel(temp.path())?
+        for seed in 0..6u64 { assert serve_interrupted(temp.path(), seed)? == 30 }
+    }
+}
+
+/// Waits until as many pictures are being downloaded as may be. False after ten seconds.
+priv fn are_all_taken(host: std.sync.Shared<std.sync.Mutex<Traffic>>) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < deadline {
+        if traffic_of(host).now == MAX_DOWNLOADS { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+test "a brain that stops finishes the downloads under way and starts no others" {
+    let host = std.sync.Shared.new_mutex(Traffic {})
+    defer std.sync.Shared.release_mutex(move host)
+    provide { Bench, MoodyHost(red_png(40, 60), host.share()) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-storm")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let config = Config { enable_cinemeta: true, ..config_for(temp.path()) }
+        let state = State.new()
+        defer State.close(move state)
+        let came: Vec<bool> = scope {
+            let all = fork { std.tasks.for_n_bounded(12, 12, { i => fetch_art(config, state, "imdb:tt9${15_000 + i}", .PosterMd) }) }
+            assert are_all_taken(host)
+            state.catalog.stop_downloads()
+            hold(host, false)
+            (move all).join_ok()
+        }
+        assert [x for x in came if x].len() == MAX_DOWNLOADS
+        assert traffic_of(host).started == MAX_DOWNLOADS
+    }
+}

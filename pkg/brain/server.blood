@@ -2,22 +2,17 @@
 ///
 /// One reactor thread owns every socket and the live event streams. Each other request goes to a
 /// pool of workers, because it reads the database, the disk or the internet, and one slow addon
-/// must not stall everybody's event streams. Pictures that have to be downloaded go on to
-/// workers of their own, so that a slow picture host doesn't stall everything else either.
+/// must not stall everybody's event streams.
 namespace keeno.brain.server
 
 /// Largest request body. The biggest real one, a channel of fifty shows, is a few kilobytes.
 priv const MAX_BODY: u64 = 65_536
 
-/// Requests running at once. Most of their time goes to waiting for disks and addons.
-priv const WORKERS: u64 = 8
+/// Requests running at once. Most of their time goes to waiting for disks and addons. Two phones and a
+/// Mac ask for up to fifteen pictures together, and a slow picture host shouldn't hold up everything else.
+priv const WORKERS: u64 = 16
 
-/// Pictures being downloaded at once. The others wait in line, and hold no worker meanwhile. With fewer
-/// than this, clients that wait only ten seconds for a picture would give up on a slow host.
-priv const DOWNLOADERS: u64 = 8
-
-/// Requests running or waiting for a worker, and as many again for a downloader. More than this answer
-/// 503 with `Retry-After`.
+/// Requests running or waiting for a worker. More than this answer 503 with `Retry-After`.
 priv const MAX_IN_FLIGHT: u64 = 64
 
 /// Largest answer a worker may hand over: a segment and its headers.
@@ -45,76 +40,6 @@ pub fn reply_to(config: keeno.brain.api.Config, state: keeno.brain.api.State, me
 } {
     let .Some(route) = route_of(meta.route_id) else { return .Reply(keeno.brain.api.error_reply(404, "not found")) }
     if route == .PlayStream { keeno.brain.api.play(config, state, meta, req) } else { .Reply(keeno.brain.api.respond(config, state, route, req)) }
-}
-
-/// A request on its way from a worker to a downloader.
-priv struct Handover { meta: http.RequestMeta, req: http.Request, body: http.CompletedBody }
-
-/// The workers' side of [[TwoPools]]: puts requests that need a download into `handed`, and does the rest.
-priv layer HandOver(config: keeno.brain.api.Config, state: keeno.brain.api.State, handed: std.sync.Mutex<Vec<Handover>>): http.WorkerHandler needs {
-    http.WorkerHandler, std.sys.Clock, std.sys.Fs
-} {
-    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        if route_of(meta.route_id) != .Some(.Art) || !keeno.brain.api.is_download(config, state, req) { return http.WorkerHandler.handle(meta, mut req, body) }
-        let whole = http.Request { rx: std.mem.replace(mut req.rx, std.bytes.Bytes.new()), ..req.clone() }
-        handed.with { mut all => all.push(Handover { meta, req: whole, body: body.clone() }) }
-        // Never sent: `TwoPools` takes it for the sign that the request is in `handed`.
-        .Abort
-    }
-}
-
-/// Lets `workers` answer every request, except that those in `handed` go on to `downloaders`. The
-/// client notices nothing of that, and the worker is free again.
-priv layer TwoPools(workers: http.WorkerPool, downloaders: http.WorkerPool, handed: std.sync.Mutex<Vec<Handover>>): http.WorkerLane needs { http.SseHub } {
-    fn is_active() -> bool { true }
-
-    fn is_closed() -> bool {
-        provide { http.WorkerLane.FromPool(workers) } { http.WorkerLane.is_closed() } || provide { http.WorkerLane.FromPool(downloaders) } { http.WorkerLane.is_closed() }
-    }
-
-    fn max_response_bytes() -> u64 { provide { http.WorkerLane.FromPool(workers) } { http.WorkerLane.max_response_bytes() } }
-
-    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool {
-        let second = wake.share()
-        if !provide { http.WorkerLane.FromPool(workers) } { http.WorkerLane.claim_reactor(reactor_id, move wake) } { second.release(); return false }
-        if provide { http.WorkerLane.FromPool(downloaders) } { http.WorkerLane.claim_reactor(reactor_id, move second) } { return true }
-        provide { http.WorkerLane.FromPool(workers) } { http.WorkerLane.release_reactor(reactor_id) }
-        false
-    }
-
-    fn release_reactor(reactor_id: u64) {
-        provide { http.WorkerLane.FromPool(workers) } { http.WorkerLane.release_reactor(reactor_id) }
-        provide { http.WorkerLane.FromPool(downloaders) } { http.WorkerLane.release_reactor(reactor_id) }
-    }
-
-    fn try_submit(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
-        provide { http.WorkerLane.FromPool(workers) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body) }
-    }
-
-    fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
-        let before = out.len()
-        let done: Vec<http.OffloadResult<http.Outcome>> = []
-        let _ = provide { http.WorkerLane.FromPool(workers) } { http.WorkerLane.drain_into(reactor_id, mut done) }
-        for item in move done {
-            let conn = item.conn
-            let .Some(h) = take_handover(handed, conn) else { out.push(move item); continue }
-            let Handover { meta, req, body } = move h
-            let sent = provide { http.WorkerLane.FromPool(downloaders) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body) }
-            if move sent is .Err((busy, _)) { out.push(http.OffloadResult { conn, value: .Reply(busy.to_response()) }) }
-        }
-        let _ = provide { http.WorkerLane.FromPool(downloaders) } { http.WorkerLane.drain_into(reactor_id, mut out) }
-        out.len() - before
-    }
-
-    fn in_flight() -> u64 { workers.in_flight() + downloaders.in_flight() }
-}
-
-/// The request of this connection, if a worker handed it over.
-priv fn take_handover(handed: std.sync.Mutex<Vec<Handover>>, conn: http.ConnId) -> Option<Handover> {
-    handed.with { mut all =>
-        for i in 0..all.len() { if all[i].meta.conn_id == conn { return (try all.swap_remove(i)).ok() } }
-        .None
-    }
 }
 
 /// The reactor's side: routes, event streams, and requests that match nothing.
@@ -185,29 +110,21 @@ pub fn Bound.serve(move bound: Bound, config: keeno.brain.api.Config, signals: s
     keeno.brain.api.Services, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Signals
 } fails { Stopped } {
     // Made before the server is taken apart, so that a failure here still gives the port back.
-    let pool = new_pool(WORKERS) catch { http.WorkerLimitExceeded { .. } => { bound.close(); fail too_few_threads() } }
+    let pool = http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: MAX_IN_FLIGHT, retry_after_secs: .Some(1) }
+        workers: std.num.min(WORKERS, http.WorkerPool.max_workers()), max_response_bytes: MAX_ANSWER
+    }) catch {
+        _ => { bound.close(); fail Stopped { why: "the system allows too few threads" } }
+    }
     defer pool.release()
-    let downloaders = new_pool(DOWNLOADERS) catch { http.WorkerLimitExceeded { .. } => { bound.close(); fail too_few_threads() } }
-    defer downloaders.release()
     let Bound { server, handle } = move bound
     defer handle.release()
     let state = keeno.brain.api.State.new()
     defer keeno.brain.api.State.close(move state)
     let stop = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move stop)
-    let handed = std.sync.Mutex.new<Vec<Handover>>([])
-    defer { let _ = std.sync.Mutex.into_inner(move handed) }
-    run_until_signal(move server, pool, downloaders, handed, config, state, stop, signals)?
+    run_until_signal(move server, pool, config, state, stop, signals)?
 }
-
-priv fn new_pool(workers: u64) -> http.WorkerPool needs { std.tasks.Tasks } fails { http.WorkerLimitExceeded } {
-    http.WorkerPool.new(http.WorkerConfig {
-        offload: http.OffloadOptions { max_in_flight: MAX_IN_FLIGHT, retry_after_secs: .Some(1) }
-        workers: std.num.min(workers, http.WorkerPool.max_workers()), max_response_bytes: MAX_ANSWER
-    })?
-}
-
-priv fn too_few_threads() -> Stopped { Stopped { why: "the system allows too few threads" } }
 
 /// The id of the route that `keeno.brain.matchmaker` upgrades.
 pub fn match_socket_route() -> u32 {
@@ -219,7 +136,7 @@ pub fn match_socket_route() -> u32 {
 /// Runs the workers, the server and what goes on beside them until a signal arrives. `stop` ends
 /// whatever runs beside the server.
 priv fn run_until_signal(
-    move server: http.BoundServer, pool: http.WorkerPool, downloaders: http.WorkerPool, handed: std.sync.Mutex<Vec<Handover>>, config: keeno.brain.api.Config
+    move server: http.BoundServer, pool: http.WorkerPool, config: keeno.brain.api.Config
     state: keeno.brain.api.State, stop: std.sync.WaitFlag, signals: std.sys.SignalWatcher
 ) needs {
     keeno.brain.api.Services, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Signals
@@ -227,8 +144,7 @@ priv fn run_until_signal(
     keeno.brain.hls.clear_leftovers(config.data_dir)
     provide { ApiWorker(config, state) } {
         scope {
-            let working = fork { provide { HandOver(config, state, handed) } { pool.run() } }
-            let downloading = fork { downloaders.run() }
+            let working = fork { pool.run() }
             let following = fork { keeno.brain.follower.run(config.data_dir, state.source_changes, stop) }
             let matching = fork { keeno.brain.matchmaker.run(state.matches, stop) }
             let sweeping = fork { keeno.brain.hls.watch(state.hls, stop) }
@@ -238,7 +154,7 @@ priv fn run_until_signal(
             let warming_2 = fork { keeno.brain.api.run_warmer(config, state, stop) }
             let browsing = fork { keeno.brain.api.run_catalog(config, state, stop) }
             let served = try {
-                provide { TwoPools(pool, downloaders, handed), http.PipeLane.None, http.Ticker.None, ApiExchange, keeno.brain.media.Files(state.readers), keeno.brain.matchmaker.Sockets(state.matches, match_socket_route()) } {
+                provide { http.WorkerLane.FromPool(pool), http.PipeLane.None, http.Ticker.None, ApiExchange, keeno.brain.media.Files(state.readers), keeno.brain.matchmaker.Sockets(state.matches, match_socket_route()) } {
                     server.run_on_signals(signals) catch {
                         std.sys.IoError { kind, .. } => fail Stopped { why: "the network failed: $kind" }
                         e => fail Stopped { why: "two routes clash: $e" }
@@ -246,12 +162,11 @@ priv fn run_until_signal(
                 }
             }
             pool.close()
-            downloaders.close()
             stop.notify_all()
             state.matches.wake()
             state.catalog.wake()
+            state.catalog.stop_downloads()
             let _ = (move working).join()
-            let _ = (move downloading).join()
             let _ = (move following).join()
             let _ = (move matching).join()
             let _ = (move sweeping).join()

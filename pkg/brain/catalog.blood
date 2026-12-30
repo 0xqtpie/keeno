@@ -57,7 +57,13 @@ pub struct Catalog {
     priv wanted: std.sync.Semaphore
     /// Requests for the same thing at the same time ask once.
     priv flights: std.sync.SingleFlight<str, (), AddFailure>
+    /// Holds a permit for each picture that may be downloaded now.
+    priv downloads: std.sync.Semaphore
+    priv stopping: std.sync.Atomic<bool>
 }
+
+/// Pictures downloaded at once. The brain has twice as many workers, so the others go on answering.
+priv const MAX_DOWNLOADS: u64 = 8
 
 pub fn Catalog.new() -> Catalog {
     Catalog {
@@ -65,11 +71,12 @@ pub fn Catalog.new() -> Catalog {
         misses: std.sync.Mutex.new<Map<str, u64>>([]), hydrated: std.sync.Mutex.new<Map<str, u64>>([])
         pages: std.sync.Mutex.new(new_pages())
         wanted: std.sync.Semaphore.new(0), flights: std.sync.SingleFlight.new()
+        downloads: std.sync.Semaphore.new(MAX_DOWNLOADS), stopping: std.sync.Atomic.new<bool>(false)
     }
 }
 
 pub fn Catalog.close(move catalog: Catalog) {
-    let Catalog { popular, known, misses, hydrated, pages, wanted: _, flights } = move catalog
+    let Catalog { popular, known, misses, hydrated, pages, wanted: _, flights, downloads: _, stopping: _ } = move catalog
     let _ = std.sync.Mutex.into_inner(move popular)
     let _ = std.sync.Mutex.into_inner(move known)
     let _ = std.sync.Mutex.into_inner(move misses)
@@ -110,6 +117,15 @@ fn Catalog.hydrate(catalog: Catalog, series_id: str, now_ns: u64) {
 
 /// Has [[run_catalog]] look at once, whether there is something to ask for or it should stop.
 fn Catalog.wake(catalog: Catalog) { if catalog.wanted.available_permits() == 0 { catalog.wanted.release(1) } }
+
+/// Lets the downloads under way finish, and turns away those that wait for their turn.
+pub fn Catalog.stop_downloads(catalog: Catalog) {
+    catalog.stopping.store(true, .SeqCst)
+    catalog.downloads.release(MAX_WAITING)
+}
+
+/// More than ever wait for a turn at once: each of them holds a worker.
+priv const MAX_WAITING: u64 = 1_000
 
 // ---------------------------------------------------------------- ids
 
@@ -427,7 +443,8 @@ priv fn fetch_art(config: Config, state: State, id: str, variant: keeno.brain.ar
     let imdb_id = imdb_id_in(id) ?? return false
     let what = "art $id $variant"
     if !can_fetch_art(config, state, id, variant) { return false }
-    let done = state.catalog.flights.run_cloned(what, { =>
+    let done = state.catalog.flights.run_cloned(what, { => state.catalog.downloads.with_permit(1, { =>
+        if state.catalog.stopping.load(.SeqCst) { return .Err(.Refused(missing("artwork"))) }
         let made = try {
             let seen = pictures_of(config, state, imdb_id, .None) ?? fail std.NotFound {}
             let bytes = keeno.brain.enrich.fetch_image(if variant == .BackdropHd { seen.backdrop_url } else { seen.poster_url }) ?? fail std.NotFound {}
@@ -436,7 +453,7 @@ priv fn fetch_art(config: Config, state: State, id: str, variant: keeno.brain.ar
         if made is .Ok(_) { return .Ok(()) }
         state.catalog.miss(what, std.sys.Clock.now() + RETRY_NS)
         .Err(.Refused(missing("artwork")))
-    }) catch { std.tasks.Cancelled {} => return false }
+    }) }) catch { std.tasks.Cancelled {} => return false }
     done is .Ok(_)
 }
 
