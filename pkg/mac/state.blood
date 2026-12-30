@@ -291,6 +291,9 @@ pub struct EpisodeItem {
 /// `S01E04`
 pub fn EpisodeItem.code(e: EpisodeItem) -> str { episode_code(e.season, e.episode) }
 
+/// Where it comes in its series, for comparing two.
+fn EpisodeItem.place(e: EpisodeItem) -> u64 { (e.season.to_u64() << 32) | e.episode.to_u64() }
+
 /// Episodes to show at first, and to add each time more are asked for.
 const EPISODE_PAGE: u64 = 60
 
@@ -346,6 +349,17 @@ fn DossierState.next_up(d: DossierState) -> Option<EpisodeItem> {
     for e in regular { if !d.film.episode.is_empty() && d.film.episode.starts_with(e.code()) { return .Some(e.clone()) } }
     for e in regular { if e.progress > 0.0 { return .Some(e.clone()) } }
     d.first_of(start)
+}
+
+/// The id of the episode after `e`: the season's next, or else the first of the season after it.
+/// Specials only follow specials.
+fn DossierState.after(d: DossierState, e: EpisodeItem) -> Option<str> {
+    let next: Option<EpisodeItem> = .None
+    for x in d.episodes {
+        if (x.season == 0) != (e.season == 0) || x.place() <= e.place() { continue }
+        if next is .None || (next is .Some(n) && x.place() < n.place()) { next = .Some(x.clone()) }
+    }
+    if next is .Some(n) { .Some(n.id.clone()) } else { .None }
 }
 
 /// Opens an episode's season, far enough down to see the episode.
@@ -557,6 +571,8 @@ pub struct Playable {
     pub resume_at: f64 = 0.0
     /// The channel it came from, which goes on when it ends. Empty for a film.
     pub channel: str = ""
+    /// The episode after this one, for one played from its series' dossier. A channel knows its own.
+    pub next_episode: Option<str> = .None
     /// Whose evening it was when Play was pressed. Progress goes to them, whoever is chosen later.
     pub profile_id: str = ""
     /// The language the film was made in, empty if unknown.
@@ -581,6 +597,10 @@ pub struct Warmed { pub id: str, pub at: i64, pub who: str = "" }
 
 /// How long a title counts as warm.
 const WARM_S: i64 = 180
+
+/// How long an episode has to stay chosen before the brain gets it ready. Clicking through a season so
+/// asks for nothing more, nor does an episode whose versions are all listed by then.
+const EPISODE_REST_MS: i64 = 400
 
 /// Library rows to show at first, and to add each time more are asked for. Each brings a picture.
 const LIBRARY_PAGE: u64 = 200
@@ -670,6 +690,8 @@ pub enum AppMsg {
     MoreEpisodes
     /// Makes an episode the one Play starts, and looks for its versions.
     PickEpisode { id: str }
+    /// The choice has stood for a while: has the episode ready, unless `gen` is no longer the dossier's.
+    RestOnEpisode { gen: u64 }
     PlayEpisode { id: str }
 
     /// One tap: opens the channel and plays it.
@@ -983,10 +1005,11 @@ pub fn update(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
         .ShuffleSeries { id } => s.shuffle_series(id, mut c)
         .PickSeason { season } => {
             // Play goes along to the new season, and never starts an episode that is out of sight.
-            if s.dossier is .Some(d) && season != d.season && d.first_of(season) is .Some(e) { s.pick_episode(e.id) }
+            if s.dossier is .Some(d) && season != d.season && d.first_of(season) is .Some(e) { s.pick_episode(e.id); s.rest_on_episode(mut c) }
         }
         .MoreEpisodes => { if s.dossier is .Some(d) { s.dossier = .Some(DossierState { rows: d.rows + EPISODE_PAGE, ..d.clone() }) } }
-        .PickEpisode { id } => s.pick_episode(id)
+        .PickEpisode { id } => { s.pick_episode(id); s.rest_on_episode(mut c) }
+        .RestOnEpisode { gen } => { if gen == s.dossier_gen { s.warm_chosen() } }
         .PlayEpisode { id } => s.play_episode(id, mut c)
 
         .TuneIn { ix } => {
@@ -1202,15 +1225,50 @@ fn AppState.next_hero(mut s: AppState) {
     if s.featured() is .Some(f) { s.warm(f) }
 }
 
-/// Has the brain get a title ready, unless it did so lately.
-fn AppState.warm(mut s: AppState, f: FilmCard) {
+/// Has the brain get a film ready, or this episode of a series, unless it did so lately.
+fn AppState.warm(mut s: AppState, f: FilmCard, episode_id: Option<str> = .None) {
     if !(s.brain is .Online) || f.place is .Live { return }
+    // The brain can't look for a series, only for its episodes.
+    if f.series && episode_id is .None { return }
+    let id = episode_id ?? f.id
     // A clock set back would otherwise keep a title warm for ever.
     s.warmed = [w.clone() for w in s.warmed if w.at <= s.now_sec && s.now_sec - w.at < WARM_S]
     let who = s.who()
-    if s.warmed.any({ w => w.id == f.id && w.who == who }) { return }
-    s.warmed.push(Warmed { id: f.id.clone(), at: s.now_sec, who: who.clone() })
-    s.outbox.push(.Prewarm { want: Prewarm { media_id: f.id.clone(), series: f.series, imdb_id: f.imdb_id.clone(), caps: s.caps, profile_id: who } })
+    if s.warmed.any({ w => w.id == id && w.who == who }) { return }
+    s.warmed.push(Warmed { id: id.clone(), at: s.now_sec, who: who.clone() })
+    s.outbox.push(.Prewarm { want: Prewarm { media_id: f.id.clone(), episode_id: episode_id.clone(), series: f.series, imdb_id: f.imdb_id.clone(), caps: s.caps, profile_id: who } })
+}
+
+/// Has the dossier's episode ready while its versions are still being listed, which takes as long as
+/// the slowest source. Once they are listed, Play has no need of it.
+fn AppState.warm_chosen(mut s: AppState) {
+    let .Some(d) = s.dossier.clone() else { return }
+    if d.seeking_streams && d.chosen() is .Some(e) { s.warm(d.film, .Some(e.id.clone())) }
+}
+
+fn AppState.rest_on_episode(mut s: AppState, mut c: ui.Cmds<AppMsg>) {
+    if s.brain is .Online { c.after(std.time.millis(EPISODE_REST_MS), .RestOnEpisode { gen: s.dossier_gen }) }
+}
+
+/// Has a channel's next episode ready, for this screen and whoever is chosen.
+fn AppState.warm_up_next(mut s: AppState, ix: u64) {
+    if s.channels[ix].up_next.get_cloned(0) is .Some(a) { s.warm_next(a.series_id, a.episode_id, s.who()) }
+}
+
+/// Has what follows `on` ready, shortly before `on` ends.
+fn AppState.warm_after(mut s: AppState, on: Playable) {
+    if on.channel.is_empty() {
+        if on.next_episode is .Some(id) { s.warm_next(on.media_id, id, on.profile_id) }
+        return
+    }
+    for i in 0..s.channels.len() { if s.channels[i].id == on.channel { s.warm_up_next(i); return } }
+}
+
+/// Asks even if it did so lately: only the brain knows whether what it found is still good, and the
+/// clock here stands still during a film.
+fn AppState.warm_next(mut s: AppState, series_id: str, episode_id: str, who: str) {
+    if !(s.brain is .Online) { return }
+    s.outbox.push(.Prewarm { want: Prewarm { media_id: series_id.clone(), episode_id: .Some(episode_id.clone()), series: true, imdb_id: "", caps: s.caps, profile_id: who.clone() } })
 }
 
 /// Esc: closes the topmost layer, and otherwise returns Home.
@@ -1314,7 +1372,7 @@ fn AppState.play_episode(mut s: AppState, id: str, mut c: ui.Cmds<AppMsg>) {
 
 /// `e` as something to play, still without a version.
 fn episode_to_play(d: DossierState, e: EpisodeItem, who: str) -> Playable {
-    Playable { path: "", media_id: d.film.id.clone(), episode_id: .Some(e.id.clone()), title: "${d.film.title} ${e.code()}", audio: d.audio, resume_at: e.progress.to_f64(), profile_id: who.clone(), language: d.film.language.clone() }
+    Playable { path: "", media_id: d.film.id.clone(), episode_id: .Some(e.id.clone()), title: "${d.film.title} ${e.code()}", audio: d.audio, resume_at: e.progress.to_f64(), next_episode: d.after(e), profile_id: who.clone(), language: d.film.language.clone() }
 }
 
 /// Lists what matches `text` here at once, and has the online catalog asked once typing pauses.

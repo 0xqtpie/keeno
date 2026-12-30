@@ -12,6 +12,10 @@ priv const MAX_WARM_WAITING: u64 = 32
 /// How long streams stay good: five minutes. The links in them expire, so they are not kept for longer.
 priv const WARM_NS: u64 = 300_000_000_000
 
+/// How old streams are when asking for them again looks for new ones: half of that. Play goes on using
+/// the old ones until the new ones are there.
+priv const RENEW_NS: u64 = 150_000_000_000
+
 /// [[ResolveRequest]] without `fast`, which it always is.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -95,7 +99,7 @@ priv fn last_caps(warmer: Warmer) -> CapsBody { warmer.shelf.with { shelf => she
 fn Warmer.queue(warmer: Warmer, wanted: Wanted, body: ResolveRequest, now_ns: u64) -> bool {
     let key = warm_key(wanted, body.client_caps)
     // Nothing on the internet has a title without an IMDb id.
-    if wanted.imdb_id.is_empty() || find_warm(warmer, key, now_ns) is .Some(_) { return true }
+    if wanted.imdb_id.is_empty() || (find_warm(warmer, key, now_ns) is .Some(w) && w.since_ns + RENEW_NS > now_ns) { return true }
     let (is_new, is_full) = warmer.shelf.with { mut shelf =>
         if shelf.pending.contains(key) { return (false, false) }
         if shelf.pending.len() >= MAX_WARM_WAITING { return (false, true) }
@@ -120,11 +124,11 @@ priv fn prewarm_streams(state: State, mut store: keeno.store.Store, req: http.Re
     http.Response.json(202, PrewarmReply { queued: state.warmer.queue(wanted, body, std.sys.Clock.now()) })
 }
 
-/// Lines up an episode that a channel is going to play.
-priv fn prewarm_episode(state: State, mut store: keeno.store.Store, media_id: str, episode_id: str) needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+/// Lines up an episode that a channel of `profile_id` is going to play.
+priv fn prewarm_episode(state: State, mut store: keeno.store.Store, media_id: str, episode_id: str, profile_id: str) needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
     let body = ResolveRequest {
         media_id: media_id.clone(), episode_id: .Some(episode_id.clone()), imdb_id: .None, kind: .None, season: .None, episode: .None
-        client_caps: last_caps(state.warmer)
+        client_caps: last_caps(state.warmer), profile_id: .Some(profile_id.clone())
     }
     let wanted = what_to_find(mut store, body) catch {
         Refusal { .. } => return
@@ -163,7 +167,8 @@ priv fn warm(config: Config, state: State, job: WarmJob) needs {
         let wanted = Wanted { language: job.language, ..what_to_find(mut store, job.body)? }
         // The library may have learned meanwhile that this is another title. Its streams don't belong under this key.
         if warm_key(wanted, job.body.client_caps) != job.key { return }
-        find_streams(config, state, mut store, job.body, wanted)?.result
+        // Not from the shelf: these are to replace what is on it.
+        find_streams(config, state, mut store, job.body, wanted, true)?.result
     } catch {
         // The title is gone.
         Refusal { .. } => return
