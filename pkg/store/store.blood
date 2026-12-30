@@ -102,6 +102,37 @@ pub fn Store.transaction<T>(mut s: Store, body: (mut Store) -> T from { body } f
     value
 }
 
+/// How often [[Store.transaction_after]] looks before it takes the lock first.
+priv const EARLY_LOOKS: u64 = 3
+
+/// [[Store.transaction]], after a slow `look` at the store that shouldn't keep others from writing. It
+/// happens before the lock is taken, and again if anybody stored anything meanwhile, in the end under
+/// the lock. So what `look` returns still holds for `body`. `look` must not write.
+pub fn Store.transaction_after<S, T>(mut s: Store, look: (mut Store) -> S from { look } fails E, body: (mut Store, S) -> T from { body } fails E) -> T needs { std.sys.Fs } fails { Error, E } {
+    if !s.db.is_in_transaction() {
+        for _ in 0..EARLY_LOOKS {
+            run_script(mut s.db, "BEGIN")?
+            errdefer roll_back(mut s.db)
+            let seen = look(mut s)?
+            // Changes nothing, but SQLite only lets it write if what was read is still the latest. The
+            // first write to a large table is slow, so this names a small one.
+            match try run_script(mut s.db, "UPDATE channels SET id = id WHERE id = ''") {
+                .Ok(_) => {
+                    let value = body(mut s, seen)?
+                    run_script(mut s.db, "COMMIT")?
+                    return value
+                }
+                .Err(.Busy) => roll_back(mut s.db)
+                .Err(e) => fail e
+            }
+        }
+    }
+    s.transaction({ mut s =>
+        let seen = look(mut s)?
+        body(mut s, seen)?
+    })?
+}
+
 /// Schema version recorded in the database, equal to [[SCHEMA_VERSION]] after a successful open.
 pub fn Store.schema_version(mut s: Store) -> u64 needs { std.sys.Fs } fails { Error } {
     applied_version(mut s.db)?

@@ -490,13 +490,20 @@ priv enum Outcome { Added, Updated, Skipped }
 /// Most files stored under one write lock.
 priv const BATCH_FILES: u64 = 256
 
-/// Longest time to gather files before storing them, and to hold the write lock: 100 ms. A progress
-/// report from a player may be waiting for that lock.
-priv const BATCH_NS: u64 = 100_000_000
+/// Longest time to gather files before storing them: 250 ms, so that the first films of a slow drive
+/// show up soon.
+priv const GATHER_NS: u64 = 250_000_000
 
-/// Pause between two batches: 12 ms. Whoever waits for the write lock looks every 10 ms at most, and
-/// could otherwise miss it time after time.
-priv const PAUSE_NS: u64 = 12_000_000
+/// Longest time to go on storing under one write lock after its first file: 50 ms. A progress report
+/// from a player may be waiting for that lock.
+priv const BATCH_NS: u64 = 50_000_000
+
+/// Shortest pause between two batches: 12 ms. Whoever waits for the write lock looks every 10 ms at
+/// most, and could otherwise miss it time after time.
+priv const MIN_PAUSE_NS: u64 = 12_000_000
+
+/// Longest pause between two batches: 250 ms.
+priv const MAX_PAUSE_NS: u64 = 250_000_000
 
 /// A video file as the drive shows it, or one that has gone from it.
 priv struct Video {
@@ -531,10 +538,9 @@ priv fn name_keys(name: keeno.store.CatalogName) -> Vec<str> {
     keys
 }
 
-/// Bring `names` up to date with whatever was added, renamed, merged or removed. Reading the names is
-/// quick and working out their keys is not, so only those that changed get new ones.
-priv fn refresh_names(mut names: CatalogNames, mut store: keeno.store.Store) needs { std.sys.Fs } fails { keeno.store.Error } {
-    let now = store.list_catalog_names()?
+/// Bring `names` up to date with whatever was added, renamed, merged or removed, given the catalog's
+/// names as they are `now`. Working out keys is slow, so only names that changed get new ones.
+priv fn refresh_names(mut names: CatalogNames, now: Vec<keeno.store.CatalogName>) {
     let (i, j) = (0u64, 0u64)
     // Both are in the order of their ids.
     while i < names.known.len() || j < now.len() {
@@ -561,12 +567,12 @@ priv fn refresh_names(mut names: CatalogNames, mut store: keeno.store.Store) nee
             j += 1
         }
     }
-    names.known = now
+    names.known = now.clone()
     names.is_loaded = true
 }
 
 /// Id of the one title that a file may mean. Same rules as [[find_title]].
-priv fn CatalogNames.find(names: CatalogNames, parsed: ParsedFilename) -> Option<str> {
+priv fn find_name(names: CatalogNames, parsed: ParsedFilename) -> Option<str> {
     if !could_be_in_catalog(parsed) { return .None }
     let named = names.titles.get_cloned(name_key(parsed.kind, parsed.title)) ?? return .None
     let year: Option<i64> = if parsed.year is .Some(y) { .Some(y.to_i64()) } else { .None }
@@ -603,7 +609,7 @@ pub fn scan_directory_until(mut store: keeno.store.Store, source_id: str, root_d
         if !is_video_path(path) { continue }
         match try look_at(source_id, root, path) {
             .Ok(.Some(video)) => {
-                let is_stored = shelf.has(mut store, mut names, video) catch { error => fail .Store { error } }
+                let is_stored = is_stored_already(mut shelf, mut store, mut names, video) catch { error => fail .Store { error } }
                 if is_stored { summary.skipped += 1 } else {
                     if waiting.is_empty() { since = std.perf.now_ns() }
                     waiting.push(video)
@@ -612,10 +618,11 @@ pub fn scan_directory_until(mut store: keeno.store.Store, source_id: str, root_d
             .Ok(.None) => summary.skipped += 1
             .Err(_) => summary.errors += 1
         }
-        if waiting.len() >= BATCH_FILES || (!waiting.is_empty() && std.perf.now_ns() - since >= BATCH_NS) {
+        if waiting.len() >= BATCH_FILES || (!waiting.is_empty() && std.perf.now_ns() - since >= GATHER_NS) {
+            let began = std.perf.now_ns()
             summary.add(store_videos(mut store, mut names, source_id, waiting, now_sec * 1000)?)
             waiting.clear()
-            let_others_write()
+            let_others_write(began)
         }
     }
     summary.add(store_videos(mut store, mut names, source_id, waiting, now_sec * 1000)?)
@@ -688,9 +695,9 @@ priv fn a_gone_video(source_id: str, root: str, path: str) -> Video {
 
 /// Whether the library has `video` as it is now. Reads the catalog's names if storing it will take them,
 /// because that is slow the first time and nobody should have to wait for it.
-priv fn Shelf.has(mut shelf: Shelf, mut store: keeno.store.Store, mut names: CatalogNames, video: Video) -> bool needs { std.sys.Fs } fails { keeno.store.Error } {
+priv fn is_stored_already(mut shelf: Shelf, mut store: keeno.store.Store, mut names: CatalogNames, video: Video) -> bool needs { std.sys.Fs } fails { keeno.store.Error } {
     shelf.load(mut store, video.key)?
-    if !shelf.is_in_library && !names.is_loaded && could_be_in_catalog(video.parsed) { refresh_names(mut names, mut store)? }
+    if !shelf.is_in_library && !names.is_loaded && could_be_in_catalog(video.parsed) { refresh_names(mut names, store.list_catalog_names()?) }
     shelf.files.any({ file => is_unchanged(file, video) })
 }
 
@@ -705,11 +712,20 @@ priv fn store_videos(mut store: keeno.store.Store, mut names: CatalogNames, sour
     let next: u64 = 0
     let limit = BATCH_FILES
     while next < videos.len() {
-        match try store.transaction({ mut s => store_some(mut s, mut names, source_id, videos, next, limit, now_ms)? }) {
+        let began = std.perf.now_ns()
+        let takes_names = names.is_loaded
+        let looked = try store.transaction_after({ mut s =>
+            // Reading them all is too slow to do while others wait to write.
+            if takes_names { Option.Some(s.list_catalog_names()?) } else { Option.None }
+        }, { mut s, now =>
+            if now is .Some(list) { refresh_names(mut names, list) }
+            store_some(mut s, mut names, source_id, videos, next, limit, now_ms)?
+        })
+        match looked {
             .Ok((end, found)) => {
                 next = end
                 summary.add(found)
-                if next < videos.len() && limit > 1 { let_others_write() }
+                if next < videos.len() && limit > 1 { let_others_write(began) }
             }
             // The database refuses one of them. Go on one by one, so that it doesn't cost the others.
             .Err(.Constraint { .. }) if limit > 1 => limit = 1
@@ -719,30 +735,30 @@ priv fn store_videos(mut store: keeno.store.Store, mut names: CatalogNames, sour
     summary
 }
 
-priv fn let_others_write() {
+/// Leave the store alone for twice the time spent on it since `began`. In a large library a commit of
+/// ours also makes a save that has started slower, so this counts for more than a short lock.
+priv fn let_others_write(began: u64) {
     let flag = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move flag)
-    let _ = flag.wait_timeout(PAUSE_NS)
+    let _ = flag.wait_timeout(std.num.clamp((std.perf.now_ns() - began) * 2, MIN_PAUSE_NS, MAX_PAUSE_NS))
 }
 
-/// Store up to `limit` videos from `from` on, under the write lock. Returns where it stopped.
+/// Store up to `limit` videos from `from` on, under the write lock. Returns where it stopped. If `names`
+/// have been read, they must be as they are now.
 priv fn store_some(mut store: keeno.store.Store, mut names: CatalogNames, source_id: str, videos: Vec<Video>, from: u64, limit: u64, now_ms: i64) -> (u64, ScanSummary) needs { std.sys.Fs } fails { keeno.store.Error } {
-    let began = std.perf.now_ns()
+    let since: u64 = 0
     let summary = ScanSummary {}
-    // What was known before the lock may have changed since, the catalog's names too.
+    // What was known before the lock may have changed since.
     let shelf = Shelf.new()
-    let is_catalog_current = false
     let next = from
     while next < std.num.min(videos.len(), from + limit) {
         let video = videos[next]
         shelf.load(mut store, video.key)?
-        if !video.is_gone && !shelf.is_in_library && !is_catalog_current && could_be_in_catalog(video.parsed) {
-            refresh_names(mut names, mut store)?
-            is_catalog_current = true
-        }
+        if !video.is_gone && !shelf.is_in_library && !names.is_loaded && could_be_in_catalog(video.parsed) { refresh_names(mut names, store.list_catalog_names()?) }
         summary.count(store_video(mut store, mut shelf, names, source_id, video, now_ms)?)
         next += 1
-        if std.perf.now_ns() - began >= BATCH_NS { break }
+        // The first write of a batch takes long in a large library, and as long for one file as for many.
+        if next == from + 1 { since = std.perf.now_ns() } else if std.perf.now_ns() - since >= BATCH_NS { break }
     }
     (next, summary)
 }
@@ -759,7 +775,7 @@ priv fn store_video(mut store: keeno.store.Store, mut shelf: Shelf, names: Catal
     if known is .Some(i) && is_unchanged(shelf.files[i], video) { return .Skipped }
     let parsed = video.parsed
     if !shelf.is_in_library {
-        if names.find(parsed) is .Some(id) {
+        if find_name(names, parsed) is .Some(id) {
             store.add_media_alias(video.key, id)?
             shelf.fill(mut store, id)?
             known = shelf.files.find_index({ file => file.id == video.id })
@@ -989,7 +1005,7 @@ pub fn apply_watch_events(mut store: keeno.store.Store, source_id: str, root_dir
             match event {
                 .Added(path) | .Modified(path) => match try look_at(source_id, root, path) {
                     .Ok(.Some(video)) => {
-                        let is_stored = shelf.has(mut store, mut names, video) catch { error => fail .Store { error } }
+                        let is_stored = is_stored_already(mut shelf, mut store, mut names, video) catch { error => fail .Store { error } }
                         // One that was gone a moment ago is about to be taken off.
                         if is_stored && !videos.any({ v => v.id == video.id }) { summary.skipped += 1 } else { videos.push(video) }
                     }
@@ -1003,9 +1019,10 @@ pub fn apply_watch_events(mut store: keeno.store.Store, source_id: str, root_dir
         }
         // Checked last: files are also missing when their drive went away a moment ago.
         if available_folder(root_dir) != Option.Some(root.clone()) { fail .FolderUnavailable }
+        let began = std.perf.now_ns()
         summary.add(store_videos(mut store, mut names, source_id, videos, now_sec * 1000)?)
         next += BATCH_FILES
-        if next < events.len() { let_others_write() }
+        if next < events.len() { let_others_write(began) }
     }
     summary
 }
