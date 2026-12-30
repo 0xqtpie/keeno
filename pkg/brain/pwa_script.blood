@@ -121,8 +121,9 @@ async function loadProfiles(signal) {
   }));
 }
 
-/** Counts the requests for Home, and says which one is on screen and for whom. */
-let homes = 0, shown = { nth: 0, who: null };
+/** Counts the requests for Home, says which one is on screen, and when each profile last watched something. */
+let homes = 0, shown = 0;
+const lastSeen = new Map();
 /** Returns whether the answer was still wanted: not if the profile was switched, or a newer one came first. */
 async function loadHome(signal) {
   if (!profile) {
@@ -132,10 +133,8 @@ async function loadHome(signal) {
   }
   const who = profile, nth = ++homes;
   const home = await api('/home?profile_id=' + encodeURIComponent(who), undefined, signal);
-  if (who !== profile || nth < shown.nth) return false;
-  // Once the Mac has been heard of, only a later place is news, and not one from another profile's past.
-  const known = !now.live ? -1 : who === shown.who ? now.told : Infinity;
-  shown = { nth, who };
+  if (who !== profile || nth < shown) return false;
+  shown = nth;
   const seen = new Set(), items = [];
   for (const item of [...home.shelves.flatMap(shelf => shelf.items), ...home.hero]) {
     films.set(item.id, item);
@@ -145,11 +144,14 @@ async function loadHome(signal) {
   fill($('shelf'), items.slice(0, 12).map(item => row(item.title, line(item), 'Play', () => playOnMac(item))), 'Your library is empty. Add a folder or an addon in Keeno on the Mac.');
   fill($('library'), items.map(item => row(item.title, about(item), item.kind === 'series' ? 'Series' : '', () => pick(item))), 'Your library is empty. Add a folder or an addon in Keeno on the Mac.');
   const last = items.find(item => item.progress);
-  if (last && last.progress.last_watched_at > known) {
-    const p = last.progress;
-    setNow({ media_id: last.id, episode_id: p.episode_id, position_sec: p.position_sec, duration_sec: p.duration_sec, playing: isPlaying(), told: p.last_watched_at }, false);
+  if (!last) return true;
+  // Once the Mac has been heard of, only a later place is news, whoever watched. If the Mac started something since
+  // the last place, nobody says when, so there it takes one that is new for this profile too.
+  const p = last.progress, known = !now.live ? -1 : now.dated ? now.told : Math.max(now.told, lastSeen.get(who) ?? Infinity);
+  lastSeen.set(who, p.last_watched_at);
+  if (p.last_watched_at > known) {
+    setNow({ media_id: last.id, episode_id: p.episode_id, position_sec: p.position_sec, duration_sec: p.duration_sec, playing: isPlaying(), told: Math.max(now.told, p.last_watched_at), dated: true }, false);
   }
-  if (last) now.told = Math.max(now.told, last.progress.last_watched_at);
   return true;
 }
 
@@ -160,8 +162,9 @@ async function filmOf(id) {
 
 // ---- remote
 
-/** What the Mac is doing, as far as it has said. `live` is false until the first event, and `told` is the daemon's time of the latest position. */
-const now = { media_id: null, position_sec: 0, duration_sec: 0, playing: false, live: false, heard: 0, told: 0 };
+/** What the Mac is doing, as far as it has said. `live` is false until the first event, `told` is the daemon's time
+ * of the latest position, and `dated` is false once the Mac was given something to play after that. */
+const now = { media_id: null, position_sec: 0, duration_sec: 0, playing: false, live: false, heard: 0, told: 0, dated: false };
 
 async function setNow(change, live) {
   Object.assign(now, change, { heard: Date.now() });
@@ -284,16 +287,16 @@ function connect() {
   on('beat', () => { beats = true; catchUp(); });
   on('watch_progress', e => {
     const moved = e.media_id !== now.media_id || e.position_sec !== now.position_sec;
-    setNow({ media_id: e.media_id, episode_id: e.episode_id, position_sec: e.position_sec, duration_sec: e.duration_sec, playing: moved && !e.completed, told: Math.max(now.told, e.watched_at) }, true);
+    setNow({ media_id: e.media_id, episode_id: e.episode_id, position_sec: e.position_sec, duration_sec: e.duration_sec, playing: moved && !e.completed, told: Math.max(now.told, e.watched_at), dated: true }, true);
   });
-  on('now_playing', e => setNow({ media_id: e.media_id, episode_id: e.episode_id, position_sec: 0, duration_sec: 0, playing: true }, true));
+  on('now_playing', e => setNow({ media_id: e.media_id, episode_id: e.episode_id, position_sec: 0, duration_sec: 0, playing: true, dated: false }, true));
   on('remote_command', e => {
     const at = isPlaying() ? now.position_sec + (Date.now() - now.heard) / 1000 : now.position_sec;
     if (e.command === 'pause') setNow({ position_sec: at, playing: false }, true);
     if (e.command === 'play') setNow({ playing: true }, true);
     // However long ago the player was last heard of.
     if (e.command === 'toggle_pause') setNow({ position_sec: now.playing ? now.position_sec + (Date.now() - now.heard) / 1000 : now.position_sec, playing: !now.playing }, true);
-    if (e.command === 'throw' && e.media_id) setNow({ media_id: e.media_id, episode_id: e.episode_id, ...(e.media_id === now.media_id ? {} : { position_sec: 0, duration_sec: 0 }), playing: true }, true);
+    if (e.command === 'throw' && e.media_id) setNow({ media_id: e.media_id, episode_id: e.episode_id, ...(e.media_id === now.media_id ? {} : { position_sec: 0, duration_sec: 0 }), playing: true, dated: false }, true);
     if (e.command === 'seek') setNow({ position_sec: Math.max(0, at + e.seek_by_sec) }, now.live);
     if (e.command === 'audio_preset') choose($('clarity'), $('clarity').querySelector('[data-preset=' + e.audio_preset + ']'));
   });
