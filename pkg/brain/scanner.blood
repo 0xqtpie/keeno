@@ -485,7 +485,72 @@ pub struct ScanSummary {
 pub const SAMPLE_MAX_BYTES: u64 = 52_428_800
 
 @derive(Copy, std.Eq)
-priv enum Outcome { Added, Updated, Skipped, Unreadable }
+priv enum Outcome { Added, Updated, Skipped }
+
+/// Most files stored under one write lock.
+priv const BATCH_FILES: u64 = 256
+
+/// Longest time to gather files before storing them, and to hold the write lock: 100 ms. A progress
+/// report from a player may be waiting for that lock.
+priv const BATCH_NS: u64 = 100_000_000
+
+/// Pause between two batches: 12 ms. Whoever waits for the write lock looks every 10 ms at most, and
+/// could otherwise miss it time after time.
+priv const PAUSE_NS: u64 = 12_000_000
+
+/// A video file as the drive shows it, or one that has gone from it.
+priv struct Video {
+    /// See [[file_id]].
+    priv id: str
+    /// What it calls its title, see [[media_id]].
+    priv key: str
+    priv path: str
+    priv parsed: ParsedFilename
+    priv size_bytes: i64
+    priv mtime: i64
+    priv is_gone: bool
+}
+
+/// The names of the catalog's titles, for files whose title isn't in the library under their own name.
+priv struct CatalogNames {
+    /// By [[name_key]].
+    priv titles: Map<str, Vec<keeno.store.CatalogName>>
+    priv is_loaded: bool
+    /// The latest one read.
+    priv last_row: i64
+}
+
+priv fn no_names() -> CatalogNames { CatalogNames { titles: [], is_loaded: false, last_row: 0 } }
+
+/// Two titles that `keeno.brain.enrich.same_title` calls the same have the same key.
+priv fn name_key(kind: keeno.core.MediaKind, title: str) -> str { media_id(kind, keeno.brain.enrich.plain(title), .None) }
+
+/// Read the titles added since the last time. The first time that is the whole catalog.
+priv fn refresh_names(mut names: CatalogNames, mut store: keeno.store.Store) needs { std.sys.Fs } fails { keeno.store.Error } {
+    for name in store.list_catalog_names(names.last_row)? {
+        let keys: Vec<str> = [name_key(name.kind, name.title)]
+        if name.original_title is .Some(t) && t != "" && name_key(name.kind, t) != keys[0] { keys.push(name_key(name.kind, t)) }
+        for key in keys {
+            let same = names.titles.remove(key) ?? []
+            same.push(name.clone())
+            names.titles.insert(key.clone(), move same)
+        }
+        names.last_row = name.row
+    }
+    names.is_loaded = true
+}
+
+/// Id of the one title that a file may mean. Same rules as [[find_title]].
+priv fn CatalogNames.find(names: CatalogNames, parsed: ParsedFilename) -> Option<str> {
+    if !could_be_in_catalog(parsed) { return .None }
+    let named = names.titles.get_cloned(name_key(parsed.kind, parsed.title)) ?? return .None
+    let year: Option<i64> = if parsed.year is .Some(y) { .Some(y.to_i64()) } else { .None }
+    let same = [name.id.clone() for name in named if year is .None || name.year == year]
+    if same.len() == 1 { .Some(same[0].clone()) } else { .None }
+}
+
+/// Two films of one name are common. The files of a series seldom say when it began.
+priv fn could_be_in_catalog(parsed: ParsedFilename) -> bool { parsed.kind == .Series || parsed.year is .Some(_) }
 
 /// Index every video under `root_dir` for the source `source_id`, which must already be stored.
 /// Scanning again changes only what differs. Files that have gone keep their rows.
@@ -501,22 +566,47 @@ pub fn scan_directory_until(mut store: keeno.store.Store, source_id: str, root_d
     // A stray `.gitignore` must not hide films.
     options.no_ignore = true
     let walker = walk.Walk.new(move options)
-    let shelf = Shelf { key: "", media_id: "", files: [], episodes: [] }
+    let shelf = Shelf.new()
+    let names = no_names()
     let summary = ScanSummary {}
+    let waiting: Vec<Video> = []
+    let since: u64 = 0
     while walker.next() is .Some(entry) {
         if is_over() { break }
         if !(entry.kind is .File) { continue }
         let path = entry.path.to_str_lossy()
         if !is_video_path(path) { continue }
-        match index_file(mut store, mut shelf, source_id, root, path, now_sec * 1000)? {
-            .Added => summary.added += 1
-            .Updated => summary.updated += 1
-            .Skipped => summary.skipped += 1
-            .Unreadable => summary.errors += 1
+        match try look_at(source_id, root, path) {
+            .Ok(.Some(video)) => {
+                let is_stored = shelf.has(mut store, mut names, video) catch { error => fail .Store { error } }
+                if is_stored { summary.skipped += 1 } else {
+                    if waiting.is_empty() { since = std.perf.now_ns() }
+                    waiting.push(video)
+                }
+            }
+            .Ok(.None) => summary.skipped += 1
+            .Err(_) => summary.errors += 1
+        }
+        if waiting.len() >= BATCH_FILES || (!waiting.is_empty() && std.perf.now_ns() - since >= BATCH_NS) {
+            summary.add(store_videos(mut store, mut names, source_id, waiting, now_sec * 1000)?)
+            waiting.clear()
+            let_others_write()
         }
     }
+    summary.add(store_videos(mut store, mut names, source_id, waiting, now_sec * 1000)?)
     summary.errors += walker.all_errors().len()
     summary
+}
+
+priv fn ScanSummary.add(mut summary: ScanSummary, more: ScanSummary) {
+    summary.added += more.added
+    summary.updated += more.updated
+    summary.skipped += more.skipped
+    summary.errors += more.errors
+}
+
+priv fn ScanSummary.count(mut summary: ScanSummary, outcome: Outcome) {
+    match outcome { .Added => summary.added += 1, .Updated => summary.updated += 1, .Skipped => summary.skipped += 1 }
 }
 
 /// `dir` with links resolved, once it has been listed. Listing also catches a folder that exists
@@ -536,17 +626,19 @@ priv struct Shelf {
     priv key: str
     /// Its id in the library, or `key` if it isn't there.
     priv media_id: str
+    priv is_in_library: bool
     priv files: Vec<keeno.store.LocalFile>
     priv episodes: Vec<keeno.store.Episode>
 }
 
-priv fn Shelf.load(mut shelf: Shelf, mut store: keeno.store.Store, key: str) needs { std.sys.Fs } fails { Error } {
+priv fn Shelf.new() -> Shelf { Shelf { key: "", media_id: "", is_in_library: false, files: [], episodes: [] } }
+
+priv fn Shelf.load(mut shelf: Shelf, mut store: keeno.store.Store, key: str) needs { std.sys.Fs } fails { keeno.store.Error } {
     if shelf.key == key { return }
-    try {
-        let known = store.get_media(key)?
-        shelf.fill(mut store, if known is .Some(m) { m.id } else { key })?
-        shelf.key = key.clone()
-    } catch { error => fail .Store { error } }
+    let known = store.get_media(key)?
+    shelf.fill(mut store, if known is .Some(m) { m.id } else { key })?
+    shelf.is_in_library = known is .Some(_)
+    shelf.key = key.clone()
 }
 
 priv fn Shelf.fill(mut shelf: Shelf, mut store: keeno.store.Store, media: str) needs { std.sys.Fs } fails { keeno.store.Error } {
@@ -555,43 +647,123 @@ priv fn Shelf.fill(mut shelf: Shelf, mut store: keeno.store.Store, media: str) n
     shelf.media_id = media.clone()
 }
 
-priv fn index_file(mut store: keeno.store.Store, mut shelf: Shelf, source_id: str, root: str, path: str, now_ms: i64) -> Outcome needs { std.sys.Fs } fails { Error } {
-    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .Unreadable }
-    if !(stat.kind is .File) { return .Skipped }
-    if stat.len < SAMPLE_MAX_BYTES && split_words(stem(leaf(path))).any({ word => word.text == "sample" }) { return .Skipped }
+/// The file at `path`, or `.None` if it is not to be indexed. This is what a slow drive makes slow.
+priv fn look_at(source_id: str, root: str, path: str) -> Option<Video> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.stat(path)?
+    if !(stat.kind is .File) { return .None }
+    if stat.len < SAMPLE_MAX_BYTES && split_words(stem(leaf(path))).any({ word => word.text == "sample" }) { return .None }
+    .Some(Video { size_bytes: stat.len.to_i64(), mtime: stat.modified.ns / 1_000_000, is_gone: false, ..a_gone_video(source_id, root, path) })
+}
 
+/// A file that was at `path`.
+priv fn a_gone_video(source_id: str, root: str, path: str) -> Video {
     let parsed = identify(root, path)
-    let key = media_id(parsed.kind, parsed.title, parsed.year)
-    shelf.load(mut store, key)?
-    let id = file_id(source_id, path)
-    let known = shelf.files.find_index({ file => file.id == id })
-    let size_bytes = stat.len.to_i64()
-    let mtime = stat.modified.ns / 1_000_000
-    if known is .Some(i) && shelf.files[i].size_bytes == size_bytes && shelf.files[i].mtime == mtime { return .Skipped }
+    Video { id: file_id(source_id, path), key: media_id(parsed.kind, parsed.title, parsed.year), path: path.clone(), parsed, size_bytes: 0, mtime: 0, is_gone: true }
+}
 
+/// Whether the library has `video` as it is now. Reads the catalog's names if storing it will take them,
+/// because that is slow the first time and nobody should have to wait for it.
+priv fn Shelf.has(mut shelf: Shelf, mut store: keeno.store.Store, mut names: CatalogNames, video: Video) -> bool needs { std.sys.Fs } fails { keeno.store.Error } {
+    shelf.load(mut store, video.key)?
+    if !shelf.is_in_library && !names.is_loaded && could_be_in_catalog(video.parsed) { refresh_names(mut names, mut store)? }
+    shelf.files.any({ file => is_unchanged(file, video) })
+}
+
+priv fn is_unchanged(file: keeno.store.LocalFile, video: Video) -> bool {
+    file.id == video.id && file.size_bytes == video.size_bytes && file.mtime == video.mtime
+}
+
+/// Store `videos` in their order. Every write lock taken for it is short, and what one of them covers is
+/// stored whole or not at all, so that the next scan finds and completes whatever a crash left out.
+priv fn store_videos(mut store: keeno.store.Store, mut names: CatalogNames, source_id: str, videos: Vec<Video>, now_ms: i64) -> ScanSummary needs { std.sys.Fs } fails { Error } {
+    let summary = ScanSummary {}
+    let next: u64 = 0
+    let limit = BATCH_FILES
+    while next < videos.len() {
+        match try store.transaction({ mut s => store_some(mut s, mut names, source_id, videos, next, limit, now_ms)? }) {
+            .Ok((end, found)) => {
+                next = end
+                summary.add(found)
+                if next < videos.len() && limit > 1 { let_others_write() }
+            }
+            // The database refuses one of them. Go on one by one, so that it doesn't cost the others.
+            .Err(.Constraint { .. }) if limit > 1 => limit = 1
+            .Err(error) => fail .Store { error }
+        }
+    }
+    summary
+}
+
+priv fn let_others_write() {
+    let flag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move flag)
+    let _ = flag.wait_timeout(PAUSE_NS)
+}
+
+/// Store up to `limit` videos from `from` on, under the write lock. Returns where it stopped.
+priv fn store_some(mut store: keeno.store.Store, mut names: CatalogNames, source_id: str, videos: Vec<Video>, from: u64, limit: u64, now_ms: i64) -> (u64, ScanSummary) needs { std.sys.Fs } fails { keeno.store.Error } {
+    let began = std.perf.now_ns()
+    let summary = ScanSummary {}
+    // What was known before the lock may have changed since.
+    let shelf = Shelf.new()
+    let is_catalog_current = false
+    let next = from
+    while next < std.num.min(videos.len(), from + limit) {
+        let video = videos[next]
+        shelf.load(mut store, video.key)?
+        if !video.is_gone && !shelf.is_in_library && !is_catalog_current && could_be_in_catalog(video.parsed) {
+            refresh_names(mut names, mut store)?
+            is_catalog_current = true
+        }
+        summary.count(store_video(mut store, mut shelf, names, source_id, video, now_ms)?)
+        next += 1
+        if std.perf.now_ns() - began >= BATCH_NS { break }
+    }
+    (next, summary)
+}
+
+priv fn store_video(mut store: keeno.store.Store, mut shelf: Shelf, names: CatalogNames, source_id: str, video: Video, now_ms: i64) -> Outcome needs { std.sys.Fs } fails { keeno.store.Error } {
+    let known = shelf.files.find_index({ file => file.id == video.id })
+    if video.is_gone {
+        let .Some(i) = known else { return .Skipped }
+        store.upsert_local_file(keeno.store.LocalFile { media_id: .None, episode_id: .None, ..shelf.files[i].clone() })?
+        let _ = try shelf.files.remove(i)
+        return .Updated
+    }
+    if known is .Some(i) && is_unchanged(shelf.files[i], video) { return .Skipped }
+    let parsed = video.parsed
+    if !shelf.is_in_library {
+        if find_in_catalog(mut store, names, video)? is .Some(m) {
+            store.add_media_alias(video.key, m.id)?
+            shelf.fill(mut store, m.id)?
+            known = shelf.files.find_index({ file => file.id == video.id })
+        } else {
+            store.upsert_media(placeholder(video.key, parsed.kind, parsed.title, parsed.year, now_ms))?
+        }
+        shelf.is_in_library = true
+    }
     let file = keeno.store.LocalFile {
-        id, source_id: source_id.clone(), path: path.clone(), size_bytes, mtime
-        media_id: .None, episode_id: .None
+        id: video.id.clone(), source_id: source_id.clone(), path: video.path.clone(), size_bytes: video.size_bytes, mtime: video.mtime
+        media_id: .Some(shelf.media_id.clone()), episode_id: .None
         video_codec: video_codec_name(parsed.video_codec), hdr_format: hdr_name(parsed.hdr_format)
         audio_codec: audio_codec_name(parsed.audio_codec)
         width: if parsed.width is .Some(n) { .Some(n.to_i64()) } else { .None }
         height: if parsed.height is .Some(n) { .Some(n.to_i64()) } else { .None }
     }
-    try {
-        if find_title(mut store, key, parsed.kind, parsed.title, parsed.year)? is .Some(m) {
-            // It may have come from the catalog, or have been merged while the scan went on.
-            if m.id != shelf.media_id { shelf.fill(mut store, m.id)? }
-        } else {
-            store.upsert_media(placeholder(key, parsed.kind, parsed.title, parsed.year, now_ms))?
-        }
-        file.media_id = .Some(shelf.media_id.clone())
-        if parsed.season is .Some(season) && parsed.episode is .Some(number) {
-            file.episode_id = .Some(shelf.episode(mut store, season, number, parsed.episode_title)?)
-        }
-        store.upsert_local_file(file)?
-    } catch { error => fail .Store { error } }
-    if shelf.files.find_index({ f => f.id == file.id }) is .Some(i) { shelf.files[i] = file } else { shelf.files.push(file) }
-    if known is .Some(_) { .Updated } else { .Added }
+    if parsed.season is .Some(season) && parsed.episode is .Some(number) {
+        file.episode_id = .Some(shelf.episode(mut store, season, number, parsed.episode_title)?)
+    }
+    store.upsert_local_file(file)?
+    if known is .Some(i) { shelf.files[i] = file; return .Updated }
+    shelf.files.push(file)
+    .Added
+}
+
+/// The catalog's title that `video` belongs to, as it is now.
+priv fn find_in_catalog(mut store: keeno.store.Store, names: CatalogNames, video: Video) -> Option<keeno.store.MediaItem> needs { std.sys.Fs } fails { keeno.store.Error } {
+    let id = names.find(video.parsed) ?? return .None
+    let m = store.get_media(id)? ?? return .None
+    if is_named(m, video.parsed.title, video.parsed.year) { .Some(m) } else { .None }
 }
 
 /// Id of an episode of the loaded series, storing a placeholder for it if it's new.
@@ -780,30 +952,43 @@ priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
     stat.kind is .Dir
 }
 
-/// Bring the store up to date with one change under `root_dir`. Returns whether anything changed.
+/// Bring the store up to date with changes under `root_dir`, in their order. A removed file counts as
+/// updated.
 ///
 /// A removed file keeps its row but loses its title and episode, so it is no longer offered for
-/// playback. If the whole folder is unavailable, removals are ignored.
-pub fn apply_watch_event(mut store: keeno.store.Store, source_id: str, root_dir: str, event: WatchEvent, now_sec: i64) -> bool needs { std.sys.Fs } fails { Error } {
-    let .Some(root) = available_folder(root_dir) else { fail .FolderUnavailable }
-    let shelf = Shelf { key: "", media_id: "", files: [], episodes: [] }
-    match event {
-        .Added(path) | .Modified(path) => {
-            let outcome = index_file(mut store, mut shelf, source_id, root, path, now_sec * 1000)?
-            outcome is .Added || outcome is .Updated
+/// playback. If the whole folder is unavailable, nothing changes.
+pub fn apply_watch_events(mut store: keeno.store.Store, source_id: str, root_dir: str, events: Vec<WatchEvent>, now_sec: i64) -> ScanSummary needs { std.sys.Fs } fails { Error } {
+    let root = std.sys.Fs.resolve(root_dir) catch { std.sys.IoError { .. } => fail .FolderUnavailable }
+    let names = no_names()
+    let summary = ScanSummary {}
+    let next: u64 = 0
+    while next < events.len() {
+        // What it says may be outdated once the batch is stored.
+        let shelf = Shelf.new()
+        let videos: Vec<Video> = []
+        for event in events.slice(next, std.num.min(next + BATCH_FILES, events.len())) {
+            match event {
+                .Added(path) | .Modified(path) => match try look_at(source_id, root, path) {
+                    .Ok(.Some(video)) => {
+                        let is_stored = shelf.has(mut store, mut names, video) catch { error => fail .Store { error } }
+                        // One that was gone a moment ago is about to be taken off.
+                        if is_stored && !videos.any({ v => v.id == video.id }) { summary.skipped += 1 } else { videos.push(video) }
+                    }
+                    .Ok(.None) => summary.skipped += 1
+                    // It may be gone again.
+                    .Err(_) => summary.errors += 1
+                }
+                // The file may be back already, and an unreadable one isn't gone.
+                .Removed(path) => if std.sys.Fs.exists(path) ?? true { summary.skipped += 1 } else { videos.push(a_gone_video(source_id, root, path)) }
+            }
         }
-        .Removed(path) => {
-            // The file may be back already, and an unreadable one isn't gone.
-            if std.sys.Fs.exists(path) ?? true { return false }
-            let parsed = identify(root, path)
-            shelf.load(mut store, media_id(parsed.kind, parsed.title, parsed.year))?
-            let id = file_id(source_id, path)
-            let .Some(i) = shelf.files.find_index({ file => file.id == id }) else { return false }
-            let gone = keeno.store.LocalFile { media_id: .None, episode_id: .None, ..shelf.files[i].clone() }
-            store.upsert_local_file(gone) catch { error => fail .Store { error } }
-            true
-        }
+        // Checked last: files are also missing when their drive went away a moment ago.
+        if available_folder(root_dir) != Option.Some(root.clone()) { fail .FolderUnavailable }
+        summary.add(store_videos(mut store, mut names, source_id, videos, now_sec * 1000)?)
+        next += BATCH_FILES
+        if next < events.len() { let_others_write() }
     }
+    summary
 }
 
 // Letterboxd

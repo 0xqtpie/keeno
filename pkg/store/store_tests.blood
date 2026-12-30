@@ -933,6 +933,43 @@ test "a second connection sees each commit, and never an open transaction" {
     }
 }
 
+test "a transaction keeps everything or nothing, also around one inside it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-together")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let writer = Store.open(db_path(tmp.path()))?
+        defer Store.close(move writer)
+        let reader = Store.open(db_path(tmp.path()))?
+        defer Store.close(move reader)
+        let undone = try writer.transaction({ mut s =>
+            s.add_title(a_film("heat", "Heat", 1), [])?
+            s.upsert_media(a_film("ronin", "Ronin", 2))?
+            // Nobody sees half of it, and TMDb ids are unique.
+            assert reader.get_media("heat")? == .None
+            s.upsert_media(a_film("copy", "Copy", 1))?
+        })
+        assert undone is .Err(.Constraint { .. })
+        assert !writer.db.is_in_transaction() && writer.list_media()?.is_empty()
+
+        assert writer.transaction({ mut s => { s.add_title(a_film("heat", "Heat", 1), [])?; 7u64 } })? == 7
+        assert reader.list_media()?.len() == 1
+    }
+}
+
+test "catalog names come once each, oldest first" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        assert s.list_catalog_names(0)?.is_empty()
+        s.upsert_media(a_film("imdb:tt2", "Ronin", 2))?
+        s.upsert_media(a_film("film:heat:1995", "Heat", 1))?
+        s.upsert_media(MediaItem { original_title: .Some("Roma"), ..a_series("imdb:tt1", "Rome", 3) })?
+        let all = s.list_catalog_names(0)?
+        assert [(n.id.clone(), n.kind, n.title.clone(), n.original_title.clone()) for n in all] == [("imdb:tt2", keeno.core.MediaKind.Movie, "Ronin", Option.None), ("imdb:tt1", .Series, "Rome", .Some("Roma"))]
+        assert s.list_catalog_names(all[0].row)? == [all[1].clone()] && s.list_catalog_names(all[1].row)?.is_empty()
+    }
+}
+
 /// A clock whose first `sleep` makes `peer` give up its exclusive lock, so waiting pays off.
 priv layer Clock.PeerYields(peer: std.sync.Shared<std.sync.Mutex<Store>>): std.sys.Clock needs { std.sys.Clock, std.sys.Fs } {
     fn sleep(d: std.time.Duration) {
