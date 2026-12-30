@@ -16,12 +16,16 @@ priv struct Net {
     /// Refuses these openings, counted from 0.
     refuse_from: u64 = 1_000
     refuse_to: u64 = 1_000
-    /// Refuses with a page that says so and calls itself a success.
-    polite: bool = false
+    /// What it says then, after "HTTP/1.1 ".
+    refusal: str = "403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 16\r\n\r\nlink has expired"
     /// Goes on by this many bytes every 40 ms after `stops_at`, instead of falling silent.
     trickle: u64 = 0
     /// Can start anywhere in the film, and says how long it is.
     ranges: bool = true
+    /// From this opening on, counted from 0, it can't any more, and sends the whole film.
+    loses_ranges: u64 = 1_000
+    /// Serves this HLS playlist at the film's address, and the film itself, `part.ts`, next to it.
+    playlist: str = ""
 }
 
 /// How often the film's first byte was asked for. The player does so once to open the film, and once to
@@ -43,22 +47,30 @@ priv fn answer(conn: std.os.Fd, net: Net, seen: Seen) -> () needs { std.sys.Cloc
     let heard = std.bytes.Bytes.new()
     while !std.text.from_utf8_lossy(heard.view_of()).contains("\r\n\r\n") { if std.sys.Net.recv_upto(conn, mut heard, 4096)? == 0 { return } }
     let request = std.text.from_utf8_lossy(heard.view_of())
+    if !net.playlist.is_empty() && !request.contains("/part.ts") {
+        let turn = seen.asked.fetch_add(1, .SeqCst)
+        let reply = if turn >= net.refuse_from && turn < net.refuse_to { net.refusal.clone() } else {
+            "200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${net.playlist.len()}\r\nConnection: close\r\n\r\n${net.playlist}"
+        }
+        std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 $reply"))?
+        return
+    }
     let from = if net.ranges { first_byte(request) } else { 0 }
     let size = net.film.len()
     if from >= size { std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))?; return }
-    let turn = if from == 0 { seen.asked.fetch_add(1, .SeqCst) } else { seen.asked.load(.SeqCst) - 1 }
+    let turn = if from == 0 && net.playlist.is_empty() { seen.asked.fetch_add(1, .SeqCst) } else { seen.asked.load(.SeqCst) - 1 }
     if turn >= net.refuse_from && turn < net.refuse_to {
-        let status = if net.polite { "200 OK" } else { "403 Forbidden" }
-        std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: text/plain\r\nContent-Length: 16\r\nConnection: close\r\n\r\nlink has expired"))?
+        std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 ${net.refusal}"))?
         return
     }
     if turn < net.mute { hold(conn)?; return }
-    if net.ranges && request.contains(CHECK) {
+    let ranges = net.ranges && (from > 0 || turn < net.loses_ranges)
+    if ranges && request.contains(CHECK) {
         std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes 0-1023/$size\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n"))?
         std.sys.Net.send(conn, net.film.view_of()[..1024])?
         return
     }
-    let head = if net.ranges { "206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes $from-${size - 1}/$size\r\nContent-Length: ${size - from}" } else { "200 OK" }
+    let head = if ranges { "206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes $from-${size - 1}/$size\r\nContent-Length: ${size - from}" } else { "200 OK" }
     std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 $head\r\nConnection: close\r\n\r\n"))?
     let bad = turn < net.stops && from < net.stops_at
     let to = if bad { net.stops_at } else { size }
@@ -97,6 +109,17 @@ priv fn film_bytes() -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process
     defer std.r#test.TempDir.close_quiet(move dir)
     make_film(dir.path())?
     std.sys.Fs.read(std.path.join(dir.path(), "film.mkv"))?
+}
+
+/// The test film as television sends it.
+priv fn channel_bytes() -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("keeno-stream")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    make_film(dir.path())?
+    let cmd = std.sys.command(FFMPEG)
+    cmd.args = ["-v", "error", "-i", std.path.join(dir.path(), "film.mkv"), "-map", "0:v", "-map", "0:a:0", "-c", "copy", std.path.join(dir.path(), "channel.ts")]
+    let _ = std.sys.Process.run_status(cmd)?
+    std.sys.Fs.read(std.path.join(dir.path(), "channel.ts"))?
 }
 
 /// Runs `watch` with a player on the film as `net` serves it, and what it was asked. The player
@@ -237,28 +260,56 @@ test "a link that stopped working ends in one message, and the viewer can try ag
     }
 }
 
+/// Plays a film whose server falls silent and wakes up after `wakes_after` ms, the film running dry about
+/// 2 s after it fell silent. Meanwhile its address only answers `refusal`. The film must go on where it
+/// was, and `given_up` says whether the viewer was told by then that it can't be played.
+priv fn outlives(film: Vec<u8>, refusal: str, wakes_after: i64, given_up: bool) -> ()
+    needs { Mpv, std.sys.Clock, std.sys.Net, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    over<Error>(Net { stops_at: film.len() / 4, stops: 1, refuse_from: 1, refusal: refusal.clone(), wakes_after, film: film.clone() }) { p, seen =>
+        assert stalls(p)?
+        let stood = p.playback()?.time_pos ?? 0.0
+        while p.next_event()? is .Some(_) {}
+        if given_up {
+            assert sees(p) { e => e is .EndFile { .. } }? || sees(p) { e => e is .EndFile { .. } }?
+            assert !p.playback()?.buffering
+            // The app hears that the message is out of date.
+            assert sees(p) { e => e is .FileLoaded }?
+        }
+        assert goes_on(p, 0.5)?
+        assert (p.playback()?.time_pos ?? 0.0) < stood + 2.5
+        assert opened(seen) >= 2
+        while p.next_event()? is .Some(e) { assert !(e is .EndFile { .. }) }
+    }?
+}
+
+priv const EXPIRED: str = "Content-Length: 16\r\n\r\nlink has expired"
+
 @target(os: "macos")
 test "a connection that wakes up is still there when the link has expired, even after the message" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
         let film = film_bytes()?
-        // The film runs dry about 2 s after its server fell silent.
-        for (wakes_after, given_up) in [(3_500i64, false), (9_500, true)] {
-            over<Error>(Net { stops_at: film.len() / 4, stops: 1, refuse_from: 1, polite: given_up, wakes_after, film: film.clone() }) { p, seen =>
-                assert stalls(p)?
-                let stood = p.playback()?.time_pos ?? 0.0
-                while p.next_event()? is .Some(_) {}
-                if given_up {
-                    assert sees(p) { e => e is .EndFile { .. } }? || sees(p) { e => e is .EndFile { .. } }?
-                    assert !p.playback()?.buffering
-                    // The app hears that the message is out of date.
-                    assert sees(p) { e => e is .FileLoaded }?
-                }
-                assert goes_on(p, 0.5)?
-                assert (p.playback()?.time_pos ?? 0.0) < stood + 2.5
-                assert opened(seen) >= 2
-                while p.next_event()? is .Some(e) { assert !(e is .EndFile { .. }) }
-            }?
-        }
+        outlives(film, "403 Forbidden\r\nContent-Type: text/plain\r\n$EXPIRED", 3_500, false)?
+        outlives(film, "200 OK\r\nContent-Type: text/plain\r\n$EXPIRED", 9_500, true)?
+    }
+}
+
+@target(os: "macos")
+test "an error that calls itself a success doesn't end a connection that wakes up" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
+        let film = film_bytes()?
+        outlives(film, "200 OK\r\nContent-Type: application/problem+json\r\n$EXPIRED", 3_500, false)?
+        outlives(film, "206 Partial Content\r\nContent-Type: application/octet-stream\r\n$EXPIRED", 3_500, false)?
+    }
+}
+
+@target(os: "macos")
+test "something much shorter than the film doesn't end a connection that wakes up" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
+        let film = film_bytes()?
+        outlives(film, "206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-15/16\r\n$EXPIRED", 3_500, false)?
+        // Some providers send a clip that says so.
+        let clip = std.text.from_utf8(Vec.filled<u8>(1024, 120))?
+        outlives(film, "206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-1023/4096\r\nContent-Length: 1024\r\n\r\n$clip", 3_500, false)?
     }
 }
 
@@ -340,15 +391,56 @@ test "a film that can only start at its beginning isn't started over, and goes o
 }
 
 @target(os: "macos")
+test "a film whose server can no longer start in the middle stays where it is, and goes on if its stream does" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
+        let film = film_bytes()?
+        over<Error>(Net { stops_at: film.len() / 4, stops: 1, loses_ranges: 1, wakes_after: 3_500, film: film.clone() }) { p, seen =>
+            assert stalls(p)?
+            let stood = p.playback()?.time_pos ?? 0.0
+            let lowest = stood
+            assert settles(p) { s =>
+                lowest = std.num.min(lowest, s.time_pos ?? 0.0)
+                (s.time_pos ?? 0.0) > stood + 0.5
+            }?
+            assert opened(seen) >= 2 && lowest > stood - 0.1
+        }?
+    }
+}
+
+@target(os: "macos")
+test "a film isn't started over either if the server forgets how between two tries" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
+        let film = film_bytes()?
+        // Stalls, passes the check, refuses to open, and then only knows the whole film.
+        over<Error>(Net { stops_at: film.len() / 4, stops: 1, refuse_from: 2, refuse_to: 3, loses_ranges: 3, film: film.clone() }) { p, seen =>
+            assert stalls(p)?
+            let stood = p.playback()?.time_pos ?? 0.0
+            assert sees(p) { e => e is .EndFile { .. } }? || sees(p) { e => e is .EndFile { .. } }?
+            assert opened(seen) >= 4 && near(p.playback()?.time_pos, stood, 0.1)
+        }?
+    }
+}
+
+@target(os: "macos")
+test "a film in parts goes on where it was, though its playlist is short and comes whole" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
+        let film = channel_bytes()?
+        let playlist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:8\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:8.0,\npart.ts\n#EXT-X-ENDLIST\n"
+        let refusal = "200 OK\r\nContent-Type: application/problem+json\r\n$EXPIRED"
+        over<Error>(Net { stops_at: film.len() / 2, stops: 1, refuse_from: 1, refuse_to: 2, refusal, playlist, film: film.clone() }) { p, seen =>
+            assert stalls(p)?
+            let stood = p.playback()?.time_pos ?? 0.0
+            // One check that fails, one that doesn't, and the film.
+            assert opens(seen, 4) && settles(p) { s => !s.buffering }?
+            assert near(p.playback()?.time_pos, stood, 0.5) && goes_on(p, 0.5)? && opened(seen) == 4
+        }?
+    }
+}
+
+@target(os: "macos")
 test "a live channel goes on from now, not from where it stood" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
-        let dir = std.r#test.TempDir.with_prefix("keeno-stream")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        make_film(dir.path())?
-        let cmd = std.sys.command(FFMPEG)
-        cmd.args = ["-v", "error", "-i", dir.join("film.mkv")?, "-map", "0:v", "-map", "0:a:0", "-c", "copy", dir.join("channel.ts")?]
-        let _ = std.sys.Process.run_status(cmd)?
-        let film = std.sys.Fs.read(dir.join("channel.ts")?)?
+        let film = channel_bytes()?
         over<Error>(Net { stops_at: film.len() / 2, stops: 1, ranges: false, film: film.clone() }) { p, seen =>
             assert stalls(p)?
             assert opens(seen, 2)

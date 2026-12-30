@@ -40,6 +40,13 @@ static const double kPatienceS = 10.0; // how long a stream may be silent while 
 
 // ---------------------------------------------------------------- stream check
 
+// What the address must still lead to for the film to go on.
+typedef struct {
+    bool playlist; // HLS or DASH: a small text that names the film's parts
+    bool ranges;   // a server that can start in the middle of the film
+    int64_t size;  // the film's in bytes, 0 if unknown
+} Expected;
+
 // Asks a film's address for its first bytes, to learn whether opening it again would work. It writes
 // nothing down: the address may carry a token.
 @interface KeenoCheck : NSObject <NSURLSessionDataDelegate> {
@@ -47,15 +54,30 @@ static const double kPatienceS = 10.0; // how long a stream may be silent while 
     _Atomic int answer; // 0 until known, then CHECK_GOOD or CHECK_BAD
   @private
     NSURLSession *_session;
+    Expected _expected;
+    NSMutableData *_heard; // on the session's queue only
 }
 @end
 
 enum { CHECK_GOOD = 1, CHECK_BAD = 2 };
+#define CHECK_BYTES 1024 // no film is shorter, and hardly an error message longer
+static const NSUInteger kMostPlaylist = 64 * 1024; // it has said what it is long before
+
+// Whether a 206 with this Content-Range has the bytes we asked for, out of something as big as the film.
+static bool has_our_range(const char *range, int64_t size) {
+    long long first = -1, last = -1, whole = -1;
+    if (!range || strncasecmp(range, "bytes ", 6) || sscanf(range + 6, "%18lld-%18lld/%18lld", &first, &last, &whole) < 2) return false;
+    if (first != 0 || last != CHECK_BYTES - 1) return false;
+    // A server may leave the whole open, as "*", but not if it told us before.
+    return whole < 0 ? size <= 0 && strchr(range, '*') : whole > last && whole >= size / 2;
+}
 
 @implementation KeenoCheck
 
-- (instancetype)initWithAddress:(const char *)address seconds:(double)seconds {
+- (instancetype)initWithAddress:(const char *)address expected:(Expected)expected seconds:(double)seconds {
     if (!(self = [super init])) return nil;
+    _expected = expected;
+    _heard = [NSMutableData new];
     NSURL *url = [NSURL URLWithString:@(address) ?: @""];
     if (!url) {
         answer = CHECK_BAD;
@@ -65,7 +87,7 @@ enum { CHECK_GOOD = 1, CHECK_BAD = 2 };
     config.URLCache = nil;
     config.timeoutIntervalForRequest = config.timeoutIntervalForResource = seconds;
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
-    [request setValue:@"bytes=0-1023" forHTTPHeaderField:@"Range"];
+    if (!expected.playlist) [request setValue:[NSString stringWithFormat:@"bytes=0-%d", CHECK_BYTES - 1] forHTTPHeaderField:@"Range"];
     [request setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
     [request setValue:@"libmpv" forHTTPHeaderField:@"User-Agent"]; // as mpv will ask
     _session = [NSURLSession sessionWithConfiguration:config delegate:self delegateQueue:nil];
@@ -84,17 +106,30 @@ enum { CHECK_GOOD = 1, CHECK_BAD = 2 };
 
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveResponse:(NSURLResponse *)response
     completionHandler:(void (^)(NSURLSessionResponseDisposition))go_on {
-    NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
-    // A page or a line of text that says why there is no film may come with a 200.
-    NSString *kind = response.MIMEType.lowercaseString;
-    bool film = (status == 200 || status == 206) && ![kind hasPrefix:@"text/"] && ![kind isEqualToString:@"application/json"];
-    go_on(film ? NSURLSessionResponseAllow : NSURLSessionResponseCancel);
-    if (!film) [self settle:CHECK_BAD];
+    NSHTTPURLResponse *reply = [response isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)response : nil;
+    const NSInteger status = reply.statusCode;
+    bool good = status == 200 || status == 206;
+    if (!_expected.playlist) {
+        // A page or a line of text that says why there is no film may come with a 200.
+        NSString *kind = reply.MIMEType.lowercaseString;
+        good = good && ![kind hasPrefix:@"text/"] && ![kind hasSuffix:@"json"] && ![kind hasSuffix:@"xml"];
+        if (_expected.ranges) good = good && status == 206 && has_our_range([reply valueForHTTPHeaderField:@"Content-Range"].UTF8String, _expected.size);
+        else if (status == 200 && reply.expectedContentLength >= 0) good = good && reply.expectedContentLength >= _expected.size / 2;
+    }
+    go_on(good ? NSURLSessionResponseAllow : NSURLSessionResponseCancel);
+    if (!good) [self settle:CHECK_BAD];
 }
 
-// The rest, if the server sends the whole film, is not waited for.
+// The rest, if the server sends the whole film, is not waited for. One that ends too soon is no film.
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
-    if (data.length) [self settle:CHECK_GOOD];
+    [_heard appendData:data];
+    if (!_expected.playlist) {
+        if (_heard.length >= CHECK_BYTES) [self settle:CHECK_GOOD];
+        return;
+    }
+    // Playlists go by many types, also by text/plain, but each says what it is.
+    if ((_heard.length >= 7 && !memcmp(_heard.bytes, "#EXTM3U", 7)) || memmem(_heard.bytes, _heard.length, "<MPD", 4)) [self settle:CHECK_GOOD];
+    else if (_heard.length > kMostPlaylist) [self settle:CHECK_BAD];
 }
 
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error { [self settle:CHECK_BAD]; }
@@ -763,6 +798,8 @@ static NSScreen *screen_under(NSRect frame) {
     bool seen;       // the app knows that the film opened
     bool checked;    // `cannot_move` is known for this opening
     bool cannot_move; // the server can't start in the middle of the film
+    bool playlist;    // the film is HLS or DASH; known with `cannot_move`, as is the next
+    int64_t size;     // the film's in bytes, 0 if mpv doesn't know
     KeenoCheck *check; // while we ask whether opening the film again would work, else nil
     double length;    // the film's when it opened, NaN if mpv didn't know
     unsigned tries;
@@ -987,7 +1024,8 @@ static void property_changed(KeenoPlayer *p, uint64_t index, const mpv_event_pro
 //
 // Opening the film again gives up the old connection, which may still wake up. So first we check on a
 // connection of our own that its address still leads to a film: links expire. Until one answers, the
-// old connection stays, also after we have told the viewer that the film can't be played.
+// old connection stays, also after we have told the viewer that the film can't be played. The check also
+// makes sure that the server can still start in the middle: mpv would play the film from its beginning.
 //
 // mpv can't tell slow from silent: its input rate stands still while a read is blocked, and before a
 // file is open there is none. The kernel can, so we ask it what our TCP connections received.
@@ -1034,7 +1072,8 @@ static void film_changed_locked(KeenoPlayer *p, const char *url) {
     free(p->url);
     p->url = web ? strdup(url) : NULL;
     end_check_locked(p);
-    p->loaded = p->replacing = p->recovering = p->lost = p->now = p->given_up = p->late = p->told = p->seen = p->checked = p->cannot_move = false;
+    p->loaded = p->replacing = p->recovering = p->lost = p->now = p->given_up = p->late = p->told = p->seen = p->checked = p->cannot_move = p->playlist = false;
+    p->size = 0;
     p->tries = 0;
     p->stuck_since = 0;
 }
@@ -1065,6 +1104,14 @@ static bool stuck_locked(KeenoPlayer *p) {
 
 // A live channel has no length: mpv's grows with what arrives. Asked for again, it goes on from now.
 static bool is_channel_locked(KeenoPlayer *p) { return p->seen && !(p->state.duration <= p->length + 1); }
+
+// Whether the film, asked for again, must go on in the middle.
+static bool keeps_place_locked(KeenoPlayer *p) { return p->seen && !p->cannot_move && !is_channel_locked(p) && p->state.time_pos > 0; }
+
+static void check_first_locked(KeenoPlayer *p) {
+    const Expected expected = {.playlist = p->playlist, .ranges = keeps_place_locked(p), .size = is_channel_locked(p) ? 0 : p->size};
+    p->check = [[KeenoCheck alloc] initWithAddress:p->url expected:expected seconds:kOpeningWait * p->patience];
+}
 
 static void ask_again_locked(KeenoPlayer *p) {
     char at[64] = "", *options = NULL;
@@ -1112,11 +1159,19 @@ static double watch_stream(KeenoPlayer *p) {
     pthread_mutex_unlock(&p->mu);
     // mpv answers these without waiting for the stream. Not under our lock all the same.
     int can_seek = 0, only_cached = 0;
-    if (check && mpv_get_property(p->mpv, "seekable", MPV_FORMAT_FLAG, &can_seek) >= 0)
-        (void)mpv_get_property(p->mpv, "partially-seekable", MPV_FORMAT_FLAG, &only_cached);
+    int64_t size = 0;
+    bool playlist = false;
+    if (check) {
+        if (mpv_get_property(p->mpv, "seekable", MPV_FORMAT_FLAG, &can_seek) >= 0)
+            (void)mpv_get_property(p->mpv, "partially-seekable", MPV_FORMAT_FLAG, &only_cached);
+        (void)mpv_get_property(p->mpv, "file-size", MPV_FORMAT_INT64, &size);
+        char *format = mpv_get_property_string(p->mpv, "file-format");
+        playlist = format && (!strcmp(format, "hls") || !strcmp(format, "dash"));
+        mpv_free(format);
+    }
 
-    const double now = clock_now(), look = MIN(1.0, p->patience / 5);
     pthread_mutex_lock(&p->mu);
+    const double now = clock_now(), look = MIN(1.0, p->patience / 5);
     if (!stuck_locked(p)) {
         unstuck_locked(p);
         pthread_mutex_unlock(&p->mu);
@@ -1125,6 +1180,8 @@ static double watch_stream(KeenoPlayer *p) {
     if (check && p->loaded) {
         p->checked = true;
         p->cannot_move = !can_seek || only_cached;
+        p->playlist = playlist;
+        p->size = MAX(size, 0);
     }
     if (!p->stuck_since) {
         p->stuck_since = p->heard_at = p->looked_at = now;
@@ -1153,6 +1210,7 @@ static double watch_stream(KeenoPlayer *p) {
         end_check_locked(p);
         p->heard_at = now; // what the check received is not the film
         p->heard = bytes_received();
+        p->now = false;
         if (answer == CHECK_GOOD) ask_again_locked(p);
     }
     double wait = kWaits[p->tries] * p->patience;
@@ -1164,9 +1222,15 @@ static double watch_stream(KeenoPlayer *p) {
             give_up_locked(p, MPV_ERROR_LOADING_FAILED);
         } else {
             if (!p->now) p->tries++;
-            p->now = false;
-            if (!p->loaded) ask_again_locked(p);
-            else if (!stays) p->check = [[KeenoCheck alloc] initWithAddress:p->url seconds:kOpeningWait * p->patience];
+            if (p->loaded) {
+                p->now = false;
+                if (!stays) check_first_locked(p);
+            } else if (keeps_place_locked(p)) {
+                p->recovering = true; // `now` lasts until the check is over: a paused film waits for nothing else
+                check_first_locked(p);
+            } else {
+                ask_again_locked(p);
+            }
             p->heard_at = now;
             p->heard = bytes_received();
         }
