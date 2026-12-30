@@ -7,14 +7,16 @@ namespace keeno.mac
 pub const DEFAULT_BRAIN: str = "http://127.0.0.1:7878"
 
 pub enum BrainAsk {
-    /// Who lives here. The first question, and the test of whether a brain is there.
-    Profiles
+    /// Who lives here. The first question, and the test of whether a brain is there. `gen` is
+    /// `AppState.look_gen`.
+    Profiles { gen: u64 }
     Home { profile_id: str }
     Channels { profile_id: str }
     /// `gen` here and below comes back with the answer, and says which request it belongs to:
     /// answers can overtake each other. For a dossier it is `AppState.dossier_gen`, otherwise 0.
-    /// `kind` is `movie` or `series`, for a title the brain may have to look up first.
-    Media { media_id: str, profile_id: str, gen: u64, kind: str = "" }
+    /// `kind` is `movie` or `series`, for a title the brain may have to look up first. `is_far` is
+    /// `FilmCard.is_far`.
+    Media { media_id: str, profile_id: str, gen: u64, kind: str = "", is_far: bool = true }
     /// `quick` settles for the first version that starts at once, to play it: `gen` is
     /// `AppState.play_gen`. Otherwise every source answers, for the dossier `gen` names.
     /// `caps` says what this Mac's screen can show, and `profile_id` whose languages count.
@@ -39,7 +41,8 @@ pub enum BrainAsk {
     OpenRoom { profile_id: str, overlap: bool, under_two_hours: bool, cached_4k: bool, gen: u64 }
     /// How far a title was watched, so that it can go on from there.
     Progress { profile_id: str, media_id: str, episode_id: Option<str>, position_sec: i64, duration_sec: i64 }
-    Setup { form: SetupState }
+    /// `gen` is `AppState.look_gen`, as for `Profiles`: this also finds out who lives there.
+    Setup { form: SetupState, gen: u64 }
     /// Has the brain read its folders, Letterboxd and TMDb. It answers once that is done.
     Sync
 }
@@ -56,7 +59,7 @@ pub enum Copied { Done, UnderWay, Gone }
 
 pub enum BrainReply {
     /// By `ProfileTab.index`. A person the brain doesn't know has no id.
-    Profiles { people: Vec<Person> }
+    Profiles { people: Vec<Person>, gen: u64 }
     Home { profile_id: str, data: HomeData }
     Channels { profile_id: str, channels: Vec<ChannelItem> }
     /// `seasons` leaves out specials, which `episodes` has as season 0.
@@ -77,7 +80,7 @@ pub enum BrainReply {
     RoomOpened { room: str, films: Vec<FilmCard>, gen: u64 }
     /// Progress is stored, so Home has changed.
     Noted { profile_id: str }
-    SetUp { people: Vec<Person> }
+    SetUp { people: Vec<Person>, gen: u64 }
     /// The brain has read all its sources.
     Synced
     Failed { topic: Topic, reason: str, gen: u64 }
@@ -452,16 +455,26 @@ fn escaped(id: str) -> str {
 
 pub fn BrainAsk.topic(a: BrainAsk) -> Topic {
     match a {
-        .Profiles => .Profiles, .Home { .. } => .Home, .Channels { .. } => .Channels, .Media { .. } => .Media
+        .Profiles { .. } => .Profiles, .Home { .. } => .Home, .Channels { .. } => .Channels, .Media { .. } => .Media
         .Streams { quick, .. } => if quick { .Resolve } else { .Streams }
         .Search { .. } => .Search, .SearchAll { .. } => .SearchAll, .Discover { .. } => .Discover, .DeleteChannel { .. } => .DeleteChannel, .Library { .. } => .Library, .Cache { .. } => .Cache, .CheckCache { .. } => .CheckCache, .OpenRoom { .. } => .OpenRoom
         .Next { .. } => .Next, .SaveChannel { .. } => .SaveChannel, .Progress { .. } => .Progress, .Setup { .. } => .Setup, .Sync => .Sync
     }
 }
 
+/// Whether the brain may have to wait for somebody else's server before it answers. Every request that
+/// can hold a worker there for that long has to be among these. The others need only its database.
+fn BrainAsk.is_slow(a: BrainAsk) -> bool {
+    match a {
+        .Media { is_far, .. } => is_far
+        .Streams { .. } | .Search { .. } | .SearchAll { .. } | .Discover { .. } | .Cache { .. } | .Sync => true
+        _ => false
+    }
+}
+
 /// The request's `gen`, 0 for a kind that has none.
 fn BrainAsk.gen_of(a: BrainAsk) -> u64 {
-    match a { .Media { gen, .. } => gen, .Streams { gen, .. } => gen, .Search { gen, .. } => gen, .SearchAll { gen, .. } => gen, .Discover { gen, .. } => gen, .Next { gen, .. } => gen, .Cache { gen, .. } => gen, .CheckCache { gen, .. } => gen, .OpenRoom { gen, .. } => gen, _ => 0 }
+    match a { .Profiles { gen } => gen, .Media { gen, .. } => gen, .Streams { gen, .. } => gen, .Search { gen, .. } => gen, .SearchAll { gen, .. } => gen, .Discover { gen, .. } => gen, .Next { gen, .. } => gen, .Cache { gen, .. } => gen, .CheckCache { gen, .. } => gen, .OpenRoom { gen, .. } => gen, .Setup { gen, .. } => gen, _ => 0 }
 }
 
 /// Asks the brain at `base`. A failure is an answer too.
@@ -474,7 +487,7 @@ pub fn ask_brain(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsCl
 
 priv fn answer(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsClient, std.sys.Random } fails { BrainError } {
     match a {
-        .Profiles => .Profiles { people: people_of(profiles(base)?) }
+        .Profiles { gen } => .Profiles { people: people_of(profiles(base)?), gen }
         .Home { profile_id } => {
             let w = std.json.decode_bytes<HomeWire>(get(base, "home?profile_id=${escaped(profile_id)}")?) ?? fail BrainError.Garbled
             .Home { profile_id: profile_id.clone(), data: home_of(w) }
@@ -483,7 +496,7 @@ priv fn answer(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsClie
             let w = std.json.decode_bytes<ChannelsWire>(get(base, "channels?profile_id=${escaped(profile_id)}")?) ?? fail BrainError.Garbled
             .Channels { profile_id: profile_id.clone(), channels: [channel_of(ch) for ch in w.channels] }
         }
-        .Media { media_id, profile_id, gen, kind } => {
+        .Media { media_id, profile_id, gen, kind, .. } => {
             let path = "media/${escaped(media_id)}?profile_id=${escaped(profile_id)}"
             let far = is_catalog_id(media_id)
             if far && !kind.is_empty() { path.push("&kind=$kind") }
@@ -558,7 +571,7 @@ priv fn answer(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsClie
             let _ = post(base, "watch/progress", std.json.encode(report), ANSWER_MS)?
             .Noted { profile_id: profile_id.clone() }
         }
-        .Setup { form } => .SetUp { people: set_up(base, form)? }
+        .Setup { form, gen } => .SetUp { people: set_up(base, form)?, gen }
         .Sync => {
             let _ = post(base, "sources/sync", "{}", SYNC_MS)?
             .Synced
@@ -673,6 +686,9 @@ pub fn prewarm(base: str, want: Prewarm) needs { keeno.net.HttpsClient } {
     }
     let _ = try post(base, "streams/prewarm", std.json.encode(body), SOURCES_MS)
 }
+
+/// The smallest request there is, for the connection it leaves open.
+fn say_hello(base: str) needs { keeno.net.HttpsClient } { let _ = try get(base, "health") }
 
 /// The address of a title's picture, for `keeno.net.HttpsClient`. `variant` is one the brain makes
 /// for every title it finds on TMDb: `backdrop_hd` or `poster_md`.
@@ -912,8 +928,9 @@ fn resolution_label(w: u32, h: u32) -> str {
 /// Puts an answer on screen. One that is about somebody or something no longer shown is dropped.
 fn AppState.heard(mut s: AppState, move reply: BrainReply, mut c: ui.Cmds<AppMsg>) {
     match move reply {
-        .Profiles { people } => s.meet(people, false)
-        .SetUp { people } => {
+        .Profiles { people, gen } => { if gen == s.look_gen { s.looking = false; s.meet(people, false) } }
+        .SetUp { people, gen } => {
+            if gen != s.look_gen { return }
             s.setup = .None
             s.meet(people, true)
             // Watchlists, folders and artwork come in only when asked for.
@@ -1049,6 +1066,7 @@ fn AppState.meet(mut s: AppState, people: Vec<Person>, fresh: bool) {
     let was_online = s.brain is .Online
     s.people = people.clone()
     s.brain = .Online
+    s.missed = 0
     // From here on nothing from the sample library may show.
     if !was_online || fresh {
         s.homes = [HomeData {}, HomeData {}, HomeData {}]
@@ -1106,6 +1124,9 @@ fn AppState.heard_streams(mut s: AppState, media_id: str, episode_id: Option<str
 fn AppState.heard_failure(mut s: AppState, topic: Topic, reason: str, gen: u64, mut c: ui.Cmds<AppMsg>) {
     match topic {
         .Profiles => {
+            if gen != s.look_gen { return }
+            s.looking = false
+            s.missed += 1
             s.brain = .Offline
             // With nothing of the household's own to show, the sample library stands in.
             if !s.homes.any({ h => h.loaded }) {
@@ -1114,6 +1135,7 @@ fn AppState.heard_failure(mut s: AppState, topic: Topic, reason: str, gen: u64, 
             }
         }
         .Setup => {
+            if gen != s.look_gen { return }
             s.brain = .Offline
             if s.setup is .Some(f) {
                 let next = f.clone()

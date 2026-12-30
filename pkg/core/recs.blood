@@ -371,6 +371,59 @@ priv fn tie_to_seed(seed: CatalogTitle, t: CatalogTitle, c: Candidate) -> Option
     .Some(ScoredTitle { media_id: t.media_id.clone(), score: tie + c.scored.score, primary_reason: reason })
 }
 
+/// Everything about the candidates that can tie one to a seed, so that a seed can be ruled out
+/// without going through them all.
+priv struct Ties {
+    /// The candidates, and the titles they call similar.
+    ids: Set<str>
+    similar: Set<str>
+    directors: Set<str>
+    /// Each genre and keyword has a number of its own: genres even ones, keywords odd ones.
+    genres: Map<str, u64>
+    keywords: Map<str, u64>
+    /// Every two of those that one candidate has together, lower number first.
+    pairs: Set<(u64, u64)>
+}
+
+/// What ties the candidates a seed shelf may still take: no comfort titles, and none in `used`.
+priv fn ties_of(catalog: Vec<CatalogTitle>, ranked: Vec<Candidate>, used: Set<str>) -> Ties {
+    let ties = Ties { ids: [], similar: [], directors: [], genres: [], keywords: [], pairs: [] }
+    for c in ranked {
+        if c.comfort || used.contains(c.scored.media_id) { continue }
+        let .Some(t) = catalog.get_view(c.at) else { continue }
+        ties.ids.insert(t.media_id.clone())
+        for id in t.similar_ids { ties.similar.insert(id.clone()) }
+        for d in t.directors { ties.directors.insert(d.clone()) }
+        for g in t.genres { if !ties.genres.contains(g) { ties.genres.insert(g.clone(), ties.genres.len() * 2) } }
+        for k in t.keywords { if !ties.keywords.contains(k) { ties.keywords.insert(k.clone(), ties.keywords.len() * 2 + 1) } }
+        for pair in ties.pairs_in(t) { ties.pairs.insert(pair) }
+    }
+    ties
+}
+
+/// Every two different genres or keywords of `t`, leaving out names that no candidate has.
+priv fn Ties.pairs_in(ties: Ties, t: CatalogTitle) -> Vec<(u64, u64)> {
+    let numbers: Vec<u64> = []
+    for g in t.genres { if ties.genres.get_cloned(g) is .Some(n) { numbers.push(n) } }
+    for k in t.keywords { if ties.keywords.get_cloned(k) is .Some(n) { numbers.push(n) } }
+    let out: Vec<(u64, u64)> = []
+    for i in 0..numbers.len() {
+        for j in i + 1..numbers.len() {
+            let (a, b) = (numbers[i], numbers[j])
+            if a != b { out.push((std.num.min(a, b), std.num.max(a, b))) }
+        }
+    }
+    out
+}
+
+/// Whether [[tie_to_seed]] would tie any of the candidates to `seed`.
+priv fn Ties.reach(ties: Ties, seed: CatalogTitle) -> bool {
+    ties.similar.contains(seed.media_id)
+        || seed.similar_ids.any({ id => ties.ids.contains(id) })
+        || seed.directors.any({ d => ties.directors.contains(d) })
+        || ties.pairs_in(seed).any({ pair => ties.pairs.contains(pair) })
+}
+
 /// `item` with a reason that fits its shelf.
 priv fn with_reason(item: ScoredTitle, reason: str) -> ScoredTitle {
     ScoredTitle { media_id: item.media_id.clone(), score: item.score, primary_reason: reason.clone() }
@@ -407,9 +460,15 @@ pub fn build_shelves(
     let ranked = candidates(catalog, standing)
 
     let used: Set<str> = []
+    // Where little is known about the titles, most seeds find nothing, and going through every
+    // candidate for each takes seconds in a big library. So the first to find nothing pays for `ties`,
+    // which rules out the others like it. A shelf filled later only leaves fewer candidates: `ties`
+    // may then let a seed through in vain, once, but never rules out one that would find something.
+    let ties: Option<Ties> = .None
     for at in seed_titles(catalog, signals, standing) {
         if shelves.len() >= MAX_SEED_SHELVES { break }
         let .Some(seed) = catalog.get_view(at) else { continue }
+        if ties is .Some(t) && !t.reach(seed) { continue }
         let items: Vec<ScoredTitle> = []
         for c in ranked {
             if c.comfort || used.contains(c.scored.media_id) { continue }
@@ -418,6 +477,7 @@ pub fn build_shelves(
         }
         items.sort_by { a, b => rank(a, b) }
         items.truncate(max_per_shelf)
+        if items.is_empty() { ties = .Some(ties_of(catalog, ranked, used)) }
         for item in items { let _ = used.insert(item.media_id.clone()) }
         push_shelf(
             mut shelves,
