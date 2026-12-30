@@ -1,0 +1,391 @@
+namespace keeno.player
+
+// Films from the web over connections that go bad, played from a server of our own.
+
+/// What the server does with the film.
+priv struct Net {
+    film: Vec<u8>
+    /// Falls silent after this many bytes of the film, with the connection open. The first `mute`
+    /// openings do so before they answer at all.
+    stops_at: u64 = 0
+    /// How many openings end like that. The others get the whole film.
+    stops: u64 = 0
+    /// Sends the rest after all when it has been silent for so many milliseconds, or never if 0.
+    wakes_after: i64 = 0
+    mute: u64 = 0
+    /// Refuses these openings, counted from 0.
+    refuse_from: u64 = 1_000
+    refuse_to: u64 = 1_000
+    /// Refuses with a page that says so and calls itself a success.
+    polite: bool = false
+    /// Goes on by this many bytes every 40 ms after `stops_at`, instead of falling silent.
+    trickle: u64 = 0
+    /// Can start anywhere in the film, and says how long it is.
+    ranges: bool = true
+}
+
+/// How often the film's first byte was asked for. The player does so once to open the film, and once to
+/// check whether opening it again would work, for little more than a thousand bytes.
+priv struct Seen { asked: std.sync.Atomic<u64> }
+
+/// The first byte asked for.
+priv fn first_byte(request: str) -> u64 {
+    let at = (try request.find("bytes=")).ok() ?? return 0
+    let rest = request[at + 6..]
+    let end = (try rest.find("-")).ok() ?? return 0
+    (try std.num.parse_u64(rest[..end])).ok() ?? 0
+}
+
+priv const CHECK: str = "bytes=0-1023"
+
+/// Answers one request.
+priv fn answer(conn: std.os.Fd, net: Net, seen: Seen) -> () needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let heard = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(heard.view_of()).contains("\r\n\r\n") { if std.sys.Net.recv_upto(conn, mut heard, 4096)? == 0 { return } }
+    let request = std.text.from_utf8_lossy(heard.view_of())
+    let from = if net.ranges { first_byte(request) } else { 0 }
+    let size = net.film.len()
+    if from >= size { std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))?; return }
+    let turn = if from == 0 { seen.asked.fetch_add(1, .SeqCst) } else { seen.asked.load(.SeqCst) - 1 }
+    if turn >= net.refuse_from && turn < net.refuse_to {
+        let status = if net.polite { "200 OK" } else { "403 Forbidden" }
+        std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: text/plain\r\nContent-Length: 16\r\nConnection: close\r\n\r\nlink has expired"))?
+        return
+    }
+    if turn < net.mute { hold(conn)?; return }
+    if net.ranges && request.contains(CHECK) {
+        std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes 0-1023/$size\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n"))?
+        std.sys.Net.send(conn, net.film.view_of()[..1024])?
+        return
+    }
+    let head = if net.ranges { "206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes $from-${size - 1}/$size\r\nContent-Length: ${size - from}" } else { "200 OK" }
+    std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 $head\r\nConnection: close\r\n\r\n"))?
+    let bad = turn < net.stops && from < net.stops_at
+    let to = if bad { net.stops_at } else { size }
+    std.sys.Net.send(conn, net.film.view_of()[from..to])?
+    if bad && net.wakes_after > 0 {
+        std.sys.Clock.sleep(std.time.millis(net.wakes_after))
+        std.sys.Net.send(conn, net.film.view_of()[to..])?
+        return
+    }
+    if bad && net.trickle == 0 { hold(conn)?; return }
+    while to < size {
+        std.sys.Clock.sleep(std.time.millis(40))
+        let next = std.num.min(to + net.trickle, size)
+        std.sys.Net.send(conn, net.film.view_of()[to..next])?
+        to = next
+    }
+}
+
+/// Says nothing until the player hangs up.
+priv fn hold(conn: std.os.Fd) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let ignored = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(conn, mut ignored, 4096)? > 0 {}
+}
+
+priv fn serve(listener: std.os.Fd, net: Net, seen: Seen) needs { std.sys.Clock, std.sys.Net } {
+    loop {
+        let .Ok(conn) = (try std.sys.Net.accept(listener)) else { return }
+        let _ = try answer(conn, net, seen)
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+/// The test film as a server sees it.
+priv fn film_bytes() -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("keeno-stream")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    make_film(dir.path())?
+    std.sys.Fs.read(std.path.join(dir.path(), "film.mkv"))?
+}
+
+/// Runs `watch` with a player on the film as `net` serves it, and what it was asked. The player
+/// has a patience of 0.5 s, so silence is met after 0.5, 1.25, 1.5 and 3 s.
+@inline
+priv fn over<E>(net: Net, watch: |Player, Seen| -> () fails E)
+    needs { Mpv, std.sys.Clock, std.sys.Net, std.tasks.Tasks } fails { E, Error, std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/film"
+    let seen = Seen { asked: std.sync.Atomic.new(0u64) }
+    let p = Player.headless()?
+    defer p.close()
+    p.set_patience(0.5)?
+    p.load_url(url)?
+    scope {
+        let a = fork { serve(listener, net, seen) }
+        defer { let _ = (move a).join() }
+        let b = fork { serve(listener, net, seen) }
+        defer { let _ = (move b).join() }
+        let c = fork { serve(listener, net, seen) }
+        defer { let _ = (move c).join() }
+        let quit = std.tasks.scope_token()
+        defer std.tasks.CancelToken.cancel(quit)
+        defer p.close() // hangs up, which ends every answer
+        watch(p, seen)?
+    }
+}
+
+priv fn opened(seen: Seen) -> u64 { seen.asked.load(.SeqCst) }
+
+/// Waits up to 10s until it was asked `want` times.
+priv fn opens(seen: Seen, want: u64) -> bool needs { std.sys.Clock } {
+    for _i in 0..1000 {
+        if opened(seen) >= want { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// Waits up to 5s for the film to stand still in the middle. It also buffers before it begins.
+priv fn stalls(p: Player) -> bool needs { Mpv, std.sys.Clock } fails { Error } { settles(p) { s => s.buffering && (s.time_pos ?? 0.0) > 0.5 }? }
+
+/// Waits up to 5s for the film to move on by `seconds` without a break.
+priv fn goes_on(p: Player, seconds: f64) -> bool needs { Mpv, std.sys.Clock } fails { Error } {
+    let from: Option<f64> = .None
+    settles(p) { s =>
+        let at = s.time_pos ?? 0.0
+        if s.paused || s.seeking || s.buffering || s.idle { from = .None } else if from.is_none() { from = .Some(at) }
+        at >= (from ?? at + 1.0) + seconds
+    }?
+}
+
+priv fn rest(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+@target(os: "macos")
+test "a film whose connection falls silent goes on where it was and as it was" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
+        let film = film_bytes()?
+        over<Error>(Net { stops_at: film.len() / 2, stops: 1, film: film.clone() }) { p, seen =>
+            assert settles(p) { s => (s.time_pos ?? 0.0) > 1.0 }?
+            p.set_audio_track(2)?
+            p.set_subtitle_track(0)?
+            p.set_speed(1.25)?
+            p.set_volume(40.0)?
+            assert stalls(p)?
+            while p.next_event()? is .Some(_) {}
+            let stood = p.playback()?.time_pos ?? 0.0
+            assert opened(seen) == 1
+            // Until it plays again nothing of what is on screen goes away.
+            let steady = true
+            assert settles(p) { s =>
+                if !near(s.time_pos, stood, 0.2) || !near(s.duration, 8.0, 0.2) || s.audio_track != 2 || s.video_w != 320 || s.idle { steady = false }
+                !s.buffering
+            }?
+            assert steady && opened(seen) == 3 && ((try p.list_tracks()).ok() ?? []).len() == 4
+            assert goes_on(p, 1.0)?
+            let now = p.playback()?
+            assert now.audio_track == 2 && now.sub_track == 0 && now.speed == 1.25 && now.volume == .Some(40.0) && !now.paused
+            // The app hears that it plays, and neither that a film ended nor that one began.
+            let played = false
+            while p.next_event()? is .Some(e) { if e is .PlaybackRestart { played = true } else { assert e is .PropertyChanged } }
+            assert played
+        }?
+    }
+}
+
+@target(os: "macos")
+test "a slow stream is never opened again, however long the viewer waits" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
+        let film = film_bytes()?
+        over<Error>(Net { stops_at: film.len() / 4, stops: 9, trickle: 200, film: film.clone() }) { p, seen =>
+            assert stalls(p)?
+            // Five times its patience, at 5 kB a second.
+            rest(2500)
+            assert opened(seen) == 1 && p.playback()?.buffering
+            while p.next_event()? is .Some(e) { assert !(e is .EndFile { .. }) }
+        }?
+    }
+}
+
+@target(os: "macos")
+test "a paused film asks for nothing, and one paused while it waited goes on when asked to" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
+        let film = film_bytes()?
+        over<Error>(Net { stops_at: film.len() / 4, stops: 1, film: film.clone() }) { p, seen =>
+            assert sees(p) { e => e is .PlaybackRestart }?
+            p.pause()?
+            rest(1200)
+            assert opened(seen) == 1 && !p.playback()?.buffering
+            p.play()?
+            assert stalls(p)?
+            p.pause()?
+            rest(1200)
+            assert opened(seen) == 1
+            p.play()?
+            assert opens(seen, 3) && goes_on(p, 0.5)?
+        }?
+    }
+}
+
+@target(os: "macos")
+test "a link that stopped working ends in one message, and the viewer can try again elsewhere" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
+        let film = film_bytes()?
+        over<Error>(Net { stops_at: film.len() / 4, stops: 1, refuse_from: 1, refuse_to: 4, film: film.clone() }) { p, seen =>
+            assert stalls(p)?
+            let stood = p.playback()?.time_pos ?? 0.0
+            assert sees(p) { e => e is .EndFile { reason: .Failed, error } && error < 0 }?
+            rest(1500)
+            // Three checks, the place kept for the brain, and quiet.
+            assert opened(seen) == 4 && !p.playback()?.buffering && near(p.playback()?.time_pos, stood, 0.1)
+            while p.next_event()? is .Some(e) { assert e is .PropertyChanged }
+            p.seek_abs(5.0)?
+            assert sees(p) { e => e is .FileLoaded }? && sees(p) { e => e is .PlaybackRestart }?
+            assert opened(seen) == 6 && near(p.playback()?.time_pos, 5.0, 0.2) && goes_on(p, 0.5)?
+        }?
+    }
+}
+
+@target(os: "macos")
+test "a connection that wakes up is still there when the link has expired, even after the message" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
+        let film = film_bytes()?
+        // The film runs dry about 2 s after its server fell silent.
+        for (wakes_after, given_up) in [(3_500i64, false), (9_500, true)] {
+            over<Error>(Net { stops_at: film.len() / 4, stops: 1, refuse_from: 1, polite: given_up, wakes_after, film: film.clone() }) { p, seen =>
+                assert stalls(p)?
+                let stood = p.playback()?.time_pos ?? 0.0
+                while p.next_event()? is .Some(_) {}
+                if given_up {
+                    assert sees(p) { e => e is .EndFile { .. } }? || sees(p) { e => e is .EndFile { .. } }?
+                    assert !p.playback()?.buffering
+                    // The app hears that the message is out of date.
+                    assert sees(p) { e => e is .FileLoaded }?
+                }
+                assert goes_on(p, 0.5)?
+                assert (p.playback()?.time_pos ?? 0.0) < stood + 2.5
+                assert opened(seen) >= 2
+                while p.next_event()? is .Some(e) { assert !(e is .EndFile { .. }) }
+            }?
+        }
+    }
+}
+
+@target(os: "macos")
+test "a place asked for while the link is refused is where the film goes on" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
+        let film = film_bytes()?
+        over<Error>(Net { stops_at: film.len() / 4, stops: 1, refuse_from: 1, refuse_to: 2, film: film.clone() }) { p, seen =>
+            assert stalls(p)? && opens(seen, 2)
+            p.seek_abs(5.0)?
+            assert opens(seen, 4) && settles(p) { s => !s.buffering && !s.seeking }? && near(p.playback()?.time_pos, 5.0, 0.3) && goes_on(p, 0.5)?
+        }?
+    }
+}
+
+@target(os: "macos")
+test "a place asked for between two tries is where the film goes on, even while it is paused" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
+        let film = film_bytes()?
+        over<Error>(Net { stops_at: film.len() / 4, stops: 1, refuse_from: 2, refuse_to: 3, film: film.clone() }) { p, seen =>
+            assert stalls(p)? && opens(seen, 3)
+            p.pause()?
+            p.seek_abs(5.0)?
+            assert p.playback()?.buffering && near(p.playback()?.time_pos, 5.0, 0.01)
+            assert opens(seen, 4) && settles(p) { s => !s.buffering }?
+            assert p.playback()?.paused && near(p.playback()?.time_pos, 5.0, 0.2)
+            p.play()?
+            assert goes_on(p, 0.5)?
+        }?
+    }
+}
+
+@target(os: "macos")
+test "a server that always falls silent at the same place is not asked for ever" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
+        let film = film_bytes()?
+        over<Error>(Net { stops_at: film.len() / 4, stops: 99, film: film.clone() }) { p, seen =>
+            assert stalls(p)?
+            assert sees(p) { e => e is .EndFile { .. } }? || sees(p) { e => e is .EndFile { .. } }?
+            // Each of three tries checked the address, and then opened it.
+            assert opened(seen) == 7 && !p.playback()?.buffering
+            rest(1500)
+            assert opened(seen) == 7
+            // Play means another try, whether the film is paused or not.
+            p.play()?
+            assert opens(seen, 9)
+            assert sees(p) { e => e is .EndFile { .. } }? || sees(p) { e => e is .EndFile { .. } }?
+            let before = opened(seen)
+            p.pause()?
+            rest(200)
+            p.play()?
+            assert opens(seen, before + 1)
+        }?
+    }
+}
+
+@target(os: "macos")
+test "a film that never begins is opened again" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
+        over<Error>(Net { mute: 1, film: film_bytes()? }) { p, seen =>
+            assert settles(p) { s => s.buffering && s.time_pos.is_none() }?
+            assert sees(p) { e => e is .FileLoaded }? && goes_on(p, 0.5)?
+            assert opened(seen) == 2 && p.playback()?.sub_track == 0 && p.playback()?.audio_track == 1
+        }?
+    }
+}
+
+@target(os: "macos")
+test "a film that can only start at its beginning isn't started over, and goes on if its stream does" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
+        let film = film_bytes()?
+        over<Error>(Net { stops_at: film.len() / 3, stops: 9, ranges: false, film: film.clone() }) { p, seen =>
+            assert stalls(p)?
+            let stood = p.playback()?.time_pos ?? 0.0
+            assert sees(p) { e => e is .EndFile { .. } }? || sees(p) { e => e is .EndFile { .. } }?
+            assert opened(seen) == 1 && near(p.playback()?.time_pos, stood, 0.1)
+        }?
+    }
+}
+
+@target(os: "macos")
+test "a live channel goes on from now, not from where it stood" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
+        let dir = std.r#test.TempDir.with_prefix("keeno-stream")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        make_film(dir.path())?
+        let cmd = std.sys.command(FFMPEG)
+        cmd.args = ["-v", "error", "-i", dir.join("film.mkv")?, "-map", "0:v", "-map", "0:a:0", "-c", "copy", dir.join("channel.ts")?]
+        let _ = std.sys.Process.run_status(cmd)?
+        let film = std.sys.Fs.read(dir.join("channel.ts")?)?
+        over<Error>(Net { stops_at: film.len() / 2, stops: 1, ranges: false, film: film.clone() }) { p, seen =>
+            assert stalls(p)?
+            assert opens(seen, 2)
+            assert settles(p) { s => !s.buffering && (s.time_pos ?? 9.0) < 1.0 }? && goes_on(p, 0.5)?
+        }?
+    }
+}
+
+@target(os: "macos")
+test "another film started meanwhile is left alone, and so is a stopped one" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
+        let dir = std.r#test.TempDir.with_prefix("keeno-stream")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        make_film(dir.path())?
+        let film = std.sys.Fs.read(dir.join("film.mkv")?)?
+        let other = dir.join("film.mkv")?
+        over<Error>(Net { stops_at: film.len() / 4, stops: 99, film: film.clone() }) { p, seen =>
+            assert stalls(p)? && opens(seen, 2)
+            while p.next_event()? is .Some(_) {}
+            p.load_url(other)?
+            assert sees(p) { e => e is .FileLoaded }? && goes_on(p, 1.0)?
+            let before = opened(seen)
+            p.stop()?
+            assert settles(p) { s => s.idle && !s.buffering }?
+            rest(1000)
+            assert opened(seen) == before && p.playback()?.time_pos.is_none()
+        }?
+    }
+}
+
+@target(os: "macos")
+test "patience is a real length of time" {
+    provide { Mpv } {
+        let p = Player.headless()?
+        defer p.close()
+        for bad in [0.0f64, -1.0, std.f64.NAN] { assert (try p.set_patience(bad)) == Result.Err(Error.BadArgument) }
+        p.close()
+        assert (try p.set_patience(1.0)) == Result.Err(Error.Closed)
+    }
+}
