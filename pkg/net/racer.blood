@@ -29,7 +29,7 @@ priv enum Goal {
 pub enum SourceFailure {
     /// The addon gave no streams.
     Addon(keeno.net.stremio.Error)
-    /// The addon answered, but TorBox didn't say which of its torrents are cached.
+    /// The addon answered, but TorBox didn't say about all of its torrents whether they are cached.
     TorBox(keeno.net.torbox.Error)
     /// The race ended before the addon answered.
     TimedOut
@@ -66,7 +66,7 @@ priv struct Query {
 /// What the tasks tell the race. `slot` is the addon's position in the request.
 priv enum Event {
     Streams { slot: u64, streams: Vec<keeno.net.stremio.ResolvedStream>, checking: bool }
-    Cached { slot: u64, hashes: Vec<str> }
+    Cached { slot: u64, hashes: Vec<str>, failure: Option<keeno.net.torbox.Error> }
     Failed { slot: u64, failure: SourceFailure }
     SoftDeadline
     HardDeadline
@@ -140,16 +140,20 @@ pub fn race_to_play(
 /// and a click on Play. Keeps nothing once a race is over.
 ///
 /// Give each task its own handle with `share`, and give every handle back with `release`.
-pub struct SharedRaces { priv flights: std.sync.SingleFlight<str, RaceResult, std.tasks.NoError> }
+pub struct SharedRaces {
+    priv flights: std.sync.SingleFlight<str, RaceResult, std.tasks.NoError>
+    priv turns: keeno.net.torbox.Turns
+}
 
-pub fn SharedRaces.new() -> SharedRaces { SharedRaces { flights: std.sync.SingleFlight.new() } }
+pub fn SharedRaces.new() -> SharedRaces { SharedRaces { flights: std.sync.SingleFlight.new(), turns: keeno.net.torbox.Turns.new() } }
 
 pub fn SharedRaces.share(races: SharedRaces) -> SharedRaces {
-    SharedRaces { flights: races.flights.share() }
+    SharedRaces { flights: races.flights.share(), turns: races.turns.share() }
 }
 
 pub fn SharedRaces.release(move races: SharedRaces) {
-    let SharedRaces { flights } = move races
+    let SharedRaces { flights, turns } = move races
+    keeno.net.torbox.Turns.release(move turns)
     std.sync.SingleFlight.release(move flights)
 }
 
@@ -212,7 +216,7 @@ priv fn race_shared(races: SharedRaces, query: Query, goal: Goal, deadlines: Dea
     needs { keeno.net.HttpsClient, std.tasks.Tasks } {
     let nothing_asked = settle(query, [Slot {} for _ in query.addons], .TimedOut)
     let key = "$goal $era ${query_key(query)}"
-    let outcome = races.flights.run_cloned(key, { => .Ok(race(query, goal, deadlines)) }) catch {
+    let outcome = races.flights.run_cloned(key, { => .Ok(race_with(query, goal, deadlines, races.turns, true)) }) catch {
         std.tasks.Cancelled {} => return nothing_asked
     }
     match move outcome {
@@ -234,6 +238,14 @@ priv fn query_key(query: Query) -> str {
 
 priv fn race(query: Query, goal: Goal, deadlines: Deadlines) -> RaceResult
     needs { keeno.net.HttpsClient, std.tasks.Tasks } {
+    let turns = keeno.net.torbox.Turns.new()
+    defer keeno.net.torbox.Turns.release(move turns)
+    race_with(query, goal, deadlines, turns, false)
+}
+
+/// `may_overlap` is for a race that somebody waits for.
+priv fn race_with(query: Query, goal: Goal, deadlines: Deadlines, turns: keeno.net.torbox.Turns, may_overlap: bool) -> RaceResult
+    needs { keeno.net.HttpsClient, std.tasks.Tasks } {
     let slots = [Slot {} for _ in query.addons]
     if goal == .FirstPick && best_so_far(query, slots) == .FullQuality {
         return settle(query, slots, .NotNeeded)
@@ -244,7 +256,7 @@ priv fn race(query: Query, goal: Goal, deadlines: Deadlines) -> RaceResult
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         // First, so that blocked addons can never keep it from getting a thread.
         tasks.push_linear(fork { watch_deadlines(events, deadlines) })
-        for i in 0..query.addons.len() { tasks.push_linear(fork { ask(events, query, i) }) }
+        for i in 0..query.addons.len() { tasks.push_linear(fork { ask(events, turns, may_overlap, query, i) }) }
 
         let late = false
         while slots.any({ slot => slot.phase != .Done }) {
@@ -281,8 +293,8 @@ priv fn watch_deadlines(events: std.sync.Channel<Event>, deadlines: Deadlines)
 
 /// Asks one addon, then TorBox about the torrents it named without a link. The streams are
 /// reported before TorBox is asked, so a slow check can't hold them back.
-priv fn ask(events: std.sync.Channel<Event>, query: Query, slot: u64)
-    needs { keeno.net.HttpsClient } {
+priv fn ask(events: std.sync.Channel<Event>, turns: keeno.net.torbox.Turns, may_overlap: bool, query: Query, slot: u64)
+    needs { keeno.net.HttpsClient, std.tasks.Tasks } {
     let .Some(addon) = query.addons.get_view(slot) else { return }
     let (kind, season, episode) = (query.kind, query.season, query.episode)
     let streams = keeno.net.stremio.fetch_streams(addon, kind, query.imdb_id, season, episode) catch {
@@ -295,10 +307,19 @@ priv fn ask(events: std.sync.Channel<Event>, query: Query, slot: u64)
     for stream in streams {
         if !stream.has_url() && stream.info_hash is .Some(hash) { hashes.push(hash.clone()) }
     }
+    // With nothing else that could play, a faster answer can't end the race before something better is in, and
+    // half an answer beats none.
+    let is_only_hope = query.addons.len() == 1 && query.local_candidates.is_empty() && !streams.any({ s => s.has_url() })
     let checking = query.torbox.is_some() && !hashes.is_empty()
     let _ = events.try_send(.Streams { slot, streams, checking })
     if !checking { return }
     let .Some(torbox) = query.torbox else { return }
+    if may_overlap && is_only_hope {
+        let check = keeno.net.torbox.check_overlapping(torbox, hashes, turns)
+        let cached = [hash.clone() for hash in hashes if check.cached.get_cloned_str(hash) == .Some(true)]
+        let _ = events.try_send(.Cached { slot, hashes: cached, failure: check.failure })
+        return
+    }
     let known = keeno.net.torbox.check_cached(torbox, hashes) catch {
         e => {
             let _ = events.try_send(.Failed { slot, failure: .TorBox(e) })
@@ -306,7 +327,7 @@ priv fn ask(events: std.sync.Channel<Event>, query: Query, slot: u64)
         }
     }
     let cached = [hash.clone() for hash in hashes if known.get_cloned_str(hash) == .Some(true)]
-    let _ = events.try_send(.Cached { slot, hashes: cached })
+    let _ = events.try_send(.Cached { slot, hashes: cached, failure: .None })
 }
 
 priv fn record(mut slots: Vec<Slot>, move event: Event) {
@@ -319,13 +340,14 @@ priv fn record(mut slots: Vec<Slot>, move event: Event) {
             slots[slot].streams = streams
             slots[slot].phase = if checking { .Checking } else { .Done }
         }
-        .Cached { slot, hashes } => {
+        .Cached { slot, hashes, failure } => {
             for stream in mut slots[slot].streams {
                 if !stream.has_url() && stream.info_hash is .Some(hash) && hashes.contains(hash) {
                     stream.candidate.cached = true
                     stream.candidate.source_kind = .TorBox
                 }
             }
+            if failure is .Some(e) { slots[slot].failure = .Some(.TorBox(e)) }
             slots[slot].phase = .Done
         }
         .Failed { slot, failure } => {

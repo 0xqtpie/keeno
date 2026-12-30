@@ -1,0 +1,57 @@
+/// What happens to a title when TorBox answers about some of its torrents only.
+namespace keeno.brain.api
+
+priv fn half(hashes: Vec<str>, from: u64, to: u64) -> str {
+    "https://api.torbox.app/v1/api/torrents/checkcached?hash=${std.text.join(hashes.slice(from, to), ",")}&format=list"
+}
+
+/// An addon with 150 torrents, which TorBox is asked about in two halves. It has the first torrent, in
+/// 1080p, and answers the second half with `status`. `linked` adds a stream that needs no TorBox.
+priv fn halves(status: u16, linked: bool) -> Vec<keeno.net.Canned> {
+    let hashes: Vec<str> = []
+    let entries: Vec<str> = if linked { ["{\"name\":\"[TB+] 720p\",\"url\":\"$CDN\"}"] } else { [] }
+    for i in 0..150 {
+        let hash = ""
+        std.text.push_u64_pad_start(mut hash, i, 40, std.text.Char('0'))
+        entries.push("{\"name\":\"${if i < 100 { "1080p" } else { "2160p" }}\",\"infoHash\":\"$hash\"}")
+        hashes.push(hash)
+    }
+    [
+        page(HEAT_STREAMS, "{\"streams\":[${std.text.join(entries, ",")}]}")
+        page(half(hashes, 0, 100), "{\"success\":true,\"data\":[{\"hash\":\"${hashes[0]}\"}]}")
+        keeno.net.Canned { url: half(hashes, 100, 150), response: keeno.net.Response { status, body: b"{\"success\":true,\"data\":null}" } }
+    ]
+}
+
+test "half an answer from TorBox plays, but isn't kept for the next Play" {
+    for (status, linked, is_kept) in [(200u16, false, true), (429u16, false, false), (429u16, true, true)] {
+        provide { Bench, keeno.net.FakeHttps(halves(status, linked)) } {
+            let temp = std.r#test.TempDir.with_prefix("keeno-torbox")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            seed(temp.path())?
+            let config = config_for(temp.path())
+            let state = State.new()
+            defer State.close(move state)
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            let addon = keeno.store.Source {
+                id: "addon", kind: .StremioAddon, name: "Addon", config_json: std.Redacted.new("{\"manifest_url\":\"$ADDON_URL\"}"), enabled: true, priority: 1, created_at: 1
+            }
+            store.upsert_source(addon)?
+            store.upsert_source(keeno.store.Source { id: "torbox", kind: .TorBox, config_json: std.Redacted.new("{\"api_key\":\"$TORBOX_KEY\"}"), ..addon })?
+            let body = ResolveRequest { media_id: "heat", episode_id: .None, imdb_id: .None, kind: .None, season: .None, episode: .None }
+            let wanted = what_to_find(mut store, body)?
+            let found = find_streams(config, state, mut store, body, wanted)?.result
+            // With a stream that plays anyway, TorBox's word is taken whole or not at all.
+            assert found.streams[0].candidate.height == (if linked { 720 } else { 1080 }) && found.streams[0].candidate.is_instant()
+            assert found.source_errors.is_empty() == (status == 200)
+            // Not finding a film in 4K only counts when TorBox was heard out.
+            assert store.list_stream_checks()?.is_empty() == (status != 200)
+
+            assert state.warmer.queue(wanted, body, std.sys.Clock.now())
+            let .Ok(job) = state.warmer.jobs.try_recv() else { fail std.NotFound {} }
+            assert (try { warm(config, state, job)? }) is .Ok(_)
+            assert (find_warm(state.warmer, warm_key(wanted, body.client_caps), std.sys.Clock.now()) is .Some(_)) == is_kept
+        }
+    }
+}

@@ -247,6 +247,214 @@ test "a failed or slow cache check keeps the streams" {
     }
 }
 
+/// What went to TorBox, in order, and how many checks were out at once at most: slow ones and others.
+priv struct Line { asked: Vec<str>, now: u64, most: u64, slow_now: u64, most_slow: u64 }
+
+/// Addons answer with `films`. TorBox has every [[many]] torrent and answers each check after 300 ms, over
+/// six connections at most, and six for slow requests, as macOS has it. Check number `refused` gets a 429. If `hangs`, only those about film 2 get an answer.
+priv layer Household(move films: Vec<Reply>, refused: u64, hangs: bool, move line: std.sync.Shared<std.sync.Mutex<Line>>): keeno.net.HttpsClient needs { std.tasks.Tasks } {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        for film in films {
+            if !std.Redacted.eq_str(req.url, film.url) { continue }
+            std.tasks.sleep(std.time.millis(film.after_ms)) catch { std.tasks.Cancelled {} => fail .TimedOut }
+            return keeno.net.Response { status: 200, body: std.bytes.of_str(film.body) }
+        }
+        let asked = req.url.expose().strip_prefix("https://api.torbox.app/v1/api/torrents/checkcached?hash=") ?? fail .Unreachable
+        let hashes = std.text.split(asked.strip_suffix("&format=list") ?? "", ",")
+        while !line.with_mutex({ mut l =>
+            if req.is_slow && l.slow_now < 6 { l.slow_now += 1; l.most_slow = std.num.max(l.most_slow, l.slow_now); true }
+            else if !req.is_slow && l.now < 6 { l.now += 1; l.most = std.num.max(l.most, l.now); true } else { false }
+        }) {
+            std.tasks.sleep(std.time.millis(10)) catch { std.tasks.Cancelled {} => fail .TimedOut }
+        }
+        defer line.with_mutex { mut l => if req.is_slow { l.slow_now -= 1 } else { l.now -= 1 } }
+        let number = line.with_mutex { mut l => l.asked.push("${hashes[0]} ${hashes.len()}"); l.asked.len() }
+        let is_stuck = hangs && !hashes[0].starts_with("2")
+        std.tasks.sleep(std.time.millis(if is_stuck { 10_000 } else { 300 })) catch { std.tasks.Cancelled {} => fail .TimedOut }
+        if is_stuck { fail .TimedOut }
+        if number == refused { return keeno.net.Response { status: 429, body: b"{\"success\":false}" } }
+        let have = std.text.join(["{\"hash\":\"$hash\"}" for hash in hashes], ",")
+        keeno.net.Response { status: 200, body: std.bytes.of_str("{\"success\":true,\"data\":[$have]}") }
+    }
+}
+
+priv fn line() -> std.sync.Shared<std.sync.Mutex<Line>> { std.sync.Shared.new_mutex(Line { asked: [], now: 0, most: 0, slow_now: 0, most_slow: 0 }) }
+
+/// The `i`th torrent of a film.
+priv fn hash_of(film: u64, i: u64) -> str {
+    let hash = "$film"
+    std.text.push_u64_pad_start(mut hash, i, 39, std.text.Char('0'))
+    hash
+}
+
+/// What the addon `id` answers for a film: torrents `from` up to `to`, and `link` unless that is empty.
+priv fn many(id: str, film: u64, from: u64, to: u64, quality: str, after_ms: i64, link: str = "") -> Reply {
+    let entries = ["{\"name\":\"$quality\",\"infoHash\":\"${hash_of(film, i)}\"}" for i in from..to]
+    if !link.is_empty() { entries.push("{\"name\":\"[TB+] 720p\",\"url\":\"$link\"}") }
+    Reply { url: "https://$id.test/s3cret/stream/movie/tt$film.json", body: "{\"streams\":[${std.text.join(entries, ",")}]}", after_ms }
+}
+
+/// Film `film` from the first `n` of the addons "a", "b" and "c", with TorBox.
+priv fn household(film: u64, n: u64) -> Query {
+    Query { imdb_id: "tt$film", torbox: .Some(torbox()), ..film_query([addon(id, 0) for id in ["a", "b", "c"][0..n]]) }
+}
+
+test "TorBox answering sooner takes no working link away from Play" {
+    // Being cached doesn't mean TorBox can play it: it must be in the library too.
+    for refused in [0u64, 1] {
+        let seen = line()
+        let films: Vec<Reply> = [many("a", 1, 0, 500, "2160p", 50), film("b", linked("[TB+] 2160p", "https://cdn.test/uhd"), 900)]
+        provide { std.tasks.Tasks.Deterministic, Household(move films, refused, false, seen.share()) } {
+            let races = SharedRaces.new()
+            defer SharedRaces.release(move races)
+            let result = race_shared(races, household(1, 2), .FirstPick, DEADLINES)
+            assert result.streams[0].url.expose() == "https://cdn.test/uhd"
+            assert result.source_errors == [SourceError { addon_id: "a", failure: if refused == 1 { .TorBox(.Status { code: 429 }) } else { .NotNeeded } }]
+        }
+        std.sync.Shared.release_mutex(move seen)
+    }
+}
+
+test "somebody else still gets 4K while TorBox hangs for a first viewer" {
+    // Beside a lookup with several addons the second viewer's own overlaps, and so takes half as long.
+    for (addons, addons_then, most, took) in [(2u64, 2u64, 4u64, 620u64), (1, 1, 2, 620), (2, 1, 3, 320)] {
+        let seen = line()
+        let films: Vec<Reply> = [
+            many("a", 1, 0, 500, "2160p", 20), many("b", 1, 500, 510, "2160p", 160)
+            many("a", 2, 0, 150, "2160p", 20), many("b", 2, 150, 200, "1080p", 160)
+        ]
+        provide { std.tasks.Tasks.Deterministic, Household(move films, 0, true, seen.share()) } {
+            let races = SharedRaces.new()
+            defer SharedRaces.release(move races)
+            let (_, second) = all {
+                race_shared(races, household(1, addons), .FirstPick, DEADLINES)
+                {
+                    std.tasks.sleep(std.time.millis(800)) ?? ()
+                    let started = std.tasks.fiber_now()
+                    let result = race_shared(races, household(2, addons_then), .FirstPick, DEADLINES)
+                    assert std.tasks.fiber_now() - started == took * 1_000_000
+                    result
+                }
+            }
+            assert second.streams[0].candidate.height == 2160 && second.streams[0].candidate.is_instant()
+        }
+        // One for each addon of each viewer, as if nothing ever overlapped.
+        assert seen.with_mutex { l => l.most } == most
+        std.sync.Shared.release_mutex(move seen)
+    }
+}
+
+test "a sync and a look ahead that wait for TorBox leave Play its connection, whichever is first" {
+    for sync_first in [true, false] {
+        let seen = line()
+        let films: Vec<Reply> = [many("a", film, 0, if film == 6 { 300 } else { 1 }, "2160p", 20) for film in 1u64..7]
+        provide { std.tasks.Tasks.Deterministic, Household(move films, 0, true, seen.share()) } {
+            let races = SharedRaces.new()
+            defer SharedRaces.release(move races)
+            let (_, _, played) = all {
+                {
+                    if !sync_first { std.tasks.sleep(std.time.millis(450)) ?? () }
+                    // As a sync looks for the films on a watchlist, four at a time.
+                    std.tasks.for_n_bounded(4, 4, { i => race(household([1u64, 3, 4, 5][i], 1), .FirstPick, DEADLINES).streams.len() })
+                }
+                {
+                    if sync_first { std.tasks.sleep(std.time.millis(450)) ?? () }
+                    race_shared(races, household(6, 1), .FirstPick, DEADLINES)
+                }
+                {
+                    std.tasks.sleep(std.time.millis(900)) ?? ()
+                    let started = std.tasks.fiber_now()
+                    let result = race_shared(races, household(2, 1), .FirstPick, DEADLINES)
+                    assert std.tasks.fiber_now() - started == 320_000_000
+                    result
+                }
+            }
+            assert played.streams[0].candidate.height == 2160 && played.streams[0].candidate.is_instant() && played.source_errors.is_empty()
+        }
+        std.sync.Shared.release_mutex(move seen)
+    }
+}
+
+test "a lookup has one check at a time among the quick requests, whatever overlaps" {
+    let seen = line()
+    let films: Vec<Reply> = [many("a", film, 0, 400, "2160p", 0) for film in 1u64..4]
+    provide { std.tasks.Tasks.Deterministic, Household(move films, 0, false, seen.share()) } {
+        let races = SharedRaces.new()
+        defer SharedRaces.release(move races)
+        assert race_shared(races, household(1, 1), .Everything, DEADLINES).source_errors.is_empty()
+        assert seen.with_mutex { l => (l.most, l.most_slow) } == (1, 2)
+        let _ = all { race_shared(races, household(2, 1), .Everything, DEADLINES), race_shared(races, household(3, 1), .Everything, DEADLINES) }
+        // The two help whoever has more to ask.
+        assert seen.with_mutex { l => (l.most, l.most_slow, l.asked.len()) } == (2, 2, 12)
+    }
+    std.sync.Shared.release_mutex(move seen)
+}
+
+test "an addon with a link that wins early leaves TorBox's checks unsent" {
+    let seen = line()
+    let films: Vec<Reply> = [many("a", 1, 0, 1_000, "2160p", 50), film("b", linked("[TB+] 2160p", "https://cdn.test/uhd"), 460)]
+    provide { std.tasks.Tasks.Deterministic, Household(move films, 0, false, seen.share()) } {
+        let races = SharedRaces.new()
+        defer SharedRaces.release(move races)
+        assert urls(race_shared(races, household(1, 2), .FirstPick, DEADLINES))[0] == "https://cdn.test/uhd"
+    }
+    assert seen.with_mutex { l => l.asked.clone() } == ["${hash_of(1, 0)} 100", "${hash_of(1, 100)} 100"]
+    std.sync.Shared.release_mutex(move seen)
+}
+
+test "with several addons TorBox is asked one batch after another for each" {
+    let seen = line()
+    // "b" has the torrents of "a" too.
+    let films: Vec<Reply> = [many("a", 1, 0, 250, "2160p", 0), many("b", 1, 0, 250, "2160p", 20), many("c", 1, 250, 400, "1080p", 40)]
+    provide { std.tasks.Tasks.Deterministic, Household(move films, 0, false, seen.share()) } {
+        let races = SharedRaces.new()
+        defer SharedRaces.release(move races)
+        let started = std.tasks.fiber_now()
+        let result = race_shared(races, household(1, 3), .Everything, DEADLINES)
+        assert std.tasks.fiber_now() - started == 920_000_000
+        assert result.streams.len() == 400 && result.streams.all({ s => s.candidate.is_instant() })
+    }
+    assert seen.with_mutex { l => l.asked.clone() } == [
+        "${hash_of(1, 0)} 100", "${hash_of(1, 0)} 100", "${hash_of(1, 250)} 100"
+        "${hash_of(1, 100)} 100", "${hash_of(1, 100)} 100", "${hash_of(1, 350)} 50"
+        "${hash_of(1, 200)} 50", "${hash_of(1, 200)} 50"
+    ]
+    assert seen.with_mutex { l => l.most } == 3
+    std.sync.Shared.release_mutex(move seen)
+}
+
+test "batches overlap, and half an answer counts, only when nothing else could play" {
+    let local = keeno.net.stremio.ResolvedStream {
+        candidate: keeno.core.models.StreamCandidate {
+            id: "local:1", source_kind: .Local, title: "Film.mkv", cached: false, width: 1280, height: 720, bitrate_kbps: 0, size_bytes: 1
+            video_codec: .Hevc, hdr_format: .Sdr, audio_codec: .Aac, audio_channels: 2, quality_tag: .WebDl, seeders: 0, has_embedded_subs: false, is_direct_play: true
+        }
+        url: std.Redacted.new(""), info_hash: .None, addon_id: "local", binge_group: .None
+    }
+    // A link or a file on disk, and whether the race is one that somebody waits for.
+    for (link, files, is_shared) in [("", 0u64, true), ("https://cdn.test/sd", 0u64, true), ("", 1u64, true), ("", 0u64, false)] {
+        let overlaps = link.is_empty() && files == 0 && is_shared
+        for refused in [0u64, 2] {
+            let seen = line()
+            let query = Query { local_candidates: if files == 0 { [] } else { [local.clone()] }, ..household(1, 1) }
+            let films: Vec<Reply> = [many("a", 1, 0, 300, "2160p", 0, link)]
+            provide { std.tasks.Tasks.Deterministic, Household(move films, refused, false, seen.share()) } {
+                let races = SharedRaces.new()
+                defer SharedRaces.release(move races)
+                let started = std.tasks.fiber_now()
+                let result = if is_shared { race_shared(races, query, .Everything, DEADLINES) } else { race(query, .Everything, DEADLINES) }
+                let took = (std.tasks.fiber_now() - started) / 1_000_000
+                let from_torbox = [true for s in result.streams if s.candidate.source_kind == .TorBox && s.candidate.is_instant() && !s.has_url()].len()
+                assert took == (if overlaps { 300 } else if refused == 0 { 900 } else { 600 })
+                assert from_torbox == (if refused == 0 { 300 } else if overlaps { 200 } else { 0 })
+                assert result.source_errors == (if refused == 0 { [] } else { [SourceError { addon_id: "a", failure: .TorBox(.Status { code: 429 }) }] })
+            }
+            assert seen.with_mutex { l => (l.most, l.most_slow) } == (1, if overlaps { 2 } else { 0 })
+            std.sync.Shared.release_mutex(move seen)
+        }
+    }
+}
+
 test "the same file from two addons is listed once, as cached if either says so" {
     let replies: Vec<Reply> = [
         film("a", linked("2160p", "https://cdn.test/same"), 0),
