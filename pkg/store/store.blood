@@ -2,6 +2,7 @@
 ///
 /// [[Store.open]] returns one SQLite connection in WAL mode. Each thread or process opens its own;
 /// readers never block the writer, and writers queue for up to [[BUSY_TIMEOUT_MS]].
+/// [[Store.open_to_read]] is much faster on a large library, but can't write.
 namespace keeno.store
 
 /// How long a write, or a whole [[Store.open]], waits for other connections before failing `Busy`.
@@ -54,6 +55,9 @@ pub fn db_path(data_dir: str) -> str {
 /// Open the database at `path`, creating and migrating it as needed. The database and its sidecar
 /// files are made readable only by their owner, even if they already existed with a looser mode.
 /// Fails `Busy` if other connections keep it from finishing within [[BUSY_TIMEOUT_MS]].
+///
+/// Checks the structure of every page first, which takes longer the larger the library is. An index that
+/// is sound but lacks an entry passes, and fails the write that needs it.
 pub fn Store.open(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     Store.open_with_timeout_ms(path, BUSY_TIMEOUT_MS)?
 }
@@ -61,11 +65,45 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails 
 /// [[Store.open]] with its own limit on the total time spent waiting for other connections. Writes
 /// on the opened store still wait [[BUSY_TIMEOUT_MS]].
 pub fn Store.open_with_timeout_ms(path: str, timeout_ms: i64) -> Store needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    open_within(path, .ReadWrite, timeout_ms)?
+}
+
+/// Open the database at `path` for reading alone, in the same short time whatever its size. SQLite
+/// refuses every write on this connection, and a missing file is an error instead of a new library.
+///
+/// Pages are not checked first: a damaged one fails the statement that reads it, and a damaged index
+/// can hide a row. Neither spreads, because nothing is written here.
+///
+/// A library from an older Keeno is brought up to date through [[Store.open]] first, because this build
+/// can't read it otherwise. That happens only if the file was replaced while the process ran.
+pub fn Store.open_to_read(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    match move open_if_current(path)? {
+        .Some(s) => move s
+        .None => {
+            Store.close(Store.open(path)?)
+            open_within(path, .ReadOnly, BUSY_TIMEOUT_MS)?
+        }
+    }
+}
+
+/// `.None` for a library from an older build.
+priv fn open_if_current(path: str) -> Option<Store> needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let s = open_within(path, .ReadOnly, BUSY_TIMEOUT_MS)?
+    match (try known_version(mut s.db)) {
+        .Ok(version) => if version == SCHEMA_VERSION { .Some(move s) } else { Store.close(move s); .None }
+        .Err(e) => { Store.close(move s); fail e }
+    }
+}
+
+@derive(Copy)
+priv enum Access { ReadWrite, ReadOnly }
+
+priv fn open_within(path: str, access: Access, timeout_ms: i64) -> Store needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let deadline = deadline_after(timeout_ms)
-    create_private(path)?
+    if access is .ReadWrite { create_private(path)? }
     // Each attempt waits only briefly, then lets go of its locks so that other openers can finish.
     loop {
-        match move (try open_now(path, deadline)) {
+        match move (try open_now(path, access, deadline)) {
             .Ok(s) => return move s,
             .Err(.Busy) => {
                 let left = time_left(deadline)
@@ -96,7 +134,12 @@ pub fn Store.schema_version(mut s: Store) -> u64 needs { std.sys.Fs } fails { Er
     applied_version(mut s.db)?
 }
 
-priv fn open_now(path: str, deadline: u64) -> Store needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+priv fn open_now(path: str, access: Access, deadline: u64) -> Store needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    if access is .ReadOnly {
+        let db = try { bsqlite.Database.open(path)? } catch { e => fail open_error(e) }
+        db.set_busy_timeout(std.time.millis(BUSY_TIMEOUT_MS))
+        return Store { db: move db }
+    }
     let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail open_error(e) }
     errdefer bsqlite.Database.close(move db)
     enable_wal(mut db, deadline)?
