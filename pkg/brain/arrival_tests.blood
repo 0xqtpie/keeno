@@ -114,36 +114,37 @@ priv const CLIENTS: u64 = 6
 priv const STEPS: u64 = 60
 
 /// Has clients look, look afresh and play, each in an order of its own and all at once. Returns how
-/// often one was offered a link from before another had played or had looked afresh, and whether kept
-/// lists spared the addon anything.
+/// often one was offered a link from before another had played or had looked afresh, how often none, and
+/// whether kept lists spared the addon anything.
 priv fn jostle(port: u16, links: Links) -> str needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
     // The turn at which the latest play or fresh look that is over began.
     let floor = std.sync.Mutex.new<u64>(0)
     let looks = std.tasks.for_n_bounded(CLIENTS, CLIENTS, { client =>
         let dice = std.rand.seeded(SEED + client)
-        let (looks, wrong) = (0u64, 0u64)
+        let (looks, wrong, missing) = (0u64, 0u64, 0u64)
         let token = ""
         for _ in 0..STEPS {
             std.sys.Clock.sleep(std.time.millis(dice.below(12).to_i64()))
             let least = floor.with { f => f }
-            let what = dice.below(10)
+            // Whoever has seen no link yet can only look.
+            let what = if token.is_empty() { 2 } else { dice.below(10) }
             let began = if what < 2 { links.next_turn() } else { 0 }
-            if what == 0 && !token.is_empty() {
+            if what == 0 {
                 let _ = ask(port, "GET", "/api/v1/streams/play/$token", "")
             } else {
                 let (offered, turn) = seen(port, if what == 1 { AFRESH } else if what < 6 { LIST } else { OTHER })
                 looks += 1
-                if turn < std.num.max(least, if what == 1 { began } else { 1 }) { wrong += 1 }
+                if turn == 0 { missing += 1 } else if turn < std.num.max(least, if what == 1 { began } else { 0 }) { wrong += 1 }
                 token = offered
             }
             floor.with { mut f => f = std.num.max(f, began) }
         }
-        (looks, wrong)
+        (looks, wrong, missing)
     })
     let _ = std.sync.Mutex.into_inner(move floor)
-    let (all, wrong) = (0u64, 0u64)
-    for l in looks { all += l.0; wrong += l.1 }
-    "$wrong wrong, spared ${count_of(links.sent) < all}"
+    let (all, wrong, missing) = (0u64, 0u64, 0u64)
+    for l in looks { all += l.0; wrong += l.1; missing += l.2 }
+    "$wrong wrong, $missing missing, spared ${count_of(links.sent) < all}"
 }
 
 priv enum Arrival { Played, Overtaken { by: str, has_file: bool }, Jostled }
@@ -201,5 +202,5 @@ test "a link that was played doesn't come back with a lookup from before" {
 test "in no order does a link come back from before one was played or asked for afresh" {
     let links = Links.new(true)
     defer Links.release(move links)
-    provide { Bench, SigningHttps(links.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } { assert after(.Jostled, links)? == "0 wrong, spared true" }
+    provide { Bench, SigningHttps(links.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } { assert after(.Jostled, links)? == "0 wrong, 0 missing, spared true" }
 }
