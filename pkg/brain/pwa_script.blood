@@ -514,28 +514,36 @@ async function pick(film) {
   const episodes = new Map(dossier.episodes.map(e => [e.id, 'S' + e.season + ' E' + e.episode + ' · ' + e.title]));
   const picture = file => (file.width >= 3800 ? '4K' : file.width >= 1900 ? '1080p' : file.height ? file.height + 'p' : '') + (file.video_codec ? ' ' + file.video_codec.toUpperCase() : '');
   const rows = dossier.local_files.map(file => row(episodes.get(file.episode_id) || 'On this Mac', picture(file).trim(), 'Watch', () => watch({ local_file_id: file.id }, 0)));
-  if (film.kind !== 'series') rows.push(finder(film));
+  if (film.kind !== 'series') rows.push(row('Look for streams', 'TorBox and your addons', 'Search', () => look(film)));
   fill($('ways'), rows, 'No episode of this series is on the Mac.');
   if (dossier.local_files.some(file => file.video_codec === 'hevc')) $('ways-note').textContent = 'An iPhone plays only the sound of an HEVC file. H264 plays in full.';
 }
-const finder = film => row('Look for streams', 'TorBox and your addons', 'Search', () => look(film));
 const canWatch = s => s.playable && s.instant && s.watch_here_ready;
 /** Whether nothing a slow source adds could be better but for the finer points. A copy on the SSD always comes first. */
 const isTop = (s, tongue) => s.source === 'ssd_cache' || ((s.width >= 1920 || s.height >= 1080) && s.quality !== 'cam' && (s.multi_audio || !s.languages.length || s.languages.includes(tongue)));
+const offer = s => row(s.summary || s.title, s.title, 'Watch', () => watch({ stream_token: s.token }, 0));
 
-/** Shows every stream once all sources have answered. If that takes a while, shows those that are there as soon as a good one is. */
+/**
+ * Shows every stream once all sources have answered. If that takes a while, shows those that are there as soon
+ * as a good one is, below the rows that are there already. From then on rows are only added at the end, so that
+ * a tap never lands on another version than the one that was there.
+ */
 async function look(film) {
-  const here = watching, early = offerEarly(film, here);
+  const here = watching, timer = offerEarly(film, here);
+  // Searched again: what the last search added goes now, not when somebody is about to tap on it.
+  if (here.early) $('ways').replaceChildren(...here.rows);
+  here.early = null;
   here.listed = false;
-  try { await search(film); } finally {
+  try { await search(film); } catch (error) {
+    if (watching === here) $('ways-note').textContent = '';
+    throw error;
+  } finally {
     here.listed = true;
-    clearTimeout(early);
-    // The whole list had nothing or failed. What came before it may still play.
-    if (here.early && watching === here) { $('ways-note').textContent = ''; offer(here.early, true); }
+    clearTimeout(timer);
   }
 }
-/** Sources that all answer within a second are asked once, or show their whole list first. */
 let asking = false;
+/** Sources that all answer within a second are asked once, or show their whole list first. */
 function offerEarly(film, here) {
   const begun = Date.now();
   return setTimeout(async () => {
@@ -544,30 +552,34 @@ function offerEarly(film, here) {
     asking = true;
     const answer = await api('/streams/resolve', { media_id: film.id, client_caps: { max_width: 1920, max_height: 1080, supports_hevc: false, supports_av1: false } }).catch(() => null);
     asking = false;
-    const some = answer ? answer.streams.filter(canWatch).slice(0, 12) : [];
+    // The files on the Mac have their rows already.
+    const some = answer ? answer.streams.filter(s => canWatch(s) && s.source !== 'local').slice(0, 12) : [];
     if (!some.length || !isTop(some[0], here.tongue)) return;
     if (some[0].source !== 'ssd_cache') await wait(begun + 1000 - Date.now());
-    if (here.listed || watching !== here) return;
+    if (here.listed || here.early || watching !== here) return;
     here.early = some;
+    here.rows = [...$('ways').children];
+    $('ways').append(...some.map(offer));
     $('ways-note').textContent = 'Still asking the other sources';
-    offer(some);
   }, 500);
-}
-/** Rows that stay the same are left alone, so that a tap on one is never lost. */
-function offer(some, canSearch = false) {
-  const shown = some.map(s => s.token).join() + canSearch;
-  if (watching.shown === shown) return;
-  watching.shown = shown;
-  const rows = some.map(s => row(s.summary || s.title, s.title, 'Watch', () => watch({ stream_token: s.token }, 0)));
-  $('ways').replaceChildren(...rows, ...(canSearch ? [finder(watching.film)] : []));
 }
 async function search(film) {
   $('ways-note').textContent = 'Looking for streams';
   const answer = await api('/streams/resolve', { media_id: film.id, fast: false, client_caps: { max_width: 1920, max_height: 1080, supports_hevc: false, supports_av1: false } });
   if (!watching || watching.film !== film) return;
-  const some = answer.streams.filter(canWatch).slice(0, 12);
+  const some = answer.streams.filter(canWatch).slice(0, 12), { early } = watching;
+  if (early) {
+    const more = some.filter(s => s.source !== 'local' && !early.some(e => e.token === s.token));
+    early.push(...more);
+    $('ways').append(...more.map(offer));
+    $('ways-note').textContent = more.length ? more.length + ' more added at the end of the list' : '';
+    return;
+  }
+  // Two presses on Search make two lists, and the first one stays.
+  if (watching.whole) return;
+  watching.whole = some.length > 0;
   $('ways-note').textContent = some.length ? '' : 'No stream that a phone can play is ready.';
-  if (some.length) { watching.early = null; offer(some); }
+  if (some.length) $('ways').replaceChildren(...some.map(offer));
 }
 const endSession = id => fetch('/api/v1/hls/' + id, { method: 'DELETE', keepalive: true }).catch(() => {});
 
