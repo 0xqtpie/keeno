@@ -667,6 +667,82 @@ test "at most four films play at once, and those nobody watches end with their f
     }
 }
 
+test "once the daemon stops, every ffmpeg ends and none starts" {
+    provide { Bench } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        make_film(temp.join("film.mkv")?, 600)?
+        let hls = keeno.brain.hls.HlsManager.new()
+        defer keeno.brain.hls.HlsManager.close(move hls)
+        for _ in 0..3 { let _ = hls.start(temp.path(), FFMPEG, .File(temp.join("film.mkv")?), .Flat)? }
+        let pids = hls.pids()
+        assert pids.len() == 3 && pids.all({ pid => is_there(pid) })
+        hls.end_for_good()
+        assert !pids.any({ pid => is_there(pid) }) && hls.count() == 0
+        let film = temp.join("film.mkv")?
+        assert (try { hls.start(temp.path(), FFMPEG, .File(film), .Flat)? }) is .Err(_)
+        assert std.sys.Fs.list(temp.join("hls")?)?.is_empty()
+    }
+}
+
+/// Removing a folder waits until `gate` is open, so that ending a session takes that long.
+priv layer SlowEnd(move is_ending: std.sync.Shared<std.sync.Atomic<bool>>, move gate: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Fs needs { std.sys.Clock, std.sys.Fs } {
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        is_ending.with { b => b.store(true, .Release) }
+        while !gate.with({ b => b.load(.Acquire) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+        std.sys.Fs.remove_tree(path)?
+    }
+
+    ..
+}
+
+/// Four phones leave, and the first `ffmpeg` takes its time to end. Returns what is wrong with that.
+priv fn leave_all_at_once(hls: keeno.brain.hls.HlsManager, dir: str, film: str, is_ending: std.sync.Shared<std.sync.Atomic<bool>>, gate: std.sync.Shared<std.sync.Atomic<bool>>) -> str needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks
+} {
+    for _ in 0..keeno.brain.hls.MAX_SESSIONS { let _ = try hls.start(dir, FFMPEG, .File(film.clone()), .Flat) }
+    let pids = hls.pids()
+    if pids.len() != keeno.brain.hls.MAX_SESSIONS { return "only ${pids.len()} started" }
+    let later = std.sys.Clock.now() + keeno.brain.hls.IDLE_NS
+    let flaw = ""
+    scope {
+        let sweeping = fork { hls.end_idle(later) }
+        while !is_ending.with({ b => b.load(.Acquire) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+        // Their places are free although none of the folders is gone.
+        if hls.count() != 0 { flaw = "they keep their places" }
+        if (try { hls.start(dir, FFMPEG, .File(film.clone()), .Flat)? }) is .Err(_) { flaw = "nobody else can watch" }
+        pids.append_cloned(hls.pids())
+
+        // The sweep still waits for the first when the daemon stops. The others don't wait for the sweep.
+        let stopping = fork { hls.end_for_good() }
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        while pids.any({ pid => is_there(pid) }) {
+            if std.sys.Clock.now() > deadline { flaw = "an ffmpeg is still there"; break }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        gate.with { b => b.store(true, .Release) }
+        if std.tasks.Task.join_ok(move sweeping) != keeno.brain.hls.MAX_SESSIONS { flaw = "not all were swept" }
+        std.tasks.Task.join_ok(move stopping)
+    }
+    flaw
+}
+
+test "an ffmpeg that is slow to end holds up neither other phones nor a daemon that stops" {
+    let is_ending = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move is_ending)
+    let gate = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move gate)
+    provide { Bench, SlowEnd(is_ending.share(), gate.share()) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        make_film(temp.join("film.mkv")?, 600)?
+        let hls = keeno.brain.hls.HlsManager.new()
+        defer keeno.brain.hls.HlsManager.close(move hls)
+        assert leave_all_at_once(hls, temp.path(), temp.join("film.mkv")?, is_ending, gate) == ""
+        assert std.sys.Fs.list(temp.join("hls")?)?.is_empty()
+    }
+}
+
 /// Whether an ffmpeg is reading a film below `dir`.
 priv fn is_playing(dir: str) -> bool needs { std.sys.Process } {
     let search = std.sys.command("/usr/bin/pgrep")
@@ -693,7 +769,7 @@ test "a daemon that quits takes every ffmpeg and segment with it" {
     provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
         let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
         defer std.r#test.TempDir.close_quiet(move temp)
-        seed_films(temp.path(), 600)?
+        seed_films(temp.path(), 150)?
         // What a daemon that crashed left behind.
         std.sys.Fs.make_dir_all(temp.join("hls/0123")?)?
         let signals = std.sys.Signals.open([])?
@@ -701,19 +777,97 @@ test "a daemon that quits takes every ffmpeg and segment with it" {
         let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
         let port = bound.port()
         let dir = temp.path()
-        let (outcome, while_running) = scope {
+        let (outcome, while_running, asked) = scope {
             let token = std.tasks.scope_token()
             let client = fork {
                 let result = watch_long(port, dir)
                 let running = is_playing(dir)
+                let asked = std.sys.Clock.now()
                 std.tasks.CancelToken.cancel(token)
-                (result, running)
+                (result, running, asked)
             }
             let _ = try (move bound).serve(config_for(temp.path()), signals)
-            match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => ("the client task died", false) }
+            match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => ("the client task died", false, 0u64) }
         }
         assert outcome == "ok"
+        // Nothing hangs, so it doesn't take until `keeno.brain.server` gives up waiting.
+        assert std.sys.Clock.now() - asked < 5_000_000_000
         assert while_running && !is_playing(temp.path())
         assert std.sys.Fs.list(temp.join("hls")?)?.is_empty()
+    }
+}
+
+/// Reads of half a megabyte never return, as from a drive that was unplugged. Only reading ahead asks
+/// for that much, so everything before it still works.
+priv layer DeadDrive: std.sys.Fs needs { std.sys.Clock, std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        while len > 500_000 { std.sys.Clock.sleep(std.time.seconds(1)) }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+
+    ..
+}
+
+/// Watches a film on a phone and plays it on a Mac until the drive hangs, then has this process quit.
+priv fn quit_while_it_hangs(port: u16) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Process } {
+    let id = quoted_after(ask(port, "POST", "/api/v1/hls/start", "{\"media_id\":\"heat\"}"), "\"session_id\":\"")
+    if !ask_until(port, "/api/v1/hls/$id/index.m3u8", "seg_00000.ts", true) { std.os.exit(3) }
+    let path = quoted_after(ask(port, "POST", "/api/v1/streams/resolve", "{\"media_id\":\"heat\"}"), "\"play_path\":\"")
+    let seen = std.bytes.Bytes.new()
+    try {
+        let fd = connect(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, "GET $path HTTP/1.0\r\nHost: localhost\r\nRange: bytes=100001-\r\n\r\n")?
+        while seen.len() < 65_536 { if std.sys.Net.recv_upto(fd, mut seen, 65_536)? == 0 { std.os.exit(4) } }
+        std.sys.Clock.sleep(std.time.millis(200))
+        std.sys.Process.kill(std.sys.Process.pid().to_u64(), 15)?
+        // Stays on the line, as a player does. Open streams get five seconds, and the rest thirteen
+        // after that. `launchd` kills after twenty.
+        std.sys.Clock.sleep(std.time.millis(19_500))
+    } catch {
+        std.sys.IoError { .. } => std.os.exit(5)
+        std.os.Errno { .. } => std.os.exit(5)
+    }
+    std.os.exit(8)
+}
+
+/// The daemon in a process of its own. Doesn't return.
+priv fn serve_from_a_dead_drive(dir: str) needs { Services, std.os.Libc, std.sys.Poll, std.sys.Signals } {
+    provide { DeadDrive } {
+        try {
+            let signals = std.sys.Signals.open([.Term])?
+            defer { signals.close() ?? () }
+            let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
+            let port = bound.port()
+            scope {
+                let client = fork { quit_while_it_hangs(port) }
+                let _ = try (move bound).serve(config_for(dir), signals)
+                let _ = std.tasks.Task.join(move client)
+            }
+        } catch { std.sys.IoError { .. } => std.os.exit(6) }
+    }
+    std.os.exit(7)
+}
+
+test "a daemon whose drive hangs still quits, and takes every ffmpeg with it" {
+    provide { Bench, std.r#test.TrapChild, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_films(temp.path(), 150)?
+        let clip = temp.join("films/it's a clip.mkv")?
+        // Too long to be sent in one piece.
+        let film = std.sys.Fs.read(clip)?
+        film.append_move(Vec.filled(9_000_000, 0))
+        std.sys.Fs.write(clip, film)?
+        let dir = temp.path().clone()
+        let child = std.r#test.TrapChild.fork()?
+        if child == 0 {
+            let _ = std.r#test.TrapChild.alarm(40)
+            serve_from_a_dead_drive(dir)
+        }
+        let status = std.r#test.wait_status(child)?
+        // It says 1 when it leaves something behind that doesn't end.
+        assert status == 1 << 8
+        assert !is_playing(temp.path()) && std.sys.Fs.list(temp.join("hls")?)?.is_empty()
     }
 }
