@@ -18,20 +18,12 @@ priv layer KeyedHttps(url: str, status: u16, body: str): keeno.net.HttpsClient {
 
 priv fn account() -> TorBoxConfig { TorBoxConfig { api_key: std.Redacted.new("hunter2+") } }
 
-/// [[check_cached]] with nobody else asking.
-priv fn checked(hashes: Vec<str>) -> CacheCheck needs { keeno.net.HttpsClient, std.tasks.Tasks } {
-    let turns = Turns.new()
-    defer Turns.release(move turns)
-    check_cached(account(), hashes, turns)
-}
-
 test "cached hashes are reported in lowercase and the rest as not cached" {
     let url = "https://api.torbox.app/v1/api/torrents/checkcached?hash=$HASH_A,$HASH_B&format=list"
     let body = "{\"success\":true,\"error\":null,\"detail\":\"ok\",\"data\":[{\"name\":\"Dune\",\"size\":5,\"hash\":\"${std.text.ascii_upper_str(HASH_A)}\"},{\"hash\":\"cccccccccccccccccccccccccccccccccccccccc\"},{\"hash\":7},3]}"
-    provide { std.tasks.Tasks.Deterministic, KeyedHttps(url, 200, body) } {
+    provide { KeyedHttps(url, 200, body) } {
         // The duplicate and the invalid one are not sent.
-        let CacheCheck { cached, failure } = checked([std.text.ascii_upper_str(HASH_A), HASH_B, HASH_A, "x&format=object"])
-        assert failure is .None
+        let cached = check_cached(account(), [std.text.ascii_upper_str(HASH_A), HASH_B, HASH_A, "x&format=object"])?
         assert cached.len() == 2
         assert cached.get_cloned_str(HASH_A) == .Some(true)
         assert cached.get_cloned_str(HASH_B) == .Some(false)
@@ -40,13 +32,13 @@ test "cached hashes are reported in lowercase and the rest as not cached" {
 
 test "a null answer means nothing is cached" {
     let url = "https://api.torbox.app/v1/api/torrents/checkcached?hash=$HASH_A&format=list"
-    provide { std.tasks.Tasks.Deterministic, KeyedHttps(url, 200, "{\"success\":true,\"data\":null}") } {
-        assert checked([HASH_A]).cached.get_cloned_str(HASH_A) == .Some(false)
+    provide { KeyedHttps(url, 200, "{\"success\":true,\"data\":null}") } {
+        assert check_cached(account(), [HASH_A])?.get_cloned_str(HASH_A) == .Some(false)
     }
 }
 
 test "without a valid hash TorBox is not asked" {
-    provide { std.tasks.Tasks.Deterministic, keeno.net.FakeHttps([]) } { assert checked(["", "nope"]).cached.is_empty() }
+    provide { keeno.net.FakeHttps([]) } { assert check_cached(account(), ["", "nope"])?.is_empty() }
 }
 
 test "many hashes are asked about in batches" {
@@ -67,8 +59,8 @@ test "many hashes are asked about in batches" {
             }
         })
     }
-    provide { std.tasks.Tasks.Deterministic, keeno.net.FakeHttps(replies) } {
-        let cached = checked(hashes).cached
+    provide { keeno.net.FakeHttps(replies) } {
+        let cached = check_cached(account(), hashes)?
         assert cached.len() == 150
         assert cached.get_cloned_str(hashes[0]) == .Some(true)
         assert cached.get_cloned_str(hashes[100]) == .Some(true)
@@ -80,8 +72,8 @@ test "many hashes are asked about in batches" {
 @derive(Copy)
 priv struct Traffic { sent: u64, now: u64, most: u64 }
 
-/// Answers cache checks for [[numbered]] hashes, each after 100 ms, or 50 for a refusal. `statuses` is for each batch what
-/// it gets: 0 breaks the connection, 1 is garbage, 2 hangs. Of a batch that works, the first is cached.
+/// Answers cache checks for [[numbered]] hashes, each after 100 ms. `statuses` is for each batch what it
+/// gets: 0 breaks the connection, 1 is garbage, 2 hangs. Of a batch that works, the first is cached.
 priv layer Batches(move statuses: Vec<u16>, move traffic: std.sync.Shared<std.sync.Mutex<Traffic>>): keeno.net.HttpsClient needs { std.tasks.Tasks } {
     fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
         traffic.with_mutex { mut t => t.sent += 1; t.now += 1; t.most = std.num.max(t.most, t.now) }
@@ -89,7 +81,7 @@ priv layer Batches(move statuses: Vec<u16>, move traffic: std.sync.Shared<std.sy
         let hashes = req.url.expose().strip_prefix("https://api.torbox.app/v1/api/torrents/checkcached?hash=") ?? fail .InvalidUrl
         let first = hashes[..40].clone()
         let status = statuses.get_cloned((std.num.parse_u64(first) ?? 0) / 100) ?? 200
-        std.tasks.sleep(std.time.millis(match status { 2 => 60_000, s if s >= 400 && s < 500 => 50, _ => 100 })) catch { std.tasks.Cancelled {} => fail .TimedOut }
+        std.tasks.sleep(std.time.millis(if status == 2 { 60_000 } else { 100 })) catch { std.tasks.Cancelled {} => fail .TimedOut }
         match status {
             0 => fail .Unreachable
             1 => keeno.net.Response { status: 200, body: b"<html>" }
@@ -100,8 +92,6 @@ priv layer Batches(move statuses: Vec<u16>, move traffic: std.sync.Shared<std.sy
 }
 
 priv fn traffic() -> std.sync.Shared<std.sync.Mutex<Traffic>> { std.sync.Shared.new_mutex(Traffic { sent: 0, now: 0, most: 0 }) }
-
-priv fn sent_so_far(seen: std.sync.Shared<std.sync.Mutex<Traffic>>) -> u64 { seen.with_mutex { t => t.sent } }
 
 /// `n` hashes that count up from `first`.
 priv fn numbered(n: u64, first: u64 = 0) -> Vec<str> {
@@ -114,98 +104,75 @@ priv fn numbered(n: u64, first: u64 = 0) -> Vec<str> {
     hashes
 }
 
-/// How many are known, how many of those are cached, and why the rest isn't known.
-priv fn outcome(check: CacheCheck) -> (u64, u64, Option<Error>) {
-    (check.cached.len(), [c for c in check.cached.values() if c].len(), check.failure)
-}
-
-test "batches overlap, five at a time" {
-    let seen = traffic()
-    provide { std.tasks.Tasks.Deterministic, Batches([], seen.share()) } {
-        let started = std.tasks.fiber_now()
-        assert outcome(checked(numbered(1_000))) == (1_000, 10, .None)
-        // Ten batches in two rounds.
-        assert std.tasks.fiber_now() - started == 200_000_000
-    }
-    let t = seen.with_mutex { t => (t.sent, t.most) }
-    std.sync.Shared.release_mutex(move seen)
-    assert t == (10, 5)
-}
-
-/// How long a check of `n` hashes takes, in ms.
-priv fn time_of(n: u64, turns: Turns) -> u64 needs { keeno.net.HttpsClient, std.tasks.Tasks } {
+/// How many are known, how many of those are cached, why the rest isn't known, and how many ms it took.
+priv fn look_up(hashes: Vec<str>, turns: Turns) -> (u64, u64, Option<Error>, u64) needs { keeno.net.HttpsClient, std.tasks.Tasks } {
     let started = std.tasks.fiber_now()
-    let check = check_cached(account(), numbered(n), turns)
-    if check.cached.len() == n && check.failure is .None { (std.tasks.fiber_now() - started) / 1_000_000 } else { 0 }
+    turns.take()
+    let check = check_overlapping(account(), hashes, turns)
+    turns.give_back()
+    (check.cached.len(), [c for c in check.cached.values() if c].len(), check.failure, (std.tasks.fiber_now() - started) / 1_000_000)
 }
 
-test "all who look for streams share the turns, and nobody is slower for it" {
+test "a lookup alone overlaps three batches, and asks as often as one after another" {
     let seen = traffic()
     provide { std.tasks.Tasks.Deterministic, Batches([], seen.share()) } {
         let turns = Turns.new()
         defer Turns.release(move turns)
-        let (long, short, one) = all { time_of(5_000, turns), time_of(300, turns), time_of(100, turns) }
-        // One after another they would take 5,000, 300 and 100.
-        assert long > 0 && long < 2_000 && short > 0 && short <= 300 && one == 100
+        // The duplicates and the invalid one are not sent. Ten batches take four rounds.
+        let hashes = numbered(1_000)
+        hashes.append_cloned(numbered(300))
+        hashes.push("x&format=object")
+        assert look_up(hashes, turns) == (1_000, 10, .None, 400)
+        assert look_up([], turns) == (0, 0, .None, 0)
     }
-    // Five turns, and the first worker of the other two.
-    assert seen.with_mutex { t => t.most } <= 7
+    assert seen.with_mutex { t => (t.sent, t.most) } == (10, 3)
     std.sync.Shared.release_mutex(move seen)
 }
 
-test "a check that finds every turn taken goes ahead anyway" {
+test "lookups share the turns, and none waits for its first batch" {
     let seen = traffic()
-    // The first five batches hang.
-    provide { std.tasks.Tasks.Deterministic, Batches([2, 2, 2, 2, 2], seen.share()) } {
+    provide { std.tasks.Tasks.Deterministic, Batches([], seen.share()) } {
         let turns = Turns.new()
         defer Turns.release(move turns)
-        let (_, took) = all {
-            check_cached(account(), numbered(500), turns)
-            {
-                std.tasks.sleep(std.time.millis(50)) ?? ()
-                let started = std.tasks.fiber_now()
-                assert outcome(check_cached(account(), numbered(300, 500), turns)) == (300, 3, .None)
-                (std.tasks.fiber_now() - started) / 1_000_000
-            }
+        let (long, short, one) = all { look_up(numbered(3_000), turns), look_up(numbered(300), turns), look_up(numbered(100), turns) }
+        // One after another they would take 3,000, 300 and 100.
+        assert long.0 == 3_000 && long.3 < 2_000 && short.0 == 300 && short.3 <= 300 && one == (100, 1, .None, 100)
+    }
+    // Three turns, and what the other two sent at the start.
+    assert seen.with_mutex { t => t.most } <= 5
+    std.sync.Shared.release_mutex(move seen)
+}
+
+test "a lookup next to one that hangs gets on by itself" {
+    let seen = traffic()
+    provide { std.tasks.Tasks.Deterministic, Batches([2, 2, 2, 200, 200, 200, 500], seen.share()) } {
+        let turns = Turns.new()
+        defer Turns.release(move turns)
+        let (_, good, bad) = all {
+            look_up(numbered(1_000), turns)
+            { std.tasks.sleep(std.time.millis(50)) ?? (); look_up(numbered(300, 300), turns) }
+            { std.tasks.sleep(std.time.millis(1_000)) ?? (); look_up(numbered(300, 600), turns) }
         }
-        // As long as one batch after another takes, and a moment for the workers that found no turn.
-        assert took >= 300 && took <= 310
+        // As long as one batch after another takes, and after a failure nobody waits for a turn.
+        assert good.0 == 300 && good.3 >= 300 && good.3 <= 310
+        assert bad.0 == 0 && bad.2 == .Some(.Status { code: 500 }) && bad.3 <= 110
     }
+    // Those that hang, and one more.
+    assert seen.with_mutex { t => t.most } == 4
     std.sync.Shared.release_mutex(move seen)
 }
 
-test "what nobody waits for asks one batch at a time" {
-    let seen = traffic()
-    provide { std.tasks.Tasks.Deterministic, Batches([], seen.share()) } {
-        let turns = Turns.one_by_one()
-        defer Turns.release(move turns)
-        assert time_of(300, turns) == 300
-    }
-    assert seen.with_mutex { t => t.most } == 1
-    std.sync.Shared.release_mutex(move seen)
-}
-
-test "a batch that goes wrong costs only its own torrents" {
-    for (status, why) in [(500u16, Error.Status { code: 500 }), (0u16, Error.Unreachable), (1u16, Error.BadJson)] {
+test "after a failure TorBox is left alone, and what it said counts" {
+    for (status, why) in [(500u16, Error.Status { code: 500 }), (429u16, Error.Status { code: 429 }), (403u16, Error.Status { code: 403 }), (0u16, Error.Unreachable), (1u16, Error.BadJson)] {
         let seen = traffic()
         provide { std.tasks.Tasks.Deterministic, Batches([200, status], seen.share()) } {
-            let check = checked(numbered(1_000))
-            assert outcome(check) == (900, 9, .Some(why))
-            // Not known is something else than not cached.
-            assert check.cached.get_cloned_str(numbered(101)[100]) == .None && check.cached.get_cloned_str(numbered(100)[99]) == .Some(false)
+            let turns = Turns.new()
+            defer Turns.release(move turns)
+            let (known, cached, failure, _) = look_up(numbered(1_000), turns)
+            // Of ten batches, those that were out by then.
+            assert known >= 200 && known <= 400 && cached == known / 100 && failure == .Some(why)
         }
-        std.sync.Shared.release_mutex(move seen)
-    }
-}
-
-test "after a refusal TorBox is left alone, and what it said counts" {
-    for code in [429u16, 401, 403] {
-        let seen = traffic()
-        provide { std.tasks.Tasks.Deterministic, Batches([200, code], seen.share()) } {
-            assert outcome(checked(numbered(1_000))) == (400, 4, .Some(.Status { code }))
-        }
-        // Those that were out already.
-        assert sent_so_far(seen) == 5
+        assert seen.with_mutex { t => t.sent } <= 5
         std.sync.Shared.release_mutex(move seen)
     }
 }
@@ -214,28 +181,29 @@ test "TorBox being down costs one round" {
     for status in [500u16, 0, 1] {
         let seen = traffic()
         provide { std.tasks.Tasks.Deterministic, Batches(Vec.filled(10, status), seen.share()) } {
-            let started = std.tasks.fiber_now()
-            let (known, _, failure) = outcome(checked(numbered(1_000)))
-            assert known == 0 && failure is .Some(_) && std.tasks.fiber_now() - started == 100_000_000
+            let turns = Turns.new()
+            defer Turns.release(move turns)
+            let (known, _, failure, took) = look_up(numbered(1_000), turns)
+            assert known == 0 && failure is .Some(_) && took == 100
         }
-        assert sent_so_far(seen) == 5
+        assert seen.with_mutex { t => t.sent } == 3
         std.sync.Shared.release_mutex(move seen)
     }
 }
 
-test "a check that is cancelled sends nothing more" {
+test "a lookup that is cancelled sends nothing more" {
     let seen = traffic()
     provide { std.tasks.Tasks.Deterministic, Batches(Vec.filled(10, 2), seen.share()) } {
-        let started = std.tasks.fiber_now()
+        let turns = Turns.new()
+        defer Turns.release(move turns)
         scope {
-            let task = fork { outcome(checked(numbered(1_000))) }
+            let task = fork { look_up(numbered(1_000), turns) }
             std.tasks.sleep(std.time.millis(50)) ?? ()
             std.tasks.scope_token().cancel()
-            assert std.tasks.Task.join_ok(move task) == (0, 0, .Some(.TimedOut))
+            assert std.tasks.Task.join_ok(move task) == (0, 0, .Some(.TimedOut), 50)
         }
-        assert std.tasks.fiber_now() - started < 1_000_000_000
     }
-    assert sent_so_far(seen) == 5
+    assert seen.with_mutex { t => t.sent } == 3
     std.sync.Shared.release_mutex(move seen)
 }
 
