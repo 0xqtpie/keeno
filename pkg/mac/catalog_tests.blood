@@ -406,6 +406,442 @@ test "the sample library's series have episodes to choose, too" {
     assert !s.notice.is_empty() && s.outbox.is_empty()
 }
 
+// ---------------------------------------------------------------- Play before the versions are listed
+
+priv fn version(token: str, resolution: str) -> StreamOption { StreamOption { token: token.clone(), resolution: resolution.clone(), source: "Addon", instant: true } }
+
+/// The brain's answer about film `m1`: to Play with `quick`, and otherwise the dossier's list.
+priv fn film_versions(s: AppState, quick: bool, streams: Vec<StreamOption>) -> AppMsg {
+    .Brain { reply: .Streams { media_id: "m1", episode_id: .None, streams: streams.clone(), quick, gen: if quick { s.play_gen } else { s.dossier_gen } } }
+}
+
+/// Film `m1`'s dossier with Play pressed `presses` times at once, after a look at it, and what is due later.
+priv fn pressed(presses: u64) -> (AppState, Vec<AppMsg>) {
+    let s = household([title("m1", "Heat"), title("m2", "Ran")])
+    let late = act(mut s, [.OpenFilm { id: "m1" }])
+    let _ = act(mut s, late)
+    s.outbox = []
+    let later = act(mut s, [AppMsg.PlaySelected for _ in 0..presses])
+    (s, later)
+}
+
+/// The versions that were started since the last look.
+priv fn started(mut s: AppState) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in std.mem.take(mut s.outbox) { if e is .Play { film } { out.push(film.path["$HOST/api/v1/streams/play/".len()..].clone()) } }
+    out
+}
+
+test "Play in a film's dossier takes what can start now, and the list that follows only fills the dossier" {
+    let (s, later) = pressed(1)
+    let asks = questions(mut s)
+    assert asks.len() == 1 && asks[0] is .Streams { media_id, quick, gen, .. } && media_id == "m1" && quick && gen == s.play_gen
+    assert s.notice.is_empty()
+    // Its sound may be changed, and how far it was seen may be heard, while it waits.
+    let _ = act(mut s, [.SetAudio { to: .NightMode }, .Brain { reply: .Media { film: FilmCard { progress: 0.25, ..title("m1", "Heat") }, seasons: [], ratings: [], gen: s.dossier_gen } }])
+    s.outbox = []
+    let _ = act(mut s, [film_versions(s, true, [version("q", "4K")])])
+    let .Some(Effect.Play { film }) = s.outbox.get_cloned(0) else { fail std.NotFound {} }
+    assert film.path.ends_with("/q") && film.media_id == "m1" && film.audio is .NightMode && film.resume_at == 0.25 && film.gen == s.play_gen && film.profile_id == "p2"
+    assert started(mut s) == ["q"]
+    let _ = act(mut s, [film_versions(s, false, [version("better", "4K"), version("q", "4K")])])
+    let _ = act(mut s, later)
+    assert started(mut s).is_empty() && s.pending_play.is_none() && s.notice.is_empty() && sheet(s)?.streams.len() == 2
+}
+
+test "Play pressed twice asks once and plays once" {
+    let (s, _) = pressed(3)
+    assert questions(mut s).len() == 1 && s.notice.contains("Heat")
+    let _ = act(mut s, [film_versions(s, true, [version("q", "4K")]), film_versions(s, true, [version("q", "4K")])])
+    assert started(mut s) == ["q"]
+}
+
+test "a list that comes before the quick answer plays its best" {
+    let (s, _) = pressed(1)
+    let _ = act(mut s, [film_versions(s, false, [StreamOption { playable: false, ..version("no", "4K") }, version("best", "4K")]), film_versions(s, true, [version("q", "4K")])])
+    assert started(mut s) == ["best"]
+}
+
+test "a version somebody picked is the one that plays" {
+    let s = household([title("m1", "Heat")])
+    let _ = act(mut s, [.OpenFilm { id: "m1" }, film_versions(AppState { dossier_gen: 1, ..AppState.sample() }, false, [version("a", "4K"), version("b", "1080P")]), .PickStream { ix: 1 }, .PlaySelected])
+    assert started(mut s) == ["b"] && s.pending_play.is_none()
+}
+
+/// `m1`'s details, which name the language it was made in, or none.
+priv fn details(s: AppState, language: str) -> AppMsg {
+    .Brain { reply: .Media { film: FilmCard { language: language.clone(), ..title("m1", "Heat") }, seasons: [], ratings: [], gen: s.dossier_gen } }
+}
+
+test "a version that isn't as good as it gets waits for the list to end" {
+    let lesser = [
+        version("quick", "1080P"), StreamOption { cam: true, ..version("quick", "4K") }, StreamOption { instant: false, ..version("quick", "4K") }
+        StreamOption { languages: ["it"], ..version("quick", "4K") }
+    ]
+    for quick in lesser {
+        for end in ["better", "worse", "failed", "empty", "unplayable"] {
+            let (s, later) = pressed(1)
+            later.append_cloned(act(mut s, [details(s, "en"), film_versions(s, true, [quick.clone()])]))
+            // However long that takes.
+            later.append_cloned(act(mut s, later))
+            assert started(mut s).is_empty() && s.pending_play.is_some() && s.notice.starts_with("Still looking")
+            let _ = act(mut s, [match end {
+                "better" => film_versions(s, false, [version("list", "4K"), quick.clone()])
+                "worse" => film_versions(s, false, [version("list", "720P")])
+                "failed" => .Brain { reply: .Failed { topic: .Streams, reason: "No.", gen: s.dossier_gen } }
+                "empty" => film_versions(s, false, [])
+                _ => film_versions(s, false, [StreamOption { playable: false, ..version("no", "4K") }])
+            }])
+            // Its best is what plays, as if nothing had come before. With none, what is there is better than nothing.
+            assert started(mut s) == [if end == "better" || end == "worse" { "list" } else { "quick" }] && s.pending_play.is_none()
+        }
+    }
+    // Nothing better can come: the screen shows no more, or the copy on the SSD leads the list anyway.
+    for (wide, option) in [(1920u32, version("hd", "1080P")), (3840, StreamOption { source: SSD_SOURCE, ..version("hd", "1080P") })] {
+        let (s, _) = pressed(1)
+        s.caps.max_width = wide
+        s.caps.max_height = if wide == 1920 { 1080 } else { 2160 }
+        let _ = act(mut s, [film_versions(s, true, [option.clone()])])
+        assert started(mut s) == ["hd"]
+    }
+}
+
+test "no version counts as the right language before the film's own is known" {
+    // What a version speaks, what the details say, and whether it starts before they are here, and after.
+    for (spoken, own, before, after) in [("en", "ja", false, false), ("ja", "ja", false, true), ("en", "en", false, true), ("en", "", false, true), ("ja", "", false, false), ("", "ja", true, true), ("en,ja", "ja", false, true)] {
+        let (s, _) = pressed(1)
+        let quick = StreamOption { languages: [code.clone() for code in spoken.split(",") if !code.is_empty()], ..version("quick", "4K") }
+        let _ = act(mut s, [film_versions(s, true, [quick.clone()])])
+        let early = started(mut s)
+        assert early == [x.clone() for x in ["quick"] if before]
+        let _ = act(mut s, [details(s, own)])
+        if !before { assert started(mut s) == [x.clone() for x in ["quick"] if after] }
+        // Details that never come say nothing, either: the list decides.
+        if !before {
+            let (s, _) = pressed(1)
+            let _ = act(mut s, [film_versions(s, true, [quick]), .Brain { reply: .Failed { topic: .Media, reason: "No.", gen: s.dossier_gen } }])
+            assert started(mut s).is_empty()
+            let _ = act(mut s, [film_versions(s, false, [version("list", "4K")])])
+            assert started(mut s) == ["list"]
+        }
+    }
+    // Whoever chose a language needs no details.
+    let (s, _) = pressed(1)
+    s.people[s.profile.index()].audio_pref = "en"
+    let _ = act(mut s, [film_versions(s, true, [StreamOption { languages: ["en"], ..version("quick", "4K") }])])
+    assert started(mut s) == ["quick"]
+}
+
+test "Play in a dossier always ends in a film or a word" {
+    // It takes a while: that is said, once.
+    let (s, later) = pressed(1)
+    let _ = act(mut s, later)
+    assert s.notice == "Still looking for versions of Heat." && s.pending_play.is_some()
+    // Nothing plays right now, or asking failed. The list may still have one.
+    for reply in [film_versions(s, true, []), .Brain { reply: .Failed { topic: .Resolve, reason: "Busy.", gen: s.play_gen } }] {
+        let (s, _) = pressed(1)
+        let _ = act(mut s, [reply.clone()])
+        assert s.notice.starts_with("Still looking") && s.pending_play.is_some()
+        let _ = act(mut s, [film_versions(s, false, [version("late", "4K")])])
+        assert started(mut s) == ["late"]
+    }
+    // Or it has none either.
+    let no = StreamOption { playable: false, ..version("no", "4K") }
+    for (has_one, word) in [(false, "No source has Heat right now."), (true, "No version of Heat can play on this Mac.")] {
+        let (s, _) = pressed(1)
+        let streams = [no.clone() for _ in 0..1 if has_one]
+        let _ = act(mut s, [film_versions(s, true, streams), film_versions(s, false, streams)])
+        assert started(mut s).is_empty() && s.pending_play.is_none() && s.notice == word
+    }
+    let (t, _) = pressed(1)
+    let _ = act(mut t, [.Brain { reply: .Failed { topic: .Streams, reason: "The brain is away.", gen: t.dossier_gen } }, film_versions(t, true, [])])
+    assert t.pending_play.is_none() && t.notice == "The brain is away." && sheet(t)?.problem == "The brain is away."
+}
+
+test "a list with nothing leaves it to the quick answer, whichever comes first" {
+    let failed: fn(Topic, u64) -> AppMsg = { topic, gen => .Brain { reply: .Failed { topic, reason: "Busy.", gen } } }
+    for listed in ["empty", "failed", "unplayable"] {
+        let (s, _) = pressed(1)
+        let list = match listed {
+            "empty" => film_versions(s, false, [])
+            "failed" => failed(.Streams, s.dossier_gen)
+            _ => film_versions(s, false, [StreamOption { playable: false, ..version("no", "4K") }])
+        }
+        // Pressed again meanwhile, it still waits, and asks nothing new.
+        let _ = act(mut s, [list.clone(), .PlaySelected])
+        assert s.pending_play.is_some() && s.notice.starts_with("Still looking") && questions(mut s).len() == 1
+        // Nothing better is to come, so even a lesser one starts at once.
+        let _ = act(mut s, [film_versions(s, true, [version("hd", "1080P")])])
+        assert started(mut s) == ["hd"] && s.pending_play.is_none()
+        // When both have nothing there is a word, once, and the wait is over.
+        for quick_first in [true, false] {
+            for quick_fails in [true, false] {
+                let (s, _) = pressed(1)
+                let quick = if quick_fails { failed(.Resolve, s.play_gen) } else { film_versions(s, true, []) }
+                let _ = act(mut s, if quick_first { [quick, list.clone()] } else { [list.clone(), quick] })
+                assert started(mut s).is_empty() && s.pending_play.is_none() && !s.notice.is_empty() && !s.notice.starts_with("Still looking")
+            }
+        }
+    }
+}
+
+test "a film doesn't start once its dossier was left" {
+    for leave in [AppMsg.Back, .Go { tab: .Library }, .OpenFilm { id: "m2" }, .SwitchProfile { to: .You }] {
+        let (s, later) = pressed(1)
+        let answer = film_versions(s, true, [version("q", "4K")])
+        let _ = act(mut s, [leave.clone(), answer])
+        let _ = act(mut s, later)
+        assert started(mut s).is_empty() && s.pending_play.is_none() && s.notice.is_empty()
+        // What it said goes with it, at once. Anything else that is said stays.
+        let (s, later) = pressed(1)
+        let _ = act(mut s, later)
+        assert s.notice.starts_with("Still looking")
+        let _ = act(mut s, [leave.clone()])
+        assert s.notice.is_empty() && s.pending_play.is_none()
+        let (s, _) = pressed(1)
+        s.notice = "Saved."
+        let _ = act(mut s, [leave.clone()])
+        assert s.notice == "Saved."
+    }
+    // What was pressed elsewhere since is not its to stop.
+    let (s, _) = pressed(1)
+    let _ = act(mut s, [.Back, .PlayFilm { id: "m2" }, .Go { tab: .Library }, .Brain { reply: .Streams { media_id: "m2", episode_id: .None, streams: [version("ran", "4K")], quick: true, gen: s.play_gen + 1 } }])
+    assert started(mut s) == ["ran"]
+}
+
+test "whoever's sources all answer soon gets the best of them, however soon Play was pressed" {
+    let web = version("web", "4K")
+    for listed in ["in time", "too late"] {
+        let s = household([title("m1", "Heat"), title("m2", "Ran")])
+        let late = act(mut s, [.OpenFilm { id: "m1" }])
+        let later = act(mut s, [.PlaySelected])
+        later.append_cloned(act(mut s, [film_versions(s, true, [web.clone()])]))
+        assert started(mut s).is_empty() && s.pending_play.is_some()
+        if listed == "in time" { let _ = act(mut s, [film_versions(s, false, [version("remux", "4K"), web.clone()])]) }
+        assert started(mut s) == [t.clone() for t in ["remux"] if listed == "in time"]
+        later.append_cloned(act(mut s, late))
+        assert started(mut s) == [t.clone() for t in ["web"] if listed == "too late"]
+        let _ = act(mut s, later)
+        assert started(mut s).is_empty() && s.pending_play.is_none()
+    }
+    // A copy on the SSD leads the list anyway. And an earlier dossier's time is not this one's.
+    let s = household([title("m1", "Heat"), title("m2", "Ran")])
+    let old = act(mut s, [.OpenFilm { id: "m2" }, .Back])
+    let _ = act(mut s, [.OpenFilm { id: "m1" }, .PlaySelected])
+    let _ = act(mut s, old)
+    let _ = act(mut s, [film_versions(s, true, [web])])
+    assert started(mut s).is_empty()
+    let _ = act(mut s, [film_versions(s, true, [StreamOption { source: SSD_SOURCE, ..version("ssd", "1080P") }])])
+    assert started(mut s) == ["ssd"]
+}
+
+// ---------------------------------------------------------------- Play against main, by chance
+
+/// A source: when it answers after it was asked (`NEVER` if it hangs), and with what.
+priv struct Source { at: i64, has: Vec<keeno.core.models.StreamCandidate> }
+priv const NEVER: i64 = 60_000
+
+priv struct Due { at: i64, msg: AppMsg }
+
+/// What the brain makes of the answers of `sources`, and when, as `keeno.net.racer` does: with `quick` it
+/// ends at the first stream that nothing could beat but for the finer points.
+priv fn raced(sources: Vec<Source>, caps: keeno.core.models.ClientCaps, quick: bool) -> (i64, Vec<keeno.core.models.RankedStream>) {
+    let heard: Vec<keeno.core.models.StreamCandidate> = []
+    let times = [x.at for x in sources if x.at < NEVER]
+    times.push(2_500)
+    times.push(12_000)
+    times.sort()
+    for t in times {
+        heard = []
+        for x in sources { if x.at <= t { heard.append_cloned(x.has) } }
+        let ranked = keeno.core.ranker.rank_streams(heard, caps)
+        let all = !sources.any({ x => x.at > t })
+        let best = keeno.core.ranker.pick_best(heard, caps)
+        let instant = best is .Some(b) && b.candidate.is_instant()
+        let full = best is .Some(b) && instant && b.candidate.width >= 3840 && b.candidate.quality_tag != .Cam && b.candidate.audio_match(caps.preferred_audio_lang) != .Wrong
+        if all || t >= 12_000 || (t >= 2_500 && instant) || (quick && full) { return (t, ranked) }
+    }
+    (12_000, [])
+}
+
+/// The brain's wire says it like this. A source that signs its links gives another token each time.
+priv fn as_option(r: keeno.core.models.RankedStream, sign: str) -> StreamOption {
+    let c = r.candidate.clone()
+    StreamOption {
+        token: "${c.id}$sign", release: c.id.clone(), size_bytes: c.size_bytes, resolution: resolution_label(c.width, c.height), playable: r.playable, instant: c.is_instant()
+        source: if c.source_kind is .CachedLocal { SSD_SOURCE } else { "Addon" }, languages: c.languages.clone(), multi_audio: c.multi_audio, cam: c.quality_tag == .Cam
+    }
+}
+
+/// `keeno.brain.streams` puts the copies on the SSD first.
+priv fn answered(ranked: Vec<keeno.core.models.RankedStream>, sign: str) -> Vec<StreamOption> {
+    let all = [as_option(r, sign) for r in ranked]
+    let out = [o.clone() for o in all if o.source == SSD_SOURCE && o.playable]
+    out.append_cloned([o.clone() for o in all if !(o.source == SSD_SOURCE && o.playable)])
+    out
+}
+
+priv fn draw_version(mut t: std.Tape, id: str, kind: keeno.core.models.SourceKind) -> keeno.core.models.StreamCandidate {
+    let size = [(3840u32, 2160u32), (3840, 1600), (3840, 2160), (1920, 1080), (1920, 800), (1280, 720), (640, 480)][t.pick(7)]
+    let tags: Vec<keeno.core.models.QualityTag> = [.WebDl, .Remux, .Bluray, .WebRip, .Unknown, .Cam]
+    let formats: Vec<keeno.core.models.HdrFormat> = [.Sdr, .Hdr10, .DvProfile8, .DvProfile5]
+    let voices: Vec<Vec<str>> = [["en"], ["en"], [], ["ja"], ["it"], ["ja", "en"]]
+    keeno.core.models.StreamCandidate {
+        id: id.clone(), source_kind: kind, title: id.clone(), cached: t.pick(4) > 0, width: size.0, height: size.1
+        bitrate_kbps: t.pick(120_000).to_u32(), size_bytes: 1_000_000_000 + t.pick(90_000_000_000), video_codec: if t.pick(8) == 0 { .Av1 } else { .Hevc }
+        hdr_format: formats[t.pick(4)], audio_codec: .Eac3, audio_channels: 6, quality_tag: tags[t.pick(6)], seeders: 0, has_embedded_subs: false, is_direct_play: true
+        languages: voices[t.pick(6)].clone(), multi_audio: t.pick(8) == 0
+    }
+}
+
+priv fn voiced(o: StreamOption, wanted: str) -> bool { o.multi_audio || o.languages.is_empty() || o.languages.contains(wanted) }
+
+/// Runs one input at `now`, and puts the timers it sets with what is `due`.
+priv fn step(mut s: AppState, mut due: Vec<Due>, now: i64, msg: AppMsg) {
+    let c = ui.Cmds.new<AppMsg>()
+    update(mut s, msg.clone(), mut c)
+    c.drain { move e => if e is .After { delay_ns, msg: m } { due.push(Due { at: now + (delay_ns / 1_000_000).to_i64(), msg: m.clone() }) } }
+}
+
+/// One evening by chance: a film's dossier, Play pressed at any moment, and sources that answer at any
+/// other, with anything, or never. Returns what went wrong compared with main, where Play had to wait
+/// for the list and took its best.
+priv fn evening(mut t: std.Tape) -> str {
+    let japanese = t.pick(3) == 0
+    // The card may lack the language, and the brain as well: then it takes the film for English.
+    let brain_knows = t.pick(5) > 0
+    let own = if !brain_knows { "" } else if japanese { "ja" } else { "en" }
+    let film = FilmCard { language: own.clone(), ..title("m1", "Heat") }
+    let carded = t.bool()
+    let s = household([if carded { film.clone() } else { title("m1", "Heat") }, title("m2", "Ran")])
+    s.people[s.profile.index()].audio_pref = if t.pick(4) == 0 { "en" } else { ORIGINAL_AUDIO }
+    let wanted = if own == "ja" && s.people[s.profile.index()].audio_pref == ORIGINAL_AUDIO { "ja" } else { "en" }
+    let caps = keeno.core.models.ClientCaps { preferred_audio_lang: keeno.core.models.Language.from_code(wanted) ?? .english(), ..s.caps }
+    let sources: Vec<Source> = []
+    for i in 0..1 + t.pick(4) {
+        let count = if t.pick(6) == 0 { 0 } else { 1 + t.pick(3) }
+        let at = match t.pick(6) { 0 | 1 => 20 + t.pick(400), 2 => 400 + t.pick(700), 3 | 4 => 900 + t.pick(3_000), _ => NEVER.to_u64() }
+        sources.push(Source { at: at.to_i64(), has: [draw_version(mut t, "s${i}v$k", .StremioAddon) for k in 0..count] })
+    }
+    let copy: Vec<keeno.core.models.StreamCandidate> = if t.pick(10) == 0 { [draw_version(mut t, "ssd", .CachedLocal)] } else { [] }
+    let here = Source { at: 0, has: copy.clone() }
+
+    // The list: every source, but for one that may fail this time. And one may take longer than it waits.
+    let gone = if t.pick(3) == 0 { t.pick(sources.len()) } else { 99 }
+    let whole = [Source { at: sources[i].at, has: if i == gone { [] } else { sources[i].has.clone() } } for i in 0..sources.len()]
+    whole.push(here.clone())
+    let (list_at, ranked) = raced(whole, caps, false)
+    let listed = answered(ranked, if t.pick(4) == 0 { "-again" } else { "" })
+    let list_fails = t.pick(10) == 0
+    let main = if list_fails { Option<StreamOption>.None } else { listed.find({ o => o.can_start() }) }
+
+    // The quick answer: a race of its own once Play is pressed, or some of what was found ahead of time.
+    let press_at = [0i64, t.pick(300).to_i64(), 1_000, t.pick(4_000).to_i64()][t.pick(4)]
+    let warm = t.pick(3) == 0
+    let some = [x.clone() for x in sources if !warm || t.bool()]
+    some.push(here)
+    let (took, first) = raced(some, caps, true)
+    let quick = answered(first, "")
+    let quick_at = press_at + if warm || (!copy.is_empty() && quick.len() > 0 && quick[0].source == SSD_SOURCE && quick[0].playable) { 5 } else { took }
+    let quick_fails = t.pick(10) == 0
+
+    let left_at = if t.pick(5) == 0 { press_at + t.pick(3_000).to_i64() } else { NEVER * 2 }
+    let due: Vec<Due> = []
+    step(mut s, mut due, 0, .OpenFilm { id: "m1" })
+    // The details come at any time, fail, or never come.
+    let details_at = if t.pick(8) == 0 { NEVER } else if t.pick(3) == 0 { t.pick(4_000).to_i64() } else { t.pick(200).to_i64() }
+    let details_fail = t.pick(8) == 0
+    if details_at < NEVER { due.push(Due { at: details_at, msg: if details_fail { .Brain { reply: .Failed { topic: .Media, reason: "The brain is busy.", gen: s.dossier_gen } } } else { details(s, own) } }) }
+    due.push(Due { at: list_at, msg: if list_fails { .Brain { reply: .Failed { topic: .Streams, reason: "The brain is busy.", gen: s.dossier_gen } } } else { film_versions(s, false, listed) } })
+    due.push(Due { at: press_at, msg: .PlaySelected })
+    for _ in 0..t.pick(3) { due.push(Due { at: press_at + t.pick(2_000).to_i64(), msg: .PlaySelected }) }
+    due.push(Due { at: left_at, msg: if t.bool() { .Back } else { .OpenFilm { id: "m2" } } })
+    s.outbox = []
+
+    let asked: u64 = 0
+    let played: Vec<(i64, StreamOption)> = []
+    let said = ""
+    while !due.is_empty() {
+        let next: u64 = 0
+        for i in 1..due.len() { if due[i].at < due[next].at { next = i } }
+        let now = due[next].at
+        let msg = due[next].msg.clone()
+        let _ = try due.remove(next)
+        // Once the film is on, or the dossier left, Play isn't pressed here any more.
+        if msg is .PlaySelected && (!played.is_empty() || now > left_at) { continue }
+        step(mut s, mut due, now, msg)
+        if !s.notice.is_empty() { said = s.notice.clone() }
+        for e in std.mem.take(mut s.outbox) {
+            match e {
+                .Play { film: f } => {
+                    let all = quick.clone()
+                    all.append_cloned(listed)
+                    let .Some(o) = all.find({ o => f.path.ends_with("/${o.token}") }) else { return "played what nobody offered: ${f.path}" }
+                    played.push((now, o))
+                }
+                .Ask { ask } => {
+                    if ask is .Streams { quick: true, gen, .. } {
+                        asked += 1
+                        let reply: AppMsg = if quick_fails { .Brain { reply: .Failed { topic: .Resolve, reason: "The brain is busy.", gen } } } else { film_versions(s, true, quick) }
+                        due.push(Due { at: now + quick_at - press_at, msg: reply })
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let t_list = std.num.max(list_at, press_at)
+    t.show("list at", list_at)
+    t.show("listed", listed)
+    t.show("pressed at", press_at)
+    t.show("quick at", quick_at)
+    t.show("quick", quick)
+    t.show("left at", left_at)
+    t.show("played", played)
+
+    if s.pending_play.is_some() { return "still waits" }
+    if asked > 1 { return "asked twice" }
+    if played.len() > 1 { return "played twice" }
+    let .Some((at, o)) = played.get_cloned(0) else {
+        if left_at <= std.num.max(t_list, quick_at) { return "" }
+        if main.is_some() || (!quick_fails && list_at >= press_at && quick.any({ x => x.can_start() })) { return "played nothing, though something could" }
+        return if said.is_empty() || said.starts_with("Still looking") { "ended without a word" } else { "" }
+    }
+    if at > left_at { return "played after its dossier was left" }
+    let done = list_at <= at
+    let best = if quick_fails { Option<StreamOption>.None } else { quick.find({ x => x.can_start() }) }
+    let good: Option<StreamOption> = .None
+    if best is .Some(b) && b.instant && !b.cam && voiced(b, wanted) && b.resolution == "4K" { good = .Some(b.clone()) }
+    if !done {
+        // Ahead of the list there is only the brain's quick answer, and only if nothing beats it but for the
+        // finer points. The copy on the SSD leads the list, whatever it is.
+        let .Some(b) = best else { return "started from nothing" }
+        if b != o { return "not the quick answer" }
+        if o.source == SSD_SOURCE { return if main is .Some(m) && m.release != o.release { "not main's choice, but a copy" } else { "" } }
+        if good.is_none() { return "a lesser version, without waiting for the list" }
+        if at < 1_000 { return "too soon for sources that are fast" }
+        return ""
+    }
+    let .Some(m) = main else { return if best is .Some(b) && b != o { "not the quick answer, though the list had none" } else { "" } }
+    if o.release != m.release { return "not main's choice, though the list was there" }
+    // Never later than on main, for somebody there who pressed Play the moment the list arrived.
+    if at > t_list { return "later than main" }
+    // And what is good doesn't wait for a slow source, once the film's language is known.
+    if good is .Some(b) && list_at > press_at {
+        let known_at = if b.multi_audio || b.languages.is_empty() || s.people[2].audio_pref == "en" || !film.language.is_empty() && carded { 0 } else if details_fail { NEVER } else { details_at }
+        if at > std.num.max(std.num.max(quick_at, 1_000), known_at) { return "waited for the list, though a good one was there" }
+    }
+    ""
+}
+
+test "property: Play in a dossier ends in a film or a word, once, and never in less than main plays" {
+    verify.property(seed: 9_713, trials: 1_500) { mut t =>
+        let wrong = evening(mut t)
+        t.show("wrong", wrong)
+        wrong.is_empty()
+    }
+}
+
 /// The episodes the brain is asked to have ready, and a clean outbox.
 priv fn ahead(mut s: AppState) -> Vec<str> {
     let out: Vec<str> = []
