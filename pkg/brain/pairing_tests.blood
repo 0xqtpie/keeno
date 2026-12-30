@@ -1,0 +1,342 @@
+/// Pairing: who is let in, with what, and for how long. Nothing leaves the machine.
+namespace keeno.brain.api
+
+/// How a request arrives: from this machine, or from another one that has to be paired.
+@derive(Copy, std.Eq)
+priv enum From { Mac, Phone }
+
+/// Sends one request through the whole server, with a state that outlasts it.
+priv fn send_as(from: From, config: Config, state: State, req: http.TestReq) -> http.TestRes needs { Services } fails { http.RouteConflict } {
+    let own = Config { lan_pairing_enabled: from == .Phone, ..config.clone() }
+    let origins = keeno.brain.gate.Origins.new()
+    defer keeno.brain.gate.Origins.close(move origins)
+    ask_gate(own, state, origins, req)?
+}
+
+priv fn ask_gate(config: Config, state: State, origins: keeno.brain.gate.Origins, req: http.TestReq) -> http.TestRes needs { Services } fails { http.RouteConflict } {
+    provide { keeno.brain.server.ApiWorker(config, state) } {
+        provide { keeno.brain.server.ApiExchange, keeno.brain.gate.Gate(config, state, origins) } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            server.call(req)
+        }
+    }
+}
+
+/// Asks to be paired as `name`.
+priv fn ask_in(config: Config, state: State, name: str) -> PairAsked needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad } {
+    send_as(.Phone, config, state, http.TestReq.post("/api/v1/pair/request").body_json("{\"name\":\"$name\"}"))?.json<PairAsked>()?
+}
+
+priv fn status_of(config: Config, state: State, id: str) -> PairStatusView needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad } {
+    send_as(.Phone, config, state, http.TestReq.get("/api/v1/pair/status/$id"))?.json<PairStatusView>()?
+}
+
+/// Pairs a phone, and returns its id and its token.
+priv fn pair_phone(config: Config, state: State) -> (str, str) needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad } {
+    let asked = ask_in(config, state, "iPhone")?
+    let paired = send_as(.Mac, config, state, http.TestReq.post("/api/v1/pair/approve").body_json("{\"request_id\":\"${asked.request_id}\"}"))?.json<PairedView>()?
+    (paired.device_id, status_of(config, state, asked.request_id)?.token ?? "")
+}
+
+priv fn is_shut_out(res: http.TestRes) -> bool { res.status == 401 && (res.body_text() ?? "") == "{\"error\":\"pairing_required\"}" }
+
+test "a phone is shut out until somebody at the Mac approves its code, and again once it is revoked" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-pair")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let config = config_for(temp.path())
+        let state = State.new()
+        defer State.close(move state)
+        assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+        let profiles: fn() -> http.TestReq = { => http.TestReq.get("/api/v1/profiles") }
+        assert is_shut_out(send_as(.Phone, config, state, profiles())?)
+
+        let sent = send_as(.Phone, config, state, http.TestReq.post("/api/v1/pair/request").body_json("{\"name\":\"iPhone\"}"))?
+        assert sent.status == 201
+        let asked = sent.json<PairAsked>()?
+        assert asked.expires_in_sec == 300 && asked.code.len() == 6 && std.bytes.of_str(asked.code).all({ b => std.text.is_ascii_digit(b) }) && asked.request_id.len() == 32
+        assert events() == ["pair_request {\"request_id\":\"${asked.request_id}\",\"code\":\"${asked.code}\",\"name\":\"iPhone\"}"]
+        assert status_of(config, state, asked.request_id)?.status == "pending"
+
+        // The phone can't let itself in.
+        for path in ["approve", "deny"] {
+            assert is_shut_out(send_as(.Phone, config, state, http.TestReq.post("/api/v1/pair/$path").body_json("{\"code\":\"${asked.code}\"}"))?)
+        }
+        let approved = send_as(.Mac, config, state, http.TestReq.post("/api/v1/pair/approve").body_json("{\"code\":\"${asked.code}\"}"))?
+        assert approved.status == 200
+        let paired = approved.json<PairedView>()?
+        assert paired.name == "iPhone"
+        // Not twice.
+        assert is_error(send_as(.Mac, config, state, http.TestReq.post("/api/v1/pair/approve").body_json("{\"code\":\"${asked.code}\"}"))?, 404)
+
+        // The token is handed out once.
+        let first = status_of(config, state, asked.request_id)?
+        let second = status_of(config, state, asked.request_id)?
+        assert first.status == "approved" && second.status == "approved" && second.token is .None
+        let token = first.token ?? ""
+        assert keeno.brain.pairing.is_token(token)
+
+        for shown in [
+            profiles().bearer(token), profiles().header("Cookie", "theme=dark; keeno_device=$token"), http.TestReq.get("/api/v1/profiles?token=$token")
+            profiles().header("Authorization", "bearer   $token"), http.TestReq.get("/api/v1/profiles?token=wrong").bearer(token)
+        ] { assert send_as(.Phone, config, state, shown)?.status == 200 }
+        let other = "0".repeat(64)
+        for shown in [
+            profiles().bearer(other), profiles().bearer("${token}0"), profiles().bearer(std.text.ascii_upper_str(token)), profiles().header("Authorization", "Basic $token")
+            profiles().header("Cookie", "xkeeno_device=$token"), http.TestReq.get("/api/v1/profiles?token="), profiles().bearer("%27--"), profiles().header("Authorization", "Bearer")
+        ] {
+            let res = send_as(.Phone, config, state, shown)?
+            assert is_shut_out(res)
+        }
+
+        // A paired phone may let others in, and look after them.
+        let tablet = ask_in(config, state, "iPad")?
+        assert send_as(.Phone, config, state, http.TestReq.post("/api/v1/pair/deny").bearer(token).body_json("{\"request_id\":\"${tablet.request_id}\"}"))?.body_text()? == "{\"ok\":true}"
+        assert status_of(config, state, tablet.request_id)?.status == "denied"
+        let devices = send_as(.Phone, config, state, http.TestReq.get("/api/v1/pair/devices").bearer(token))?.json<DeviceList>()?.devices
+        assert devices.len() == 1 && devices[0].id == paired.device_id && devices[0].name == "iPhone" && devices[0].last_seen_at >= devices[0].created_at
+
+        assert send_as(.Mac, config, state, http.TestReq.delete("/api/v1/pair/devices/${paired.device_id}"))?.body_text()? == "{\"ok\":true}"
+        assert is_shut_out(send_as(.Phone, config, state, profiles().bearer(token))?)
+        assert is_error(send_as(.Mac, config, state, http.TestReq.delete("/api/v1/pair/devices/${paired.device_id}"))?, 404)
+        assert send_as(.Mac, config, state, http.TestReq.get("/api/v1/pair/devices"))?.json<DeviceList>()?.devices.is_empty()
+        // This machine never needed any of it.
+        assert send_as(.Mac, config, state, profiles())?.status == 200
+    }
+}
+
+test "without a token a phone gets the app, a sign of life and a code, and nothing else" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-pair")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let config = config_for(temp.path())
+        let state = State.new()
+        defer State.close(move state)
+        let open: Vec<str> = []
+        for (method, path, route) in routes() {
+            let target = std.text.replace(std.text.replace(path, "{", ""), "}", "")
+            let res = send_as(.Phone, config, state, http.TestReq.new(method, target).body_json("{}"))?
+            if !is_shut_out(res) { open.push(path.clone()) }
+            assert res.status != 500
+        }
+        assert open == [
+            "/api/v1/health", "/api/v1/pair/request", "/api/v1/pair/status/{id}", "/remote", "/remote/match", "/remote/manifest.webmanifest", "/remote/sw.js"
+            "/remote/app.js", "/remote/app.css", "/remote/icon.png"
+        ]
+        // Nor what isn't there, or is asked for in another way.
+        for (method, target, status) in [
+            (http.Method.Get, "/api/v1/nothing", 401u16), (http.Method.Delete, "/api/v1/profiles", 401), (http.Method.Get, "/api/", 401), (http.Method.Get, "/", 404), (http.Method.Get, "/favicon.ico", 404)
+        ] { assert send_as(.Phone, config, state, http.TestReq.new(method, target))?.status == status }
+    }
+}
+
+test "the library holds only the hash of a token, and what was seen of its device" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-pair")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let config = config_for(temp.path())
+        let state = State.new()
+        defer State.close(move state)
+        let (id, token) = pair_phone(config, state)?
+        assert keeno.brain.pairing.hash_of("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let files: u64 = 0
+        for entry in std.sys.Fs.list(temp.path())? {
+            let bytes = std.sys.Fs.read(std.path.join(temp.path(), entry.name)) catch { std.sys.IoError { .. } => continue }
+            files += 1
+            assert std.bytes.rfind(bytes, std.bytes.of_str(token)) is .None
+        }
+        assert files > 0
+        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+        defer keeno.store.Store.close(move store)
+        let device = store.find_active_paired_device_by_hash(keeno.brain.pairing.hash_of(token))? ?? fail std.NotFound {}
+        assert device.id == id
+
+        // Last seen is written down apart from requests, and only when there is news.
+        assert state.pairing.device_of(temp.path(), token, device.created_at + 5_000)? == .Some(id.clone())
+        assert store.list_paired_devices()?[0].last_seen_at == device.last_seen_at
+        keeno.brain.pairing.note_seen(state.pairing, temp.path())
+        assert store.list_paired_devices()?[0].last_seen_at == device.created_at + 5_000
+
+        // A daemon that has just started knows the phone from the library.
+        let next = State.new()
+        defer State.close(move next)
+        assert send_as(.Phone, config, next, http.TestReq.get("/api/v1/profiles").bearer(token))?.status == 200
+    }
+}
+
+test "a library that can't be read is no reason for a phone to throw its token away" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-pair")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let state = State.new()
+        defer State.close(move state)
+        let config = Config { data_dir: std.path.join(temp.path(), "gone"), ..config_for(temp.path()) }
+        let res = send_as(.Phone, config, state, http.TestReq.get("/api/v1/profiles").bearer("a".repeat(64)))?
+        assert is_error(res, 503) && res.header("retry-after") == .Some("1")
+    }
+}
+
+test "what a phone sends when it asks is checked" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-pair")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let config = config_for(temp.path())
+        let state = State.new()
+        defer State.close(move state)
+        for body in ["", "[]", "{\"name\":7}", "{\"name\":\"\"}", "{\"name\":\"a\\nb\"}", "{\"name\":\"${"x".repeat(101)}\"}", "{\"code\":\"000000\"}"] {
+            assert is_error(send_as(.Phone, config, state, http.TestReq.post("/api/v1/pair/request").body_json(body))?, 400)
+        }
+        // Another website can't make somebody's browser ask or approve.
+        assert is_error(send_as(.Mac, config, state, http.TestReq.post("/api/v1/pair/approve").body_text("{\"code\":\"000000\"}"))?, 415)
+        for body in ["{}", "{\"code\":\"000000\",\"request_id\":\"x\"}", "{\"code\":0}"] {
+            for path in ["approve", "deny"] { assert is_error(send_as(.Mac, config, state, http.TestReq.post("/api/v1/pair/$path").body_json(body))?, 400) }
+        }
+        for path in ["approve", "deny"] { assert is_error(send_as(.Mac, config, state, http.TestReq.post("/api/v1/pair/$path").body_json("{\"request_id\":\"x\"}"))?, 404) }
+        assert status_of(config, state, "x")?.status == "expired"
+        assert ask_in(config, state, "Zoë’s phone")?.code.len() == 6
+    }
+}
+
+test "sixteen devices may wait at once, each with a code of its own, and none for longer than five minutes" {
+    provide { std.sys.Host } {
+        let desk = keeno.brain.pairing.Desk.new()
+        defer keeno.brain.pairing.Desk.close(move desk)
+        let codes: Set<str> = []
+        let ids: Vec<str> = []
+        for n in 0..keeno.brain.pairing.MAX_ASKS {
+            let asked = desk.ask("Phone $n", 100)?
+            assert codes.insert(asked.code.clone())
+            ids.push(asked.id.clone())
+        }
+        assert (try desk.ask("One more", 200)) is .Err(.Full)
+        // One that was turned away makes room, and one that is still waiting doesn't.
+        assert desk.deny(.ById(ids[3].clone()), 200) && !desk.deny(.ById(ids[3].clone()), 200)
+        assert (try desk.ask("One more", 200)) is .Ok(_)
+        assert (try desk.ask("And another", 200)) is .Err(.Full)
+        assert desk.status(ids[0], 200) is .Pending && desk.status(ids[3], 200) is .Expired
+
+        let end = 100 + keeno.brain.pairing.ASK_SEC * 1_000_000_000
+        let grant = desk.take(.ById(ids[1].clone()), 200) ?? fail std.NotFound {}
+        assert desk.take(.ById(ids[1].clone()), 200) is .None && desk.status(ids[1], 200) is .Pending
+        // The library couldn't take it, so it can be approved again.
+        desk.let_wait(grant)
+        assert desk.take(.ById(ids[1].clone()), 200) is .Some(_)
+        desk.granted(grant, std.Redacted.new("secret"))
+        assert desk.take(.ById(ids[2].clone()), end) is .None
+        // A token that nobody fetched in time is forgotten.
+        assert desk.status(ids[1], end) is .Expired && desk.status(ids[0], end - 1) is .Expired
+        for n in 0..keeno.brain.pairing.MAX_ASKS - 1 { let _ = desk.ask("Phone $n", end)? }
+    }
+}
+
+test "only 127.0.0.0/8 is this machine" {
+    for (addr, is_here) in [(0x7f00_0001u32, true), (0x7fff_ffff, true), (0, false), (0x0100_007f, false), (0xc0a8_0104, false), (0x7e00_0001, false), (0x8000_0001, false)] {
+        assert keeno.brain.gate.is_loopback(addr) == is_here
+    }
+}
+
+test "a playlist that was asked for with a token has it on every segment" {
+    let playlist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\nseg_00000.ts\n#EXTINF:4.0,\nseg_00001.ts\n"
+    let token = "0a".repeat(32)
+    let plain = std.bytes.to_str(from_the_start(std.bytes.of_str(playlist), "")) ?? ""
+    assert plain == "#EXTM3U\n#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n#EXT-X-VERSION:3\n#EXTINF:4.0,\nseg_00000.ts\n#EXTINF:4.0,\nseg_00001.ts\n"
+    let signed = std.bytes.to_str(from_the_start(std.bytes.of_str(playlist), token)) ?? ""
+    assert signed == std.text.replace(plain, ".ts\n", ".ts?token=$token\n")
+    // Whatever isn't a token stays out of it.
+    for odd in ["x", "\n#EXT-X-KEY:URI=x", "${token}a"] { assert (std.bytes.to_str(from_the_start(std.bytes.of_str(playlist), odd)) ?? "") == plain }
+}
+
+// ---------------------------------------------------------------- over real connections
+
+/// Requests to a daemon that takes everybody for somebody else, and then the same with a token.
+priv fn come_in(port: u16, config: Config, state: State) -> str needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let shut_out = "{\"error\":\"pairing_required\"}"
+    if !ask(port, "GET", "/api/v1/health", "").starts_with("HTTP/1.1 200") { return "no health" }
+    for (method, target) in [("GET", "/api/v1/profiles"), ("GET", "/api/v1/events"), ("POST", "/api/v1/remote/throw"), ("GET", "/api/v1/match/ABC/ws"), ("GET", "/api/v1/streams/play/x"), ("GET", "/api/v1/art/heat/poster")] {
+        let answer = ask(port, method, target, "")
+        if !answer.starts_with("HTTP/1.1 401") || !answer.contains(shut_out) { return "$target: $answer" }
+    }
+    let (id, token) = pair_phone(config, state)?
+    if !ask(port, "GET", "/api/v1/profiles?token=$token", "").starts_with("HTTP/1.1 200") { return "the token isn't taken" }
+
+    let listener = connect(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Net.send(listener, "GET /api/v1/events?token=$token HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    let heard = std.bytes.Bytes.new()
+    if !wait_for(listener, mut heard, "event: beat\n")? { return "no events" }
+    if http.SseHub.subscriber_count(keeno.brain.sse.TOPIC) != 1 { return "not subscribed" }
+    if send_as(.Mac, config, state, http.TestReq.delete("/api/v1/pair/devices/$id"))?.status != 200 { return "not revoked" }
+    if http.SseHub.subscriber_count(keeno.brain.sse.TOPIC) != 0 { return "still hears events" }
+    if !ask(port, "GET", "/api/v1/events?token=$token", "").starts_with("HTTP/1.1 401") { return "comes back" }
+    "ok"
+}
+
+/// Two requests at once on one connection from this machine, to a daemon that wants tokens from others.
+priv fn stay_home(port: u16) -> str needs { std.sys.Clock, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+    let one = connect(port)?
+    defer std.sys.Net.close_quiet(move one)
+    std.sys.Net.set_nonblocking(one, true)?
+    std.sys.Net.send(one, "GET /api/v1/profiles HTTP/1.1\r\nHost: localhost\r\n\r\nGET /api/v1/home?profile_id=nobody HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    let seen = std.bytes.Bytes.new()
+    if !wait_for(one, mut seen, "\"profiles\":[]")? { return "the first is shut out" }
+    if !wait_for(one, mut seen, "no such profile")? { return "the second is shut out" }
+    "ok"
+}
+
+/// Runs a daemon, and a visitor who is either at home there or not.
+priv fn with_daemon(config: Config) -> str needs {
+    Services, std.os.Libc, std.sys.Poll, std.sys.Signals
+} fails { std.sys.IoError } {
+    let state = State.new()
+    defer State.close(move state)
+    let signals = std.sys.Signals.open([])?
+    defer { signals.close() ?? () }
+    let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
+    let port = bound.port()
+    serve_beside(move bound, port, config, state, signals)
+}
+
+priv fn serve_beside(move bound: keeno.brain.server.Bound, port: u16, config: Config, state: State, signals: std.sys.SignalWatcher) -> str needs {
+    Services, std.os.Libc, std.sys.Poll, std.sys.Signals
+} {
+    scope {
+        let token = std.tasks.scope_token()
+        let client = fork {
+            let result = try { if config.trusts_this_machine { stay_home(port)? } else { come_in(port, config, state)? } } catch {
+                std.sys.IoError { kind, .. } => "the connection failed: $kind"
+                http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } => "two routes clash"
+                http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } => "two routes clash"
+                http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => "a route makes no sense"
+                std.Malformed { .. } | std.json.Bad { .. } => "an answer isn't what was expected"
+            }
+            std.tasks.CancelToken.cancel(token)
+            result
+        }
+        let _ = try keeno.brain.server.serve_with(move bound, config, state, signals)
+        match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => "the client task died" }
+    }
+}
+
+test "a phone on a real connection needs its token, and hears nothing more once it is revoked" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-pair")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let outcome = with_daemon(Config { lan_pairing_enabled: true, trusts_this_machine: false, ..config_for(temp.path()) })?
+        assert outcome == "ok"
+    }
+}
+
+test "this machine needs no token from a daemon that others need one for" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-pair")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let outcome = with_daemon(Config { lan_pairing_enabled: true, ..config_for(temp.path()) })?
+        assert outcome == "ok"
+    }
+}

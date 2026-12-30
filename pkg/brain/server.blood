@@ -33,14 +33,14 @@ priv const LEAVE_NS: u64 = 13_000_000_000
 /// Limits for the server and for the tests that stand in for it.
 pub fn http_config() -> http.Config { http.Config { max_body: MAX_BODY } }
 
-priv fn route_of(id: u32) -> Option<keeno.brain.api.Route> {
+pub fn route_of(id: u32) -> Option<keeno.brain.api.Route> {
     let (_, _, route) = keeno.brain.api.routes().get_cloned(id.to_u64()) ?? return .None
     .Some(route)
 }
 
 /// Whether a route waits for addons and other hosts for as long as they like. Pictures, searches and
 /// titles from Cinemeta have limits of their own, and pre-warming only lines a title up.
-priv fn is_slow(route: keeno.brain.api.Route) -> bool { route is .ResolveStreams | .AddToCache | .ListLiveChannels | .SyncSources }
+pub fn is_slow(route: keeno.brain.api.Route) -> bool { route is .ResolveStreams | .AddToCache | .ListLiveChannels | .SyncSources | .Skips }
 
 /// Sends slow routes to one pool and all others to another, so that neither waits for the other.
 priv layer TwoPools(quick: http.WorkerPool, slow: http.WorkerPool): http.WorkerLane needs { http.SseHub } {
@@ -180,7 +180,9 @@ pub fn serve_with(move bound: Bound, config: keeno.brain.api.Config, state: keen
     defer std.sync.WaitFlag.close(move stop)
     let is_over = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move is_over)
-    run_until_signal(move server, handle, quick, slow, config, state, stop, is_over, signals)?
+    let origins = keeno.brain.gate.Origins.new()
+    defer keeno.brain.gate.Origins.close(move origins)
+    run_until_signal(move server, handle, quick, slow, config, state, origins, stop, is_over, signals)?
 }
 
 /// Room for both pools on a system that allows few threads: together they stay within what one may have.
@@ -216,7 +218,7 @@ priv fn leave_if_stuck(stop: std.sync.WaitFlag, is_over: std.sync.WaitFlag) need
 /// whatever runs beside the server, and `is_over` is set once all of it has ended.
 priv fn run_until_signal(
     move server: http.BoundServer, handle: http.ServerHandle, quick: http.WorkerPool, slow: http.WorkerPool, config: keeno.brain.api.Config
-    state: keeno.brain.api.State, stop: std.sync.WaitFlag, is_over: std.sync.WaitFlag, signals: std.sys.SignalWatcher
+    state: keeno.brain.api.State, origins: keeno.brain.gate.Origins, stop: std.sync.WaitFlag, is_over: std.sync.WaitFlag, signals: std.sys.SignalWatcher
 ) needs {
     keeno.brain.api.Services, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Signals
 } fails { Stopped } {
@@ -236,8 +238,9 @@ priv fn run_until_signal(
             let warming_2 = fork { keeno.brain.api.run_warmer(config, state, stop) }
             let browsing = fork { keeno.brain.api.run_catalog(config, state, stop) }
             let beating = fork { keeno.brain.sse.keep_beating(config.beat_ns, stop) }
+            let noting = fork { keeno.brain.pairing.keep_noting(state.pairing, config.data_dir, stop) }
             let served = try {
-                provide { TwoPools(quick, slow), http.PipeLane.None, http.Ticker.None, ApiExchange, keeno.brain.media.Files(state.readers, play_route()), keeno.brain.matchmaker.Sockets(state.matches, match_socket_route()) } {
+                provide { TwoPools(quick, slow), http.PipeLane.None, http.Ticker.None, ApiExchange, keeno.brain.media.Files(state.readers, play_route()), keeno.brain.matchmaker.Sockets(state.matches, match_socket_route()), keeno.brain.gate.Gate(config, state, origins), keeno.brain.gate.Watching(origins) } {
                     server.run_on_signals(signals) catch {
                         std.sys.IoError { kind, .. } => fail Stopped { why: "the network failed: $kind" }
                         e => fail Stopped { why: "two routes clash: $e" }
@@ -265,6 +268,7 @@ priv fn run_until_signal(
             let _ = (move warming_1).join()
             let _ = (move warming_2).join()
             let _ = (move browsing).join()
+            let _ = (move noting).join()
             let _ = (move ending).join()
             is_over.notify_all()
             let _ = (move leaving).join()

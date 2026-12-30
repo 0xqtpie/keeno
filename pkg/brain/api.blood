@@ -25,6 +25,10 @@ pub struct Config {
     pub cinemeta: keeno.net.cinemeta.CinemetaConfig = keeno.net.cinemeta.CinemetaConfig {}
     /// How often clients of the event feed hear that the daemon is there.
     pub beat_ns: u64 = keeno.brain.sse.BEAT_NS
+    /// Whether requests from other machines need the token of a paired device.
+    pub lan_pairing_enabled: bool = false
+    /// Whether requests from this machine never need one. Off only in tests, whose requests all come from here.
+    pub trusts_this_machine: bool = true
 }
 
 /// What requests running at the same time share. Make one for the whole daemon. Not marked `linear`,
@@ -55,6 +59,8 @@ pub struct State {
     pub readers: keeno.brain.media.Readers
     /// What Cinemeta said lately.
     priv catalog: Catalog
+    /// Paired devices, and those that ask to be.
+    pub pairing: keeno.brain.pairing.Desk
 }
 
 pub fn State.new() -> State {
@@ -64,19 +70,20 @@ pub fn State.new() -> State {
         matches: keeno.brain.matchmaker.MatchHub.new(), hls: keeno.brain.hls.HlsManager.new()
         offers: std.sync.Mutex.new<Vec<Offer>>([]), playlists: std.sync.Mutex.new<Vec<Playlist>>([])
         warmer: Warmer.new(), copier: keeno.brain.ssd_cache.Copier.new(), readers: keeno.brain.media.Readers.new()
-        catalog: Catalog.new()
+        catalog: Catalog.new(), pairing: keeno.brain.pairing.Desk.new()
     }
 }
 
 /// Also ends every film being watched on a phone.
 pub fn State.close(move state: State) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
-    let State { syncing: _, advancing, races, source_changes: _, matches, hls, offers, playlists, warmer, copier, readers, catalog } = move state
+    let State { syncing: _, advancing, races, source_changes: _, matches, hls, offers, playlists, warmer, copier, readers, catalog, pairing } = move state
     hls.close()
     readers.close()
     copier.close()
     warmer.close()
     matches.close()
     catalog.close()
+    pairing.close()
     std.sync.Mutex.into_inner(move offers)
     std.sync.Mutex.into_inner(move playlists)
     std.sync.Mutex.into_inner(move advancing)
@@ -113,14 +120,15 @@ pub enum Route {
     Health, ListProfiles, CreateProfile, UpdateProfile, AddMember, Home, Media, ResolveStreams, WatchProgress
     ListChannels, CreateChannel, NextEpisode, ListSources, SaveSource, SyncSources, Art, Events
     ListLiveChannels, Throw, CreateRoom, GetRoom, Swipe, MatchSocket, StartHls, HlsFile, StopHls, Pwa
-    PlayStream, PrewarmStreams, ListCache, AddToCache, DeleteCached, DeleteChannel, Library, Search, Discover
+    PlayStream, PrewarmStreams, ListCache, AddToCache, DeleteCached, DeleteChannel, Library, Search, Discover, Skips
+    AskToPair, PairStatus, ApproveDevice, DenyDevice, ListDevices, RevokeDevice
 }
 
 /// Whether a route only looks things up, so that it can do without the slower open that writing needs.
-/// SQLite refuses a write from any of these. `Media` and `Throw` add titles through a store of their own.
+/// SQLite refuses a write from any of these. `Media`, `Throw` and `Skips` write through a store of their own.
 priv fn Route.only_reads(route: Route) -> bool {
     route is .Health | .ListProfiles | .Home | .Search | .Discover | .Media | .Library | .ListChannels | .ListSources | .ListCache
-        | .ListLiveChannels | .PrewarmStreams | .Throw | .CreateRoom
+        | .ListLiveChannels | .PrewarmStreams | .Throw | .CreateRoom | .Skips | .ListDevices
 }
 
 /// Every route with its method and path. A route's id is its position here.
@@ -135,6 +143,7 @@ pub fn routes() -> Vec<(http.Method, str, Route)> {
         (.Get, "/api/v1/search", .Search)
         (.Get, "/api/v1/discover", .Discover)
         (.Get, "/api/v1/media/{id}", .Media)
+        (.Get, "/api/v1/skip/{media_id}", .Skips)
         (.Post, "/api/v1/streams/resolve", .ResolveStreams)
         (.Get, "/api/v1/streams/play/{token}", .PlayStream)
         (.Post, "/api/v1/streams/prewarm", .PrewarmStreams)
@@ -163,6 +172,13 @@ pub fn routes() -> Vec<(http.Method, str, Route)> {
         (.Post, "/api/v1/hls/start", .StartHls)
         (.Get, "/api/v1/hls/{session_id}/{file}", .HlsFile)
         (.Delete, "/api/v1/hls/{session_id}", .StopHls)
+        (.Post, "/api/v1/pair/request", .AskToPair)
+        (.Get, "/api/v1/pair/status/{id}", .PairStatus)
+        (.Post, "/api/v1/pair/approve", .ApproveDevice)
+        (.Post, "/api/v1/pair/deny", .DenyDevice)
+        (.Get, "/api/v1/pair/devices", .ListDevices)
+        (.Delete, "/api/v1/pair/devices/{id}", .RevokeDevice)
+        (.Post, "/api/v1/pair/devices/{id}/delete", .RevokeDevice)
         (.Get, "/remote", .Pwa)
         (.Get, "/remote/match", .Pwa)
         (.Get, "/remote/manifest.webmanifest", .Pwa)
@@ -185,7 +201,7 @@ pub fn respond(config: Config, state: State, route: Route, req: http.Request) ->
 /// Whatever needs no database, unless a picture is of a title nobody has met yet. A page of posters asks for dozens at once, and a phone that is
 /// watching asks every few seconds.
 priv fn answer_without_library(config: Config, state: State, route: Route, req: http.Request) -> Option<http.Response> needs {
-    http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks
+    http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks
 } {
     try {
         .Some(match route {
@@ -194,6 +210,9 @@ priv fn answer_without_library(config: Config, state: State, route: Route, req: 
             .StopHls => stop_hls(state, req)?
             .GetRoom => get_room(state, req)?
             .Swipe => swipe_film(state, req)?
+            .AskToPair => ask_to_pair(state, req)?
+            .PairStatus => pair_status(state, req)?
+            .DenyDevice => deny_device(state, req)?
             .Pwa => keeno.brain.pwa.page(std.bytes.to_str(req.path()) ?? "") ?? error_reply(404, "not found")
             _ => return .None
         })
@@ -215,6 +234,7 @@ priv fn answer(config: Config, state: State, route: Route, req: http.Request) ->
             .Search => get_search(config, state, mut store, req)?
             .Discover => get_discover(config, state, mut store, req)?
             .Media => get_media(config, state, mut store, req)?
+            .Skips => get_skips(config, mut store, req)?
             .ResolveStreams => resolve_streams(config, state, mut store, req)?
             .PrewarmStreams => prewarm_streams(state, mut store, req)?
             .ListCache => list_cache(config, state, mut store)?
@@ -233,7 +253,10 @@ priv fn answer(config: Config, state: State, route: Route, req: http.Request) ->
             .Throw => throw_to_player(config, state, mut store, req)?
             .CreateRoom => create_room(state, mut store, req)?
             .StartHls => start_hls(config, state, mut store, req)?
-            .Art | .Events | .GetRoom | .Swipe | .MatchSocket | .HlsFile | .StopHls | .Pwa | .PlayStream => error_reply(404, "not found")
+            .ApproveDevice => approve_device(state, mut store, req)?
+            .ListDevices => list_devices(state, mut store)?
+            .RevokeDevice => revoke_device(state, mut store, req)?
+            .Art | .Events | .GetRoom | .Swipe | .MatchSocket | .HlsFile | .StopHls | .Pwa | .PlayStream | .AskToPair | .PairStatus | .DenyDevice => error_reply(404, "not found")
         }
     } catch {
         Refusal { status, message } => error_reply(status, message)
@@ -302,6 +325,15 @@ priv fn has_control(text: str) -> bool {
 }
 
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// 9999-12-31, in days after 1970-01-01.
+priv const LAST_DAY: i64 = 2_932_896
+
+/// Today's date in UTC, as `2005-03-24`. Air dates compare with it as text, so a clock that is far off
+/// gives the nearest day of the years 1970 to 9999.
+priv fn today_utc_iso() -> str needs { std.sys.Clock } {
+    std.time.format_date(std.time.civil_from_days(std.num.clamp(now_ms() / 86_400_000, 0, LAST_DAY)))
+}
 
 /// `profile-3f9c..`: unique, and safe in a URL.
 priv fn new_id(prefix: str) -> str needs { std.sys.Random } fails { Refusal } {

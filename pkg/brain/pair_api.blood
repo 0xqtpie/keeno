@@ -1,0 +1,116 @@
+namespace keeno.brain.api
+
+// Pairing: a phone asks, somebody at the Mac answers. `keeno.brain.gate` decides who gets this far.
+
+/// A left out name is no reason to turn somebody away.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PairAsk { name: str = "Phone" }
+
+@derive(std.Json)
+priv struct PairAsked { request_id: str, code: str, expires_in_sec: u64 }
+
+@derive(std.Json)
+priv struct PairStatusView {
+    /// `pending`, `approved`, `denied` or `expired`.
+    status: str
+    /// Only in the first answer after the approval.
+    token: Option<str>
+}
+
+/// Which device is meant: one of the two.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PairAnswer { request_id: Option<str>, code: Option<str> }
+
+@derive(std.Json)
+priv struct PairedView { device_id: str, name: str }
+
+@derive(std.Json)
+priv struct DeviceView {
+    id: str
+    name: str
+    /// Unix milliseconds, both.
+    created_at: i64
+    last_seen_at: i64
+}
+
+@derive(std.Json)
+priv struct DeviceList { devices: Vec<DeviceView> }
+
+@derive(Copy, std.Json)
+priv struct Done { ok: bool }
+
+/// Answers `POST /api/v1/pair/request`, which anybody on the network may send.
+priv fn ask_to_pair(state: State, req: http.Request) -> http.Response needs { http.SseHub, std.sys.Clock, std.sys.Random } fails { Refusal } {
+    let name = checked_name(read_json<PairAsk>(req)?.name)?
+    let asked = state.pairing.ask(name, std.sys.Clock.now()) catch {
+        keeno.brain.pairing.Trouble.Full => fail Refusal { status: 429, message: "too many devices are waiting, try again in a few minutes" }
+        keeno.brain.pairing.Trouble.NoRandom => fail no_random()
+    }
+    keeno.brain.sse.publish(.PairRequest(keeno.brain.sse.PairRequest { request_id: asked.id.clone(), code: asked.code.clone(), name }))
+    http.Response.json(201, PairAsked { request_id: asked.id.clone(), code: asked.code.clone(), expires_in_sec: keeno.brain.pairing.ASK_SEC })
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn no_random() -> Refusal { Refusal { status: 500, message: "the system gave no random bytes" } }
+
+/// Answers `GET /api/v1/pair/status/{id}`. The id can't be guessed, so only the device that asked gets the token.
+priv fn pair_status(state: State, req: http.Request) -> http.Response needs { std.sys.Clock } fails { Refusal } {
+    let view = match state.pairing.status(path_param(req, 0)?, std.sys.Clock.now()) {
+        .Pending => PairStatusView { status: "pending", token: .None }
+        .Approved(.Some(token)) => PairStatusView { status: "approved", token: .Some("${token.expose()}") }
+        .Approved(.None) => PairStatusView { status: "approved", token: .None }
+        .Denied => PairStatusView { status: "denied", token: .None }
+        .Expired => PairStatusView { status: "expired", token: .None }
+    }
+    http.Response.json(200, view).with_header("Cache-Control", "no-store")
+}
+
+priv fn device_meant(answer: PairAnswer) -> keeno.brain.pairing.Which fails { Refusal } {
+    match (answer.request_id, answer.code) {
+        (.Some(id), .None) => .ById(id.clone())
+        (.None, .Some(code)) => .ByCode(code.clone())
+        _ => fail bad("say which device with either `request_id` or `code`")
+    }
+}
+
+/// Answers `POST /api/v1/pair/approve`.
+priv fn approve_device(state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random
+} fails { Refusal, keeno.store.Error } {
+    let which = device_meant(read_json<PairAnswer>(req)?)?
+    let token = keeno.brain.pairing.new_token() ?? fail no_random()
+    let id = new_id("device")?
+    let grant = state.pairing.take(which, std.sys.Clock.now()) ?? fail missing("pairing request")
+    let now = now_ms()
+    store.insert_paired_device(keeno.store.PairedDevice {
+        id: id.clone(), name: grant.name.clone(), token_hash: keeno.brain.pairing.hash_of(token.expose()), created_at: now, last_seen_at: now
+    }) catch { e => { state.pairing.let_wait(grant); fail e } }
+    state.pairing.granted(grant, token)
+    http.Response.json(200, PairedView { device_id: id, name: grant.name.clone() })
+}
+
+/// Answers `POST /api/v1/pair/deny`.
+priv fn deny_device(state: State, req: http.Request) -> http.Response needs { std.sys.Clock } fails { Refusal } {
+    if !state.pairing.deny(device_meant(read_json<PairAnswer>(req)?)?, std.sys.Clock.now()) { fail missing("pairing request") }
+    http.Response.json(200, Done { ok: true })
+}
+
+/// Answers `GET /api/v1/pair/devices` with the devices that may connect.
+priv fn list_devices(state: State, mut store: keeno.store.Store) -> http.Response needs { std.sys.Fs } fails { keeno.store.Error } {
+    http.Response.json(200, DeviceList { devices: [DeviceView {
+        id: d.id.clone(), name: d.name.clone(), created_at: d.created_at
+        last_seen_at: std.num.max(d.last_seen_at, state.pairing.last_seen(d.id) ?? 0)
+    } for d in store.list_paired_devices()? if d.revoked_at is .None] })
+}
+
+/// Answers `DELETE /api/v1/pair/devices/{id}`. The device is out at once, also of the events it listens to.
+priv fn revoke_device(state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
+    http.SseHub, std.sys.Clock, std.sys.Fs
+} fails { Refusal, keeno.store.Error } {
+    let id = path_param(req, 0)?
+    if !store.revoke_paired_device(id, now_ms())? { fail missing("device") }
+    state.pairing.lock_out(id)
+    http.Response.json(200, Done { ok: true })
+}

@@ -1,0 +1,93 @@
+namespace keeno.brain.api
+
+// Which parts of a film or episode a player may offer to skip: the opening, the recap and the credits.
+
+/// How long an answer holds, also that nobody knows any: a week. Viewers keep adding to these services.
+priv const SKIPS_LAST_MS: i64 = 604_800_000
+
+@derive(std.Json)
+priv struct SkipView {
+    /// `intro`, `recap` or `credits`.
+    kind: str
+    start_ms: i64
+    end_ms: i64
+    /// Who says so, such as `introdb`.
+    source: str
+}
+
+@derive(std.Json)
+priv struct SkipReply { segments: Vec<SkipView> }
+
+/// Notes whether every request was answered. The services behind [[keeno.net.skip]] never fail, so
+/// without this a week would pass before anybody asked again after an outage.
+priv layer Attentive(all_answered: std.sync.Atomic<bool>): keeno.net.HttpsClient needs { keeno.net.HttpsClient } {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        let answer = keeno.net.HttpsClient.send(req) catch { e => { all_answered.store(false, .Release); fail e } }
+        // They say 404 for a title that nobody has filled in.
+        if answer.status != 200 && answer.status != 404 { all_answered.store(false, .Release) }
+        answer
+    }
+}
+
+/// Answers `GET /api/v1/skip/{media_id}`. Only a title or an episode that isn't in the library is an error:
+/// a film plays just as well without these, so any other trouble means that there is nothing to skip.
+priv fn get_skips(config: Config, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
+    keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Stdio
+} fails { Refusal, keeno.store.Error } {
+    let media = known_title(mut store, path_param(req, 0)?)? ?? fail missing("title")
+    let episode: Option<keeno.store.Episode> = .None
+    if media.kind == .Series {
+        // Nothing holds for all episodes of a series.
+        let id = query_param(req, "episode_id") ?? return skip_reply([])
+        let e = store.get_episode(id)? ?? fail missing("episode")
+        if e.series_id != media.id { fail missing("episode") }
+        episode = .Some(e)
+    }
+    let episode_id: Option<str> = if episode is .Some(e) { .Some(e.id.clone()) } else { .None }
+    let now = now_ms()
+    if store.get_skip_segments(media.id, episode_id)? is .Some(known) {
+        // One from the future was noted by a clock that has been put right since.
+        if known.fetched_at <= now && now - known.fetched_at < SKIPS_LAST_MS { return skip_reply(known.segments) }
+    }
+    let imdb_id = (media.imdb_id ?? "").clone()
+    if !is_imdb_id(imdb_id) { return skip_reply([]) }
+
+    let all_answered = std.sync.Atomic.new<bool>(true)
+    let segments = look_up_skips(all_answered, imdb_id, episode)
+    if all_answered.load(.Acquire) {
+        // Whoever is about to watch gets the answer, whether it could be kept or not.
+        keep_skips(config, media.id, episode_id, segments, now) catch {
+            e => std.sys.Stdio.eprintln("keeno-brain: couldn't keep what can be skipped: $e")
+        }
+    }
+    skip_reply(segments)
+}
+
+/// Waits four seconds at most.
+priv fn look_up_skips(all_answered: std.sync.Atomic<bool>, imdb_id: str, episode: Option<keeno.store.Episode>) -> Vec<keeno.store.SkipSegment> needs { keeno.net.HttpsClient } {
+    let (season, number): (Option<i32>, Option<i32>) = match episode {
+        .Some(e) => (.Some(small_i32(e.season)), .Some(small_i32(e.episode)))
+        .None => (.None, .None)
+    }
+    let found = provide { Attentive(all_answered) } { keeno.net.skip.fetch_skip_segments(imdb_id, season, number, .None) }
+    [keeno.store.SkipSegment {
+        kind: match s.kind { .Intro => .Intro, .Recap => .Recap, .Credits => .Credits }
+        start_ms: s.start_ms, end_ms: s.end_ms, source: s.source.clone()
+    } for s in found if s.start_ms >= 0 && s.end_ms > s.start_ms]
+}
+
+priv fn small_i32(n: i64) -> i32 { std.num.clamp(n, 0, 1_000_000).to_i32() }
+
+/// With a store of its own, since the one that requests read with can't write.
+priv fn keep_skips(config: Config, media_id: str, episode_id: Option<str>, segments: Vec<keeno.store.SkipSegment>, now: i64) needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+    let store = keeno.store.Store.open(keeno.store.db_path(config.data_dir))?
+    defer keeno.store.Store.close(move store)
+    store.replace_skip_segments(media_id, episode_id, segments, now)?
+}
+
+priv fn skip_reply(segments: Vec<keeno.store.SkipSegment>) -> http.Response {
+    http.Response.json(200, SkipReply { segments: [SkipView {
+        kind: match s.kind { .Intro => "intro", .Recap => "recap", .Credits => "credits" }
+        start_ms: s.start_ms, end_ms: s.end_ms, source: s.source.clone()
+    } for s in segments] })
+}

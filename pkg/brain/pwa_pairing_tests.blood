@@ -1,0 +1,133 @@
+/// The phone app when the daemon wants it to be paired: the code, the wait for the Mac, and the token on
+/// everything it asks for from then on.
+namespace keeno.brain.pwa
+
+/// A daemon that lets in only who shows `right`. `answer` is what the Mac has said to the code, and `film` what Home shows.
+priv const GUARDED: str = r#"
+let right = 'a1'.repeat(32), answer = { status: 'pending', token: null }, up = true, asks = 0, film = { id: 'film', title: 'Film', kind: 'movie', progress: null };
+const refused = [401, { error: 'pairing_required' }];
+net = (path, options) => {
+  if (!up) return 'fail';
+  if (path.endsWith('/pair/request')) return [201, { request_id: 'ask' + ++asks, code: '48291' + asks, expires_in_sec: 300 }];
+  if (path.includes('/pair/status/')) return [200, answer];
+  const shown = (options.headers || {}).Authorization;
+  if (shown !== 'Bearer ' + right) return refused;
+  if (path.endsWith('/profiles')) return [200, { profiles: [{ id: 'ana', name: 'Ana', kind: 'solo', created_at: 1 }] }];
+  if (path.includes('/home')) return [200, { hero: [], shelves: [{ items: [film] }] }];
+  if (path.includes('/remote/throw')) return [200, { command: '', listeners: 2 }];
+  if (path.endsWith('/live/channels')) return [200, { channels: [], source_errors: [] }];
+  if (path.endsWith('/hls/start')) return [201, { session_id: 's', playlist: '/api/v1/hls/s/index.m3u8' }];
+  if (path.includes('/media/')) return [200, { original_language: 'en', episodes: [], local_files: [{ id: 'file', height: 1080 }], media: film }];
+  return [200, {}];
+};
+// As the page has it.
+document.getElementById('pair').hidden = true;
+const covers = () => !document.getElementById('pair').hidden;
+const go = id => document.getElementById(id).click();
+"#
+
+priv fn guarded(steps: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError, std.sys.Nonzero } { browse(GUARDED, steps)? }
+
+test "a phone that isn't paired shows a code, waits for the Mac and then loads everything with its token" {
+    provide { std.sys.Host } {
+        assert guarded(r#"
+            pass(0); line().refuse(); pass(0);
+            check('covers the page', [covers(), text('pair-code'), text('pair-note')], [true, '482 911', 'Approve on your Mac']);
+            check('asks for one code', asksFor('/pair/request').map(a => a.body), [{ name: 'Phone' }]);
+            const [before, lines] = [asksFor('/pair/status').length, sources.length];
+            pass(6000);
+            check('asks every 1.5 s', asksFor('/pair/status/ask1').length - before, 4);
+            check('and leaves the rest alone', [sources.length, asksFor('/profiles').length <= 2], [lines, true]);
+            answer = { status: 'approved', token: right };
+            pass(1500);
+            check('in', [covers(), localStorage.getItem('keeno.token'), sources.length], [false, right, lines + 1]);
+            check('events with the token', line().path, '/api/v1/events?token=' + right);
+            line().open(); pass(0);
+            check('loaded', [text('link'), asksFor('/home').length, document.getElementById('shelf').children.length], ['Live', 1, 1]);
+            check('once more nobody asks', asksFor('/pair/status').length, before + 5);
+            pass(5000);
+            check('still', asksFor('/pair/status').length, before + 5);
+        "#)? == "ok"
+    }
+}
+
+test "a phone that was paired before shows its token from the start" {
+    provide { std.sys.Host } {
+        assert browse("$GUARDED\nkept.set('keeno.token', right);", r#"
+            pass(0); line().open(); pass(0);
+            check('no code', [covers(), asks], [false, 0]);
+            check('events', line().path, '/api/v1/events?token=' + right);
+            document.getElementById('library').children[0].children[0].click(); pass(0);
+            document.getElementById('ways').children[0].children[0].click(); pass(1000);
+            check('the film', document.getElementById('video').src, '/api/v1/hls/s/index.m3u8?token=' + right);
+            go('stop'); pass(0);
+            check('every request', asked.filter(a => a.headers.Authorization !== 'Bearer ' + right).map(a => a.path), []);
+            check('the last one ends the film', [asked[asked.length - 1].method, asked[asked.length - 1].path], ['DELETE', '/api/v1/hls/s']);
+        "#)? == "ok"
+    }
+}
+
+test "a phone that is revoked asks for a new code, and forgets the old token" {
+    provide { std.sys.Host } {
+        assert browse("$GUARDED\nkept.set('keeno.token', right);", r#"
+            pass(0); line().open(); line().say('beat'); pass(5000);
+            right = 'b2'.repeat(32);
+            // The daemon says nothing more, so the page finds out when it connects anew, or before if a button is pressed.
+            while (sources.length < 2) pass(100);
+            line().refuse(); pass(0);
+            check('covers the page', [covers(), text('pair-code'), localStorage.getItem('keeno.token')], [true, '482 911', '']);
+            check('shows it nowhere', asked[asked.length - 1].headers, { 'Content-Type': 'application/json' });
+            answer = { status: 'approved', token: right }; pass(1500);
+            check('in again', [covers(), line().path], [false, '/api/v1/events?token=' + right]);
+        "#)? == "ok"
+    }
+}
+
+test "a code that is refused, used up or too old makes room for a new one" {
+    provide { std.sys.Host } {
+        assert guarded(r#"
+            const again = () => !document.getElementById('pair-again').hidden;
+            pass(0);
+            check('at first', [text('pair-code'), again()], ['482 911', false]);
+            answer = { status: 'denied', token: null }; pass(1500);
+            check('denied', [covers(), text('pair-note'), again()], [true, 'The Mac turned this phone away.', true]);
+            pass(60000);
+            check('waits for a press', asks, 1);
+            answer = { status: 'pending', token: null }; go('pair-again'); pass(0);
+            check('a new one', [text('pair-code'), text('pair-note'), again()], ['482 912', 'Approve on your Mac', false]);
+            // The answer with the token got lost on its way.
+            answer = { status: 'approved', token: null }; pass(1500);
+            check('used up', [covers(), text('pair-note'), again()], [true, 'This code has run out.', true]);
+            answer = { status: 'pending', token: null }; go('pair-again'); pass(0);
+            // Out of reach for a while, which costs nothing.
+            up = false; pass(30000); up = true; pass(3000);
+            check('still good', [text('pair-code'), again()], ['482 913', false]);
+            pass(300000);
+            check('too old', [text('pair-note'), again()], ['This code has run out.', true]);
+            up = false; go('pair-again'); pass(0);
+            check('nobody there', [covers(), text('pair-note').startsWith("Keeno isn't answering"), again()], [true, true, true]);
+        "#)? == "ok"
+    }
+}
+
+test "this machine's own page is never asked for a code" {
+    provide { std.sys.Host } {
+        assert browse("$GUARDED\nconst guard = net; net = (path, options) => guard(path, { ...options, headers: { Authorization: 'Bearer ' + right } });", r#"
+            pass(0); line().open(); pass(10000);
+            check('no token', [covers(), asks, line().path, asked.some(a => a.headers.Authorization)], [false, 0, '/api/v1/events', false]);
+        "#)? == "ok"
+    }
+}
+
+test "a series whose episode was finished says that the next one is up, and plays that one" {
+    provide { std.sys.Host } {
+        assert browse("$GUARDED\nkept.set('keeno.token', right); film = { id: 'show', title: 'Show', kind: 'series', progress: { episode_id: 's1e2', position_sec: 0, duration_sec: 0, last_watched_at: 5 } };", r#"
+            pass(0); line().open(); pass(0);
+            const [title, detail] = document.getElementById('shelf').children[0].children[0].children;
+            check('the row', [title.textContent, detail.textContent], ['Show', 'Next episode']);
+            document.getElementById('shelf').children[0].children[0].click(); pass(0);
+            const { media_id, episode_id } = asksFor('/remote/throw')[0].body;
+            check('the order', [media_id, episode_id], ['show', 's1e2']);
+        "#)? == "ok"
+    }
+}

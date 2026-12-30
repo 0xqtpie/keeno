@@ -1,0 +1,98 @@
+/// Intros, recaps and credits: asked for once a week, and never in the way of a film. Nothing leaves the machine.
+namespace keeno.brain.api
+
+priv const HEAT_SKIPS: str = "https://api.introdb.app/segments?imdb_id=tt0113277&is_movie=true"
+priv const SHOW_SKIPS: str = "https://api.introdb.app/segments?imdb_id=tt0098904&season=4&episode=2"
+priv const SKIPS: str = "{\"intro\":{\"start_ms\":12000,\"end_ms\":88000},\"recap\":null,\"outro\":{\"start_ms\":1200000,\"end_ms\":1260000}}"
+
+/// [[seed]], and an IMDb id for `seinfeld`.
+priv fn seed_skips(dir: str) needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+    seed(dir)?
+    let store = keeno.store.Store.open(keeno.store.db_path(dir))?
+    defer keeno.store.Store.close(move store)
+    store.upsert_media(keeno.store.MediaItem { kind: .Series, imdb_id: .Some("tt0098904"), ..film("seinfeld", "Seinfeld") })?
+}
+
+/// Makes what the library keeps `ms` older, or newer if negative.
+priv fn age_skips(dir: str, media_id: str, ms: i64) needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+    let store = keeno.store.Store.open(keeno.store.db_path(dir))?
+    defer keeno.store.Store.close(move store)
+    let known = store.get_skip_segments(media_id, .None)? ?? return
+    store.replace_skip_segments(media_id, .None, known.segments, known.fetched_at - ms)?
+}
+
+test "what can be skipped is asked for once, and again after a week" {
+    let asked = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move asked)
+    // Nobody has filled in *In the Mood for Love*, and nobody can: it has no IMDb id here.
+    provide { Bench, TimedHttps([Timed { url: HEAT_SKIPS, body: std.bytes.of_str(SKIPS) }, Timed { url: SHOW_SKIPS, body: b"{}" , status: 404 }], asked.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-skip")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_skips(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let told = "{\"segments\":[{\"kind\":\"intro\",\"start_ms\":12000,\"end_ms\":88000,\"source\":\"introdb\"},{\"kind\":\"credits\",\"start_ms\":1200000,\"end_ms\":1260000,\"source\":\"introdb\"}]}"
+                for _ in 0..3 {
+                    let res = server.get("/api/v1/skip/heat")
+                    assert res.status == 200 && res.body_text()? == told
+                }
+                assert count_of(asked) == 1
+                age_skips(temp.path(), "heat", SKIPS_LAST_MS - 60_000)?
+                assert server.get("/api/v1/skip/heat").body_text()? == told && count_of(asked) == 1
+                age_skips(temp.path(), "heat", 60_000)?
+                assert server.get("/api/v1/skip/heat").body_text()? == told && count_of(asked) == 2
+                // Kept by a clock that ran ahead.
+                age_skips(temp.path(), "heat", -86_400_000)?
+                assert server.get("/api/v1/skip/heat").status == 200 && count_of(asked) == 3
+
+                // That nobody knows any is kept as well, for that episode.
+                for _ in 0..2 { assert server.get("/api/v1/skip/seinfeld?episode_id=sf-2").body_text()? == "{\"segments\":[]}" }
+                assert count_of(asked) == 4
+            }
+        }
+    }
+}
+
+test "without an answer there is nothing to skip, and the next viewer asks again" {
+    let asked = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move asked)
+    provide { Bench, TimedHttps([Timed { url: SHOW_SKIPS, body: b"<html>", status: 503 }], asked.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-skip")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_skips(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let nothing: fn(http.TestRes) -> bool = { res => res.status == 200 && (res.body_text() ?? "") == "{\"segments\":[]}" }
+                // Out of reach, and in trouble.
+                for n in 1u64..=2 { assert nothing(server.get("/api/v1/skip/heat")) && count_of(asked) == n }
+                for n in 3u64..=4 { assert nothing(server.get("/api/v1/skip/seinfeld?episode_id=sf-2")) && count_of(asked) == n }
+                // Nobody is asked about a title without an IMDb id, or about a whole series.
+                assert nothing(server.get("/api/v1/skip/mood")) && nothing(server.get("/api/v1/skip/seinfeld")) && count_of(asked) == 4
+                for path in ["nothing", "seinfeld?episode_id=nothing", "tt9999999", "%00", "%zz", "..%2fheat"] {
+                    let res = server.get("/api/v1/skip/$path")
+                    if res.status != 404 && res.status != 400 { fail std.NotFound {} }
+                }
+            }
+        }
+    }
+}
+
+test "segments that make no sense are neither shown nor kept" {
+    provide { Bench, keeno.net.FakeHttps([page(HEAT_SKIPS, "{\"intro\":{\"start_ms\":-5,\"end_ms\":9000},\"recap\":{\"start_ms\":9000,\"end_ms\":9000},\"outro\":{\"start_ms\":\"x\",\"end_ms\":{}}}")]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-skip")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_skips(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                assert server.get("/api/v1/skip/heat").body_text()? == "{\"segments\":[]}"
+            }
+        }
+    }
+}
+
+test "a slow skip service holds up only what is slow anyway" {
+    assert keeno.brain.server.is_slow(.Skips) && !keeno.brain.server.is_slow(.Home)
+}
