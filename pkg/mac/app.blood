@@ -169,18 +169,33 @@ fn AppState.look(mut s: AppState, scene: ui.Scene<AppMsg>, window: ui.Size, scre
 // ---------------------------------------------------------------- live
 
 /// Work for the background, and what comes back.
-enum Job { Ask { base: str, ask: BrainAsk }, Art { base: str, dir: Option<str>, want: ArtWant } }
+enum Job { Ask { base: str, ask: BrainAsk }, Art { base: str, dir: Option<str>, want: ArtWant, wait: bool = false } }
 enum Done { Reply { reply: BrainReply }, Art { want: ArtWant, found: Option<Pixels> } }
 
-fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) -> () needs { keeno.net.HttpsClient, std.sys.Fs, std.sys.Random } {
+/// Does what comes in. A picture that the brain has yet to fetch goes on to `to_fetch`, whose workers
+/// have the time to wait for it. Here it would hold up those that are there.
+fn work(jobs: std.sync.Channel<Job>, to_fetch: std.sync.Channel<Job>, done: std.sync.Channel<Done>) -> () needs { keeno.net.HttpsClient, std.sys.Fs, std.sys.Random } {
     loop {
         let .Ok(job) = (try jobs.recv()) else { return }
+        // A closed channel still gives what is left in it. Dozens of pictures that nobody will see could
+        // keep the brain busy long after the window is gone.
+        if job is .Art { .. } && std.tasks.scope_cancelled() { continue }
         let result = match job {
             .Ask { base, ask } => Done.Reply { reply: ask_brain(base, ask) }
-            .Art { base, dir, want } => {
+            .Art { base, dir, want, wait } => {
                 let found: Option<Pixels> = .None
                 if dir is .Some(d) { found = art_from_dir(d, want) }
-                if found.is_none() { found = art_from_brain(base, want) }
+                if found.is_none() && wait { found = art_from_brain(base, want) }
+                else if found.is_none() {
+                    match cached_art(base, want) {
+                        .Here { picture } => found = .Some(picture)
+                        .NotYet => {
+                            if to_fetch.send(Job.Art { base: base.clone(), dir: .None, want: want.clone(), wait: true }).is_err() { return }
+                            continue
+                        }
+                        .Missing => {}
+                    }
+                }
                 Done.Art { want: want.clone(), found }
             }
         }
@@ -211,6 +226,7 @@ pub fn run_app(brain_url: str, art_dir: Option<str>) -> u8 needs {
 } {
     let jobs = std.sync.Channel.unbounded<Job>()
     let pictures = std.sync.Channel.unbounded<Job>()
+    let to_fetch = std.sync.Channel.unbounded<Job>()
     let done = std.sync.Channel.unbounded<Done>()
     let warm = std.sync.Channel.unbounded<Warming>()
     let brains = std.sync.Channel.unbounded<str>()
@@ -219,21 +235,26 @@ pub fn run_app(brain_url: str, art_dir: Option<str>) -> u8 needs {
     let bell: Option<std.os.Fd> = (try open_bell()).ok()
     let code: u8 = 0
     // Three at once, so that a slow source doesn't hold up Home. Pictures have workers of their own:
-    // Home's shelves want dozens, and a search or a dossier shouldn't queue behind them.
+    // Home's shelves want dozens, and a search or a dossier shouldn't queue behind them. So do the
+    // pictures that the brain has to fetch first, or a slow picture host would hold up all the others.
     scope {
-        let a = fork { work(jobs, done) }
-        let b = fork { work(jobs, done) }
-        let c = fork { work(jobs, done) }
+        let a = fork { work(jobs, to_fetch, done) }
+        let b = fork { work(jobs, to_fetch, done) }
+        let c = fork { work(jobs, to_fetch, done) }
         let d = fork { warm_up(warm) }
-        let p = fork { work(pictures, done) }
-        let q = fork { work(pictures, done) }
-        let r = fork { work(pictures, done) }
+        let p = fork { work(pictures, to_fetch, done) }
+        let q = fork { work(pictures, to_fetch, done) }
+        let r = fork { work(pictures, to_fetch, done) }
+        let u = fork { work(to_fetch, to_fetch, done) }
+        let v = fork { work(to_fetch, to_fetch, done) }
+        let w = fork { work(to_fetch, to_fetch, done) }
         let quit = std.tasks.scope_token()
         let e = fork { if bell is .Some(b) { follow(brains, orders, b, quit) } }
         code = browse(brain_url, art_dir, jobs, pictures, done, warm, brains, orders, bell)
         // Nobody waits for the rest: requests under way stop with the window.
         std.sync.Channel.close(jobs)
         std.sync.Channel.close(pictures)
+        std.sync.Channel.close(to_fetch)
         std.sync.Channel.close(warm)
         std.sync.Channel.close(brains)
         std.tasks.CancelToken.cancel(quit)
@@ -245,6 +266,9 @@ pub fn run_app(brain_url: str, art_dir: Option<str>) -> u8 needs {
         let _ = (move p).join()
         let _ = (move q).join()
         let _ = (move r).join()
+        let _ = (move u).join()
+        let _ = (move v).join()
+        let _ = (move w).join()
     }
     if move bell is .Some(b) { std.sys.Net.close_quiet(move b) }
     std.sync.Channel.release(move warm)
@@ -252,6 +276,7 @@ pub fn run_app(brain_url: str, art_dir: Option<str>) -> u8 needs {
     std.sync.Channel.release(move orders)
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move pictures)
+    std.sync.Channel.release(move to_fetch)
     std.sync.Channel.release(move done)
     code
 }

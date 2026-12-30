@@ -1226,6 +1226,116 @@ priv layer Recorder(log: std.sync.Channel<str>, replies: Vec<keeno.net.Canned>):
     }
 }
 
+/// A brain that has some pictures and has to fetch the others, which goes on until `fetched` is closed.
+priv layer SlowBrain(log: std.sync.Channel<str>, here: Vec<str>, picture: Vec<u8>, fetched: std.sync.Channel<u64>, old: bool): keeno.net.HttpsClient {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        let path = req.url.expose()[BRAIN.len() + "/api/v1/art/".len()..].clone()
+        let _ = log.send(if req.is_slow { "$path slow" } else { path.clone() })
+        let cached = path.ends_with("?cached=1")
+        let id = (path.split_once("/") ?? fail .InvalidUrl).before.clone()
+        if id == "none" { return keeno.net.Response { status: 404, body: [] } }
+        if !here.contains(id) {
+            if cached && !old { return keeno.net.Response { status: 204, body: [] } }
+            let _ = fetched.recv_timeout(10_000_000_000)
+        }
+        keeno.net.Response { status: 200, body: picture.clone() }
+    }
+}
+
+priv fn poster_job(id: str) -> Job { .Art { base: BRAIN, dir: .None, want: ArtWant { id: id.clone(), key: "", aspect: POSTER_ASPECT, wide: false, poster: true } } }
+
+/// The next `n` answers for pictures, as `id` or `id: none`, sorted.
+priv fn next_pictures(done: std.sync.Channel<Done>, n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for _ in 0..n {
+        let .Ok(d) = done.recv_timeout(5_000_000_000) else { out.push("nothing in time"); break }
+        if move d is .Art { want, found } { out.push(if found.is_some() { want.id.clone() } else { "${want.id}: none" }) }
+    }
+    out.sort()
+    out
+}
+
+test "pictures the brain has don't wait for those it must fetch, which come later and aren't forgotten" {
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let fetched = std.sync.Channel.unbounded<u64>()
+    defer std.sync.Channel.release(move fetched)
+    let pictures = std.sync.Channel.unbounded<Job>()
+    defer std.sync.Channel.release(move pictures)
+    let to_fetch = std.sync.Channel.unbounded<Job>()
+    defer std.sync.Channel.release(move to_fetch)
+    let done = std.sync.Channel.unbounded<Done>()
+    defer std.sync.Channel.release(move done)
+    let (first, second): (Vec<str>, Vec<str>) = ([], [])
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, SlowBrain(log, ["a", "b", "c", "d"], picture(500, 750)?, fetched, false) } {
+        // More to fetch than there are workers for it, and all of them first in line.
+        for id in ["u1", "u2", "u3", "u4", "a", "b", "none", "c"] { let _ = pictures.send(poster_job(id)) }
+        scope {
+            let p = fork { work(pictures, to_fetch, done) }
+            let q = fork { work(to_fetch, to_fetch, done) }
+            let r = fork { work(to_fetch, to_fetch, done) }
+            first = next_pictures(done, 4)
+            // One that is asked for while the others are still being fetched.
+            let _ = pictures.send(poster_job("d"))
+            first.append_move(next_pictures(done, 1))
+            std.sync.Channel.close(fetched)
+            second = next_pictures(done, 4)
+            std.sync.Channel.close(pictures)
+            std.sync.Channel.close(to_fetch)
+            let _ = (move p).join()
+            let _ = (move q).join()
+            let _ = (move r).join()
+        }
+    }
+    assert first == ["a", "b", "c", "none: none", "d"]
+    assert second == ["u1", "u2", "u3", "u4"]
+    let sent: Vec<str> = []
+    let _ = log.drain(mut sent)
+    // One that is there costs one request, and one that isn't a second, on a connection for slow ones.
+    assert [x.clone() for x in sent if x.starts_with("a/")] == ["a/poster_md?cached=1"]
+    assert [x.clone() for x in sent if x.starts_with("u1/")] == ["u1/poster_md?cached=1", "u1/poster_md slow"]
+}
+
+test "pictures still in line when the window closes are not asked for" {
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let fetched = std.sync.Channel.unbounded<u64>()
+    defer std.sync.Channel.release(move fetched)
+    let to_fetch = std.sync.Channel.unbounded<Job>()
+    defer std.sync.Channel.release(move to_fetch)
+    let done = std.sync.Channel.unbounded<Done>()
+    defer std.sync.Channel.release(move done)
+    let under_way: Option<str> = .None
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, SlowBrain(log, [], picture(500, 750)?, fetched, false) } {
+        for n in 0..20u64 { let _ = to_fetch.send(.Art { base: BRAIN, dir: .None, want: ArtWant { id: "u$n", key: "", aspect: POSTER_ASPECT, wide: false, poster: true }, wait: true }) }
+        scope {
+            let quit = std.tasks.scope_token()
+            let p = fork { work(to_fetch, to_fetch, done) }
+            under_way = log.recv_timeout(5_000_000_000).ok()
+            std.sync.Channel.close(to_fetch)
+            std.tasks.CancelToken.cancel(quit)
+            std.sync.Channel.close(fetched)
+            let _ = (move p).join()
+        }
+    }
+    assert under_way == .Some("u0/poster_md slow") && log.len() == 0 && to_fetch.len() == 0
+}
+
+test "a brain that knows nothing of cached pictures still gives them all, asked once each" {
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let fetched = std.sync.Channel.unbounded<u64>()
+    defer std.sync.Channel.release(move fetched)
+    std.sync.Channel.close(fetched)
+    provide { std.sys.Host, SlowBrain(log, ["a"], picture(500, 750)?, fetched, true) } {
+        for id in ["a", "u1"] { assert cached_art(BRAIN, ArtWant { id: id.clone(), key: "", aspect: POSTER_ASPECT, wide: false, poster: true }) is .Here { .. } }
+        assert cached_art(BRAIN, ArtWant { id: "none", key: "", aspect: POSTER_ASPECT, wide: false, poster: true }) is .Missing
+    }
+    let sent: Vec<str> = []
+    let _ = log.drain(mut sent)
+    assert sent == ["a/poster_md?cached=1", "u1/poster_md?cached=1", "none/poster_md?cached=1", "none/backdrop_hd?cached=1"]
+}
+
 /// A household of three with `films` in everybody's Home, and nothing asked yet.
 priv fn at_home(films: Vec<FilmCard>) -> AppState {
     let s = AppState.sample()
