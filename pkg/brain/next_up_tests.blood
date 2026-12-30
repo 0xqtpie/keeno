@@ -102,3 +102,97 @@ test "a channel never plays a special or an episode that hasn't aired" {
         }
     }
 }
+
+/// A report on `sf-1`, with `extra` fields.
+priv fn report(server: http.TestServer, position_sec: i64, extra: str) -> ProgressReply needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    post(server, "/api/v1/watch/progress", "{\"profile_id\":\"ada\",\"media_id\":\"seinfeld\",\"episode_id\":\"sf-1\",\"position_sec\":$position_sec,\"duration_sec\":1320$extra}").json<ProgressReply>()?
+}
+
+test "an episode that broke off in its last seconds is still the one to go on with" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-next")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_airing(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                // The minute before was told as usual.
+                let _ = report(server, 1_300, ",\"watched_at\":1000")?
+                assert goes_on(server)? == "sf-2 at 0"
+                assert !report(server, 1_315, ",\"watched_at\":2000,\"interrupted\":true")?.progress.completed
+                assert goes_on(server)? == "sf-1 at 1315"
+                let page = server.get("/api/v1/media/seinfeld?profile_id=ada").json<Dossier>()?
+                assert page.watched_episode_ids.is_empty() && page.next_up_episode_id == .Some("sf-1") && page.next_up_position_ms == 1_315_000
+                // Not even if it says both.
+                assert !report(server, 1_316, ",\"watched_at\":2001,\"interrupted\":true,\"completed\":true")?.progress.completed
+                assert report(server, 1_320, ",\"watched_at\":3000")?.progress.completed && goes_on(server)? == "sf-2 at 0"
+            }
+        }
+    }
+}
+
+test "a report that was held up on the way doesn't undo a later one" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-next")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_airing(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                // By the time it was taken.
+                assert report(server, 480, ",\"watched_at\":2000")?.applied && !report(server, 600, ",\"watched_at\":1000")?.applied
+                assert goes_on(server)? == "sf-1 at 480"
+                // By number, from a Mac whose clock is a year ahead.
+                let ahead = now_ms() + 31_536_000_000
+                assert report(server, 700, ",\"watched_at\":$ahead,\"reporter\":\"mac-1\",\"seq\":20")?.applied
+                let late = report(server, 900, ",\"watched_at\":${ahead - 5_000},\"reporter\":\"mac-1\",\"seq\":10")?
+                assert !late.applied && late.progress.position_sec == 700 && goes_on(server)? == "sf-1 at 700"
+                for bad in [",\"seq\":-1", ",\"reporter\":\"${"x".repeat(65)}\""] {
+                    assert is_error(post(server, "/api/v1/watch/progress", "{\"profile_id\":\"ada\",\"media_id\":\"heat\",\"position_sec\":1,\"duration_sec\":9$bad}"), 400)
+                }
+            }
+        }
+    }
+}
+
+test "a title's page says which episodes are still to air" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-next")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_airing(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let page = server.get("/api/v1/media/seinfeld").json<Dossier>()?
+                assert [e.id.clone() for e in page.episodes if !e.aired] == ["sf-future"] && page.episodes.len() == 5
+            }
+        }
+    }
+}
+
+/// What a player hears when a phone throws `seinfeld`, with `extra` fields.
+priv fn thrown(server: http.TestServer, extra: str) -> str needs { http.Exchange, http.SseHub } {
+    let _ = events()
+    let _ = post(server, "/api/v1/remote/throw", "{\"target\":\"mac\",\"media_id\":\"seinfeld\"$extra}")
+    std.text.join(events(), "")
+}
+
+test "an episode thrown from Continue Watching takes its place along" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-next")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_airing(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+                let _ = report(server, 660, ",\"watched_at\":1000")?
+                assert thrown(server, ",\"episode_id\":\"sf-1\",\"profile_id\":\"ada\"").contains("\"position_ms\":660000")
+                // Nobody's place, one never begun, and one seen to the end.
+                assert thrown(server, ",\"episode_id\":\"sf-1\"").contains("\"position_ms\":null") && thrown(server, ",\"episode_id\":\"sf-2\",\"profile_id\":\"ada\"").contains("\"position_ms\":null")
+                let _ = report(server, 1_300, ",\"watched_at\":2000")?
+                assert thrown(server, ",\"episode_id\":\"sf-1\",\"profile_id\":\"ada\"").contains("\"position_ms\":null")
+            }
+        }
+    }
+}

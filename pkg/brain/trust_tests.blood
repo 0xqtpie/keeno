@@ -27,9 +27,11 @@ test "the release that somebody is watching comes first, if it is as ready as th
                 let server = http.TestServer.new(keeno.brain.server.http_config())?
                 let _ = add_addon(server)?
                 let asked: fn(str) -> str = { extra => "{\"media_id\":\"heat\"$extra}" }
-                let usual = groups_of(resolved(server, asked(",\"fast\":false"))?)
-                assert usual.starts_with("big small ") && usual.contains("none")
                 for fast in [true, false] {
+                    let usual = groups_of(resolved(server, asked(",\"fast\":$fast"))?)
+                    assert usual.starts_with("big small ") && usual.contains("none")
+                    // Whoever wants to start at once is offered what can, and only then what has to download.
+                    if fast { assert usual.ends_with(" slow") }
                     let first: fn(str, bool) -> str = { group, fast => ",\"fast\":$fast,\"binge_group\":\"$group\"" }
                     assert groups_of(resolved(server, asked(first("small", fast)))?).starts_with("small big ")
                     // Not a dub, a recording from a cinema or something that has to download, nor for a release that isn't there.
@@ -106,6 +108,60 @@ test "a film that TorBox holds for somebody else is added to the account and pla
                     let played = server.get(stream_from(server, "heat", "torbox")?.play_path)
                     assert played.status == status
                     if status == 302 { assert played.header("location") == .Some("https://store.test/heat.mkv") } else { assert is_error(played, status) }
+                }
+            }
+        }
+    }
+}
+
+/// An addon's entry with the title and whatever fields `rest` goes on with.
+priv fn entry_of(badge: str, rest: str) -> str { "{\"name\":\"$badge\",\"title\":\"Heat.1995.$rest}" }
+
+test "what nobody can play right away is offered, but never for a player to start by itself" {
+    let replies: Vec<keeno.net.Canned> = [page(HEAT_STREAMS, offers_of([
+        entry_of("Torrentio", "2160p.REMUX.x265.mkv 👤 900\",\"infoHash\":\"$HASH\"")
+        entry_of("[TB download] Torrentio", "2160p.BluRay.x265.mkv\",\"url\":\"https://cdn.test/fetch\"")
+        entry_of("Plain", "720p.WEB-DL.x264.mkv\",\"url\":\"https://cdn.test/plain\"")
+    ]))]
+    provide { Bench, keeno.net.FakeHttps(replies), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-trust")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let _ = add_addon(server)?
+                // The second time the list comes from memory.
+                for extra in ["", ",\"fast\":false", ",\"fast\":false"] {
+                    let streams = resolved(server, "{\"media_id\":\"heat\"$extra}")?
+                    assert streams.len() == 3 && !streams.any({ s => s.instant })
+                    assert [s.title.contains("720p") for s in streams if s.auto_start] == [true]
+                    // Play takes the first.
+                    if extra.is_empty() { assert streams[0].auto_start }
+                }
+            }
+        }
+    }
+}
+
+test "a 4K copy in another language loses to a stream that doesn't say how sharp it is" {
+    let replies: Vec<keeno.net.Canned> = [page(HEAT_STREAMS, offers_of([offer_of("eng", "Heat.1995.ENG.mkv", "")]))]
+    provide { Bench, keeno.net.FakeHttps(replies), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-trust")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        {
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            keep_copy(temp.path(), mut store, HASH[..32].clone(), ["it"])?
+        }
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let _ = add_addon(server)?
+                for fast in [true, false] {
+                    let streams = resolved(server, "{\"media_id\":\"heat\",\"fast\":$fast,\"client_caps\":{\"preferred_audio_lang\":\"en\"}}")?
+                    assert streams.len() == 2 && streams[0].source == "stremio_addon" && streams[0].width == 0 && streams[1].source == "ssd_cache" && streams[1].width == 3840
                 }
             }
         }

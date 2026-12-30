@@ -1,0 +1,300 @@
+/// The keys to brains on other machines. A brain on this Mac needs none. Any other one asks for a token,
+/// which this Mac gets once somebody over there has compared its code, and keeps in a file that only its
+/// owner can read.
+namespace keeno.mac
+
+/// Most to read of the file: thousands of keys.
+priv const MAX_KEY_FILE: u64 = 1_048_576
+priv const OWNER_ONLY: u32 = 0o600
+
+@derive(std.Json)
+priv struct KeyWire { brain: str, token: str }
+
+@derive(std.Json)
+priv struct KeysWire { keys: Vec<KeyWire> }
+
+priv struct Key { brain: str, token: std.Redacted<str> }
+
+/// This Mac's keys, by the brain they are for. Every worker looks its key up here for each request, so a
+/// new one counts from the next request on. It has to be closed.
+pub struct KeyRing {
+    /// Empty to keep nothing on disk.
+    priv path: str
+    priv keys: std.sync.Mutex<Vec<Key>>
+}
+
+/// Reads the keys that are at `path`. A file that isn't there or makes no sense holds none.
+pub fn KeyRing.open(path: str) -> KeyRing needs { std.sys.Fs } { KeyRing { path: path.clone(), keys: std.sync.Mutex.new<Vec<Key>>(stored(path)) } }
+
+pub fn KeyRing.close(move ring: KeyRing) {
+    let KeyRing { keys, path: _ } = move ring
+    let _ = std.sync.Mutex.into_inner(move keys)
+}
+
+/// Where the keys are kept: `KEENO_TOKEN_FILE`, or the usual place in this account. Empty without either.
+pub fn key_file() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("KEENO_TOKEN_FILE") is .Some(path) { return path.clone() }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) { "$home/Library/Application Support/Keeno/device_tokens.json" } else { "" }
+}
+
+/// The key for the brain that `url` leads to.
+pub fn KeyRing.key_for(ring: KeyRing, url: str) -> Option<std.Redacted<str>> {
+    let .Some(brain) = brain_of(url) else { return .None }
+    ring.keys.with { keys => find_key(keys, brain) }
+}
+
+/// Remembers the key for a brain, in place of an older one. False if it couldn't be stored, and so will be
+/// gone when the app closes.
+pub fn KeyRing.keep(ring: KeyRing, base: str, token: std.Redacted<str>) -> bool needs { std.sys.Fs } {
+    let .Some(brain) = brain_of(base) else { return false }
+    ring.change(brain, .Some(token.clone()))
+}
+
+/// Forgets the key for a brain that no longer takes it.
+pub fn KeyRing.forget(ring: KeyRing, base: str) needs { std.sys.Fs } {
+    if brain_of(base) is .Some(brain) { let _ = ring.change(brain, .None) }
+}
+
+priv fn KeyRing.change(ring: KeyRing, brain: str, token: Option<std.Redacted<str>>) -> bool needs { std.sys.Fs } {
+    ring.keys.with { mut keys => put_key(mut keys, brain, token) }
+    if ring.path.is_empty() { return false }
+    // Another window of this app may have stored a key since this one read them.
+    let all = stored(ring.path)
+    put_key(mut all, brain, token)
+    (try store(ring.path, all)).is_ok()
+}
+
+priv fn find_key(keys: Vec<Key>, brain: str) -> Option<std.Redacted<str>> {
+    for k in keys { if k.brain == brain { return .Some(k.token.clone()) } }
+    .None
+}
+
+priv fn put_key(mut keys: Vec<Key>, brain: str, token: Option<std.Redacted<str>>) {
+    keys = [k.clone() for k in keys if k.brain != brain]
+    if token is .Some(t) { keys.push(Key { brain: brain.clone(), token: t.clone() }) }
+}
+
+priv fn stored(path: str) -> Vec<Key> needs { std.sys.Fs } {
+    if path.is_empty() { return [] }
+    let .Ok(bytes) = (try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_KEY_FILE)) else { return [] }
+    let w = std.json.decode_bytes<KeysWire>(bytes.view_of()) ?? return []
+    [Key { brain: k.brain.clone(), token: std.Redacted.new(k.token.clone()) } for k in w.keys if is_key(k.token)]
+}
+
+/// Puts a new file in place of the old one, readable only by its owner from its first byte on.
+priv fn store(path: str, keys: Vec<Key>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(dir) && dir != "" { std.sys.Fs.make_dir_all(dir)? }
+    let text = std.json.encode(KeysWire { keys: [KeyWire { brain: k.brain.clone(), token: "${k.token.expose()}" } for k in keys] })
+    let file = std.sys.AtomicFile.create(path, OWNER_ONLY)?
+    let wrote = try std.sys.AtomicFile.write_all(file, std.bytes.of_str(text))
+    if wrote is .Err(e) { std.sys.AtomicFile.abort(move file); fail e }
+    std.sys.AtomicFile.commit(move file)?
+}
+
+/// Whether a brain could have given out this token. It ends up in headers and addresses, so nothing else may.
+fn is_key(token: str) -> bool {
+    token.len() >= 16 && token.len() <= 256 && std.bytes.of_str(token).all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '_' })
+}
+
+/// The brain an address leads to, written in one way only: `http://mini.local:7878`. Nothing for what isn't
+/// an address, or one that hides its host behind somebody's name.
+fn brain_of(url: str) -> Option<str> {
+    let text = std.text.trim(url)
+    let start = (try text.find("://")).ok() ?? return .None
+    let scheme = std.text.lower(text[..start])
+    if scheme != "http" && scheme != "https" { return .None }
+    let rest = text[start + 3..]
+    let host = std.text.lower(rest[..std.text.find_byte_from(rest, 0, { b => b == '/' || b == '?' || b == '#' }) ?? rest.len()])
+    if host.is_empty() || host.contains("@") { return .None }
+    let usual = if scheme == "http" { ":80" } else { ":443" }
+    .Some("$scheme://${(try std.text.strip_suffix(host, usual)).ok() ?? host}")
+}
+
+/// `url` with the key for its brain, for whoever can't send a header: `libmpv` and the event feed. `base` is
+/// the brain the key is for, and no other address gets it.
+fn with_key(url: str, base: str, key: Option<std.Redacted<str>>) -> str {
+    let .Some(token) = key else { return url.clone() }
+    let brain = brain_of(base)
+    if brain is .None || brain_of(url) != brain || !url.contains("/api/v1/") { return url.clone() }
+    "$url${if url.contains("?") { "&" } else { "?" }}token=${token.expose()}"
+}
+
+/// Shows each brain the key it gave this Mac, and nobody else any.
+layer WithKeys(ring: KeyRing): keeno.net.HttpsClient needs { keeno.net.HttpsClient } {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        let .Some(key) = ring.key_for(req.url.expose()) else { return keeno.net.HttpsClient.send(req)? }
+        let signed = req.clone()
+        signed.headers.push(keeno.net.Header { name: "Authorization", value: std.Redacted.new("Bearer ${key.expose()}") })
+        keeno.net.HttpsClient.send(signed)?
+    }
+}
+
+// ---------------------------------------------------------------- asking to be let in
+
+/// How often this Mac asks whether somebody has answered, and how soon it asks for a code again that it
+/// couldn't get.
+const ENROL_POLL_S: i64 = 2
+const ENROL_AGAIN_S: i64 = 5
+
+@derive(Copy, std.Eq, std.Show)
+pub enum EnrolStep {
+    /// The code is on its way.
+    Asking
+    /// It is on screen, and somebody has to approve it.
+    Waiting
+    /// Somebody turned this Mac away.
+    Denied
+    /// There is no code, for the reason in `note`.
+    Failed
+}
+
+/// This Mac on its way into a household whose brain is on another machine.
+@derive(std.Eq, std.Show)
+pub struct Enrolment {
+    pub step: EnrolStep = .Asking
+    pub code: str = ""
+    pub note: str = ""
+    request_id: str = ""
+    /// A question about it is under way.
+    checking: bool = false
+}
+
+/// `PAIR THIS MAC · CODE 482913 · APPROVE ON HOST MAC OR PAIRED DEVICE`
+pub fn Enrolment.line(e: Enrolment) -> str {
+    match e.step {
+        .Asking => "PAIR THIS MAC · ASKING FOR A CODE"
+        .Waiting => "PAIR THIS MAC · CODE ${e.code} · APPROVE ON HOST MAC OR PAIRED DEVICE"
+        .Denied => "PAIR THIS MAC · TURNED AWAY"
+        .Failed => "PAIR THIS MAC · NO CODE YET"
+    }
+}
+
+/// What became of the request.
+pub enum EnrolAnswer {
+    Waiting
+    /// `.None` if the key was given out already, and got lost.
+    LetIn { key: Option<std.Redacted<str>> }
+    Denied
+    Expired
+}
+
+/// The brain wants a key that this Mac doesn't have, or no longer takes the one it has.
+fn AppState.locked_out(mut s: AppState, topic: Topic, reason: str, gen: u64, mut c: ui.Cmds<AppMsg>) {
+    match topic {
+        .Profiles => {
+            if gen != s.look_gen { return }
+            s.looking = false
+            s.missed = 0
+            s.brain = .Connecting
+            s.outbox.push(.DropKey { base: s.brain_url.clone() })
+            if s.enrol.is_none() { s.start_enrolment() }
+        }
+        .Setup => {
+            if gen != s.look_gen { return }
+            if s.setup is .Some(f) {
+                let next = f.clone()
+                next.saving = false
+                next.problem = "This Mac has to be paired with keeno-brain first. Save again after that."
+                s.setup = .Some(next)
+            }
+            s.brain = .Connecting
+            s.start_look()
+        }
+        // One question settles whether this Mac is really out. It may have been let in again since.
+        _ => {
+            if s.brain is .Online && !s.looking { s.start_look() }
+            s.heard_failure(topic, reason, gen, mut c)
+        }
+    }
+}
+
+/// Asks the brain for a code to show.
+fn AppState.start_enrolment(mut s: AppState) {
+    s.enrol = .Some(Enrolment {})
+    s.outbox.push(.Ask { ask: .Enrol { name: s.device_name.clone(), gen: s.look_gen } })
+}
+
+/// Time to ask whether somebody has answered, or for a code again.
+fn AppState.check_enrolment(mut s: AppState) {
+    let .Some(e) = s.enrol.clone() else { return }
+    if e.step is .Failed { s.start_enrolment(); return }
+    if !(e.step is .Waiting) || e.checking { return }
+    s.enrol = .Some(Enrolment { checking: true, ..e.clone() })
+    s.outbox.push(.Ask { ask: .CheckEnrol { request_id: e.request_id.clone(), gen: s.look_gen } })
+}
+
+fn AppState.heard_code(mut s: AppState, request_id: str, code: str, gen: u64) {
+    if gen != s.look_gen || !(s.enrol is .Some(e) && e.step is .Asking) { return }
+    s.enrol = .Some(Enrolment { step: .Waiting, code: code.clone(), request_id: request_id.clone() })
+}
+
+fn AppState.heard_enrolment(mut s: AppState, request_id: str, answer: EnrolAnswer, gen: u64, mut c: ui.Cmds<AppMsg>) {
+    let .Some(e) = s.enrol.clone() else { return }
+    if gen != s.look_gen || e.request_id != request_id || !(e.step is .Waiting) { return }
+    match answer {
+        .Waiting => s.enrol = .Some(Enrolment { checking: false, ..e })
+        .Denied => s.enrol = .Some(Enrolment { step: .Denied })
+        .Expired | .LetIn { key: .None } => s.start_enrolment()
+        .LetIn { key: .Some(key) } => {
+            s.enrol = .None
+            // It is stored before anything else is sent.
+            s.outbox.push(.KeepKey { base: s.brain_url.clone(), key: key.clone() })
+            s.forget_missing_art()
+            s.start_look()
+            s.tell("This Mac is paired.", mut c)
+        }
+    }
+}
+
+fn AppState.enrolment_failed(mut s: AppState, topic: Topic, reason: str, gen: u64) {
+    let .Some(e) = s.enrol.clone() else { return }
+    if gen != s.look_gen { return }
+    // The code still holds. The brain may only be starting again.
+    s.enrol = .Some(if topic is .Enrol { Enrolment { step: .Failed, note: reason.clone() } } else { Enrolment { checking: false, ..e } })
+}
+
+/// Stores or drops a key, for the two effects that say so. True if it was one of them. `saved` turns false if
+/// the key couldn't be written down.
+fn KeyRing.turn(ring: KeyRing, work: Effect, mut saved: bool) -> bool needs { std.sys.Fs } {
+    match work {
+        .KeepKey { base, key } => { saved = ring.keep(base, key); true }
+        .DropKey { base } => { ring.forget(base); true }
+        _ => false
+    }
+}
+
+/// The whole window while this Mac isn't let in: the code, and what to do with it.
+fn draw_enrolment(e: Enrolment, brain_url: str, t: Theme, mut v: ui.View<AppMsg>) {
+    let vp = v.vp()
+    // Nothing shows through: there is nothing to see here before this Mac is let in.
+    let dim = v.style(ui.Style { bg: .Some(t.ground), overlay: true, fade_enter: true, fade_exit: true, group_opacity: true })
+    let digits = v.style(ui.Style { color: .Some(if e.step is .Waiting { t.ink } else { t.muted }), font: ui.Font.sized(std.num.clamp(vp.w / 8.0, 96.0, 168.0), ui.FACE_MONO) })
+    let head = type_in(mut v, t.accent, 11.0, ui.FACE_MONO)
+    let quiet = type_in(mut v, t.muted, 11.0, ui.FACE_MONO)
+    let body = type_in(mut v, t.muted, 15.0, ui.FACE_REGULAR)
+    let note = match e.step {
+        .Asking => "keeno-brain is on another Mac, and asks who is there."
+        .Waiting => "Approve this code where Keeno is open on the host Mac or on a paired phone, or type keeno-brain pair approve ${e.code} on the host. This Mac goes on by itself."
+        .Denied => "Somebody there said no. Ask again if that was a mistake."
+        .Failed => "${e.note} Trying again in a moment."
+    }
+    v.col("enrol", ui.Box { h: .Fill, justify: .Center, pad: ui.Insets { left: std.num.min(COLUMN, vp.w * 0.12), top: RAIL_HEIGHT, right: MARGIN, bottom: 0.0 }, style: dim }) { mut v =>
+        v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .OpenSetup)
+        if e.step is .Denied | .Failed { v.key(.Enter, ui.Mods {}, .EnrolAgain) }
+        v.col("sheet", ui.Box { gap: 22.0 }) { mut v =>
+            v.row("line", ui.Box { w: .Hug }) { mut v =>
+                v.describe_live_polite()
+                v.text("text", e.line(), head)
+            }
+            rule(mut v, "above", t)
+            v.text("code", if e.step is .Waiting { e.code } else { "——————" }, digits)
+            rule(mut v, "below", t)
+            v.text_box("note", note, .Fixed { pt: std.num.min(vp.w - 2.0 * MARGIN, 620.0) }, .Hug, body)
+            v.row("actions", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                if e.step is .Denied | .Failed { command(mut v, t, "again", "", "ASK AGAIN", "↩", .Solid, .EnrolAgain) }
+                command(mut v, t, "setup", "", "ANOTHER ADDRESS", "⌘,", .Outline, .OpenSetup)
+                v.text("brain", fitted(mut v, brain_url, ui.Font.sized(11.0, ui.FACE_MONO), 320.0), quiet)
+            }
+        }
+    }
+}

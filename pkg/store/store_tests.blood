@@ -188,6 +188,25 @@ test "a library from before languages gets them, keeps what it has, and is looke
     }
 }
 
+priv fn goes_on(mut s: Store) -> str needs { std.sys.Fs } fails { Error } { if s.next_up_episode("you", "tng", .None)? is .Some(e) { e.id.clone() } else { "" } }
+
+test "an episode that broke off near its end is not watched, until it is" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        let told: fn(i64, bool, i64) -> Progress = { position, interrupted, at => Progress { episode_id: .Some("tng-1-1"), duration_sec: 1_320, interrupted, ..a_report("tng", position, false, at) } }
+        let _ = s.record_progress(told(1_315, true, 10))?
+        assert goes_on(mut s)? == "tng-1-1" && s.watched_episode_ids("you", "tng")?.is_empty()
+        assert s.resume_position_sec("you", "tng", .Some("tng-1-1"))? == .Some(1_315)
+        assert s.list_continue_watching("you", 5)?[0].episode_id == .Some("tng-1-1")
+        // Whoever stops there by choice has seen it.
+        let _ = s.record_progress(told(1_316, false, 11))?
+        assert goes_on(mut s)? == "tng-1-2" && s.watched_episode_ids("you", "tng")? == ["tng-1-1"] && s.resume_position_sec("you", "tng", .Some("tng-1-1"))? is .None
+        assert s.resume_position_sec("you", "tng", .Some("tng-1-2"))? is .None
+    }
+}
+
 test "a library from before paired devices keeps its cached copies and progress" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
@@ -208,7 +227,7 @@ test "a library from before paired devices keeps its cached copies and progress"
         for _ in 0..2 {
             let s = Store.open(path)?
             defer Store.close(move s)
-            assert s.schema_version()? == 5 && number(mut s, "SELECT count(*) FROM schema_migrations")? == 5
+            assert s.schema_version()? == SCHEMA_VERSION && number(mut s, "SELECT count(*) FROM schema_migrations")? == SCHEMA_VERSION.to_i64()
             assert s.list_cache_entries()? == [a_cached("new", 100, false, 20), a_cached("old", 100, true, 10)]
             assert s.list_cache_entries()?.all({ c => c.audio_lang == "" })
             assert s.list_continue_watching("you", 5)? == [a_watch("heat", 60, false, 5)]
@@ -654,6 +673,15 @@ test "the store counts plays, and a late report never takes one away" {
         let _ = s.record_progress(a_report("rome", 9, false, 50))?
         assert s.record_progress(a_report("rome", 7100, true, 49))? == Recorded { state: WatchState { play_count: 1, ..a_watch("rome", 9, false, 50) }, applied: false }
         assert s.get_watch_state("you", "rome", .None)? == .Some(WatchState { play_count: 1, ..a_watch("rome", 9, false, 50) })
+
+        // One player's reports count in the order they were taken, whatever its clock says and whichever is first.
+        let told: fn(i64, i64, i64) -> Progress = { position, at, seq => Progress { reporter: "mac-1", seq, ..a_report("rome", position, false, at) } }
+        assert s.record_progress(told(480, 1_000, 8))?.applied && !s.record_progress(told(600, 1_005, 7))?.applied
+        assert s.get_watch_state("you", "rome", .None)? is .Some(w) && w.position_sec == 480 && w.last_watched_at == 1_000
+        assert s.record_progress(told(490, 900, 9))?.applied && s.record_progress(told(495, 900, 9))?.applied
+        assert s.get_watch_state("you", "rome", .None)? is .Some(w) && w.position_sec == 495 && w.last_watched_at == 1_000
+        // Another player has only its clock.
+        assert !s.record_progress(Progress { reporter: "mac-2", ..told(5, 999, 99) })?.applied && s.record_progress(a_report("rome", 9, false, 1_000))?.applied
 
         // Storing a whole state can't lower the count either.
         s.upsert_watch_state(WatchState { play_count: 0, ..a_watch("heat", 3, false, 60) })?

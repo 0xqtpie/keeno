@@ -17,6 +17,9 @@ const READOUT_NS: u64 = 1_500_000_000
 /// How long before the end of an episode the next one is announced, and how long that takes to start.
 const COUNT_S: u32 = 10
 
+/// How far from the end of a file the latest place is to start it from: right at the end there is nothing to show.
+const LAST_START_S: f64 = 0.25
+
 /// How long the sound fades before the sleep timer stops the film, and in how many steps.
 const FADE_NS: u64 = 10_000_000_000
 const FADE_STEPS: u32 = 40
@@ -215,6 +218,8 @@ pub struct Screen {
     pub count: Option<u32> = .None
     /// The viewer asked for it by skipping the credits, wherever the film is.
     priv count_asked: bool = false
+    /// The film stopped to load, or looks for another place: the seconds wait, and are counted anew after that.
+    priv count_held: bool = false
     /// The viewer wants to stay with this one.
     pub count_off: bool = false
     /// When the film reaches the next place where something shows or goes, by the window's clock.
@@ -336,9 +341,9 @@ fn Screen.wake_ups<M>(s: Screen, mut sh: ui.app.Shell<ui.app.Main, M>, event_fd:
     if s.moving_on { return }
     // One wake for each place where something changes, and none in between.
     if s.edge_at_ns is .Some(at) && !s.edge_due && s.runs() { sh.at("edge", at, wrap(.Edge)) }
-    if s.count.is_some() && s.fault.is_empty() && (!s.play.paused || s.play.ended) { sh.every("count", std.time.seconds(1), wrap(.Count)) }
+    if s.count.is_some() && s.counts() { sh.every("count", std.time.seconds(1), wrap(.Count)) }
     if s.sleep.minutes() > 0 && !s.sleep_fresh && s.fade_step == 0 { sh.at("sleep", s.sleep_at_ns - std.num.min(FADE_NS, s.sleep_at_ns), wrap(.SleepFade)) }
-    if s.fade_step > 0 && s.fade_step < FADE_STEPS && (!s.play.paused || s.sleep.minutes() > 0) { sh.every("fade", std.time.millis((FADE_NS / 1_000_000 / FADE_STEPS.to_u64()).to_i64()), wrap(.FadeStep)) }
+    if s.fade_step > 0 && s.fade_step < FADE_STEPS && (s.sleep.minutes() > 0 || s.nears_end()) { sh.every("fade", std.time.millis((FADE_NS / 1_000_000 / FADE_STEPS.to_u64()).to_i64()), wrap(.FadeStep)) }
 }
 
 /// Brings the controls up, or keeps them up.
@@ -492,6 +497,8 @@ priv fn Screen.skip_segment(mut s: Screen) -> () needs { keeno.player.Mpv } {
 
 priv fn Screen.count_down(mut s: Screen) {
     let .Some(left) = s.count else { return }
+    // A tick from before the film stopped to load.
+    if !s.counts() { s.count_held = true; return }
     if left > 1 { s.count = .Some(left - 1); return }
     s.count = .None
     s.wants_next = true
@@ -504,22 +511,48 @@ priv fn Screen.cancel_count(mut s: Screen) {
 }
 
 /// Announces the next episode, or lets the sound go, once the film is at its last seconds.
-fn Screen.near_end(mut s: Screen) {
+fn Screen.near_end(mut s: Screen) -> () needs { keeno.player.Mpv } {
     let .Some(length) = s.play.duration else { return }
     if s.moving_on || !s.fault.is_empty() { return }
     let at = s.position()
     let left = length - at
+    if s.sleep is .Episode && s.fade_step > 0 { s.follow_fade(left) }
     // Back into the film: nothing ends for now.
     if left > COUNT_S.to_f64() + 2.0 {
         if s.count.is_some() && !s.count_asked { s.count = .None }
-        if s.sleep is .Episode { s.fade_step = 0 }
         return
     }
-    if !s.ends_soon_matters() || !(s.runs() || s.finished()) || left > COUNT_S.to_f64() || s.drag.is_some() { return }
-    if s.sleep is .Episode { if s.runs() { s.fade_step = 1 }; return }
+    if s.count.is_some() {
+        if !s.counts() { s.count_held = true }
+        else if s.count_held {
+            s.count_held = false
+            // The seconds that went by while the film stood still brought its end no nearer.
+            if !s.count_asked && !s.finished() { s.count = .Some(std.num.clamp(std.f64.ceil(left).to_u32(), 1, COUNT_S)) }
+        }
+    }
+    if !s.ends_soon_matters() || !s.counts() || left > COUNT_S.to_f64() || s.drag.is_some() { return }
+    if s.sleep is .Episode { if s.nears_end() { s.fade_step = 1 }; return }
     // It is over when the film is, unless that was jumped to.
     s.count = .Some(if left < 1.0 { COUNT_S } else { std.num.min(std.f64.ceil(left).to_u32(), COUNT_S) })
     s.count_asked = false
+    s.count_held = false
+}
+
+/// Whether the film is getting nearer to its end: it plays, and neither loads nor looks for another place.
+fn Screen.nears_end(s: Screen) -> bool { s.runs() && !s.play.buffering && s.seeking_to.is_none() }
+
+/// Whether the seconds until the next episode go by. At the end of the film they do as well.
+fn Screen.counts(s: Screen) -> bool { s.fault.is_empty() && !s.moving_on && (s.nears_end() || s.finished()) }
+
+/// Gives the sound back that the fade took, for a film with `left` seconds to go: all of it before its last
+/// seconds, and within them as much as they had there.
+priv fn Screen.follow_fade(mut s: Screen, left: f64) -> () needs { keeno.player.Mpv } {
+    let gone = std.num.clamp(1.0 - left / COUNT_S.to_f64(), 0.0, 1.0)
+    let due = if left > COUNT_S.to_f64() { 0 } else { std.num.max((gone * FADE_STEPS.to_f64()).to_u32(), 1) }
+    // The timer and the film's own clock are never quite together.
+    if due > 0 && s.fade_step <= due + 2 { return }
+    s.fade_step = due
+    s.sound()
 }
 
 fn Screen.set_sleep(mut s: Screen, to: Sleep) -> () needs { keeno.player.Mpv } {
@@ -535,7 +568,7 @@ fn Screen.set_sleep(mut s: Screen, to: Sleep) -> () needs { keeno.player.Mpv } {
 /// One step quieter. At the last one the timer has run out, and the volume is as it was for what plays
 /// next. The end of an episode is the film's own.
 priv fn Screen.fade(mut s: Screen) -> () needs { keeno.player.Mpv, std.sys.Clock } {
-    if s.fade_step == 0 { return }
+    if s.fade_step == 0 || (s.sleep is .Episode && !s.nears_end()) { return }
     s.fade_step = std.num.min(s.fade_step + 1, FADE_STEPS)
     s.sound()
     if s.fade_step < FADE_STEPS || s.sleep is .Episode { return }
@@ -740,7 +773,8 @@ priv fn Screen.read_events(mut s: Screen) -> () needs { keeno.player.Mpv, std.sy
     if waited && !s.waits() && !s.osd { s.fading = true }
     if (s.resume_at > 0.0 || s.resume_sec > 0.0) && s.play.duration is .Some(length) && length > 0.0 {
         // A little earlier will do, and is there at once.
-        let to = if s.resume_sec > 0.0 { if s.resume_sec < length * 0.98 { s.resume_sec } else { 0.0 } } else { std.num.clamp(s.resume_at * length, 0.0, length) }
+        // A place in seconds was asked for, as after a stream broke off. Another version may be a little shorter.
+        let to = if s.resume_sec > 0.0 { std.num.clamp(s.resume_sec, 0.0, std.num.max(length - LAST_START_S, 0.0)) } else { std.num.clamp(s.resume_at * length, 0.0, length) }
         s.resume_at = 0.0
         s.resume_sec = 0.0
         s.seeking_to = .Some(to)

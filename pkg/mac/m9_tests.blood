@@ -68,7 +68,7 @@ priv fn watching(at: f64) -> App {
 priv fn screen(a: App) -> Screen fails { std.NotFound } { a.film.clone() ?? fail std.NotFound {} }
 
 /// Lets the screen think over where the film is, as it does each time it has read the player.
-priv fn look(mut a: App, change: |mut Screen| -> ()) {
+priv fn look(mut a: App, change: |mut Screen| -> ()) -> () needs { keeno.player.Mpv } {
     let .Some(f) = a.film.clone() else { return }
     let next = f.clone()
     change(mut next)
@@ -906,6 +906,253 @@ test "over a film the request has its own buttons, and the film plays on" {
         }
         assert a.state.pairing.is_empty() && !screen(a)?.pressed
         assert questions_of(mut a.state).any({ q => q is .Pair { request_id, approve: false } && request_id == "r1" })
+    }
+}
+
+// ---------------------------------------------------------------- closing, breaking off, waiting
+
+/// What is really going to play, as the window's loop takes it.
+priv fn about_to_play(mut a: App) -> Vec<Playable> {
+    let out: Vec<Playable> = []
+    for e in a.state.take_work() { if e is .Play { film } { out.push(film.clone()) } }
+    out
+}
+
+priv fn found_next(gen: u64) -> AppMsg { .Brain { reply: .Streams { media_id: "s1", episode_id: .Some("s2e2"), streams: [stream("n")], quick: true, gen } } }
+
+@target(os: "macos")
+test "Esc closes the player for good, whether the next episode was found before it or after" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        for found_first in [false, true] {
+            let a = watching(1312.0)
+            film_says(mut a, .PlayNext)
+            let gen = a.state.play_gen
+            assert screen(a)?.moving_on
+            if found_first { tell_app(mut a, found_next(gen)) }
+            film_says(mut a, .Escape)
+            // The answer was on its way, and the window hears both in one turn.
+            tell_app(mut a, found_next(gen))
+            assert a.settle() is .None && a.film.is_none() && a.playing.is_none()
+            assert about_to_play(mut a).is_empty() && a.state.pending_play.is_none() && a.state.play_gen > gen
+            assert a.settle() is .None && a.film.is_none()
+        }
+        // The same for another version that was about to take over.
+        let a = watching(100.0)
+        a.playing = .Some(Playable { versions: [stream("1"), stream("2")], ..a.playing.clone() ?? fail std.NotFound {} })
+        look(mut a) { mut s => s.has_version = true; s.play.last_error = failed(403) }
+        film_says(mut a, .TryNext)
+        assert a.state.outbox.any({ e => e is .Play { .. } })
+        film_says(mut a, .Leave)
+        assert a.settle() is .None && a.film.is_none() && about_to_play(mut a).is_empty()
+        // What somebody asked for since then still plays.
+        let a = watching(1312.0)
+        film_says(mut a, .PlayNext)
+        film_says(mut a, .Escape)
+        tell_app(mut a, .Feed { event: .ThrowUrl { url: "https://x.test/film.mkv", title: "Film" } })
+        assert a.settle() is .None && a.film.is_none()
+        assert [f.title.clone() for f in about_to_play(mut a)] == ["Film"]
+        // So does a version tried anew, though Play was pressed for something else since the film began.
+        let a = watching(100.0)
+        a.playing = .Some(Playable { versions: [stream("1"), stream("2")], ..a.playing.clone() ?? fail std.NotFound {} })
+        a.state.play_gen = 9
+        look(mut a) { mut s => s.has_version = true; s.play.last_error = failed(403) }
+        film_says(mut a, .TryNext)
+        assert about_to_play(mut a).len() == 1
+    }
+}
+
+@target(os: "macos")
+test "a film that broke off or was put to sleep near its end isn't reported as seen" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        for (cause, want) in [("plays", false), ("fails", true), ("cut", true), ("ends", false)] {
+            let a = watching(1315.0)
+            look(mut a) { mut s =>
+                if cause == "fails" { s.play.last_error = failed(503) }
+                if cause == "cut" || cause == "ends" { s.play.ended = true; s.play.ended_cleanly = cause == "ends" }
+            }
+            a.stop()
+            assert questions_of(mut a.state).any({ q => q is .Progress { position_sec, interrupted, .. } && interrupted == want && position_sec == (if cause == "ends" { 1320 } else { 1315 }) })
+        }
+        // Two minutes back is still beyond nine tenths of a long film.
+        let a = watching(1319.0)
+        look(mut a) { mut s => s.next = .None; s.sleep = .Min15; s.fade_step = FADE_STEPS - 1 }
+        film_says(mut a, .FadeStep)
+        assert questions_of(mut a.state).any({ q => q is .Progress { position_sec, interrupted: true, .. } && position_sec == 1199 })
+    }
+}
+
+@target(os: "macos")
+test "a version tried again near the end goes on there, and not from the start" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        // The last one is for a version that is shorter than the one before it.
+        for (at, least) in [(59.5f64, 59.4f64), (59.99, 59.4), (75.0, 59.4), (30.0, 29.9)] {
+            let p = keeno.player.Player.headless()?
+            defer p.close()
+            let _ = load(p, tone(60))?
+            let s = Screen.new("Late")
+            s.player = .Some(p)
+            s.resume_sec = at
+            assert shows_so(mut s, { s => s.began && s.resume_sec == 0.0 && (s.play.time_pos ?? 0.0) >= least })
+        }
+    }
+}
+
+test "reports say in which order they were taken, a second try says the same, and a later one takes its place" {
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let a = watching(600.0)
+    a.reporter = "run-1"
+    provide { std.sys.Host, Library(log, 1) } {
+        let beat = Beat { reporter: "run-1", ..beat_at(600.0, true) }
+        let earlier = std.sys.Clock.now()
+        a.note_place(a.progress())
+        look_at_place(mut a, 480.0)
+        a.note_place(a.progress())
+        // Only the pause is still to be sent, and not where the film was before it.
+        let asks = questions_of(mut a.state)
+        assert asks.len() == 1 && asks[0] is .Progress { position_sec: 480, seq, at_ms, reporter, .. } && seq > earlier.to_i64() && at_ms > 1_600_000_000_000 && reporter == "run-1"
+        assert ask_brain(BASE, asks[0]) is .Noted { .. }
+        assert beat.report(earlier, 5)
+        // No two reports are the same age, however close together.
+        a.note_place(a.progress())
+        let .Some(.Ask { ask: .Progress { seq: one, .. } }) = a.state.outbox.get_cloned(0) else { fail std.NotFound {} }
+        a.note_place(a.progress())
+        assert a.state.outbox.get_cloned(0) is .Some(.Ask { ask: .Progress { seq: two, .. } }) && two > one
+    }
+    let sent: Vec<str> = []
+    let _ = log.drain(mut sent)
+    assert sent.len() == 3 && sent[0] == sent[1] && sent[0].contains("\"reporter\":\"run-1\"") && sent[0].contains("\"watched_at\":") && sent[2].contains("\"position_sec\":")
+}
+
+priv fn look_at_place(mut a: App, seconds: f64) { if a.film.clone() is .Some(f) { let next = f.clone(); next.play.time_pos = .Some(seconds); a.film = .Some(next) } }
+
+@target(os: "macos")
+test "the count to the next episode stands still while the film loads or looks for a place" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        for seeking in [false, true] {
+            let a = watching(1318.0)
+            look(mut a) { mut _s => }
+            assert screen(a)?.count == .Some(2) && clocks(a).0 >= 1
+            look(mut a) { mut s => s.osd = false; if seeking { s.seeking_to = .Some(1318.0) } else { s.play.buffering = true } }
+            assert clocks(a).0 == 0
+            // Ticks that were already on their way.
+            for _i in 0..20 { film_says(mut a, .Count) }
+            assert screen(a)?.count == .Some(2) && !screen(a)?.moving_on && a.state.pending_play.is_none()
+            // It goes on from where the film really is.
+            look(mut a) { mut s => s.play.buffering = false; s.seeking_to = .None; s.play.time_pos = .Some(1315.5) }
+            assert screen(a)?.count == .Some(5) && clocks(a).0 == 1
+        }
+        // Nor does it begin then.
+        let a = watching(1318.0)
+        look(mut a) { mut s => s.play.buffering = true }
+        assert screen(a)?.count.is_none()
+    }
+}
+
+test "neither a special nor an episode that hasn't aired plays by itself" {
+    let body = std.text.replace(dossier_json(""), "\"title\":\"Three\"", "\"title\":\"Three\",\"aired\":false")
+    provide { std.sys.Host, keeno.net.FakeHttps([canned_at("media/s1?profile_id=p2", 200, body)]) } {
+        let .Series { episodes, .. } = ask_brain(BASE, .Series { media_id: "s1", profile_id: "p2", gen: 1 }) else { fail std.NotFound {} }
+        let after: fn(Vec<EpisodeItem>, u64) -> str = { all, ix => std.text.join([e.id.clone() for e in episodes_after(all, all[ix])], ",") }
+        assert episodes.len() == 4 && [e.aired for e in episodes] == [true, true, true, false]
+        assert after(episodes, 0) == "" && after(episodes, 1) == "b" && after(episodes, 2) == ""
+        // It is still there to pick.
+        let d = DossierState { film: serial("s1"), episodes: episodes.clone() }
+        assert d.seasons() == [1, 2, 0] && episode_to_play(d, episodes[2], "p2").next_episode.is_none()
+    }
+}
+
+test "what a phone throws goes on where the brain says it was left" {
+    for (sent, want) in [(",\"position_ms\":660000", 660_000i64), ("", 0), (",\"position_ms\":-5", 0), (",\"position_ms\":null", 0)] {
+        let event = feed_event("remote_command", "{\"command\":\"throw\",\"target\":\"mac\",\"media_id\":\"s1\",\"episode_id\":\"s2e1\",\"title\":\"Show S02E01\",\"profile_id\":\"p2\"$sent}") ?? fail std.NotFound {}
+        let s = film_night()
+        does(mut s, [.Feed { event }, .Brain { reply: .Streams { media_id: "s1", episode_id: .Some("s2e1"), streams: [stream("t")], quick: true, gen: 1 } }])
+        let films = begun(mut s)
+        assert films.len() == 1 && films[0].episode_id == .Some("s2e1") && films[0].resume_ms == want
+    }
+}
+
+test "what has to download first plays for whoever picks it, and never by itself or in place of another" {
+    let wire: fn(str, str) -> str = { token, more => "{\"token\":\"$token\",\"source\":\"stremio_addon\",\"title\":\"x\",\"playable\":true,\"height\":1080,\"width\":1920,\"bitrate_kbps\":1,\"size_bytes\":1,\"hdr_format\":\"\",$more}" }
+    let hash_only = wire("hash", "\"instant\":false,\"auto_start\":false,\"watch_here_ready\":false")
+    let download = wire("later", "\"instant\":false,\"auto_start\":false,\"watch_here_ready\":true")
+    let direct = wire("direct", "\"instant\":false,\"auto_start\":true,\"watch_here_ready\":true")
+    let old_hash = wire("old", "\"instant\":false,\"watch_here_ready\":false")
+    let body = "{\"streams\":[$hash_only,$download,$old_hash,$direct]}"
+    provide { std.sys.Host, keeno.net.FakeHttps([canned_at("streams/resolve", 200, body)]) } {
+        let .Streams { streams, .. } = ask_brain(BASE, .Streams { media_id: "m1", episode_id: .None, quick: true, gen: 1 }) else { fail std.NotFound {} }
+        assert [o.starts_itself() for o in streams] == [false, false, false, true] && streams.all({ o => o.can_start() })
+        let nothing_ready = [o.clone() for o in streams if !o.starts_itself()]
+        // From Home, and from a dossier once its list is there.
+        let s = film_night()
+        does(mut s, [.PlayFilm { id: "m1" }])
+        does(mut s, [.Brain { reply: .Streams { media_id: "m1", episode_id: .None, streams: streams.clone(), quick: true, gen: s.play_gen } }])
+        let films = begun(mut s)
+        assert films.len() == 1 && films[0].path.ends_with("/direct") && films[0].versions.len() == 1 && s.next_version(films[0]).is_none()
+        does(mut s, [.PlayFilm { id: "m1" }])
+        does(mut s, [.Brain { reply: .Streams { media_id: "m1", episode_id: .None, streams: nothing_ready.clone(), quick: true, gen: s.play_gen } }])
+        assert begun(mut s).is_empty() && s.pending_play.is_none() && s.notice.contains("download first")
+        does(mut s, [.OpenFilm { id: "m1" }])
+        does(mut s, [.Brain { reply: .Streams { media_id: "m1", episode_id: .None, streams: streams.clone(), quick: false, gen: s.dossier_gen } }])
+        assert (s.dossier.clone() ?? fail std.NotFound {}).selected == 3
+        does(mut s, [.PickStream { ix: 1 }, .PlaySelected])
+        let films = begun(mut s)
+        // Should even that fail, the one that is ready stands in.
+        assert films.len() == 1 && [o.token.clone() for o in films[0].versions] == ["later", "direct"]
+        does(mut s, [.OpenFilm { id: "m1" }])
+        does(mut s, [.Brain { reply: .Streams { media_id: "m1", episode_id: .None, streams: nothing_ready, quick: false, gen: s.dossier_gen } }, .PlaySelected])
+        assert begun(mut s).is_empty() && s.notice.contains("download first")
+    }
+}
+
+test "a dub on the disk doesn't start ahead of the list, and an English version of unknown sharpness wins" {
+    let dub = StreamOption { token: "it", source: SSD_SOURCE, resolution: "4K", instant: true, languages: ["it"] }
+    let english = StreamOption { languages: ["en"], ..stream("en") }
+    for (copy, starts) in [(dub.clone(), false), (StreamOption { languages: ["en"], ..dub.clone() }, true)] {
+        let s = film_night()
+        s.homes[2].library[1].language = "en"
+        does(mut s, [.OpenFilm { id: "m1" }, .PlaySelected])
+        let gen = s.play_gen
+        does(mut s, [.Brain { reply: .Streams { media_id: "m1", episode_id: .None, streams: [copy.clone()], quick: true, gen } }])
+        let films = begun(mut s)
+        assert films.len() == (if starts { 1 } else { 0 })
+        if starts { continue }
+        does(mut s, [.Brain { reply: .Streams { media_id: "m1", episode_id: .None, streams: [english.clone(), copy.clone()], quick: false, gen: s.dossier_gen } }])
+        let films = begun(mut s)
+        assert films.len() == 1 && films[0].path.ends_with("/en")
+    }
+}
+
+@target(os: "macos")
+test "going back from the last seconds of an episode gives the sound back, in the player too" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let p = keeno.player.Player.headless()?
+        defer p.close()
+        let _ = load(p, tone(60))?
+        let s = preview_screen(false)
+        s.still = false
+        s.player = .Some(p)
+        s.volume = 80
+        s.sleep = .Episode
+        s.sound()
+        assert shows_so(mut s, { s => s.began })
+        s.on(.SeekTo { seconds: 53.0 })
+        assert shows_so(mut s, { s => s.fade_step > 0 && s.seeking_to.is_none() })
+        for _i in 0..19 { s.on(.FadeStep) }
+        assert s.fade_step == 20 && sounds_at(p, 40)?
+        // While it loads the film gets no nearer to its end, and the sound no lower.
+        let stalled = s.clone()
+        stalled.play.buffering = true
+        stalled.on(.FadeStep)
+        assert stalled.fade_step == 20
+        s.on(.SeekTo { seconds: 20.0 })
+        assert shows_so(mut s, { s => s.fade_step == 0 && s.seeking_to.is_none() && (s.play.time_pos ?? 60.0) < 30.0 })
+        assert s.sleep is .Episode && s.volume == 80 && sounds_at(p, 80)?
+        // Within them it is as loud as it was there.
+        s.fade_step = 38
+        s.play.time_pos = .Some(55.0)
+        s.near_end()
+        assert s.fade_step == 20
     }
 }
 

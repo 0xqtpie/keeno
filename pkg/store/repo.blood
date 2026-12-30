@@ -241,7 +241,8 @@ pub fn Store.list_matched_files(mut s: Store) -> Vec<LocalFile> needs { std.sys.
 /// Record one progress report. Reading, counting and writing happen under one write lock, so
 /// reports that arrive together can't undo each other.
 ///
-/// A report older than the stored state moves nothing. If it completes a title nobody had counted
+/// A report older than the stored state moves nothing. Of two from the same `reporter`, that is the one with
+/// the lower `seq`, and otherwise the one with the earlier `watched_at`. If it completes a title nobody had counted
 /// as played, though, that play still counts, whichever of the two got here first. Fails like
 /// [[Store.upsert_watch_state]].
 pub fn Store.record_progress(mut s: Store, p: Progress) -> Recorded needs { std.sys.Fs } fails { Error } {
@@ -251,10 +252,17 @@ pub fn Store.record_progress(mut s: Store, p: Progress) -> Recorded needs { std.
         profile_id: p.profile_id.clone(), media_id: p.media_id.clone(), episode_id: p.episode_id.clone()
         position_sec: p.position_sec, duration_sec: p.duration_sec, completed: p.completed
         play_count: if p.completed { 1 } else { 0 }, last_watched_at: p.watched_at
+        interrupted: p.interrupted && !p.completed, reporter: p.reporter.clone(), report_seq: p.seq
     }
     let applied = true
     if s.get_watch_state(p.profile_id, p.media_id, p.episode_id)? is .Some(before) {
-        applied = p.watched_at >= before.last_watched_at
+        if !p.reporter.is_empty() && p.reporter == before.reporter {
+            applied = p.seq >= before.report_seq
+            // The later report stays the later one, even if a clock was set back in between.
+            state.last_watched_at = std.num.max(p.watched_at, before.last_watched_at)
+        } else {
+            applied = p.watched_at >= before.last_watched_at
+        }
         let is_new_play = p.completed && (before.play_count == 0 || (applied && !before.completed))
         let plays = before.play_count
         if is_new_play && plays < std.i64.MAX { plays += 1 }
@@ -273,17 +281,18 @@ pub fn Store.upsert_watch_state(mut s: Store, w: WatchState) needs { std.sys.Fs 
     let episode_id = w.episode_id ?? ""
     let saved = run(mut s.db, """
         INSERT INTO watch_state (media_id, episode_id, profile_id, position_sec, duration_sec,
-            completed, play_count, last_watched_at)
-        SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE ?2 = '' OR EXISTS ($EPISODE_OF_SERIES)
+            completed, play_count, last_watched_at, interrupted, reporter, report_seq)
+        SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11 WHERE ?2 = '' OR EXISTS ($EPISODE_OF_SERIES)
         ON CONFLICT(profile_id, media_id, episode_id) DO UPDATE SET
             position_sec = excluded.position_sec, duration_sec = excluded.duration_sec,
             completed = excluded.completed,
             play_count = CASE WHEN excluded.play_count > watch_state.play_count THEN excluded.play_count ELSE watch_state.play_count END,
-            last_watched_at = excluded.last_watched_at
+            last_watched_at = excluded.last_watched_at,
+            interrupted = excluded.interrupted, reporter = excluded.reporter, report_seq = excluded.report_seq
         WHERE excluded.last_watched_at >= watch_state.last_watched_at
     """, [
         text(w.media_id), text(episode_id), text(w.profile_id), .Int(w.position_sec), .Int(w.duration_sec),
-        flag(w.completed), .Int(w.play_count), .Int(w.last_watched_at),
+        flag(w.completed), .Int(w.play_count), .Int(w.last_watched_at), flag(w.interrupted), text(w.reporter), .Int(w.report_seq),
     ])?
     if saved > 0 || episode_id == "" { return }
     // Nothing was written: either the heartbeat was late, or the episode was refused.
@@ -303,6 +312,13 @@ pub fn Store.get_watch_state(mut s: Store, profile_id: str, media_id: str, episo
         WHERE profile_id = ?1 AND media_id = ?2 AND episode_id = ?3
     """, [text(profile_id), text(media_id), text(episode_id ?? "")])?
     if found.get(0) is .Some(row) { .Some(watch_state_from(row)?) } else { .None }
+}
+
+/// Where a profile goes on with a film or an episode, in seconds. `.None` if it hasn't begun it, or has seen
+/// it to the end.
+pub fn Store.resume_position_sec(mut s: Store, profile_id: str, media_id: str, episode_id: Option<str>) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let state = s.get_watch_state(profile_id, media_id, episode_id)? ?? return .None
+    if state.position_sec <= 0 || is_watched(state) { .None } else { .Some(state.position_sec) }
 }
 
 /// One profile's progress in a film, or in every episode of a series it has started.
@@ -350,7 +366,7 @@ priv fn resume_point(mut s: Store, states: Vec<WatchState>, today_iso: Option<st
     // Also a special, which is never next up but can be left unfinished.
     if states.find({ w => !is_watched(w) }) is .Some(unfinished) { return .Some(unfinished) }
     let .Some(next) = next_up(s.list_episodes(latest.media_id)?, states, today_iso) else { return .None }
-    .Some(WatchState { episode_id: .Some(next.id), position_sec: 0, duration_sec: 0, completed: false, play_count: 0, ..latest })
+    .Some(WatchState { episode_id: .Some(next.id), position_sec: 0, duration_sec: 0, completed: false, play_count: 0, interrupted: false, reporter: "", report_seq: 0, ..latest })
 }
 
 /// Ids of the episodes of a series this profile has watched to the end, specials included.
@@ -404,10 +420,13 @@ priv fn next_up(episodes: Vec<Episode>, states: Vec<WatchState>, today_iso: Opti
 }
 
 /// Whether an episode was watched to the end, or into the last tenth, where only the credits are left.
-/// The brain counts the same way.
+/// The brain counts the same way. Where playback broke off, the credits weren't reached by watching.
 priv fn is_watched(w: WatchState) -> bool {
-    w.completed || (w.duration_sec > 0 && w.position_sec >= w.duration_sec - w.duration_sec / 10)
+    w.completed || (!w.interrupted && w.duration_sec > 0 && w.position_sec >= w.duration_sec - w.duration_sec / 10)
 }
+
+/// Whether an episode has aired by `today_iso`, a date such as `2026-12-30`. One without a date has.
+pub fn Episode.has_aired(e: Episode, today_iso: str) -> bool { has_aired(e, .Some(today_iso.clone())) }
 
 priv fn has_aired(e: Episode, today_iso: Option<str>) -> bool {
     if e.air_date is .Some(aired) && today_iso is .Some(today) { day_of(aired) <= day_of(today) } else { true }

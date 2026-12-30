@@ -144,6 +144,14 @@ For now the phone can only control a Mac app that reaches the brain over `http:/
 
 `KEENO_BRAIN_URL` does the same as `--brain`. It's also how you run `keeno-mac` on a different Mac from `keeno-brain`.
 
+The first time, a Mac or phone that comes in over the LAN shows six digits and waits. Approve them in Keeno on the host Mac, on a phone that is paired already, or in a terminal on the host:
+
+```sh
+./keeno-brain pair approve 482913
+```
+
+`keeno-mac` keeps the key it gets in `~/Library/Application Support/Keeno/device_tokens.json`, or in the file that `KEENO_TOKEN_FILE` names.
+
 Without Tailscale, on a home network you trust, pass `--host 0.0.0.0` to `keeno-brain serve` or to the installer and open `http://<your-mac's-address>:7878/remote`. Read [Security and privacy](#security-and-privacy) first.
 
 ## Keys
@@ -196,7 +204,7 @@ To play one file without a server: `./keeno-mac --play film.mkv`.
 
 ## Security and privacy
 
-- **There is no sign-in.** Anyone who can reach `keeno-brain` can use it and change its settings. It listens on `127.0.0.1` unless you say otherwise. **Never expose its plain HTTP to the internet**, and don't forward its port. Use Tailscale, or Caddy on the same Mac (`reverse_proxy 127.0.0.1:7878`), reachable only from your LAN or VPN.
+- **Other devices are paired, not signed in.** `keeno-brain` listens on `127.0.0.1` unless you say otherwise. With `--host`, it asks every device but the Mac it runs on for a key, which the device gets once you approve its code. A proxy on that Mac, such as `tailscale serve` or Caddy, counts as the Mac itself: whoever gets through the proxy can use Keeno and change its settings. Keys and films cross a LAN unencrypted. **Never expose its plain HTTP to the internet**, and don't forward its port. Use Tailscale, or Caddy on the same Mac (`reverse_proxy 127.0.0.1:7878`), reachable only from your LAN or VPN.
 - **Keys stay on your Mac.** They are stored in `keeno.db`, which only your user can read (`0600`). It isn't encrypted, so treat backups of it as secret. The API never returns a key or addon address, and the Mac app keeps no copy. To play a remote stream, `GET /api/v1/streams/play/{token}` redirects the player straight to the link the addon or TorBox gave for that film, usually on a CDN. Addon manifest addresses and TorBox keys stay with `keeno-brain`. Setup refuses to send keys over plain HTTP to another machine.
 - **The TMDb token** comes from the environment. The `launchd` installer stores it in the installed agent (`0600`), never in this repository.
 - **What leaves your Mac:** requests to TMDb, Letterboxd, TorBox and the addons and playlists you add. Nothing else.
@@ -221,7 +229,7 @@ Every screen opens with a sample library, without a server:
 ./keeno-mac --preview-miniplayer
 ```
 
-`--preview-library`, `--preview-match`, `--preview-search` and `--preview-setup` work too. To render one to a file, for a pull request:
+`--preview-library`, `--preview-match`, `--preview-search`, `--preview-setup` and `--preview-pair` work too. To render one to a file, for a pull request:
 
 ```sh
 ./keeno-mac --preview-home --headless-render home.png --frames 3
