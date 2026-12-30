@@ -28,7 +28,7 @@ enum {
     KEENO_MPV_PAUSED = 1u << 0,
     KEENO_MPV_EOF = 1u << 1,
     KEENO_MPV_SEEKING = 1u << 2,
-    KEENO_MPV_BUFFERING = 1u << 3,
+    KEENO_MPV_BUFFERING = 1u << 3, // the viewer waits for the stream, or for it to be opened again
     KEENO_MPV_IDLE = 1u << 4,
     KEENO_MPV_MUTED = 1u << 5,
     KEENO_MPV_ON_SCREEN = 1u << 6, // mpv's video view is inside the app's window, or its PiP window
@@ -80,6 +80,11 @@ int32_t keeno_mpv_toggle_pause(keeno_mpv_t id);
 int32_t keeno_mpv_seek(keeno_mpv_t id, double seconds, uint32_t absolute);
 int32_t keeno_mpv_set_sub_scale(keeno_mpv_t id, double scale);
 int32_t keeno_mpv_set_ass_override(keeno_mpv_t id, uint32_t on);
+
+// A web film whose connection stays open but sends nothing for this long, 10 s at first, while the
+// viewer waits for it is opened again: same place, tracks, speed and pause. Each further try waits
+// longer, and after the last KEENO_MPV_EV_END_FILE says that the film failed. For tests.
+int32_t keeno_mpv_set_patience(keeno_mpv_t id, double seconds);
 
 // These read cached state and never wait for mpv.
 int32_t keeno_mpv_snapshot(keeno_mpv_t id, keeno_mpv_snapshot_t *out);
