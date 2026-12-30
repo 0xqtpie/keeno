@@ -232,6 +232,13 @@ pub struct StreamOption {
     pub languages: Vec<str> = []
     /// It says it has several, without naming them.
     pub multi_audio: bool = false
+    /// A recording of a cinema screen.
+    pub cam: bool = false
+}
+
+/// Whether both are the same file. A source may give it another address each time, and so another token.
+fn StreamOption.is_same(o: StreamOption, other: StreamOption) -> bool {
+    o.token == other.token || (!o.release.is_empty() && o.release == other.release && o.size_bytes == other.size_bytes)
 }
 
 /// `ENG`, `ITA+ENG` or `MULTI`, or nothing if the source names no language.
@@ -311,6 +318,8 @@ pub struct DossierState {
     pub selected: u64 = 0
     pub audio: keeno.core.models.AudioPreset = .Flat
     pub seeking_streams: bool = false
+    /// The list has had its time: Play no longer waits for it if something good can start.
+    pub list_late: bool = false
     pub problem: str = ""
     pub cache: CacheStep = .No
 }
@@ -740,6 +749,8 @@ pub enum AppMsg {
     ClearNotice { seq: u64 }
     /// A film has waited in its dossier for a while: says so, or with `settle` plays what there is.
     PlayWaits { gen: u64, settle: bool }
+    /// `WHOLE_LIST_MS` have passed since a film's dossier opened.
+    ListLate { gen: u64 }
     /// Answers may have arrived.
     Poll
     /// The minute on the clock changed.
@@ -952,8 +963,10 @@ pub fn AppState.hits(s: AppState, query: str) -> Vec<Hit> {
 pub fn update(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
     // Before as well: a film that starts closes the dossier by itself.
     s.drop_left_sheet()
+    let sheet = s.dossier_gen
     apply(mut s, move msg, mut c)
     s.drop_left_sheet()
+    if s.dossier_gen != sheet && s.dossier is .Some(d) && d.seeking_streams && !d.film.series { c.after(std.time.millis(WHOLE_LIST_MS), .ListLate { gen: s.dossier_gen }) }
 }
 
 priv fn apply(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
@@ -1190,6 +1203,12 @@ priv fn apply(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
             let .Some(p) = s.pending_play.clone() else { return }
             if p.gen != gen { return }
             if !settle { s.tell(still_looking(p.title), mut c) } else if p.held is .Some(o) { s.start(p, o) }
+        }
+        .ListLate { gen } => {
+            let .Some(d) = s.dossier.clone() else { return }
+            if gen != s.dossier_gen { return }
+            s.dossier = .Some(DossierState { list_late: true, ..d.clone() })
+            if s.pending_play.clone() is .Some(p) && p.sheet == gen && p.held is .Some(o) && s.starts_now(p, o) { s.start(p, o) }
         }
         .Brain { reply } => s.heard(move reply, mut c)
         .Feed { event } => s.told(event, mut c)
@@ -1540,6 +1559,11 @@ const QUIET_WAIT_MS: i64 = 600
 /// How long a version that may not be the best waits for a better one: as long as the brain waits for
 /// slow sources once something can play.
 const BETTER_WAIT_MS: i64 = 2_500
+/// How long after its dossier opened a film still waits for the whole list, though a good version could
+/// start. Whoever's sources all answer within this always gets the best of them, however soon Play was
+/// pressed. It counts from the opening, not from Play, so whoever looks at the dossier first waits for
+/// nothing.
+const WHOLE_LIST_MS: i64 = 1_000
 
 /// Plays a dossier's film while its versions are still being looked up: what the brain can start right
 /// now, or else the best of the list once that is here.
@@ -1554,10 +1578,17 @@ fn AppState.play_early(mut s: AppState, d: DossierState, mut c: ui.Cmds<AppMsg>)
 /// Whether `p` waits in a dossier whose list is still to come.
 fn AppState.awaits_list(s: AppState, p: Playable) -> bool { p.sheet > 0 && s.dossier is .Some(d) && d.seeking_streams }
 
-/// Whether a film is worth waiting for a better version than this: it is less sharp than the screen, or
-/// in the wrong language. A copy on the SSD was chosen by somebody.
-fn AppState.is_lesser(s: AppState, p: Playable, o: StreamOption) -> bool {
-    o.source != SSD_SOURCE && (sharpness(o.resolution) < sharpness(resolution_label(s.caps.max_width, s.caps.max_height)) || !s.is_spoken(p, o))
+/// How good a version is, in the order the brain ranks them, apart from the finer points.
+fn AppState.grade(s: AppState, p: Playable, o: StreamOption) -> u64 {
+    (if o.cam { 0u64 } else { 1000 }) + (if o.instant { 100u64 } else { 0 }) + (if s.is_spoken(p, o) { 10u64 } else { 0 }) + sharpness(o.resolution)
+}
+
+/// Whether `p` starts from this version without waiting for the list: nothing in it could be better but
+/// for the finer points, and it has had its time.
+fn AppState.starts_now(s: AppState, p: Playable, o: StreamOption) -> bool {
+    // The list has a copy on the SSD first as well.
+    if o.source == SSD_SOURCE { return true }
+    s.dossier is .Some(d) && d.list_late && s.grade(p, o) >= 1110 + sharpness(resolution_label(s.caps.max_width, s.caps.max_height))
 }
 
 /// Whether a version may have the language `p` is wanted in.
@@ -1570,12 +1601,11 @@ fn AppState.is_spoken(s: AppState, p: Playable, o: StreamOption) -> bool {
     o.multi_audio || o.languages.is_empty() || o.languages.contains(wanted)
 }
 
-/// Whether the list's best is no step down from what `p` has already. The list may lack a source that
-/// was heard before. As in the list itself, the language counts for more than the sharpness.
-fn AppState.keeps_up(s: AppState, p: Playable, o: StreamOption) -> bool {
+/// Whether the best of `streams` is no step down from what `p` has already. That is so if they were
+/// ranked against each other. But the list may lack a source that was heard before.
+fn AppState.keeps_up(s: AppState, p: Playable, best: StreamOption, streams: Vec<StreamOption>) -> bool {
     let .Some(held) = p.held else { return true }
-    let spoken = s.is_spoken(p, o)
-    o.instant && if spoken == s.is_spoken(p, held) { sharpness(o.resolution) >= sharpness(held.resolution) } else { spoken }
+    streams.any({ o => o.is_same(held) }) || s.grade(p, best) >= s.grade(p, held)
 }
 
 /// Ends the wait for `p` by playing this version.
@@ -1590,7 +1620,7 @@ fn AppState.start(mut s: AppState, p: Playable, o: StreamOption) {
 /// The list of the dossier `p` waits in is here, or `why` not. It has the last word, unless it has
 /// nothing: then what the brain can start right now still counts.
 fn AppState.end_list(mut s: AppState, p: Playable, streams: Vec<StreamOption>, why: str, mut c: ui.Cmds<AppMsg>) {
-    if streams.find({ o => o.can_start() }) is .Some(o) && s.keeps_up(p, o) { s.start(p, o); return }
+    if streams.find({ o => o.can_start() }) is .Some(o) && s.keeps_up(p, o, streams) { s.start(p, o); return }
     if p.held is .Some(o) { s.start(p, o); return }
     if p.quick_due { return }
     s.pending_play = .None
