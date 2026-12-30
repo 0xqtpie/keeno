@@ -11,6 +11,26 @@ const OSD_LINGER_NS: u64 = 2_000_000_000
 /// How long after hiding one more frame is drawn. The fade itself takes about 200 ms.
 const OSD_SWEEP_NS: u64 = 500_000_000
 
+/// How long what a key changed stays in the corner.
+const READOUT_NS: u64 = 1_500_000_000
+
+/// How long before the end of an episode the next one is announced, and how long that takes to start.
+const COUNT_S: u32 = 10
+
+/// How long the sound fades before the sleep timer stops the film, and in how many steps.
+const FADE_NS: u64 = 10_000_000_000
+const FADE_STEPS: u32 = 40
+
+/// How far before the place it stopped a film goes on after the sleep timer: whoever fell asleep did so
+/// a while before.
+const SLEEP_REWIND_S: f64 = 120.0
+
+/// How far apart steps of the volume and of the subtitles' delay are, in percent and milliseconds, and
+/// the longest delay.
+const VOLUME_STEP: i32 = 5
+const DELAY_STEP_MS: i64 = 250
+const LONGEST_DELAY_MS: i64 = 60_000
+
 /// How long a press on the picture is held before the film runs at twice its speed. A shorter one is a click.
 const HOLD_NS: u64 = 250_000_000
 const HOLD_SPEED: f64 = 2.0
@@ -60,12 +80,43 @@ pub enum Msg {
     ToggleMini
     /// Closes the film and goes back to browsing.
     Leave
+    /// Esc: closes what is open over the film, then full screen, and then the film.
+    Escape
+    /// Louder or quieter by this many percent.
+    Volume { by: i32 }
+    VolumeTo { percent: i32 }
+    ToggleMute
+    ToggleFullscreen
+    /// Shows subtitles later, or earlier if negative.
+    SubDelay { by_ms: i64 }
+    ReadoutGone
+    /// Jumps over the intro, recap or credits that are on.
+    SkipSegment
+    /// The film is where something starts or stops being shown over it.
+    Edge
+    /// Plays the next episode now.
+    PlayNext
+    /// Stays with this one.
+    CancelNext
+    /// One second less until the next episode.
+    Count
+    /// After a film broke off: the same version again, or the next best one.
+    Retry
+    TryNext
+    CycleSleep
+    /// The sleep timer has ten seconds left.
+    SleepFade
+    FadeStep
+    /// The answer to a device that asks to be paired.
+    Pair { approve: bool }
 }
 
 pub struct Screen {
     pub title: str
     pub original_title: Option<str> = .None
     pub play: keeno.player.Playback
+    /// When that was read, 0 for never.
+    pub read_at: u64 = 0
     pub codec: str = ""
     pub hwdec: str = ""
     /// The film's audio and subtitle tracks.
@@ -122,6 +173,65 @@ pub struct Screen {
     pub nearly_over: bool = false
     /// The part of the film to skip once its length is known, 0 to 1.
     pub resume_at: f64 = 0.0
+    /// The same in seconds. It counts before `resume_at`.
+    pub resume_sec: f64 = 0.0
+    /// The volume in percent. Like the subtitles' size, this is the screen's to say.
+    pub volume: i32 = 100
+    pub muted: bool = false
+    pub sub_delay_ms: i64 = 0
+    /// What a key just changed, in the corner for a moment.
+    pub readout: str = ""
+    pub readout_at_ns: u64 = 0
+    priv readout_fresh: bool = false
+    /// The film has shown its first picture. What fails before that is a version that doesn't start.
+    pub began: bool = false
+    /// Why the film stands still, over a dark plate. Empty while it doesn't.
+    pub fault: str = ""
+    /// `TRYING VERSION 2 OF 5`, until it has begun.
+    pub version_note: str = ""
+    /// Another version can be tried.
+    pub has_version: bool = false
+    /// How many were tried, with this one.
+    pub tries: u64 = 1
+    /// These four are cues for the app, which takes them back: to play the next best version, the same
+    /// one from the start, or the next episode, and to note where the film was paused.
+    pub wants_version: bool = false
+    pub wants_replay: bool = false
+    pub wants_next: bool = false
+    pub just_paused: bool = false
+    /// The brain knows how far this film got, and nothing after that counts.
+    pub reported: bool = false
+    /// The next episode is being looked for, and this one is over.
+    pub moving_on: bool = false
+    /// The parts to skip: what the brain knows, what the file's own chapters say, and both together.
+    pub told_segments: Vec<keeno.net.skip.SkipSegment> = []
+    pub own_segments: Vec<keeno.net.skip.SkipSegment> = []
+    pub segments: Vec<keeno.net.skip.SkipSegment> = []
+    priv chapters_rev: u64 = 0
+    /// The episode after this one. A channel only says that something follows.
+    pub next: Option<EpisodeItem> = .None
+    pub channel: bool = false
+    /// Seconds until the next episode starts, while that is announced.
+    pub count: Option<u32> = .None
+    /// The viewer asked for it by skipping the credits, wherever the film is.
+    priv count_asked: bool = false
+    /// The viewer wants to stay with this one.
+    pub count_off: bool = false
+    /// When the film reaches the next place where something shows or goes, by the window's clock.
+    pub edge_at_ns: Option<u64> = .None
+    pub edge_due: bool = false
+    pub sleep: Sleep = .Off
+    pub sleep_at_ns: u64 = 0
+    pub sleep_fresh: bool = false
+    pub sleep_left_s: u64 = 0
+    /// How far the sound has faded, up to `FADE_STEPS`.
+    pub fade_step: u32 = 0
+    /// The sleep timer has run out.
+    pub slept: bool = false
+    /// Esc has already asked full screen to end, which takes the window a moment.
+    priv leaving_fullscreen: bool = false
+    /// A device that asks to be paired.
+    pub pair: Option<PairAsk> = .None
     /// Tracks asked for that the player hasn't confirmed yet.
     priv asked_audio: Option<i64> = .None
     priv asked_sub: Option<i64> = .None
@@ -160,6 +270,50 @@ pub fn Screen.subs_on(s: Screen) -> bool { s.sub_visible && s.sub_now() != 0 }
 /// Whether somebody waits for the film to load. One who paused it doesn't, unless for another place in it.
 pub fn Screen.waits(s: Screen) -> bool { s.play.buffering && (!s.play.paused || s.seeking_to.is_some()) }
 
+/// Whether the film played to its end. One whose stream broke off didn't.
+pub fn Screen.finished(s: Screen) -> bool { s.play.ended && s.play.ended_cleanly && s.play.last_error.is_none() }
+
+/// Whether the picture moves.
+fn Screen.runs(s: Screen) -> bool { !s.play.paused && !s.play.ended && !s.waits() && s.fault.is_empty() && !s.moving_on && s.play.time_pos.is_some() }
+
+/// The intro, recap or credits that are on.
+pub fn Screen.segment(s: Screen) -> Option<keeno.net.skip.SkipSegment> {
+    if s.moving_on || !s.fault.is_empty() || s.play.time_pos is .None { return .None }
+    let at = (s.position() * 1000.0).to_i64()
+    // The next episode's plate is what skipping the credits leads to.
+    for x in s.segments { if x.start_ms <= at && at < x.end_ms && !(x.kind is .Credits && s.count.is_some()) { return .Some(x.clone()) } }
+    .None
+}
+
+/// The next place in the film, in seconds, where something over it comes or goes.
+fn Screen.next_edge(s: Screen) -> Option<f64> {
+    if !s.runs() { return .None }
+    let at = s.play.time_pos ?? return .None
+    let places: Vec<f64> = []
+    for x in s.segments { places.push(x.start_ms.to_f64() / 1000.0); places.push(x.end_ms.to_f64() / 1000.0) }
+    if s.play.duration is .Some(length) && s.ends_soon_matters() { places.push(length - COUNT_S.to_f64()) }
+    let next: Option<f64> = .None
+    for x in places { if x > at && (next is .None || (next is .Some(n) && x < n)) { next = .Some(x) } }
+    next
+}
+
+/// Whether the last seconds of the film are anything special: the next episode is announced, or the
+/// sound fades.
+priv fn Screen.ends_soon_matters(s: Screen) -> bool {
+    if s.sleep is .Episode { s.fade_step == 0 } else { s.next.is_some() && !s.count_off && s.count.is_none() }
+}
+
+/// The intro and credits in the file's own chapters fit this very version. What the brain knows about
+/// others fills in what they leave out.
+fn Screen.merge_segments(mut s: Screen) {
+    let all = [x.clone() for x in s.own_segments if makes_sense(x)]
+    for x in s.told_segments { if makes_sense(x) && !s.own_segments.any({ y => y.kind == x.kind }) { all.push(x.clone()) } }
+    all.sort_by { a, b => a.start_ms.cmp(b.start_ms) }
+    all.truncate(MOST_SEGMENTS)
+    s.segments = all
+    s.edge_due = true
+}
+
 /// Whether the clock on the controls is moving, and so needs a timer.
 pub fn Screen.ticking(s: Screen) -> bool { s.osd && !s.mini && !s.play.paused && s.play.time_pos.is_some() }
 
@@ -174,9 +328,17 @@ fn Screen.wake_ups<M>(s: Screen, mut sh: ui.app.Shell<ui.app.Main, M>, event_fd:
     if event_fd is .Some(fd) { sh.fd(fd, wrap(.News)) }
     if s.ticking() { sh.every("clock", std.time.millis(250), wrap(.Tick)) }
     // Until `stirred` is taken, `hide_at_ns` is from an earlier appearance.
-    if s.osd && !s.mini && !s.stirred && s.drag.is_none() && !s.picker { sh.at("hide", s.hide_at_ns, wrap(.HideOsd)) }
+    // Over a paused film the controls stay.
+    if s.osd && !s.mini && !s.stirred && s.drag.is_none() && !s.picker && !s.play.paused { sh.at("hide", s.hide_at_ns, wrap(.HideOsd)) }
     if s.pressed && !s.arming && !s.holding_2x { sh.at("hold2x", s.hold_at_ns, wrap(.HoldDue)) }
     if s.fading { sh.at("sweep", s.hide_at_ns + OSD_SWEEP_NS, wrap(.Sweep)) }
+    if !s.readout.is_empty() && !s.readout_fresh { sh.at("readout", s.readout_at_ns, wrap(.ReadoutGone)) }
+    if s.moving_on { return }
+    // One wake for each place where something changes, and none in between.
+    if s.edge_at_ns is .Some(at) && !s.edge_due && s.runs() { sh.at("edge", at, wrap(.Edge)) }
+    if s.count.is_some() && s.fault.is_empty() && (!s.play.paused || s.play.ended) { sh.every("count", std.time.seconds(1), wrap(.Count)) }
+    if s.sleep.minutes() > 0 && !s.sleep_fresh && s.fade_step == 0 { sh.at("sleep", s.sleep_at_ns - std.num.min(FADE_NS, s.sleep_at_ns), wrap(.SleepFade)) }
+    if s.fade_step > 0 && s.fade_step < FADE_STEPS && (!s.play.paused || s.sleep.minutes() > 0) { sh.every("fade", std.time.millis((FADE_NS / 1_000_000 / FADE_STEPS.to_u64()).to_i64()), wrap(.FadeStep)) }
 }
 
 /// Brings the controls up, or keeps them up.
@@ -194,6 +356,22 @@ pub fn Screen.on(mut s: Screen, msg: Msg) -> () needs { keeno.player.Mpv, std.sy
         .HideOsd => { s.osd = false; s.fading = true; return }
         .Sweep => { s.fading = false; return }
         .Leave => { s.left = true; return }
+        .Edge => { s.refresh(); return }
+        .Count => { s.count_down(); return }
+        .ReadoutGone => { s.readout = ""; if !s.osd { s.fading = true }; return }
+        .SleepFade => { if s.fade_step == 0 { s.fade_step = 1 }; return }
+        .FadeStep => { s.fade(); return }
+        // The film goes on somewhere else, or is given up.
+        .PlayNext => { if s.next.is_some() || s.channel { s.count = .None; s.wants_next = true }; return }
+        .Retry => { s.retry(); return }
+        .TryNext => { if s.has_version { s.wants_version = true }; return }
+        .Pair { .. } => return
+        // It leaves hidden controls hidden: the film goes on, and that is all.
+        .SkipSegment => { if hidden { s.refresh() }; s.skip_segment(); if hidden { s.fading = true }; return }
+        .Escape => {
+            if hidden { s.refresh() }
+            if s.escape() { return }
+        }
         // A press says nothing until it ends or lasts, and a hold leaves hidden controls hidden.
         .Press { at_ns, x, y } => { s.press(at_ns, x, y); return }
         .HoldDue => { s.hold(); return }
@@ -211,6 +389,13 @@ pub fn Screen.on(mut s: Screen, msg: Msg) -> () needs { keeno.player.Mpv, std.sy
     if hidden { s.refresh() }
     match msg {
         .PlayPause => s.play_pause()
+        .Volume { by } => s.set_volume(s.volume + by)
+        .VolumeTo { percent } => s.set_volume(percent)
+        .ToggleMute => { s.muted = !s.muted; s.sound(); s.say(if s.muted { "MUTED" } else { "VOLUME ${s.volume}%" }) }
+        .ToggleFullscreen => { s.leaving_fullscreen = false; s.switch_fullscreen() }
+        .SubDelay { by_ms } => s.delay_subtitles(s.sub_delay_ms + by_ms)
+        .CancelNext => s.cancel_count()
+        .CycleSleep => s.set_sleep(s.sleep.following())
         .Resume => if s.play.ended { s.play_pause() } else if s.player is .Some(p) { let r = try p.play(); s.note(r) }
         .Pause => if s.player is .Some(p) { let r = try p.pause(); s.note(r) }
         .SeekTo { seconds } => s.seek_to(seconds)
@@ -246,6 +431,140 @@ pub fn Screen.update(mut s: Screen, msg: Msg, mut c: ui.Cmds<Msg>) -> () needs {
     if msg is .HideOsd { c.focus(ui.key("player")) }
 }
 
+/// What Esc closes. False if that was the film itself.
+priv fn Screen.escape(mut s: Screen) -> bool needs { keeno.player.Mpv } {
+    if s.moving_on { s.left = true; return true }
+    if s.picker { s.picker = false; return false }
+    if s.count.is_some() { s.cancel_count(); return false }
+    if s.play.fullscreen && !s.leaving_fullscreen { s.leaving_fullscreen = true; s.switch_fullscreen(); return false }
+    if s.embedded { s.left = true }
+    s.embedded
+}
+
+priv fn Screen.switch_fullscreen(mut s: Screen) -> () needs { keeno.player.Mpv } {
+    if s.player is .Some(p) { let r = try p.toggle_fullscreen(); s.note(r) }
+}
+
+/// Puts `text` in the corner for a moment.
+priv fn Screen.say(mut s: Screen, text: str) {
+    s.readout = text.clone()
+    s.readout_fresh = true
+}
+
+/// Steps land on multiples of five, wherever the slider was left.
+priv fn Screen.set_volume(mut s: Screen, to: i32) -> () needs { keeno.player.Mpv } {
+    s.volume = std.num.clamp(to, 0, 100)
+    s.muted = false
+    s.sound()
+    s.say("VOLUME ${s.volume}%")
+}
+
+/// Has the player sound as this screen says, as far as the sleep timer lets it.
+fn Screen.sound(mut s: Screen) -> () needs { keeno.player.Mpv } {
+    let .Some(p) = s.player else { return }
+    let left = (FADE_STEPS - std.num.min(s.fade_step, FADE_STEPS)).to_f64() / FADE_STEPS.to_f64()
+    let r = try p.set_volume(s.volume.to_f64() * left)
+    s.note(r)
+    let r2 = try p.set_mute(s.muted)
+    s.note(r2)
+}
+
+priv fn Screen.delay_subtitles(mut s: Screen, to_ms: i64) -> () needs { keeno.player.Mpv } {
+    s.sub_delay_ms = std.num.clamp(to_ms, 0 - LONGEST_DELAY_MS, LONGEST_DELAY_MS)
+    if s.player is .Some(p) { let r = try p.set_sub_delay(s.sub_delay_ms.to_f64() / 1000.0); s.note(r) }
+    s.say(if s.sub_delay_ms == 0 { "SUB DELAY OFF" } else { "SUB DELAY ${delay_text(s.sub_delay_ms)}" })
+}
+
+/// `+0.25s`
+fn delay_text(ms: i64) -> str { "${if ms < 0 { "−" } else { "+" }}${std.text.fmt_f64_fixed((if ms < 0 { 0 - ms } else { ms }).to_f64() / 1000.0, 2)}s" }
+
+/// Past the part that is on. The credits lead to the next episode, if there is one.
+priv fn Screen.skip_segment(mut s: Screen) -> () needs { keeno.player.Mpv } {
+    let .Some(x) = s.segment() else { return }
+    if x.kind is .Credits && s.next.is_some() && !(s.sleep is .Episode) {
+        s.count = .Some(COUNT_S)
+        s.count_asked = true
+        s.count_off = false
+        return
+    }
+    s.seek_to(x.end_ms.to_f64() / 1000.0)
+}
+
+priv fn Screen.count_down(mut s: Screen) {
+    let .Some(left) = s.count else { return }
+    if left > 1 { s.count = .Some(left - 1); return }
+    s.count = .None
+    s.wants_next = true
+}
+
+priv fn Screen.cancel_count(mut s: Screen) {
+    s.count = .None
+    s.count_asked = false
+    s.count_off = true
+}
+
+/// Announces the next episode, or lets the sound go, once the film is at its last seconds.
+fn Screen.near_end(mut s: Screen) {
+    let .Some(length) = s.play.duration else { return }
+    if s.moving_on || !s.fault.is_empty() { return }
+    let at = s.position()
+    let left = length - at
+    // Back into the film: nothing ends for now.
+    if left > COUNT_S.to_f64() + 2.0 {
+        if s.count.is_some() && !s.count_asked { s.count = .None }
+        if s.sleep is .Episode { s.fade_step = 0 }
+        return
+    }
+    if !s.ends_soon_matters() || !(s.runs() || s.finished()) || left > COUNT_S.to_f64() || s.drag.is_some() { return }
+    if s.sleep is .Episode { if s.runs() { s.fade_step = 1 }; return }
+    // It is over when the film is, unless that was jumped to.
+    s.count = .Some(if left < 1.0 { COUNT_S } else { std.num.min(std.f64.ceil(left).to_u32(), COUNT_S) })
+    s.count_asked = false
+}
+
+fn Screen.set_sleep(mut s: Screen, to: Sleep) -> () needs { keeno.player.Mpv } {
+    s.sleep = to
+    s.sleep_fresh = to.minutes() > 0
+    s.sleep_left_s = to.minutes().to_u64() * 60
+    // Whoever changes it is awake.
+    if s.fade_step > 0 { s.fade_step = 0; s.sound() }
+    if to is .Episode { s.count = .None }
+    s.edge_due = true
+}
+
+/// One step quieter. At the last one the timer has run out, and the volume is as it was for what plays
+/// next. The end of an episode is the film's own.
+priv fn Screen.fade(mut s: Screen) -> () needs { keeno.player.Mpv, std.sys.Clock } {
+    if s.fade_step == 0 { return }
+    s.fade_step = std.num.min(s.fade_step + 1, FADE_STEPS)
+    s.sound()
+    if s.fade_step < FADE_STEPS || s.sleep is .Episode { return }
+    s.refresh()
+    if s.player is .Some(p) { let _ = try p.pause() }
+    s.fade_step = 0
+    s.sound()
+    s.sleep = .Off
+    s.slept = true
+}
+
+/// What the film stopped for, in one line.
+fn fault_line(began: bool, tried: u64, e: Option<keeno.player.Failure>) -> str {
+    let code = if e is .Some(f) && f.http_status > 0 { " (HTTP ${f.http_status})" } else { "" }
+    if began { "STREAM INTERRUPTED$code" } else if tried > 1 { "NONE OF $tried VERSIONS STARTED$code" } else { "THIS VERSION DIDN’T START$code" }
+}
+
+/// What went wrong, and what is left to do about it.
+fn Screen.weigh_failure(mut s: Screen) {
+    if s.play.last_error is .None { s.fault = ""; return }
+    s.count = .None
+    if !s.began && s.has_version { s.wants_version = true } else { s.fault = fault_line(s.began, s.tries, s.play.last_error) }
+}
+
+priv fn Screen.retry(mut s: Screen) -> () needs { keeno.player.Mpv } {
+    // The player goes on where the stream broke off. One that never began has nothing to go on from.
+    if s.began && s.player is .Some(p) { let r = try p.play(); s.note(r) } else { s.wants_replay = true }
+}
+
 /// Shows why a request failed.
 priv fn Screen.note(mut s: Screen, r: Result<(), keeno.player.Error>) -> () needs { keeno.player.Mpv } {
     if r is .Err(e) { s.problem = e.message() }
@@ -257,8 +576,10 @@ priv fn Screen.hear(mut s: Screen, to: keeno.core.models.AudioPreset) -> () need
 }
 
 priv fn Screen.play_pause(mut s: Screen) -> () needs { keeno.player.Mpv } {
+    if !s.fault.is_empty() { s.retry(); return }
     let .Some(p) = s.player else { return }
     // A finished film waits on its last frame: play means play it again.
+    s.count_off = false
     if s.play.ended { let r = try p.seek_abs(0.0); s.note(r); let r2 = try p.play(); s.note(r2); return }
     let r = try p.toggle_pause()
     s.note(r)
@@ -339,6 +660,7 @@ priv fn Screen.hold(mut s: Screen) -> () needs { keeno.player.Mpv } {
     // The click just before was the start of this, and not a wish to pause.
     if s.second { s.undo_click() }
     s.forget_click()
+    s.edge_due = true
     if s.player is .Some(p) { let r = try p.set_speed(HOLD_SPEED); s.note(r) }
 }
 
@@ -350,6 +672,7 @@ priv fn Screen.let_go(mut s: Screen) -> () needs { keeno.player.Mpv } {
     s.holding_2x = false
     // The `2×` has to go from the screen, as the controls do after their fade.
     if !s.osd { s.fading = true }
+    s.edge_due = true
     if s.player is .Some(p) { let r = try p.set_speed(1.0); s.note(r) }
 }
 
@@ -393,7 +716,7 @@ priv fn Screen.come_back(mut s: Screen) -> () needs { keeno.player.Mpv } {
 
 priv fn Screen.read_events(mut s: Screen) -> () needs { keeno.player.Mpv, std.sys.Clock } {
     let .Some(p) = s.player else { return }
-    let had_ended = s.play.ended
+    let had_ended = s.finished()
     let waited = s.waits()
     let show = false
     loop {
@@ -401,8 +724,9 @@ priv fn Screen.read_events(mut s: Screen) -> () needs { keeno.player.Mpv, std.sy
         let .Some(e) = event else { break }
         match e {
             .FileLoaded => { s.problem = ""; show = true }
-            .PlaybackRestart => s.seeking_to = .None
-            .EndFile { reason: .Failed, .. } => { s.problem = "This film can't be played."; show = true }
+            .PlaybackRestart => { s.seeking_to = .None; s.began = true; s.version_note = "" }
+            // `refresh` finds out why.
+            .EndFile { reason: .Failed, .. } => show = true
             .RequestFailed { error } => { s.problem = error.message(); s.seeking_to = .None; s.asked_audio = .None; s.asked_sub = .None; show = true }
             .PipReturned | .PipClosed => { if s.after_pip(e) { show = true } }
             .NearlyOver => s.nearly_over = true
@@ -414,15 +738,16 @@ priv fn Screen.read_events(mut s: Screen) -> () needs { keeno.player.Mpv, std.sy
     if s.waits() && !waited { s.problem = "" }
     // `BUFFERING` has to go from the screen, as the controls do after their fade.
     if waited && !s.waits() && !s.osd { s.fading = true }
-    if s.resume_at > 0.0 && s.play.duration is .Some(length) && length > 0.0 {
+    if (s.resume_at > 0.0 || s.resume_sec > 0.0) && s.play.duration is .Some(length) && length > 0.0 {
         // A little earlier will do, and is there at once.
-        let to = std.num.clamp(s.resume_at * length, 0.0, length)
+        let to = if s.resume_sec > 0.0 { if s.resume_sec < length * 0.98 { s.resume_sec } else { 0.0 } } else { std.num.clamp(s.resume_at * length, 0.0, length) }
         s.resume_at = 0.0
+        s.resume_sec = 0.0
         s.seeking_to = .Some(to)
         let r = try p.resume_from(to)
         s.note(r)
     }
-    if show || (s.play.ended && !had_ended) { s.stir() }
+    if show || (s.finished() && !had_ended) { s.stir() }
 }
 
 /// The floating window was closed with one of its own buttons, and is gone already. Returns whether the
@@ -438,7 +763,22 @@ fn Screen.after_pip(mut s: Screen, e: keeno.player.Event) -> bool {
 /// Reads the player's cached state.
 fn Screen.refresh(mut s: Screen) -> () needs { keeno.player.Mpv, std.sys.Clock } {
     let .Some(p) = s.player else { return }
-    if (try p.playback()) is .Ok(now) { s.play = now }
+    let was = s.play.clone()
+    if (try p.playback()) is .Ok(now) { s.play = now; s.read_at = std.sys.Clock.now() }
+    s.weigh_failure()
+    if s.play.paused != was.paused && !s.play.ended && s.fault.is_empty() {
+        // The controls come up over a paused film, whoever paused it, and go a while after it goes on.
+        s.stir()
+        if s.play.paused && s.began { s.just_paused = true }
+    }
+    if !s.play.fullscreen { s.leaving_fullscreen = false }
+    if s.play.chapters_rev != s.chapters_rev {
+        s.chapters_rev = s.play.chapters_rev
+        s.own_segments = segments_in((try p.chapters()).ok() ?? [])
+        s.merge_segments()
+    }
+    s.near_end()
+    s.edge_due = true
     s.hwdec = (try p.hwdec_current()).ok() ?? ""
     if s.play.tracks_rev != s.tracks_rev {
         s.tracks_rev = s.play.tracks_rev
@@ -450,6 +790,16 @@ fn Screen.refresh(mut s: Screen) -> () needs { keeno.player.Mpv, std.sys.Clock }
     if s.asked_audio == .Some(s.play.audio_track) { s.asked_audio = .None }
     if s.asked_sub == .Some(s.play.sub_track) { s.asked_sub = .None }
     s.ends = ends_at((s.play.duration ?? 0.0) - s.position())
+}
+
+/// The parts to skip among a file's chapters, by their names.
+fn segments_in(chapters: Vec<keeno.player.Chapter>) -> Vec<keeno.net.skip.SkipSegment> {
+    let out: Vec<keeno.net.skip.SkipSegment> = []
+    for x in chapters {
+        let .Some(kind) = keeno.net.skip.classify_chapter_title(x.title) else { continue }
+        if x.end_ms > x.start_ms { out.push(keeno.net.skip.SkipSegment { kind, start_ms: x.start_ms, end_ms: x.end_ms, source: "chapters" }) }
+    }
+    out
 }
 
 /// The local time `seconds` from now as `HH:MM`, or nothing when the zone is unknown.
@@ -521,7 +871,24 @@ fn Screen.tend<M>(mut s: Screen, mut r: ui.app.Runner<ui.app.Main, M>, mut was_f
         s.arming = false
         s.hold_at_ns = r.now_ns() + HOLD_NS
     }
+    s.set_clocks(r.now_ns())
     s.arrange()
+}
+
+/// Sets the timers that were asked for since the last turn, from `now` on the window's clock.
+fn Screen.set_clocks(mut s: Screen, now: u64) {
+    if s.readout_fresh { s.readout_fresh = false; s.readout_at_ns = now + READOUT_NS }
+    if s.sleep_fresh { s.sleep_fresh = false; s.sleep_at_ns = now + s.sleep.minutes().to_u64() * 60_000_000_000 }
+    if s.sleep.minutes() > 0 { s.sleep_left_s = if s.sleep_at_ns > now { (s.sleep_at_ns - now) / 1_000_000_000 } else { 0 } }
+    if s.edge_due {
+        s.edge_due = false
+        s.edge_at_ns = .None
+        if s.next_edge() is .Some(to) {
+            // A moment later, so that the film is past it and not just short of it.
+            let away = (to - (s.play.time_pos ?? 0.0)) / std.num.max(if s.holding_2x { HOLD_SPEED } else { s.play.speed }, 0.1) + 0.05
+            s.edge_at_ns = .Some(now + (std.num.clamp(away, 0.05, 360_000.0) * 1e9).to_u64())
+        }
+    }
 }
 
 /// `speech` says which languages to pick; without it `libmpv` takes the film's own first choice.
