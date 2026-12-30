@@ -552,17 +552,38 @@ priv fn save_progress(mut store: keeno.store.Store, req: http.Request) -> http.R
 /// Artwork changes only when a better scan replaces it, so clients may keep it for a day.
 priv const ART_CACHE: str = "public, max-age=86400"
 
-/// Serves one cached JPEG. The id and variant are checked before they become a path. A picture of a
-/// title from Cinemeta is fetched when it is first asked for.
-priv fn get_art(config: Config, state: State, req: http.Request) -> http.Response needs { keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Refusal } {
+/// A picture somebody asks for, and where it is kept.
+priv struct ArtFile { id: str, variant: keeno.brain.artwork.ArtVariant, path: str }
+
+/// The id and variant are checked before they become a path.
+priv fn art_file(config: Config, req: http.Request) -> ArtFile fails { Refusal } {
     let variant = keeno.brain.artwork.ArtVariant.from_name(path_param(req, 1)?) ?? fail bad("no such artwork size")
     let id = path_param(req, 0)?
     let path = keeno.brain.artwork.art_path(config.data_dir, id, variant) catch {
         _ => fail bad("that is not a media id")
     }
-    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => {
-        if !fetch_art(config, state, id, variant) { fail missing("artwork") }
-        std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail missing("artwork") }
+    ArtFile { id, variant, path }
+}
+
+/// With `?cached=1` a client asks only for what is on disk, and never waits for the internet.
+priv fn wants_cached(req: http.Request) -> bool { query_param(req, "cached") is .Some(_) }
+
+/// Whether answering this request for artwork means a download. [[keeno.brain.server]] gives those
+/// workers of their own.
+pub fn is_download(config: Config, state: State, req: http.Request) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    if wants_cached(req) { return false }
+    let art = art_file(config, req) catch { Refusal { .. } => return false }
+    can_fetch_art(config, state, art.id, art.variant) && !(std.sys.Fs.exists(art.path) ?? false)
+}
+
+/// Serves one cached JPEG. A picture of a title from Cinemeta is fetched when it is first asked for. If
+/// it could be but `?cached=1` rules that out, the answer is an empty 204: not here yet.
+priv fn get_art(config: Config, state: State, req: http.Request) -> http.Response needs { keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Refusal } {
+    let art = art_file(config, req)?
+    let bytes = std.sys.Fs.read(art.path) catch { std.sys.IoError { .. } => {
+        if wants_cached(req) && can_fetch_art(config, state, art.id, art.variant) { return http.Response.empty(204).with_header("Cache-Control", "no-store") }
+        if wants_cached(req) || !fetch_art(config, state, art.id, art.variant) { fail missing("artwork") }
+        std.sys.Fs.read(art.path) catch { std.sys.IoError { .. } => fail missing("artwork") }
     } }
     http.Response.bytes(200, move bytes)
         .with_content_type("image/jpeg")

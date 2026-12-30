@@ -422,3 +422,29 @@ test "LiveHttps gives each concurrent task its own answer" {
         }
     }
 }
+
+/// Answers `count` connections, but only once all of them are there.
+priv fn answer_together(listener: std.os.Fd, count: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let open = Vec.new_linear<std.os.Fd>()
+    defer open.drain_with { move conn => std.sys.Net.close_quiet(move conn) }
+    for _ in 0..count { open.push_linear(std.sys.Net.accept(listener)?) }
+    for i in 0..count { std.sys.Net.send(open[i], OK_REPLY)? }
+}
+
+@timeout(ms: 20000)
+test "LiveHttps has ten requests to one server open at once" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, Live } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let req = Request { timeout_ms: 5_000, ..Request.get(url_of(listener, "/")?) }
+        scope {
+            let server = fork { answer_together(listener, 10) ?? () }
+            let clients = Vec.new_linear<std.tasks.Task<u16, HttpsError>>()
+            for _ in 0..10 { clients.push_linear(fork { HttpsClient.send(req)?.status }) }
+            let answered: u64 = 0
+            clients.drain_with { move client => if std.tasks.Task.join(move client) == .Ok(200) { answered += 1 } }
+            std.tasks.Task.join_ok(move server)
+            assert answered == 10
+        }
+    }
+}

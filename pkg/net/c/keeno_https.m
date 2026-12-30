@@ -147,6 +147,9 @@ static NSURLSession *shared_session(void) {
       config.TLSMinimumSupportedProtocolVersion = tls_protocol_version_TLSv12;
       // Each request sets its own shorter deadline; see `keeno_https_wait`.
       config.timeoutIntervalForResource = UINT32_MAX / 1000.0;
+      // The Mac app has up to ten requests open to one brain. With the usual six, three pictures and
+      // three searches that hang would keep every other request from being sent.
+      config.HTTPMaximumConnectionsPerHost = 16;
       session = [NSURLSession sessionWithConfiguration:config];
     });
     return session;
