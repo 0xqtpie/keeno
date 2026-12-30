@@ -7,6 +7,8 @@ priv const REFUSES: u64 = 1
 priv const HANGS: u64 = 2
 /// Films take longer than a quick failure, and series fail at once.
 priv const LIMPS: u64 = 3
+/// Every answer takes 0.8 seconds.
+priv const PLODS: u64 = 4
 
 /// A Cinemeta that finds one film and one series whatever it is asked, or fails as `mode` says. When it
 /// hangs, a request takes as long as it allows. `sent` counts requests.
@@ -19,6 +21,7 @@ priv layer Moody(move mode: std.sync.Shared<std.sync.Atomic<u64>>, move sent: st
             let _ = try std.tasks.sleep(std.time.millis(req.timeout_ms.to_i64()))
             fail .TimedOut
         }
+        if now == PLODS { std.tasks.sleep(std.time.millis(800)) catch { std.tasks.Cancelled {} => fail .TimedOut } }
         let is_film = std.Redacted.expose(req.url).contains("/movie/")
         if now == LIMPS {
             if !is_film { return keeno.net.Response { status: 503, body: [] } }
@@ -110,7 +113,7 @@ test "an outage costs one search its wait, and searching again afterwards finds 
 /// Asks once, waits `ms`, and then has titles, or else `why` there are none. Whether they came, or
 /// `.None` if nobody asked.
 priv fn after_waiting(catalog: Catalog, ms: i64, why: Option<keeno.net.HttpsError>) -> Option<bool> needs { std.sys.Clock, std.tasks.Tasks } {
-    let place = catalog.take_place(catalog.searching, "heat") ?? return .None
+    let place = catalog.take_place(catalog.searching, "ada") ?? return .None
     defer leave_place(catalog.searching, place)
     let titles = scope {
         let token = std.tasks.scope_token()
@@ -144,10 +147,26 @@ test "the pause follows a silence alone, and ends 15 seconds after that began" {
     }
 }
 
-test "the one that gives way is the most like the new one, and of equals the oldest" {
-    let asking: fn(Vec<str>) -> Vec<Asking> = { whats => [Asking { what: what.clone(), number: 0 } for what in whats] }
-    assert most_like(asking(["heat", "ran"]), "rang") == 1 && most_like(asking(["hea", "heat"]), "he") == 0
-    assert most_like(asking(["ran", "heat"]), "her") == 1 && most_like(asking(["ran", "heat"]), "zodiac") == 0
+test "a new request takes the place of the same person's oldest, or else of the oldest" {
+    let asking: fn(Vec<str>) -> Vec<Asking> = { who => [Asking { asker: a.clone(), number: 0 } for a in who] }
+    assert giving_way(asking(["ada", "bo"]), "bo") == 1 && giving_way(asking(["bo", "bo"]), "bo") == 0
+    assert giving_way(asking(["bo", "bo"]), "ada") == 0 && giving_way(asking(["ada", "bo"]), "cy") == 0
+}
+
+/// Answers with who asked.
+priv layer WhoAsks(): http.WorkerHandler {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(http.Response.json(200, asker_of(req))) }
+}
+
+test "a running app is told from another, and without its name a profile from another" {
+    provide { WhoAsks(), std.sys.Clock.Test, http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        provide { keeno.brain.server.ApiExchange } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            let named = http.TestReq.get("/api/v1/discover?profile_id=ada").header("X-Keeno-App", "1f")
+            assert server.call(named).json<str>()? == "1f"
+            assert server.get("/api/v1/discover?profile_id=ada").json<str>()? == "ada" && server.get("/api/v1/search?q=heat").json<str>()? == ""
+        }
+    }
 }
 
 test "searches are kept for 15 minutes, 64 at a time" {
@@ -184,6 +203,17 @@ priv fn search_all_at_once(port: u16, hang_ms: u64) -> str needs { std.sys.Clock
     "ok"
 }
 
+/// Bo asks twice while Ada waits for `path` and `first`. Whether she and he get everything in the end.
+priv fn ask_at_once(port: u16, path: str, first: str, second: str, third: str) -> bool needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    let asks = [(first.clone(), "ada"), (second.clone(), "bo"), (third.clone(), "bo")].to_vec()
+    let answers = std.tasks.for_n_bounded(3, 3, { i =>
+        std.sys.Clock.sleep(std.time.millis(i.to_i64() * 150))
+        let (what, who) = asks.get_cloned(i) ?? ("", "")
+        ask(port, "GET", "/api/v1/$path$what&profile_id=$who", "")
+    })
+    [0u64, 2].all { i => (answers.get_cloned(i) ?? "").contains("\"note\":null") }
+}
+
 test "searches that wait for a silent Cinemeta leave workers for Home" {
     let mode = std.sync.Shared.new_atomic<u64>(HANGS)
     defer std.sync.Shared.release_atomic(move mode)
@@ -204,5 +234,37 @@ test "searches that wait for a silent Cinemeta leave workers for Home" {
             match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => "the client task died" }
         }
         assert outcome == "ok"
+    }
+}
+
+test "a second person's searches and pages leave the first one's alone" {
+    let mode = std.sync.Shared.new_atomic<u64>(PLODS)
+    defer std.sync.Shared.release_atomic(move mode)
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    provide { Bench, Moody(mode.share(), sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-outage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_channel(temp.path())?
+        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+        defer keeno.store.Store.close(move store)
+        store.upsert_profile(keeno.store.Profile { id: "bo", name: "Bo", kind: .Solo, letterboxd_handle: .None, avatar_color: "#c8a45c", created_at: 2 })?
+        let signals = std.sys.Signals.open([])?
+        defer { signals.close() ?? () }
+        let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
+        let port = bound.port()
+        let (searches, pages) = scope {
+            let token = std.tasks.scope_token()
+            let client = fork {
+                let searches = ask_at_once(port, "search?q=", "heat", "he", "her")
+                let pages = ask_at_once(port, "discover?genre=", "Drama", "Crime", "Horror")
+                std.tasks.CancelToken.cancel(token)
+                (searches, pages)
+            }
+            let _ = try (move bound).serve(impatient(temp.path(), 3_000), signals)
+            match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => (false, false) }
+        }
+        assert searches
+        assert pages
     }
 }

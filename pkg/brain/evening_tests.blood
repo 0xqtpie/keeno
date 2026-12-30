@@ -1,5 +1,6 @@
 /// Whole evenings of people typing and browsing while Cinemeta is quick, slow, silent or broken by turns.
-/// Everything is drawn from a seed and runs in virtual time.
+/// Everything is drawn from a seed and runs in virtual time. Each evening is lived twice, the second time
+/// with a server that only asks and waits, as Keeno did before searches and pages gave way.
 namespace keeno.brain.api
 
 /// How long a request may take here, as in the daemon.
@@ -61,8 +62,8 @@ priv layer Weather(move evening: Evening, began_ns: u64): keeno.net.HttpsClient 
 @derive(std.Eq, std.Show)
 priv enum Wish { Search { query: str }, Page { genre: str }, Homes { until_ms: u64 } }
 
-/// What somebody does at `at_ms`. `is_last` if they then wait for it.
-priv struct Deed { at_ms: u64, wish: Wish, is_last: bool }
+/// What `who` does at `at_ms`. `is_last` if they then wait for it.
+priv struct Deed { who: u64 = 0, at_ms: u64, wish: Wish, is_last: bool = false }
 
 /// What came of it. `queued_ms` is the wait for one of the server's workers.
 @derive(Copy)
@@ -81,31 +82,35 @@ priv fn typed(mut r: std.rand.Rng, word: str) -> Vec<str> {
     out
 }
 
-/// Two people search, a third goes through the genres, and at the end sixteen search at once.
+/// Two people search, two others go through the genres, and at the end sixteen search at once. Both
+/// pairs want much the same.
 priv fn plan(mut r: std.rand.Rng) -> Vec<Deed> {
-    let deeds: Vec<Deed> = [Deed { at_ms: 0, wish: .Homes { until_ms: BURST_MS }, is_last: false }, Deed { at_ms: BURST_MS, wish: .Homes { until_ms: BURST_MS + LIMIT_MS }, is_last: false }]
-    for words in [["heat", "heathers", "hereditary"].to_vec(), ["ran", "rashomon", "ratatouille"].to_vec()] {
+    let deeds: Vec<Deed> = [Deed { at_ms: 0, wish: .Homes { until_ms: BURST_MS } }, Deed { at_ms: BURST_MS, wish: .Homes { until_ms: BURST_MS + LIMIT_MS } }]
+    let words = ["heat", "heathers", "hereditary", "her", "hero"].to_vec()
+    for who in 1..3u64 {
         let at_ms = r.below(8_000)
         while at_ms < 45_000 {
-            let keys = typed(mut r, words.get_cloned(r.below(3)) ?? "heat")
+            let keys = typed(mut r, words.get_cloned(r.below(5)) ?? "heat")
             for i in 0..keys.len() {
                 // The Mac app asks once typing has paused for a quarter of a second.
                 at_ms += 250 + r.below(600)
-                deeds.push(Deed { at_ms, wish: .Search { query: keys.get_cloned(i) ?? "" }, is_last: i + 1 == keys.len() })
+                deeds.push(Deed { who, at_ms, wish: .Search { query: keys.get_cloned(i) ?? "" }, is_last: i + 1 == keys.len() })
             }
             at_ms += LIMIT_MS + r.below(12_000)
         }
     }
-    let at_ms = r.below(8_000)
-    while at_ms < 45_000 {
-        let picks = 1 + r.below(4)
-        for i in 0..picks {
-            at_ms += 200 + r.below(900)
-            deeds.push(Deed { at_ms, wish: .Page { genre: ["Drama", "Crime", "Comedy", "Horror"].to_vec().get_cloned(r.below(4)) ?? "Drama" }, is_last: i + 1 == picks })
+    for who in 3..5u64 {
+        let at_ms = r.below(8_000)
+        while at_ms < 45_000 {
+            let picks = 1 + r.below(4)
+            for i in 0..picks {
+                at_ms += 200 + r.below(900)
+                deeds.push(Deed { who, at_ms, wish: .Page { genre: ["Drama", "Crime", "Comedy", "Horror"].to_vec().get_cloned(r.below(4)) ?? "Drama" }, is_last: i + 1 == picks })
+            }
+            at_ms += 2 * LIMIT_MS + r.below(9_000)
         }
-        at_ms += 2 * LIMIT_MS + r.below(9_000)
     }
-    for i in 0..16u64 { deeds.push(Deed { at_ms: BURST_MS, wish: .Search { query: "$i of them" }, is_last: false }) }
+    for i in 0..16u64 { deeds.push(Deed { who: 10 + i, at_ms: BURST_MS, wish: .Search { query: "$i of them" } }) }
     deeds
 }
 
@@ -121,8 +126,27 @@ priv fn spells(mut r: std.rand.Rng, moods: Vec<Mood>) -> Vec<Spell> {
     out
 }
 
-/// Does what `deed` says on one of the server's eight `workers`.
-priv fn live(config: Config, catalog: Catalog, workers: std.sync.Semaphore, deed: Deed, began_ns: u64) -> Outcome needs { keeno.net.HttpsClient, std.sys.Clock, std.tasks.Tasks } {
+/// A search that only asks and waits.
+priv fn plain_search(config: Config, catalog: Catalog, query: str) -> CatalogHits needs { keeno.net.HttpsClient, std.sys.Clock, std.tasks.Tasks } {
+    let (films, series) = scope {
+        let token = std.tasks.scope_token()
+        let asked = fork { ask_for(config, catalog, token, .Movie, query, .None) }
+        let series = ask_for(config, catalog, token, .Series, query, .None)
+        ((move asked).join_ok(), series)
+    }
+    CatalogHits { films: films.clone() ?? [], series: series.clone() ?? [], failed: films is .None || series is .None }
+}
+
+/// A page that only asks and waits, or comes from the cache.
+priv fn plain_page(config: Config, catalog: Catalog, genre: str) -> Option<DiscoverPage> needs { keeno.net.HttpsClient, std.sys.Clock, std.tasks.Tasks } {
+    if catalog.kept_page(genre, std.sys.Clock.now()) is .Some(page) { return .Some(page) }
+    let (page, is_whole) = scope { fetch_page(catalog, std.tasks.scope_token(), config.cinemeta, .Movie, "top", .Some(genre.clone()), 0, FULL_PAGE + 1) }
+    if is_whole && page is .Some(p) { catalog.keep_page(genre, p, std.sys.Clock.now()) }
+    page
+}
+
+/// Does what `deed` says on one of the server's eight `workers`, or with `is_plain` as Keeno did before.
+priv fn live(config: Config, is_plain: bool, catalog: Catalog, workers: std.sync.Semaphore, deed: Deed, began_ns: u64) -> Outcome needs { keeno.net.HttpsClient, std.sys.Clock, std.tasks.Tasks } {
     let _ = try std.tasks.sleep(std.time.millis(deed.at_ms.to_i64()))
     if deed.wish is .Homes { until_ms } {
         let longest: u64 = 0
@@ -141,17 +165,17 @@ priv fn live(config: Config, catalog: Catalog, workers: std.sync.Semaphore, deed
     let asked_ms = ms_since(began_ns)
     let is_whole = match deed.wish {
         .Search { query } => {
-            let hits = ask_catalog(config, catalog, query, .None)
+            let hits = if is_plain { plain_search(config, catalog, query) } else { ask_catalog(config, catalog, "app ${deed.who}", query, .None) }
             !hits.failed && hits.films.all({ t => t.title.contains("search=${query.replace(" ", "%20")}.json") }) && hits.films.len() == 1 && hits.series.len() == 1
         }
-        .Page { genre } => if find_page(config, catalog, .Movie, "top", .Some(genre.clone()), 0, FULL_PAGE + 1) is .Some(p) { p.titles.len() == FULL_PAGE + 1 && p.titles.all({ t => t.title.contains("genre=$genre") }) } else { false }
+        .Page { genre } => if (if is_plain { plain_page(config, catalog, genre) } else { find_page(config, catalog, "app ${deed.who}", .Movie, "top", .Some(genre.clone()), 0, FULL_PAGE + 1) }) is .Some(p) { p.titles.len() == FULL_PAGE + 1 && p.titles.all({ t => t.title.contains("genre=$genre") }) } else { false }
         .Homes { .. } => true
     }
     Outcome { asked_ms, took_ms: ms_since(began_ns) - asked_ms, queued_ms: asked_ms - came_ms, is_whole }
 }
 
-/// Whether main's search or page, which asks at once and waits, gets everything when asked at `ms`.
-priv fn main_finds(e: Evening, wish: Wish, ms: u64) -> bool {
+/// Whether a search or page that has Cinemeta to itself gets everything when asked at `ms`.
+priv fn could_come(e: Evening, wish: Wish, ms: u64) -> bool {
     let list = "$CINEMETA/catalog"
     let quick: fn(Evening, str, u64) -> Option<u64> = { e, url, ms => if e.takes_ms(url, ms) is .Some(n) && n < LIMIT_MS { .Some(n) } else { .None } }
     match wish {
@@ -164,41 +188,77 @@ priv fn main_finds(e: Evening, wish: Wish, ms: u64) -> bool {
     }
 }
 
-/// Lives through one evening. Returns how many last wishes were compared with main, and how many of
-/// those came after a silence.
-priv fn spend(evening: Evening, deeds: Vec<Deed>, config: Config) -> (u64, u64) needs { std.sys.Clock, std.tasks.Tasks, std.test.Asserts } {
+/// Lives through one evening, with `is_plain` as Keeno did before. Returns what came of every deed, and
+/// whether Cinemeta was ever taken for silent.
+priv fn pass(evening: Evening, deeds: Vec<Deed>, config: Config, is_plain: bool) -> (Vec<Outcome>, bool) needs { std.sys.Clock, std.tasks.Tasks } {
     let began_ns = std.sys.Clock.now()
     let catalog = Catalog.new()
     defer Catalog.close(move catalog)
     let workers = std.sync.Semaphore.new(8)
     provide { Weather(Evening { seed: evening.seed, spells: evening.spells.clone() }, began_ns) } {
-        let outcomes = std.tasks.for_n_bounded(deeds.len(), deeds.len(), { i => live(config, catalog, workers, deeds[i], began_ns) })
-        let compared: u64 = 0
-        let recovered: u64 = 0
-        let is_silent = evening.spells.any({ s => s.mood == .Silent })
-        for i in 0..deeds.len() {
-            let (deed, came) = (deeds[i].clone(), outcomes[i])
-            let story = "seed ${evening.seed}, ${deed.wish} at ${came.asked_ms} ms"
-            // Nobody waits for a worker, Home least of all, nor longer for Cinemeta than on main. When
-            // sixteen search at once, those that give way take a moment to go.
-            if came.queued_ms > (if deed.at_ms < BURST_MS { 0 } else { 150 }) { std.test.fail_msg("$story: waited ${came.queued_ms} ms for a worker") }
-            if came.took_ms > (if deed.wish is .Page { .. } { 2 * LIMIT_MS } else { LIMIT_MS }) { std.test.fail_msg("$story: took ${came.took_ms} ms") }
-            if !deed.is_last || !main_finds(evening, deed.wish, came.asked_ms) { continue }
-            // Within 15 seconds of a silence there may still be a pause.
-            let silent_until: u64 = 0
-            let from_ms: u64 = 0
-            for s in evening.spells {
-                if s.mood == .Silent && from_ms <= came.asked_ms { silent_until = s.until_ms }
-                from_ms = s.until_ms
-            }
-            if silent_until > 0 && came.asked_ms < silent_until + 15_000 { continue }
-            if !came.is_whole { std.test.fail_msg("$story: main finds more") }
-            compared += 1
-            if silent_until > 0 { recovered += 1 }
+        let outcomes = std.tasks.for_n_bounded(deeds.len(), deeds.len(), { i => live(config, is_plain, catalog, workers, deeds[i], began_ns) })
+        (outcomes, catalog.misses.with { misses => misses.contains(ONLINE) })
+    }
+}
+
+/// Lives through one evening both ways and compares. Returns how many last wishes should have come
+/// whole, and how many of those after a silence.
+priv fn spend(evening: Evening, deeds: Vec<Deed>, config: Config) -> (u64, u64) needs { std.sys.Clock, std.tasks.Tasks, std.test.Asserts } {
+    let (outcomes, was_paused) = pass(evening, deeds, config, false)
+    let (before, _) = pass(evening, deeds, config, true)
+    let compared: u64 = 0
+    let recovered: u64 = 0
+    let is_silent = evening.spells.any({ s => s.mood == .Silent })
+    for i in 0..deeds.len() {
+        let (deed, came, was) = (deeds[i].clone(), outcomes[i], before[i])
+        let story = "seed ${evening.seed}, ${deed.who}'s ${deed.wish} at ${came.asked_ms} ms"
+        // Nobody waits for a worker, Home least of all, nor longer for Cinemeta than before. When sixteen
+        // search at once, those that give way take a moment to go.
+        if came.queued_ms > (if deed.at_ms < BURST_MS { 0 } else { 150 }) { std.test.fail_msg("$story: waited ${came.queued_ms} ms for a worker") }
+        if came.took_ms > (if deed.wish is .Page { .. } { 2 * LIMIT_MS } else { LIMIT_MS }) { std.test.fail_msg("$story: took ${came.took_ms} ms") }
+        let could = could_come(evening, deed.wish, came.asked_ms)
+        if !deed.is_last || !(was.is_whole || could) { continue }
+        // Within 15 seconds of a silence there may still be a pause.
+        let silent_until: u64 = 0
+        let from_ms: u64 = 0
+        for s in evening.spells {
+            if s.mood == .Silent && from_ms <= came.asked_ms { silent_until = s.until_ms }
+            from_ms = s.until_ms
         }
-        let was_paused = catalog.misses.with { misses => misses.contains(ONLINE) }
-        if was_paused && !is_silent { std.test.fail_msg("seed ${evening.seed}: a slow Cinemeta was taken for a silent one") }
-        (compared, recovered)
+        let is_paused = silent_until > 0 && came.asked_ms < silent_until + 15_000
+        if came.is_whole {
+            compared += 1
+            if silent_until > 0 && !is_paused { recovered += 1 }
+            continue
+        }
+        // Whatever came once is kept. Otherwise it is only missing during a pause, or if Cinemeta doesn't
+        // have it now, and before it was left over from somebody who had long gone on to another.
+        let was_here = false
+        for k in 0..deeds.len() {
+            let (other, had) = (deeds[k].clone(), outcomes[k])
+            if other.wish == deed.wish && had.is_whole && had.asked_ms + had.took_ms <= came.asked_ms { was_here = true }
+        }
+        if was_here || (could && !is_paused) { std.test.fail_msg("$story: not whole, and before ${was.is_whole}") }
+    }
+    if was_paused && !is_silent { std.test.fail_msg("seed ${evening.seed}: a slow Cinemeta was taken for a silent one") }
+    (compared, recovered)
+}
+
+test "two people who ask for much the same both get their last search and page" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let slow = Evening { seed: 1, spells: [Spell { mood: .Slow, until_ms: 60_000 }] }
+        let searches: Vec<Deed> = [
+            Deed { who: 1, at_ms: 0, wish: .Search { query: "heat" }, is_last: true }
+            Deed { who: 2, at_ms: 300, wish: .Search { query: "he" } }
+            Deed { who: 2, at_ms: 600, wish: .Search { query: "her" }, is_last: true }
+        ]
+        assert spend(slow, searches, online("unused")) == (2, 0)
+        let pages: Vec<Deed> = [
+            Deed { who: 1, at_ms: 0, wish: .Page { genre: "Drama" }, is_last: true }
+            Deed { who: 2, at_ms: 300, wish: .Page { genre: "Crime" } }
+            Deed { who: 2, at_ms: 600, wish: .Page { genre: "Horror" }, is_last: true }
+        ]
+        assert spend(slow, pages, online("unused")) == (2, 0)
     }
 }
 

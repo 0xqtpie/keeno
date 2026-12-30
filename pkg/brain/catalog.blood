@@ -55,7 +55,7 @@ priv struct Popular { films: PopularList = PopularList {}, series: PopularList =
 priv struct Glimpse { kind: keeno.core.MediaKind, poster_url: Option<str>, backdrop_url: Option<str> }
 
 /// A search or a page that is asking now. No other has the same `number`.
-priv struct Asking { what: str, number: u64 }
+priv struct Asking { asker: str, number: u64 }
 
 /// Why adding a title failed.
 priv enum AddFailure { Refused(Refusal), Library(keeno.store.Error) }
@@ -145,18 +145,29 @@ fn Catalog.wake(catalog: Catalog) { if catalog.wanted.available_permits() == 0 {
 
 // ---------------------------------------------------------------- lists somebody waits for
 
-/// A place among those `asking` for something to ask Cinemeta for `what`, as a number for
-/// [[leave_place]]. There always is one at once: the last thing somebody typed or chose is what they
-/// want to see. If too many are asking, the one most like it gives way, which is likely the same query
-/// a letter ago, and does without Cinemeta's titles. `.None` during the pause that [[Catalog.ask]] starts.
-fn Catalog.take_place(catalog: Catalog, asking: std.sync.Mutex<Vec<Asking>>, what: str) -> Option<u64> needs { std.sys.Clock } {
+/// Who sent `req`: the name that every running app gives itself, or else the profile it is for.
+fn asker_of(req: http.Request) -> str { req.header("X-Keeno-App") ?? query_param(req, "profile_id") ?? "" }
+
+/// A place for `asker` among those `asking` Cinemeta for something, as a number for [[leave_place]].
+/// There always is one at once: the last thing somebody typed or chose is what they want to see. If too
+/// many are asking, one gives way and does without Cinemeta's titles. `.None` during the pause that
+/// [[Catalog.ask]] starts.
+fn Catalog.take_place(catalog: Catalog, asking: std.sync.Mutex<Vec<Asking>>, asker: str) -> Option<u64> needs { std.sys.Clock } {
     if catalog.is_missed(ONLINE, std.sys.Clock.now()) { return .None }
     let number = catalog.asked.fetch_add(1, .Relaxed)
     asking.with { mut all =>
-        if all.len() >= MAX_ASKING { let _ = all.try_remove(most_like(all, what)) }
-        all.push(Asking { what: what.clone(), number })
+        if all.len() >= MAX_ASKING { let _ = all.try_remove(giving_way(all, asker)) }
+        all.push(Asking { asker: asker.clone(), number })
     }
     .Some(number)
+}
+
+/// The position of the one that gives way to a new one of `asker`: their own oldest, which they no
+/// longer wait for. Without one, the oldest of all: with two places, that is the older of one person's
+/// two, or else this is a third person at the same time.
+priv fn giving_way(all: Vec<Asking>, asker: str) -> u64 {
+    for i in 0..all.len() { if all.get_view(i) is .Some(a) && a.asker == asker { return i } }
+    0
 }
 
 /// Gives the place back, if it still is there.
@@ -169,21 +180,6 @@ fn watch_place(asking: std.sync.Mutex<Vec<Asking>>, number: u64, token: std.task
         let is_there = asking.with { all => all.any { a => a.number == number } }
         if !is_there { token.cancel() }
     }
-}
-
-/// The position of the one that begins most like `what`. Of equals, the oldest.
-priv fn most_like(all: Vec<Asking>, what: str) -> u64 {
-    let wanted = std.bytes.of_str(what)
-    let best: u64 = 0
-    let most: u64 = 0
-    for i in 0..all.len() {
-        let .Some(a) = all.get_view(i) else { continue }
-        let other = std.bytes.of_str(a.what)
-        let same: u64 = 0
-        while same < wanted.len() && other.get_cloned(same) == wanted.get_cloned(same) { same += 1 }
-        if same > most { best = i; most = same }
-    }
-    best
 }
 
 /// What one request got, or `.None`. One that Cinemeta left without an answer for as long as it may take
