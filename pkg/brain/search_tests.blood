@@ -430,6 +430,48 @@ test "streams of a title nobody opened are looked for ahead of time" {
     }
 }
 
+test "a client that asks for cached pictures only hears at once which are not here yet" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    let replies = dune_pages()
+    replies.push(list_page("movie/top", "{\"id\":\"tt15239678\",\"name\":\"Dune: Part Two\",\"poster\":\"$POSTER\",\"background\":\"$BACKDROP\"},{\"id\":\"tt77\",\"name\":\"Plain\",\"poster\":\"http://insecure.test/x\"}"))
+    replies.push(list_page("series/top", ""))
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-search")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { WarmApi(online(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                assert server.get("/api/v1/health").status == 200
+                let asked = count_of(sent)
+                let poster = "/api/v1/art/imdb%3Att15239678/poster_md"
+                for _ in 0..2 {
+                    let not_yet = server.get("$poster?cached=1")
+                    assert not_yet.status == 204 && not_yet.header("cache-control") == .Some("no-store")
+                }
+                assert count_of(sent) == asked
+                assert server.get(poster).status == 200 && count_of(sent) == asked + 1
+                let here = server.get("$poster?cached=1")
+                assert here.status == 200 && here.header("content-type") == .Some("image/jpeg")
+                // What can't be fetched is not "not yet": a title without an IMDb id, a still, a bad id.
+                assert is_error(server.get("/api/v1/art/heat/poster_md?cached=1"), 404) && is_error(server.get("/api/v1/art/imdb%3Att15239678/still_md?cached=1"), 404)
+                assert is_error(server.get("/api/v1/art/imdb%3Att15239678/huge?cached=1"), 400) && is_error(server.get("/api/v1/art/imdb%3Anonsense/poster_md?cached=1"), 404)
+                // Nor is a picture that was tried just now and isn't there.
+                let none = "/api/v1/art/imdb%3Att77/poster_md"
+                assert server.get("$none?cached=1").status == 204 && is_error(server.get(none), 404) && is_error(server.get("$none?cached=1"), 404)
+                assert count_of(sent) == asked + 1
+            }
+        }
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                // Without Cinemeta nothing is ever fetched.
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                assert is_error(server.get("/api/v1/art/imdb%3Att99/poster_md?cached=1"), 404)
+            }
+        }
+    }
+}
+
 /// The names of Home's shelves, or what was sent instead.
 priv fn shelf_names(server: http.TestServer, who: str) -> Vec<str> needs { http.Exchange } {
     let home = server.get("/api/v1/home?profile_id=$who")
