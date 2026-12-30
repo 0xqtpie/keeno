@@ -2,60 +2,64 @@
 /// answers here, and nothing leaves the machine.
 namespace keeno.brain.api
 
-/// How the addon and the server with the films behave right now. Links are signed with `version`, and
-/// only those of now work. While `hold` is 1, the addon takes its time with links signed 0. `sent`
-/// counts how often it was asked.
+/// How the addon behaves right now. It names the stream it has after `turn`, as that was when it was
+/// asked. While `hold` is 1, it takes its time with streams named 0. With `is_random`, every question
+/// takes a turn, and an answer up to 20 ms. `sent` counts how often it was asked.
 priv struct Links {
-    version: std.sync.Shared<std.sync.Atomic<u64>>
+    turn: std.sync.Shared<std.sync.Atomic<u64>>
     hold: std.sync.Shared<std.sync.Atomic<u64>>
     sent: std.sync.Shared<std.sync.Atomic<u64>>
+    is_random: bool
 }
 
-priv fn Links.new() -> Links { Links { version: std.sync.Shared.new_atomic<u64>(0), hold: std.sync.Shared.new_atomic<u64>(0), sent: std.sync.Shared.new_atomic<u64>(0) } }
+priv fn Links.new(is_random: bool = false) -> Links { Links { turn: std.sync.Shared.new_atomic<u64>(0), hold: std.sync.Shared.new_atomic<u64>(0), sent: std.sync.Shared.new_atomic<u64>(0), is_random } }
 
-priv fn Links.share(l: Links) -> Links { Links { version: l.version.share(), hold: l.hold.share(), sent: l.sent.share() } }
+priv fn Links.share(l: Links) -> Links { Links { turn: l.turn.share(), hold: l.hold.share(), sent: l.sent.share(), is_random: l.is_random } }
 
 priv fn Links.release(move l: Links) {
-    let Links { version, hold, sent } = move l
-    std.sync.Shared.release_atomic(move version)
+    let Links { turn, hold, sent, is_random: _ } = move l
+    std.sync.Shared.release_atomic(move turn)
     std.sync.Shared.release_atomic(move hold)
     std.sync.Shared.release_atomic(move sent)
 }
+
+priv fn Links.next_turn(l: Links) -> u64 { l.turn.with { n => n.fetch_add(1, .AcqRel) } + 1 }
 
 priv layer SigningHttps(move given: Links): keeno.net.HttpsClient needs { std.tasks.Tasks } {
     let links: Links = move given
     defer Links.release(move links)
     fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
-        let version = count_of(links.version)
-        if !std.Redacted.eq_str(req.url, HEAT_STREAMS) {
-            return keeno.net.Response { status: if std.Redacted.eq_str(req.url, "https://cdn.test/heat?sig=$version") { 200 } else { 403 }, body: [] }
-        }
+        if !std.Redacted.eq_str(req.url, HEAT_STREAMS) { fail .Unreachable }
+        let turn = if links.is_random { links.next_turn() } else { count_of(links.turn) }
         links.sent.with { n => n.fetch_add(1, .Relaxed) }
+        if links.is_random {
+            std.tasks.sleep(std.time.millis((std.rand.splitmix_word(SEED, turn) % 20).to_i64())) catch { std.tasks.Cancelled {} => fail .TimedOut }
+        }
         // As a test that fails would hang otherwise, this ends by itself, before a race gives up on it.
         for _ in 0..400 {
-            if version > 0 || count_of(links.hold) == 0 { break }
+            if turn > 0 || count_of(links.hold) == 0 { break }
             std.tasks.sleep(std.time.millis(5)) catch { std.tasks.Cancelled {} => fail .TimedOut }
         }
-        keeno.net.Response { status: 200, body: std.bytes.of_str("{\"streams\":[{\"name\":\"[TB+] 1080p WEB-DL x264\",\"url\":\"https://cdn.test/heat?sig=$version\"}]}") }
+        keeno.net.Response { status: 200, body: std.bytes.of_str("{\"streams\":[{\"name\":\"[TB+] 1080p WEB-DL x264\",\"title\":\"turn=$turn.\",\"url\":\"https://cdn.test/heat?turn=$turn\"}]}") }
     }
 }
 
 priv fn set(n: std.sync.Shared<std.sync.Atomic<u64>>, to: u64) { n.with { a => a.store(to, .Release) } }
 
-/// How the link to `heat` that a client gets is signed. Files on disk don't count.
-priv fn sig_of(port: u16, extra: str) -> str needs { std.sys.Clock, std.sys.Net } {
-    let reply = ask(port, "POST", "/api/v1/streams/resolve", "{\"media_id\":\"heat\"$extra}")
-    for part in std.text.split(reply, "\"play_path\":\"") {
-        if !part.starts_with("/api/") { continue }
-        let played = ask(port, "GET", part[..part.find("\"") ?? 0], "")
-        let at: Option<u64> = try played.find("sig=")
-        if at is .Some(at) { return played[at + 4..at + 5].clone() }
-    }
-    "none: $reply"
-}
-
 priv const LIST: str = ",\"fast\":false"
 priv const AFRESH: str = ",\"fast\":false,\"fresh\":true"
+/// The same list, for a client that can play less.
+priv const OTHER: str = ",\"fast\":false,\"client_caps\":{\"supports_av1\":false}"
+
+/// The addon's stream of `heat` that a client is offered: its token, and the turn it was named after.
+priv fn seen(port: u16, extra: str) -> (str, u64) needs { std.sys.Clock, std.sys.Net } {
+    let reply = ask(port, "POST", "/api/v1/streams/resolve", "{\"media_id\":\"heat\"$extra}")
+    let rest = reply.split_once("turn=") ?? return ("", 0)
+    let turn = rest.after.split_once(".") ?? return ("", 0)
+    (quoted_after(reply, "\"token\":\""), std.num.parse_u64(turn.before) ?? 0)
+}
+
+priv fn turn_of(port: u16, extra: str) -> u64 needs { std.sys.Clock, std.sys.Net } { seen(port, extra).1 }
 
 /// Whether the addon has been asked `n` times, after waiting up to two seconds for it.
 priv fn is_asked(links: Links, n: u64) -> bool needs { std.sys.Clock } {
@@ -66,52 +70,83 @@ priv fn is_asked(links: Links, n: u64) -> bool needs { std.sys.Clock } {
     false
 }
 
-/// The same list, for a client that can play less.
-priv const OTHER: str = ",\"fast\":false,\"client_caps\":{\"supports_av1\":false}"
-
-/// Has the link refused that `heat`'s list has, while a lookup with `extra` is out that got one as old.
-/// Returns how the links are signed that come then, before and after that lookup is over.
-priv fn refuse_link(port: u16, links: Links, is_ahead: bool) -> str needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
-    let extra = if is_ahead { "" } else { OTHER }
-    let token = quoted_after(ask(port, "POST", "/api/v1/streams/resolve", "{\"media_id\":\"heat\"$LIST}"), "\"token\":\"")
-    let count = count_of(links.sent)
+/// Plays `heat` from its list, while a lookup is out for another client that will find links as old.
+/// Returns which turn those see who ask then, before and after that lookup is over.
+priv fn play_meanwhile(port: u16, links: Links) -> str needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    let (token, _) = seen(port, LIST)
     set(links.hold, 1)
     scope {
-        let old = fork { if is_ahead { ask(port, "POST", "/api/v1/streams/prewarm", "{\"media_id\":\"heat\"}") } else { sig_of(port, extra) } }
-        let is_out = is_asked(links, count + 1)
-        set(links.version, 1)
-        let refused = ask(port, "POST", "/api/v1/cache", "{\"stream_token\":\"$token\"}").starts_with("HTTP/1.1 502")
+        let old = fork { turn_of(port, OTHER) }
+        let is_out = is_asked(links, 2)
+        set(links.turn, 1)
+        let is_played = ask(port, "GET", "/api/v1/streams/play/$token", "").starts_with("HTTP/1.1 302")
         // Whoever asks now neither waits for the old answer nor gets it.
-        let next = sig_of(port, extra)
+        let next = turn_of(port, OTHER)
         set(links.hold, 0)
-        let _ = (move old).join()
-        // An answer that nobody waits for is put away a little after it came.
-        std.sys.Clock.sleep(std.time.millis(200))
-        "$is_out $refused $next ${sig_of(port, extra)} ${sig_of(port, LIST)}"
+        let first = (move old).join_ok()
+        "$is_out $is_played $first $next ${turn_of(port, OTHER)} ${turn_of(port, LIST)}"
     }
 }
 
-/// Has a list looked for with old links, and then with `extra` for one with new links, which can end
-/// first. With `file`, that goes in between, so that the two never share an answer. Returns how both
-/// are signed, the list after them, and how often the addon was asked.
+/// Has a list looked for on turn 0, and then with `extra` for one on turn 1, which can end first. With
+/// `file`, that goes in between, so that the two never share an answer. Returns what both see, the list
+/// after them, and how often the addon was asked.
 priv fn overtake(port: u16, links: Links, file: str, extra: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
     set(links.hold, 1)
     scope {
-        let old = fork { sig_of(port, LIST) }
+        let old = fork { turn_of(port, LIST) }
         let is_out = is_asked(links, 1)
         if !file.is_empty() { std.sys.Fs.remove(file) ?? () }
-        set(links.version, 1)
-        let new = fork { sig_of(port, extra) }
+        set(links.turn, 1)
+        let new = fork { turn_of(port, extra) }
         // Long enough for the second to end, unless it waits for the first.
         std.sys.Clock.sleep(std.time.millis(400))
         set(links.hold, 0)
         let first = (move old).join_ok()
         let second = (move new).join_ok()
-        "$is_out $first $second ${sig_of(port, LIST)} ${count_of(links.sent)}"
+        "$is_out $first $second ${turn_of(port, LIST)} ${count_of(links.sent)}"
     }
 }
 
-priv enum Arrival { Refused { is_ahead: bool }, Overtaken { by: str, has_file: bool } }
+/// Decides what the clients below do, and how long the addon takes.
+priv const SEED: u64 = 97
+priv const CLIENTS: u64 = 6
+priv const STEPS: u64 = 60
+
+/// Has clients look, look afresh and play, each in an order of its own and all at once. Returns how
+/// often one was offered a link from before another had played or had looked afresh, and whether kept
+/// lists spared the addon anything.
+priv fn jostle(port: u16, links: Links) -> str needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    // The turn at which the latest play or fresh look that is over began.
+    let floor = std.sync.Mutex.new<u64>(0)
+    let looks = std.tasks.for_n_bounded(CLIENTS, CLIENTS, { client =>
+        let dice = std.rand.seeded(SEED + client)
+        let (looks, wrong) = (0u64, 0u64)
+        let token = ""
+        for _ in 0..STEPS {
+            std.sys.Clock.sleep(std.time.millis(dice.below(12).to_i64()))
+            let least = floor.with { f => f }
+            let what = dice.below(10)
+            let began = if what < 2 { links.next_turn() } else { 0 }
+            if what == 0 && !token.is_empty() {
+                let _ = ask(port, "GET", "/api/v1/streams/play/$token", "")
+            } else {
+                let (offered, turn) = seen(port, if what == 1 { AFRESH } else if what < 6 { LIST } else { OTHER })
+                looks += 1
+                if turn < std.num.max(least, if what == 1 { began } else { 1 }) { wrong += 1 }
+                token = offered
+            }
+            floor.with { mut f => f = std.num.max(f, began) }
+        }
+        (looks, wrong)
+    })
+    let _ = std.sync.Mutex.into_inner(move floor)
+    let (all, wrong) = (0u64, 0u64)
+    for l in looks { all += l.0; wrong += l.1 }
+    "$wrong wrong, spared ${count_of(links.sent) < all}"
+}
+
+priv enum Arrival { Played, Overtaken { by: str, has_file: bool }, Jostled }
 
 /// Runs a daemon with one addon and with `heat` on disk, and has one of the cases happen to it.
 priv fn after(arrival: Arrival, links: Links) -> str needs { Services, std.os.Libc, std.sys.Env, std.sys.Poll, std.sys.Signals } fails {
@@ -120,13 +155,9 @@ priv fn after(arrival: Arrival, links: Links) -> str needs { Services, std.os.Li
     let temp = std.r#test.TempDir.with_prefix("keeno-arrival")?
     defer std.r#test.TempDir.close_quiet(move temp)
     let file = std.path.join(seed_disk(temp.path())?, "heat.1080p.mp4")
-    {
-        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
-        defer keeno.store.Store.close(move store)
-        store.upsert_source(addon_at("addon.test"))?
-    }
+    with_addon(temp.path())?
     // Only the addon has it then.
-    if arrival is .Refused { .. } { std.sys.Fs.remove(file)? }
+    if arrival is .Played | .Jostled { std.sys.Fs.remove(file)? }
     let signals = std.sys.Signals.open([])?
     defer { signals.close() ?? () }
     let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
@@ -135,8 +166,9 @@ priv fn after(arrival: Arrival, links: Links) -> str needs { Services, std.os.Li
         let token = std.tasks.scope_token()
         let client = fork {
             let result = match arrival {
-                .Refused { is_ahead } => refuse_link(port, links, is_ahead)
+                .Played => play_meanwhile(port, links)
                 .Overtaken { by, has_file } => overtake(port, links, if has_file { file } else { "" }, by)
+                .Jostled => jostle(port, links)
             }
             std.tasks.CancelToken.cancel(token)
             result
@@ -147,11 +179,9 @@ priv fn after(arrival: Arrival, links: Links) -> str needs { Services, std.os.Li
 }
 
 test "asking afresh doesn't wait for an answer to an older question, or keep it" {
-    for by in [AFRESH, ",\"fresh\":true"] {
-        let links = Links.new()
-        defer Links.release(move links)
-        provide { Bench, SigningHttps(links.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } { assert after(.Overtaken { by: by.clone(), has_file: false }, links)? == "true 0 1 1 ${if by == AFRESH { 2u64 } else { 3 }}" }
-    }
+    let links = Links.new()
+    defer Links.release(move links)
+    provide { Bench, SigningHttps(links.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } { assert after(.Overtaken { by: AFRESH.clone(), has_file: false }, links)? == "true 0 1 1 2" }
 }
 
 test "the answer to an older question doesn't replace that to a newer one" {
@@ -162,10 +192,14 @@ test "the answer to an older question doesn't replace that to a newer one" {
     }
 }
 
-test "a link that was refused doesn't come back with a lookup from before" {
-    for is_ahead in [true, false] {
-        let links = Links.new()
-        defer Links.release(move links)
-        provide { Bench, SigningHttps(links.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } { assert after(.Refused { is_ahead }, links)? == "true true 1 1 1" }
-    }
+test "a link that was played doesn't come back with a lookup from before" {
+    let links = Links.new()
+    defer Links.release(move links)
+    provide { Bench, SigningHttps(links.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } { assert after(.Played, links)? == "true true 0 1 1 1" }
+}
+
+test "in no order does a link come back from before one was played or asked for afresh" {
+    let links = Links.new(true)
+    defer Links.release(move links)
+    provide { Bench, SigningHttps(links.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } { assert after(.Jostled, links)? == "0 wrong, spared true" }
 }

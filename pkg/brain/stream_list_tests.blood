@@ -11,7 +11,7 @@ priv const SECOND_NS: u64 = 1_000_000_000
 priv fn counted(extra: Vec<keeno.net.Canned>) -> Vec<Timed> {
     let replies = extra.clone()
     replies.append_cloned(heat_replies(true))
-    [Timed { url: r.url.clone(), body: r.response.body.clone(), status: r.response.status } for r in replies]
+    [Timed { url: r.url.clone(), body: r.response.body.clone() } for r in replies]
 }
 
 priv fn list_of(server: http.TestServer, extra: str = "") -> http.TestRes needs { http.Exchange } {
@@ -43,9 +43,6 @@ test "opening a title again asks nobody, and shows the same streams" {
                 assert count_of(asked) == 2 && first.contains("\"source\":\"torbox\"") && first.contains("\"source\":\"local\"")
                 assert list_of(server).body_text()? == first && count_of(asked) == 2
 
-                // Its tokens play like any others.
-                for s in list_of(server).json<ResolveReply>()?.streams { assert server.get(s.play_path).status == (if s.source == "local" { 200 } else { 302 }) }
-
                 // Another screen, and somebody who wants another language, may want them in another order.
                 let before = count_of(asked)
                 for extra in [",\"client_caps\":{\"max_width\":1920,\"max_height\":1080}", ",\"client_caps\":{\"supports_hdr10\":true}", ",\"client_caps\":{\"preferred_audio_lang\":\"ja\"}"] {
@@ -61,6 +58,10 @@ test "opening a title again asks nobody, and shows the same streams" {
                 std.sys.Fs.remove(std.path.join(films, "heat.1080p.mp4"))?
                 let later = list_of(server).body_text()?
                 assert !later.contains("\"source\":\"local\"") && later.contains("\"source\":\"torbox\"") && count_of(asked) == before + 8
+                // Its tokens play like any others.
+                let kept = list_of(server).json<ResolveReply>()?.streams
+                assert kept.len() == 2 && count_of(asked) == before + 8
+                for s in kept { assert server.get(s.play_path).status == 302 }
             }
         }
     }
@@ -105,29 +106,6 @@ test "any edit to the sources ends a list, even one made by another program" {
     }
 }
 
-test "a list goes when TorBox won't play a torrent in it" {
-    let asked = std.sync.Shared.new_atomic<u64>(0)
-    defer std.sync.Shared.release_atomic(move asked)
-    // TorBox has dropped the film from the account.
-    let gone = page("https://api.torbox.app/v1/api/torrents/mylist", "{\"success\":true,\"data\":[]}")
-    provide { Bench, TimedHttps(counted([gone]), asked.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
-        let temp = std.r#test.TempDir.with_prefix("keeno-list")?
-        defer std.r#test.TempDir.close_quiet(move temp)
-        seed(temp.path())?
-        provide { Api(config_for(temp.path())) } {
-            provide { keeno.brain.server.ApiExchange } {
-                let server = http.TestServer.new(keeno.brain.server.http_config())?
-                let _ = add_addon(server)?
-                assert post(server, "/api/v1/sources", "{\"kind\":\"torbox\",\"name\":\"TorBox\",\"config\":{\"api_key\":\"$TORBOX_KEY\"}}").status == 201
-                let torrent = list_of(server).json<ResolveReply>()?.streams.find({ s => s.source == "torbox" }) ?? fail std.NotFound {}
-                assert is_error(server.get(torrent.play_path), 409)
-                let count = count_of(asked)
-                assert list_of(server).status == 200 && count_of(asked) == count + 2
-            }
-        }
-    }
-}
-
 /// Lets `ns` pass for every list.
 priv fn age(state: State, ns: u64) { state.warmer.shelf.with { mut shelf => for l in mut shelf.lists { l.since_ns -= std.num.min(ns, l.since_ns) } } }
 
@@ -161,8 +139,8 @@ test "a list that a source is missing from is soon asked for again, and one of n
             assert find_streams(config, state, mut store, body, wanted)?.result.streams.len() == 2
         }
         provide { keeno.net.FakeHttps([]) } {
-            // Now that nothing is missing it lasts five minutes, however often it is looked at.
-            age(state, WARM_NS - 60 * SECOND_NS)
+            // Now that nothing is missing it lasts two minutes, however often it is looked at.
+            age(state, LIST_NS - 60 * SECOND_NS)
             for _ in 0..3 { assert find_streams(config, state, mut store, body, wanted)?.result.streams.len() == 2 }
             age(state, 60 * SECOND_NS)
             assert find_streams(config, state, mut store, body, wanted)?.result.streams.is_empty()
@@ -182,9 +160,7 @@ priv fn a_screen() -> keeno.core.models.ClientCaps { keeno.core.models.ClientCap
 
 /// Looks for a title of its own that `key` names, and keeps what is found.
 priv fn keep_new(warmer: Warmer, key: str, result: keeno.net.racer.RaceResult, caps: keeno.core.models.ClientCaps, now_ns: u64) {
-    let ticket = begin_lookup(warmer, key, false)
-    keep_list(warmer, ticket, key, result, caps, now_ns)
-    end_lookup(warmer, ticket)
+    keep_list(warmer, list_era(warmer), key, key, result, caps, now_ns)
 }
 
 /// What the sources say when none of them fails.
@@ -196,7 +172,7 @@ test "lists keep to their time and their memory" {
     let warmer = Warmer.new()
     defer Warmer.close(move warmer)
     keep_new(warmer, "whole", all_of([titled(true, "a")]), a_screen(), 100)
-    assert find_list(warmer, "whole", 100 + WARM_NS - 1) is .Some(_) && find_list(warmer, "whole", 100 + WARM_NS) is .None
+    assert find_list(warmer, "whole", 100 + LIST_NS - 1) is .Some(_) && find_list(warmer, "whole", 100 + LIST_NS) is .None
     // TorBox may finish a film any moment.
     keep_new(warmer, "waiting", all_of([titled(false, "a")]), a_screen(), 100)
     assert find_list(warmer, "waiting", 100 + PARTIAL_LIST_NS - 1) is .Some(_) && find_list(warmer, "waiting", 100 + PARTIAL_LIST_NS) is .None
@@ -206,11 +182,10 @@ test "lists keep to their time and their memory" {
     assert find_warm(warmer, "whole", 100) is .None
 
     // The sources changed while they were asked.
-    let ticket = begin_lookup(warmer, "whole", false)
+    let era = list_era(warmer)
     forget_warm(warmer)
     assert find_list(warmer, "whole", 100) is .None
-    keep_list(warmer, ticket, "whole", all_of([titled(true, "a")]), a_screen(), 100)
-    end_lookup(warmer, ticket)
+    keep_list(warmer, era, "whole", "whole", all_of([titled(true, "a")]), a_screen(), 100)
     assert find_list(warmer, "whole", 100) is .None
 
     let long = "x".repeat(MAX_LIST_BYTES / 4)
@@ -243,17 +218,28 @@ test "a stream comes back from a list just as it went in" {
     assert kept.source_errors.len() == 1 && kept.source_errors[0].addon_id == "s1"
 }
 
-/// Asks for `heat`'s streams while the internet says `replies`, and returns where each one plays.
-priv fn links_of(dir: str, state: State, replies: Vec<keeno.net.Canned>, extra: str) -> Vec<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { http.RouteConflict, std.json.Bad, std.Malformed } {
+/// Asks for `heat`'s streams while the internet says `replies`, and returns the address of each. With
+/// `is_played`, that is where the daemon sends a player.
+priv fn links_of(dir: str, state: State, replies: Vec<keeno.net.Canned>, extra: str, is_played: bool = false) -> Vec<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { http.RouteConflict, std.json.Bad, std.Malformed } {
     provide { keeno.net.FakeHttps(replies), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
         provide { keeno.brain.server.ApiWorker(config_for(dir), state) } {
             provide { keeno.brain.server.ApiExchange } {
                 let server = http.TestServer.new(keeno.brain.server.http_config())?
                 let found = post(server, "/api/v1/streams/resolve", "{\"media_id\":\"heat\"$extra}").json<ResolveReply>()?.streams
-                [(server.get(s.play_path).header("location") ?? "").to_owned() for s in found]
+                if is_played { return [(server.get(s.play_path).header("location") ?? "").to_owned() for s in found] }
+                state.offers.with { offers => [o.stream.url.expose().to_owned() for o in offers if found.any({ s => s.token == o.token })] }
             }
         }
     }
+}
+
+/// An addon that has one link to `heat`.
+priv fn says(link: str) -> Vec<keeno.net.Canned> { [page(HEAT_STREAMS, "{\"streams\":[{\"name\":\"[TB+] 1080p WEB-DL x264\",\"url\":\"$link\"}]}")] }
+
+priv fn with_addon(dir: str) needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+    let store = keeno.store.Store.open(keeno.store.db_path(dir))?
+    defer keeno.store.Store.close(move store)
+    store.upsert_source(addon_at("addon.test"))?
 }
 
 test "somebody who asks again gets a fresh answer, and that one is kept" {
@@ -263,30 +249,33 @@ test "somebody who asks again gets a fresh answer, and that one is kept" {
         seed(temp.path())?
         let state = State.new()
         defer State.close(move state)
-        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
-        defer keeno.store.Store.close(move store)
-        store.upsert_source(addon_at("addon.test"))?
+        with_addon(temp.path())?
         let (old, new) = ("https://cdn.test/heat?sig=old", "https://cdn.test/heat?sig=new")
-        let says: fn(str) -> Vec<keeno.net.Canned> = { link => [page(HEAT_STREAMS, "{\"streams\":[{\"name\":\"[TB+] 1080p WEB-DL x264\",\"url\":\"$link\"}]}")] }
-        assert links_of(temp.path(), state, says(old), ",\"fast\":false")? == [old.clone()]
+        assert links_of(temp.path(), state, says(old), LIST)? == [old.clone()]
         // The addon signs its links anew. Opening the title again still asks nobody, and asking again does.
-        assert links_of(temp.path(), state, says(new), ",\"fast\":false")? == [old.clone()]
-        assert links_of(temp.path(), state, says(new), ",\"fast\":false,\"fresh\":true")? == [new.clone()]
-        assert links_of(temp.path(), state, says(old), ",\"fast\":false")? == [new.clone()]
+        assert links_of(temp.path(), state, says(new), LIST)? == [old.clone()]
+        assert links_of(temp.path(), state, says(new), AFRESH)? == [new.clone()]
+        assert links_of(temp.path(), state, says(old), LIST)? == [new.clone()]
         // What was no use doesn't come back when nobody answers.
-        assert links_of(temp.path(), state, [], ",\"fast\":false,\"fresh\":true")?.is_empty()
-        assert links_of(temp.path(), state, [], ",\"fast\":false")?.is_empty()
+        assert links_of(temp.path(), state, [], AFRESH)?.is_empty()
+        assert links_of(temp.path(), state, [], LIST)?.is_empty()
+    }
+}
 
-        // Nor does what was found for Play ahead of time.
-        let body = ResolveRequest { media_id: "heat", episode_id: .None, imdb_id: .None, kind: .None, season: .None, episode: .None }
-        let wanted = what_to_find(mut store, body)?
-        let key = warm_key(wanted, body.client_caps)
-        let ready = titled(true, "a")
-        ready.url = std.Redacted.new(old.clone())
-        state.warmer.shelf.with { mut shelf => shelf.entries.push(Warm { key: key.clone(), title: title_key(wanted), streams: [ready.clone()], source_errors: [], since_ns: std.sys.Clock.now() }) }
-        assert links_of(temp.path(), state, says(new), "")? == [old.clone()]
-        assert links_of(temp.path(), state, says(new), ",\"fresh\":true")? == [new.clone()]
-        assert links_of(temp.path(), state, says(new), "")? == [new]
+test "a film whose link has expired gets a new one as soon as it is opened again" {
+    provide { Bench } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-list")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let state = State.new()
+        defer State.close(move state)
+        with_addon(temp.path())?
+        let (old, new) = ("https://cdn.test/heat?sig=old", "https://cdn.test/heat?sig=new")
+        assert links_of(temp.path(), state, says(old), LIST)? == [old.clone()]
+        // The link was kept, and its server refuses it. Only the player hears that.
+        assert links_of(temp.path(), state, says(new), LIST, true)? == [old]
+        assert links_of(temp.path(), state, says(new), LIST)? == [new.clone()]
+        assert links_of(temp.path(), state, [], LIST)? == [new]
     }
 }
 
@@ -301,97 +290,57 @@ test "a list with nothing at once that this client can play is soon asked for ag
     keep_new(warmer, "screen", all_of([av1.clone(), waiting]), keeno.core.models.ClientCaps { supports_av1: true, ..a_screen() }, 100)
     keep_new(warmer, "both", all_of([av1, titled(true, "c")]), phone, 100)
     assert find_list(warmer, "phone", 100 + PARTIAL_LIST_NS - 1) is .Some(_) && find_list(warmer, "phone", 100 + PARTIAL_LIST_NS) is .None
-    for key in ["screen", "both"] { assert find_list(warmer, key, 100 + WARM_NS - 1) is .Some(_) }
+    for key in ["screen", "both"] { assert find_list(warmer, key, 100 + LIST_NS - 1) is .Some(_) }
 }
 
-/// Copies both of `heat`'s streams, which their servers refuse, and returns what went wrong.
-priv fn copy_refused(dir: str, state: State, asked: std.sync.Shared<std.sync.Atomic<u64>>) -> str needs { Services } fails { http.RouteConflict, std.json.Bad, std.Malformed } {
-    provide { keeno.brain.server.ApiWorker(config_for(dir), state) } {
+/// Uses a stream from a kept list in one way, and returns the status of that. Fails an assertion unless
+/// `heat`'s lists go then, and another title's stays.
+priv fn use_link(server: http.TestServer, state: State, asked: std.sync.Shared<std.sync.Atomic<u64>>, source: str, path: str) -> u16 needs { http.Exchange, std.sys.Clock } fails { std.json.Bad, std.Malformed } {
+    assert list_of(server).status == 200
+    let count = count_of(asked)
+    let found = list_of(server).json<ResolveReply>()?.streams.find({ s => s.source == source })
+    assert found is .Some(_) && count_of(asked) == count
+    keep_new(state.warmer, "other", all_of([titled(true, "a")]), a_screen(), std.sys.Clock.now())
+    let token = if found is .Some(s) { s.token.clone() } else { "" }
+    let status = if path.is_empty() { server.get("/api/v1/streams/play/$token").status } else { post(server, path, "{\"stream_token\":\"$token\"}").status }
+    assert find_list(state.warmer, "other", std.sys.Clock.now()) is .Some(_)
+    let before = count_of(asked)
+    assert list_of(server).status == 200 && count_of(asked) == before + 2
+    status
+}
+
+/// [[use_link]] in every way there is, or for a torrent that TorBox doesn't have any more.
+priv fn use_links(config: Config, state: State, asked: std.sync.Shared<std.sync.Atomic<u64>>, is_gone: bool) -> Vec<u16> needs { Services } fails { http.RouteConflict, std.json.Bad, std.Malformed } {
+    provide { keeno.brain.server.ApiWorker(config, state) } {
         provide { keeno.brain.server.ApiExchange } {
             let server = http.TestServer.new(keeno.brain.server.http_config())?
-            for source in ["stremio_addon", "torbox"] {
-                let found = list_of(server).json<ResolveReply>()?.streams
-                let count = count_of(asked)
-                if list_of(server).status != 200 || count_of(asked) != count { return "$source: the list wasn't kept" }
-                let token = (found.find({ s => s.source == source }) ?? return "$source: no stream").token.clone()
-                let ready = titled(true, "a")
-                ready.url = std.Redacted.new(CDN.clone())
-                ready.info_hash = .Some(HASH.clone())
-                state.warmer.shelf.with { mut shelf => shelf.entries.push(Warm { key: "warm", title: "warm", streams: [ready.clone()], source_errors: [], since_ns: std.sys.Clock.now() }) }
-                keep_new(state.warmer, "other", all_of([titled(true, "a longer one: $CDN&more $HASH")]), a_screen(), std.sys.Clock.now())
-                let res = post(server, "/api/v1/cache", "{\"stream_token\":\"$token\"}")
-                let told = res.body_text() ?? ""
-                if res.status != 502 || told.contains("cdn.test") || told.contains("store.test") { return "$source: ${res.status}" }
-                let before = count_of(asked)
-                if find_warm(state.warmer, "warm", std.sys.Clock.now()) is .Some(_) { return "$source: Play would still use it" }
-                if find_list(state.warmer, "other", std.sys.Clock.now()) is .None { return "$source: another list went too" }
-                if list_of(server).status != 200 || count_of(asked) != before + 2 { return "$source: the sources weren't asked again" }
-            }
-            // TorBox is asked for a new link as well.
-            if state.offers.with({ offers => offers.any({ o => o.link is .Some(_) }) }) { return "the refused link is still used" }
-            ""
+            assert post(server, "/api/v1/sources", "{\"kind\":\"torbox\",\"name\":\"TorBox\",\"config\":{\"api_key\":\"$TORBOX_KEY\"}}").status == 201
+            let ways: Vec<(str, str)> = [("torbox", "")]
+            if !is_gone { ways.append_cloned([("stremio_addon", ""), ("stremio_addon", "/api/v1/hls/start"), ("stremio_addon", "/api/v1/cache"), ("torbox", "")]) }
+            let out: Vec<u16> = []
+            for (source, path) in ways { out.push(use_link(server, state, asked, source, path)?) }
+            out
         }
     }
 }
 
-test "a list goes when a stream's address in it is refused" {
-    for status in [403u16, 404, 410] {
+test "a title's lists go when one of its links is used, whatever for" {
+    // TorBox has the film, and then has dropped it from the account.
+    for is_gone in [false, true] {
         let asked = std.sync.Shared.new_atomic<u64>(0)
         defer std.sync.Shared.release_atomic(move asked)
-        let refused = [keeno.net.Canned { url: url.clone(), response: keeno.net.Response { status, body: [] } } for url in [CDN.clone(), "https://store.test/heat.mkv"]]
-        provide { Bench, TimedHttps(counted(refused), asked.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let gone = page("https://api.torbox.app/v1/api/torrents/mylist", "{\"success\":true,\"data\":[]}")
+        provide { Bench, TimedHttps(counted(if is_gone { [gone] } else { [] }), asked.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
             let temp = std.r#test.TempDir.with_prefix("keeno-list")?
             defer std.r#test.TempDir.close_quiet(move temp)
             seed(temp.path())?
-            {
-                let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
-                defer keeno.store.Store.close(move store)
-                store.upsert_source(addon_at("addon.test"))?
-                store.upsert_source(keeno.store.Source {
-                    id: "torbox", kind: .TorBox, name: "TorBox", config_json: std.Redacted.new("{\"api_key\":\"$TORBOX_KEY\"}"), enabled: true, priority: 2, created_at: 1
-                })?
-            }
+            with_addon(temp.path())?
             let state = State.new()
             defer State.close(move state)
-            let stop = std.sync.WaitFlag.new()
-            defer std.sync.WaitFlag.close(move stop)
-            let config = config_for(temp.path())
-            let problem = scope {
-                let copying = fork { run_copier(config, state, stop) }
-                let result: Option<str> = try copy_refused(temp.path(), state, asked)
-                stop.notify_all()
-                let _ = (move copying).join()
-                result
-            }
-            assert problem == .Some("")
-        }
-    }
-}
-
-test "a list goes when ffmpeg can't open a stream in it" {
-    let asked = std.sync.Shared.new_atomic<u64>(0)
-    defer std.sync.Shared.release_atomic(move asked)
-    provide { Bench, TimedHttps(counted([]), asked.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
-        let temp = std.r#test.TempDir.with_prefix("keeno-list")?
-        defer std.r#test.TempDir.close_quiet(move temp)
-        seed(temp.path())?
-        // Takes the address, and gives up on it as `ffmpeg` does.
-        let program = std.path.join(temp.path(), "ffmpeg")
-        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(program), .CreateNew, 0o700)?
-        let written = try std.sys.Fs.write_all(file, std.bytes.of_str("#!/bin/sh\ncat >/dev/null\nexit 1\n"))
-        std.sys.Fs.close(move file)?
-        assert written.is_ok()
-        provide { Api(Config { ffmpeg: program, ..config_for(temp.path()) }) } {
-            provide { keeno.brain.server.ApiExchange } {
-                let server = http.TestServer.new(keeno.brain.server.http_config())?
-                let _ = add_addon(server)?
-                let found = list_of(server).json<ResolveReply>()?.streams.find({ s => s.watch_here_ready }) ?? fail std.NotFound {}
-                let made = post(server, "/api/v1/hls/start", "{\"stream_token\":\"${found.token}\"}").json<HlsReply>()?
-                let count = count_of(asked)
-                assert list_of(server).status == 200 && count_of(asked) == count
-                assert playlist_of(server, made.playlist)? == "status 422"
-                assert list_of(server).status == 200 && count_of(asked) > count
-            }
+            // Copies wait for a copier that doesn't come, and `ffmpeg` isn't there.
+            let ways = use_links(Config { ffmpeg: "/nowhere/ffmpeg", ..config_for(temp.path()) }, state, asked, is_gone)?
+            // The last seeks on in a film that plays, whose TorBox link is known.
+            assert ways == (if is_gone { [409u16] } else { [302u16, 302, 503, 202, 302] })
         }
     }
 }

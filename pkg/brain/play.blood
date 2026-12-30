@@ -23,7 +23,7 @@ priv fn play_stream(config: Config, state: State, meta: http.RequestMeta, req: h
     let token = path_param(req, 0)?
     let offer = find_offer(state, token, std.sys.Clock.now())?
     let answer = match offered(offer.stream) {
-        .Address(address) => redirect(address)
+        .Address(address) => { let_go(state.warmer, offer.sought); redirect(address) }
         .Torrent(hash) => redirect(torrent_link(config, state, offer, hash)?)
         .LocalFile(id) => {
             let store = keeno.store.Store.open(keeno.store.db_path(config.data_dir))?
@@ -63,11 +63,12 @@ priv fn note_cache_use(config: Config, id: str) needs { std.sys.Clock, std.sys.F
     }
 }
 
-/// A direct link to the torrent's file, from TorBox.
+/// A direct link to the torrent's file, from TorBox. Lets go of the title's lists, also when there is none:
+/// the next list says what TorBox has by then.
 priv fn torrent_link(config: Config, state: State, offer: Offer, hash: str) -> std.Redacted<str> needs { keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    defer let_go(state.warmer, offer.sought)
     let now = std.sys.Clock.now()
     let edits = state.source_changes.load(.Acquire)
-    let refusals = state.warmer.shelf.with { shelf => shelf.refusals }
     if offer.link is .Some(link) && link.since_ns + LINK_NS > now { return link.address.clone() }
     let torbox = {
         let store = keeno.store.Store.open(keeno.store.db_path(config.data_dir))?
@@ -75,20 +76,12 @@ priv fn torrent_link(config: Config, state: State, offer: Offer, hash: str) -> s
         stream_sources(mut store)?.torbox ?? fail missing("stream")
     }
     let address = ask_torbox(torbox, hash, offer) catch {
-        problem => {
-            // The next list says what TorBox has by then.
-            forget_refused(state, std.Redacted.new(hash.clone()))
-            fail match problem {
-                .NotThere => Refusal { status: 409, message: "that film isn't in your TorBox library" }
-                .Failed => Refusal { status: 502, message: "TorBox didn't give a link" }
-            }
-        }
+        TorBoxProblem.NotThere => fail Refusal { status: 409, message: "that film isn't in your TorBox library" }
+        TorBoxProblem.Failed => fail Refusal { status: 502, message: "TorBox didn't give a link" }
     }
     state.offers.with { mut offers =>
         // The account may have been switched off while it was asked.
         if state.source_changes.load(.Acquire) != edits { return }
-        // So may this very link, and its server have refused it.
-        if state.warmer.shelf.with({ shelf => shelf.refusals }) != refusals { return }
         for o in mut offers { if o.token == offer.token { o.link = .Some(Link { address: address.clone(), since_ns: now }) } }
     }
     address

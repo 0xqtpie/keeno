@@ -18,8 +18,7 @@ pub enum BrainAsk {
     /// `quick` settles for the first version that starts at once, to play it: `gen` is
     /// `AppState.play_gen`. Otherwise every source answers, for the dossier `gen` names.
     /// `caps` says what this Mac's screen can show, and `profile_id` whose languages count.
-    /// `fresh` has every source asked again, whatever the brain kept.
-    Streams { media_id: str, episode_id: Option<str>, quick: bool, gen: u64, kind: str = "", caps: keeno.core.models.ClientCaps = keeno.core.models.ClientCaps.dell_sdr(), profile_id: str = "", fresh: bool = false }
+    Streams { media_id: str, episode_id: Option<str>, quick: bool, gen: u64, kind: str = "", caps: keeno.core.models.ClientCaps = keeno.core.models.ClientCaps.dell_sdr(), profile_id: str = "" }
     /// Looks for titles in the library and the whole online catalog. `gen` is `AppState.search_gen`.
     Search { query: str, gen: u64 }
     /// The same for the grid, with as many as it has room for. `gen` is `DiscoverState.gen`, as below.
@@ -62,8 +61,7 @@ pub enum BrainReply {
     Channels { profile_id: str, channels: Vec<ChannelItem> }
     /// `seasons` leaves out specials, which `episodes` has as season 0.
     Media { film: FilmCard, seasons: Vec<u32>, ratings: Vec<Rating>, gen: u64, episodes: Vec<EpisodeItem> = [] }
-    /// `fresh` as it was asked.
-    Streams { media_id: str, episode_id: Option<str>, streams: Vec<StreamOption>, quick: bool, gen: u64, fresh: bool = false }
+    Streams { media_id: str, episode_id: Option<str>, streams: Vec<StreamOption>, quick: bool, gen: u64 }
     /// `note` says why something may be missing.
     Found { films: Vec<FilmCard>, note: str, gen: u64 }
     FoundAll { films: Vec<FilmCard>, note: str, gen: u64 }
@@ -91,8 +89,6 @@ pub enum BrainError {
     Away
     /// The brain said no, and why.
     Refused { reason: str }
-    /// The brain is from before `BrainAsk.Streams.fresh`.
-    NoFresh
     /// The answer made no sense, as from another server or another version.
     Garbled
 }
@@ -101,7 +97,6 @@ pub fn BrainError.message(e: BrainError) -> str {
     match e {
         .Away => "No keeno-brain answered at this address."
         .Refused { reason } => reason.clone()
-        .NoFresh => "This keeno-brain is older than the app."
         .Garbled => "This address answers, but not like the keeno-brain this app knows."
     }
 }
@@ -285,9 +280,6 @@ priv struct ResolveWire {
     client_caps: CapsWire
     @std.Json(omit_empty)
     profile_id: Option<str>
-    /// Left out unless it is true: a brain from before it refuses a request that has it.
-    @std.Json(omit_empty)
-    fresh: Option<bool>
 }
 
 /// `keeno.core.models.ClientCaps` as the brain reads it.
@@ -413,9 +405,6 @@ const SOURCES_MS: u32 = 25_000
 /// A first sync looks up a whole library.
 const SYNC_MS: u32 = 1_800_000
 
-/// What a brain that doesn't know `fresh` says of a request that has it, with status 400.
-const NO_FRESH: str = "the body is not valid: `fresh` should be a known field"
-
 priv fn exchange(req: keeno.net.Request) -> Vec<u8> needs { keeno.net.HttpsClient } fails { BrainError } {
     let sent = try keeno.net.HttpsClient.send(req)
     let .Ok(res) = sent else { fail BrainError.Away }
@@ -423,7 +412,6 @@ priv fn exchange(req: keeno.net.Request) -> Vec<u8> needs { keeno.net.HttpsClien
     let told = std.json.decode_bytes<ErrorWire>(res.body) ?? fail BrainError.Garbled
     // One line at most, whatever the server sent.
     let reason = std.text.replace(told.error, "\n", " ")
-    if res.status == 400 && reason == NO_FRESH { fail BrainError.NoFresh }
     if reason.is_empty() || reason.len() > 200 { fail BrainError.Garbled }
     fail BrainError.Refused { reason }
 }
@@ -476,16 +464,6 @@ fn BrainAsk.gen_of(a: BrainAsk) -> u64 {
     match a { .Media { gen, .. } => gen, .Streams { gen, .. } => gen, .Search { gen, .. } => gen, .SearchAll { gen, .. } => gen, .Discover { gen, .. } => gen, .Next { gen, .. } => gen, .Cache { gen, .. } => gen, .CheckCache { gen, .. } => gen, .OpenRoom { gen, .. } => gen, _ => 0 }
 }
 
-/// The same question, for versions the brain hasn't kept from before.
-fn BrainAsk.renewed(a: BrainAsk) -> BrainAsk {
-    match a {
-        .Streams { media_id, episode_id, quick, gen, kind, caps, profile_id, .. } => .Streams {
-            media_id: media_id.clone(), episode_id: episode_id.clone(), quick, gen, kind: kind.clone(), caps, profile_id: profile_id.clone(), fresh: true
-        }
-        _ => a.clone()
-    }
-}
-
 /// Asks the brain at `base`. A failure is an answer too.
 pub fn ask_brain(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsClient, std.sys.Random } {
     match try answer(base, a) {
@@ -527,15 +505,11 @@ priv fn answer(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsClie
             let w = std.json.decode_bytes<PageWire>(get_within(base, path, SEARCH_MS)?) ?? fail BrainError.Garbled
             .Page { films: [film_of(x) for x in w.items], more: w.has_more, note: w.note ?? "", skip, next: (w.next_skip ?? 0).to_u64(), gen }
         }
-        .Streams { media_id, episode_id, quick, gen, kind, caps, profile_id, fresh } => {
+        .Streams { media_id, episode_id, quick, gen, kind, caps, profile_id } => {
             let far = is_catalog_id(media_id) && !kind.is_empty()
-            let wire = ResolveWire { media_id: media_id.clone(), episode_id: episode_id.clone(), kind: if far { .Some(kind.clone()) } else { .None }, fast: quick, client_caps: CapsWire.of(caps), profile_id: known_id(profile_id), fresh: if fresh { .Some(true) } else { .None } }
-            let answered = try post(base, "streams/resolve", std.json.encode(wire), SOURCES_MS)
-            // Such a brain keeps no lists. Any other failure may pass, and asking one that does keep them
-            // without `fresh` would bring back what was no use.
-            if fresh && answered is .Err(.NoFresh) { answered = try post(base, "streams/resolve", std.json.encode(ResolveWire { fresh: .None, ..wire }), SOURCES_MS) }
-            let w = std.json.decode_bytes<StreamsWire>(answered?) ?? fail BrainError.Garbled
-            .Streams { media_id: media_id.clone(), episode_id: episode_id.clone(), streams: [stream_of(x) for x in w.streams], quick, gen, fresh }
+            let body = std.json.encode(ResolveWire { media_id: media_id.clone(), episode_id: episode_id.clone(), kind: if far { .Some(kind.clone()) } else { .None }, fast: quick, client_caps: CapsWire.of(caps), profile_id: known_id(profile_id) })
+            let w = std.json.decode_bytes<StreamsWire>(post(base, "streams/resolve", body, SOURCES_MS)?) ?? fail BrainError.Garbled
+            .Streams { media_id: media_id.clone(), episode_id: episode_id.clone(), streams: [stream_of(x) for x in w.streams], quick, gen }
         }
         .Next { channel_id, gen } => {
             let w = std.json.decode_bytes<OnAirWire>(post(base, "channels/${escaped(channel_id)}/next", std.json.encode(NextWire { count: 3 }), ANSWER_MS)?) ?? fail BrainError.Garbled
@@ -1016,11 +990,7 @@ fn AppState.heard(mut s: AppState, move reply: BrainReply, mut c: ui.Cmds<AppMsg
                 for i in 0..s.art.len() { if s.art[i].id == film.id && s.art[i].art.wide.is_none() { s.art[i].art.asked_wide = false } }
             }
         }
-        .Streams { media_id, episode_id, streams, quick, gen, fresh } => {
-            // Only now is it certain that the brain has let go of the links that failed.
-            if fresh && s.is_unplayable(media_id, episode_id) { s.unplayable = .None }
-            s.heard_streams(media_id, episode_id, streams, quick, gen, mut c)
-        }
+        .Streams { media_id, episode_id, streams, quick, gen } => s.heard_streams(media_id, episode_id, streams, quick, gen, mut c)
         .Found { films, note, gen } => {
             // Of a query typed since, there will be another answer.
             if s.search is .Some(o) && gen == s.search_gen { s.search = .Some(SearchOverlay { found: films, note, searching: false, ..o.clone() }) }

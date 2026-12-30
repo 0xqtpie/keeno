@@ -146,14 +146,15 @@ priv fn start_hls(config: Config, state: State, mut store: keeno.store.Store, re
 }
 
 priv fn offered_input(config: Config, state: State, mut store: keeno.store.Store, token: str) -> keeno.brain.hls.Input needs { std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
-    match offered(find_offer(state, token, std.sys.Clock.now())?.stream) {
+    let offer = find_offer(state, token, std.sys.Clock.now())?
+    match offered(offer.stream) {
         .LocalFile(id) => .File(checked_file(mut store, id)?)
         .Cached(id) => {
             let path = keeno.brain.ssd_cache.media_path(config.data_dir, id) ?? fail missing("stream")
             let _ = store.touch_cache_entry(id, now_ms())?
             .File(path)
         }
-        .Address(address) => .Address(address)
+        .Address(address) => { let_go(state.warmer, offer.sought); .Address(address) }
         .Torrent(_) | .Nowhere => fail Refusal { status: 409, message: "that stream can only be played through TorBox" }
     }
 }
@@ -205,11 +206,7 @@ priv fn get_hls_file(state: State, req: http.Request) -> http.Response needs { s
             .with_header("Cache-Control", if is_index { "no-store" } else { "private, max-age=3600" })
             .with_header("X-Content-Type-Options", "nosniff")
         .NotYet => error_reply(503, "the film isn't ready yet").with_header("Retry-After", "1")
-        .Failed => {
-            // `ffmpeg` doesn't say why, and its source may have refused the address.
-            if is_index && state.hls.address(id) is .Some(address) { forget_refused(state, address) }
-            fail Refusal { status: 422, message: "ffmpeg can't repackage that film" }
-        }
+        .Failed => fail Refusal { status: 422, message: "ffmpeg can't repackage that film" }
         .Missing => fail missing(if is_index { "session" } else { "segment" })
     }
 }
