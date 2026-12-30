@@ -34,6 +34,9 @@ priv const LIST_WAIT_MS: u32 = 2_000
 /// most six connections to one host, so with more than three some would time out waiting for a turn.
 priv const MAX_WAITING: u64 = 3
 
+/// How long one more request, a page of Discover, may wait for its turn. Searches mostly end sooner.
+priv const TURN_WAIT_MS: i64 = 1_000
+
 /// How long to do without those lists after one kept somebody waiting for nothing: 15 seconds. It is
 /// also how long searching again may not help yet, so it is short.
 priv const PAUSE_NS: u64 = 15_000_000_000
@@ -76,6 +79,8 @@ pub struct Catalog {
     priv searches: std.sync.Mutex<Vec<cache.Cache<str, CatalogHits>>>
     /// A permit for each request that may wait for a list.
     priv waiting: std.sync.Semaphore
+    /// A permit for the one request that may wait for such a permit.
+    priv next: std.sync.Semaphore
     /// Holds a permit when [[run_catalog]] should look now.
     priv wanted: std.sync.Semaphore
     /// Requests for the same thing at the same time ask once.
@@ -86,13 +91,13 @@ pub fn Catalog.new() -> Catalog {
     Catalog {
         popular: std.sync.Mutex.new(Popular {}), known: std.sync.Mutex.new<Map<str, Glimpse>>([])
         misses: std.sync.Mutex.new<Map<str, u64>>([]), hydrated: std.sync.Mutex.new<Map<str, u64>>([])
-        pages: std.sync.Mutex.new(new_pages()), searches: std.sync.Mutex.new(new_searches()), waiting: std.sync.Semaphore.new(MAX_WAITING)
+        pages: std.sync.Mutex.new(new_pages()), searches: std.sync.Mutex.new(new_searches()), waiting: std.sync.Semaphore.new(MAX_WAITING), next: std.sync.Semaphore.new(1)
         wanted: std.sync.Semaphore.new(0), flights: std.sync.SingleFlight.new()
     }
 }
 
 pub fn Catalog.close(move catalog: Catalog) {
-    let Catalog { popular, known, misses, hydrated, pages, searches, waiting: _, wanted: _, flights } = move catalog
+    let Catalog { popular, known, misses, hydrated, pages, searches, waiting: _, next: _, wanted: _, flights } = move catalog
     let _ = std.sync.Mutex.into_inner(move popular)
     let _ = std.sync.Mutex.into_inner(move known)
     let _ = std.sync.Mutex.into_inner(move misses)
@@ -142,17 +147,33 @@ fn list_config(config: Config) -> keeno.net.cinemeta.CinemetaConfig {
     keeno.net.cinemeta.CinemetaConfig { timeout_ms: std.num.min(LIST_WAIT_MS, config.cinemeta.timeout_ms), ..config.cinemeta.clone() }
 }
 
-/// What `work` got from Cinemeta, and whether that is all of it. `.None` at once, without asking, while
-/// enough others wait or shortly after Cinemeta kept somebody waiting for nothing.
-fn ask_for_list<T>(state: State, work: () -> (T, bool)) -> Option<(T, bool)> needs { std.sys.Clock } {
-    let started = std.sys.Clock.now()
-    if state.catalog.is_missed(ONLINE, started) { return .None }
-    if !state.catalog.waiting.try_acquire_one() { return .None }
+/// What `work` got from Cinemeta. `.None` without asking while enough others wait, or shortly after
+/// Cinemeta kept somebody waiting for nothing. With `is_patient`, one request at a time waits a moment
+/// for its turn.
+fn ask_for_list<T>(state: State, is_patient: bool, work: () -> T) -> Option<T> needs { std.sys.Clock } {
+    if state.catalog.is_missed(ONLINE, std.sys.Clock.now()) || !state.catalog.take_turn(is_patient) { return .None }
     defer state.catalog.waiting.release(1)
-    let (found, is_whole) = work()
+    // Cinemeta may have failed the one before.
+    if state.catalog.is_missed(ONLINE, std.sys.Clock.now()) { return .None }
+    .Some(work())
+}
+
+/// Takes a permit to wait for a list, if there is one.
+priv fn Catalog.take_turn(catalog: Catalog, is_patient: bool) -> bool {
+    if catalog.waiting.try_acquire_one() { return true }
+    if !is_patient || !catalog.next.try_acquire_one() { return false }
+    defer catalog.next.release(1)
+    catalog.waiting.acquire_timeout(1, std.time.millis(TURN_WAIT_MS))
+}
+
+/// What one `request` for a list got. If it failed and took its time, [[ask_for_list]] pauses. Others
+/// that ran beside it don't count: a slow answer is an answer.
+fn time_request(state: State, request: () -> Option<Vec<keeno.net.cinemeta.CinemetaMeta>>) -> Option<Vec<keeno.net.cinemeta.CinemetaMeta>> needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let titles = request()
     let now = std.sys.Clock.now()
-    if !is_whole && now - started >= QUICK_NS { state.catalog.miss(ONLINE, now + PAUSE_NS) }
-    .Some((found, is_whole))
+    if titles is .None && now - started >= QUICK_NS { state.catalog.miss(ONLINE, now + PAUSE_NS) }
+    titles
 }
 
 // ---------------------------------------------------------------- ids

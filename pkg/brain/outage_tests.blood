@@ -5,6 +5,8 @@ namespace keeno.brain.api
 priv const ANSWERS: u64 = 0
 priv const REFUSES: u64 = 1
 priv const HANGS: u64 = 2
+/// Films take longer than a quick failure, and series fail at once.
+priv const LIMPS: u64 = 3
 
 /// A Cinemeta that finds one film and one series whatever it is asked, or fails as `mode` says. When it
 /// hangs, a request takes as long as it allows. `sent` counts requests.
@@ -18,6 +20,10 @@ priv layer Moody(move mode: std.sync.Shared<std.sync.Atomic<u64>>, move sent: st
             fail .TimedOut
         }
         let is_film = std.Redacted.expose(req.url).contains("/movie/")
+        if now == LIMPS {
+            if !is_film { return keeno.net.Response { status: 503, body: [] } }
+            let _ = try std.tasks.sleep(std.time.millis(550))
+        }
         let found = if is_film { "{\"id\":\"tt0093164\",\"name\":\"Heat\"}" } else { "{\"id\":\"tt5344508\",\"name\":\"Heat Wave\"}" }
         keeno.net.Response { status: 200, body: std.bytes.of_str("{\"metas\":[$found]}") }
     }
@@ -60,6 +66,13 @@ priv fn go_through_an_outage(config: Config, state: State, mode: std.sync.Shared
             mode.with { m => m.store(ANSWERS, .Relaxed) }
             assert search_for(server, "hea")? == (true, true)
 
+            // A quick failure beside a slow answer isn't a silence either.
+            mode.with { m => m.store(LIMPS, .Relaxed) }
+            let half = server.get("/api/v1/search?q=hat").json<SearchReply>()?
+            assert ids_of(half.results) == ["imdb:tt0093164"] && half.note is .Some(_)
+            mode.with { m => m.store(ANSWERS, .Relaxed) }
+            assert server.get("/api/v1/search?q=hat").json<SearchReply>()?.note is .None
+
             // After a silence nobody asks for a while, neither for a search nor for a page.
             mode.with { m => m.store(HANGS, .Relaxed) }
             assert search_for(server, "he")? == (true, false)
@@ -94,10 +107,15 @@ test "an outage costs one search its wait, and searching again afterwards finds 
     }
 }
 
-/// What came of asking for a list that takes `ms` and then is there or isn't. `.None` if nobody asked.
-priv fn after_waiting(state: State, ms: i64, is_whole: bool) -> Option<bool> needs { std.sys.Clock } {
-    let (_, came) = ask_for_list(state, { => std.sys.Clock.sleep(std.time.millis(ms)); (ms, is_whole) }) ?? return .None
-    .Some(came)
+/// Whether a list came that takes `ms` and then is there or isn't. `.None` if nobody asked.
+priv fn after_waiting(state: State, ms: i64, is_there: bool) -> Option<bool> needs { std.sys.Clock } {
+    ask_for_list(state, false, { =>
+        let titles = time_request(state, { =>
+            std.sys.Clock.sleep(std.time.millis(ms))
+            if is_there { .Some([]) } else { .None }
+        })
+        titles is .Some(_)
+    })
 }
 
 test "the pause follows a long wait for nothing, and ends by itself after 15 seconds" {
@@ -172,5 +190,48 @@ test "searches that wait for a silent Cinemeta leave workers for Home" {
             match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => "the client task died" }
         }
         assert outcome == "ok"
+    }
+}
+
+/// Discover and a search while every permit is taken. One comes back after `back_ms`, if that isn't 0.
+priv fn ask_when_busy(config: Config, state: State, back_ms: i64) needs { Services } fails { std.Malformed, std.json.Bad, http.RouteConflict } {
+    provide { ApiOver(config, state) } {
+        provide { keeno.brain.server.ApiExchange } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            state.catalog.waiting.acquire(MAX_WAITING)
+            // A search doesn't wait for its turn, and only one page does.
+            state.catalog.next.acquire(1)
+            let started = std.sys.Clock.now()
+            assert search_for(server, "heat")? == (true, false) && ids_of(discover(server, "")?.items) == ["heat", "mood"]
+            assert std.sys.Clock.now() - started < 1_000_000_000
+            state.catalog.next.release(1)
+            let page = scope {
+                let giving_back = fork { if back_ms > 0 { std.sys.Clock.sleep(std.time.millis(back_ms)); state.catalog.waiting.release(1) } }
+                let page: Option<DiscoverReply> = try discover(server, "")
+                (move giving_back).join_ok()
+                page
+            }
+            let .Some(came) = page else { assert false; return }
+            if back_ms > 0 { assert came.note is .None && ids_of(came.items) == ["imdb:tt0093164"] } else { assert came.note is .Some(_) && ids_of(came.items) == ["heat", "mood"] }
+            // Every permit is given back.
+            assert state.catalog.next.available_permits() == 1 && state.catalog.waiting.available_permits() == (if back_ms > 0 { 1 } else { 0 })
+        }
+    }
+}
+
+test "a page of Discover waits a moment for searches to end, and then does without" {
+    let mode = std.sync.Shared.new_atomic<u64>(ANSWERS)
+    defer std.sync.Shared.release_atomic(move mode)
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    provide { Bench, Moody(mode.share(), sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-outage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        for back_ms in [200i64, 0] {
+            let state = State.new()
+            defer State.close(move state)
+            ask_when_busy(online(temp.path()), state, back_ms)?
+        }
     }
 }

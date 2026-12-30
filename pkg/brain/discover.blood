@@ -120,23 +120,23 @@ priv fn find_page(
     if !config.enable_cinemeta { return .None }
     let key = "${media_kind_name(kind)}/$catalog/${genre ?? ""}/$skip/$limit"
     if state.catalog.kept_page(key, std.sys.Clock.now()) is .Some(page) { return .Some(page) }
-    let (page, is_whole) = ask_for_list(state, { => fetch_page(list_config(config), kind, catalog, genre, skip, limit) }) ?? return .None
+    let (page, is_whole) = ask_for_list(state, true, { => fetch_page(state, list_config(config), kind, catalog, genre, skip, limit) }) ?? return .None
     if is_whole && page is .Some(p) { state.catalog.keep_page(key, p, std.sys.Clock.now()) }
     page
 }
 
 /// A page from Cinemeta, and whether it came whole.
 priv fn fetch_page(
-    cinemeta: keeno.net.cinemeta.CinemetaConfig, kind: keeno.core.MediaKind, catalog: str, genre: Option<str>, skip: u64, limit: u64
-) -> (Option<DiscoverPage>, bool) needs { keeno.net.HttpsClient } {
-    let titles = match try keeno.net.cinemeta.fetch_catalog_page(cinemeta, kind, catalog, genre, skip.to_u32(), limit) { .Ok(found) => found.clone(), .Err(_) => return (.None, false) }
+    state: State, cinemeta: keeno.net.cinemeta.CinemetaConfig, kind: keeno.core.MediaKind, catalog: str, genre: Option<str>, skip: u64, limit: u64
+) -> (Option<DiscoverPage>, bool) needs { keeno.net.HttpsClient, std.sys.Clock } {
+    let titles = time_request(state, { => fetch_part(cinemeta, kind, catalog, genre, skip, limit) }) ?? return (.None, false)
     let is_whole = true
     let consumed = titles.len()
     let next = skip + consumed
     if titles.len() >= FULL_PAGE && titles.len() < limit && next <= std.u32.MAX.to_u64() {
         // One answer is shorter than the page asked for, and the client goes on after the whole page.
-        match try keeno.net.cinemeta.fetch_catalog_page(cinemeta, kind, catalog, genre, next.to_u32(), limit) {
-            .Ok(more) => {
+        match time_request(state, { => fetch_part(cinemeta, kind, catalog, genre, next, limit) }) {
+            .Some(more) => {
                 let seen: Set<str> = []
                 for t in titles { seen.insert(t.imdb_id.clone()) }
                 for t in more {
@@ -145,8 +145,15 @@ priv fn fetch_page(
                     if seen.insert(t.imdb_id.clone()) { titles.push(t.clone()) }
                 }
             }
-            .Err(_) => { is_whole = false }
+            .None => { is_whole = false }
         }
     }
     (.Some(DiscoverPage { has_more: titles.len() >= limit || !is_whole, titles, consumed }), is_whole)
+}
+
+/// The titles in one answer, or `.None` without one.
+priv fn fetch_part(
+    cinemeta: keeno.net.cinemeta.CinemetaConfig, kind: keeno.core.MediaKind, catalog: str, genre: Option<str>, skip: u64, limit: u64
+) -> Option<Vec<keeno.net.cinemeta.CinemetaMeta>> needs { keeno.net.HttpsClient } {
+    match try keeno.net.cinemeta.fetch_catalog_page(cinemeta, kind, catalog, genre, skip.to_u32(), limit) { .Ok(titles) => .Some(titles), .Err(_) => .None }
 }
