@@ -33,7 +33,8 @@ priv struct ResolveRequest {
     episode: Option<u32>
     client_caps: CapsBody = CapsBody {}
     /// Answer as soon as one stream can start at once in the client's full resolution, for pressing
-    /// Play. Send false to hear from every source, for a list to choose from.
+    /// Play. Send false to hear from every source, for a list to choose from. That is kept for up to
+    /// five minutes, unless a source changes.
     fast: bool = true
     /// Whose taste in languages counts. Left out, titles are wanted in their original language.
     profile_id: Option<str> = .None
@@ -161,10 +162,13 @@ priv struct Found {
 }
 
 /// Asks the disks, the SSD cache and the sources. With `fast`, a copy in the cache or streams found
-/// ahead of time answer without asking a source again.
+/// ahead of time answer without asking a source again. Without it, only a full list from the same
+/// sources a short while ago does.
 priv fn find_streams(config: Config, state: State, mut store: keeno.store.Store, body: ResolveRequest, wanted: Wanted) -> Found needs {
     keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
 } fails { keeno.store.Error } {
+    // Read before the sources are, so that an edit in between is noticed.
+    let generation = state.warmer.shelf.with { shelf => shelf.generation }
     let title = title_wanted(mut store, body, wanted)?
     let files = playable_files(mut store, body, wanted, title.episode_id)?
     let sources = stream_sources(mut store)?
@@ -173,22 +177,23 @@ priv fn find_streams(config: Config, state: State, mut store: keeno.store.Store,
     let local = cached_streams(config, mut store, title)?
     let has_copy = keeno.core.ranker.pick_best([s.candidate.clone() for s in local], caps) is .Some(_)
     for f in files { local.push(local_stream(f)) }
-    if body.fast {
-        let warm = find_warm(state.warmer, warm_key(wanted, body.client_caps), std.sys.Clock.now())
+    let key = if body.fast { warm_key(wanted, body.client_caps) } else { list_key(wanted, body.client_caps, sources) }
+    let now = std.sys.Clock.now()
+    let warm = if body.fast { find_warm(state.warmer, key, now) } else { find_list(state.warmer, key, now) }
+    if warm is .Some(_) || (body.fast && has_copy) {
         if warm is .Some(w) { local.append_cloned(w.streams) }
-        if warm is .Some(_) || has_copy {
-            // Only ranks them, since nobody is asked.
-            let ranked = state.races.race_to_play([], .None, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps)
-            if warm is .Some(w) { ranked.source_errors = w.source_errors.clone() }
-            copies_first(mut ranked.streams, caps)
-            return Found { result: ranked, title, files, problems: sources.problems.clone() }
-        }
+        // Only ranks them, since nobody is asked.
+        let ranked = state.races.race_to_play([], .None, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps)
+        if warm is .Some(w) { ranked.source_errors = w.source_errors.clone() }
+        copies_first(mut ranked.streams, caps)
+        return Found { result: ranked, title, files, problems: sources.problems.clone() }
     }
     let result = if body.fast {
         state.races.race_to_play(sources.addons, sources.torbox, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps)
     } else {
         state.races.race_sources(sources.addons, sources.torbox, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps)
     }
+    if !body.fast { keep_list(state.warmer, key, result, generation, std.sys.Clock.now()) }
     // One episode in 4K says little about a whole series.
     if wanted.kind == .Movie && !sources.addons.is_empty() {
         // The streams matter more than the note, so a busy library only costs the note.
