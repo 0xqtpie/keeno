@@ -4,7 +4,7 @@ namespace keeno.brain.api
 /// How the made-up Cinemeta behaves.
 priv const ANSWERS: u64 = 0
 priv const REFUSES: u64 = 1
-priv const HANGS: u64 = 2
+priv const SILENT: u64 = 2
 /// Films take longer than a quick failure, and series fail at once.
 priv const LIMPS: u64 = 3
 /// Every answer takes 0.8 seconds.
@@ -17,7 +17,7 @@ priv layer Moody(move mode: std.sync.Shared<std.sync.Atomic<u64>>, move sent: st
         sent.with { n => n.fetch_add(1, .Relaxed) }
         let now = mode.with { m => m.load(.Relaxed) }
         if now == REFUSES { fail .Unreachable }
-        if now == HANGS {
+        if now == SILENT {
             let _ = try std.tasks.sleep(std.time.millis(req.timeout_ms.to_i64()))
             fail .TimedOut
         }
@@ -33,8 +33,8 @@ priv layer Moody(move mode: std.sync.Shared<std.sync.Atomic<u64>>, move sent: st
 }
 
 /// With a wait just long enough to count as one.
-priv fn impatient(dir: str, timeout_ms: u32) -> Config needs { std.sys.Clock } {
-    Config { cinemeta: keeno.net.cinemeta.CinemetaConfig { timeout_ms }, ..online(dir) }
+priv fn impatient(config: Config, timeout_ms: u32) -> Config {
+    Config { cinemeta: keeno.net.cinemeta.CinemetaConfig { timeout_ms }, ..config.clone() }
 }
 
 priv layer ApiOver(config: Config, state: State): http.WorkerHandler needs { Services } {
@@ -77,7 +77,7 @@ priv fn go_through_an_outage(config: Config, state: State, mode: std.sync.Shared
             assert server.get("/api/v1/search?q=hat").json<SearchReply>()?.note is .None
 
             // After a silence nobody asks for a while, neither for a search nor for a page.
-            mode.with { m => m.store(HANGS, .Relaxed) }
+            mode.with { m => m.store(SILENT, .Relaxed) }
             assert search_for(server, "he")? == (true, false)
             let asked = count_of(sent)
             for query in ["he", "h", "eat"] { assert search_for(server, query)? == (true, false) }
@@ -106,7 +106,7 @@ test "an outage costs one search its wait, and searching again afterwards finds 
         seed(temp.path())?
         let state = State.new()
         defer State.close(move state)
-        go_through_an_outage(impatient(temp.path(), 600), state, mode, sent)?
+        go_through_an_outage(impatient(online(temp.path()), 600), state, mode, sent)?
     }
 }
 
@@ -215,7 +215,7 @@ priv fn ask_at_once(port: u16, path: str, first: str, second: str, third: str) -
 }
 
 test "searches that wait for a silent Cinemeta leave workers for Home" {
-    let mode = std.sync.Shared.new_atomic<u64>(HANGS)
+    let mode = std.sync.Shared.new_atomic<u64>(SILENT)
     defer std.sync.Shared.release_atomic(move mode)
     let sent = std.sync.Shared.new_atomic<u64>(0)
     defer std.sync.Shared.release_atomic(move sent)
@@ -230,7 +230,7 @@ test "searches that wait for a silent Cinemeta leave workers for Home" {
         let outcome: str = scope {
             let token = std.tasks.scope_token()
             let client = fork { let result = search_all_at_once(port, 1_500); std.tasks.CancelToken.cancel(token); result }
-            let _ = try (move bound).serve(impatient(temp.path(), 1_500), signals)
+            let _ = try (move bound).serve(impatient(online(temp.path()), 1_500), signals)
             match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => "the client task died" }
         }
         assert outcome == "ok"
@@ -261,7 +261,7 @@ test "a second person's searches and pages leave the first one's alone" {
                 std.tasks.CancelToken.cancel(token)
                 (searches, pages)
             }
-            let _ = try (move bound).serve(impatient(temp.path(), 3_000), signals)
+            let _ = try (move bound).serve(impatient(online(temp.path()), 3_000), signals)
             match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => (false, false) }
         }
         assert searches
