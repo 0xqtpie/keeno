@@ -185,6 +185,16 @@ fn AppState.look(mut s: AppState, scene: ui.Scene<AppMsg>, window: ui.Size, scre
 
 // ---------------------------------------------------------------- live
 
+/// Names this running app in every request, so that the brain can tell two people apart who search at
+/// the same time. The name is random and new at every start.
+layer NamedApp(name: str): keeno.net.HttpsClient needs { keeno.net.HttpsClient } {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        let named = req.clone()
+        named.headers.push(keeno.net.Header { name: "X-Keeno-App", value: std.Redacted.new(name.clone()) })
+        keeno.net.HttpsClient.send(named)?
+    }
+}
+
 /// Work for the background, and what comes back.
 /// `Hello` only leaves a connection open, and nothing comes back.
 enum Job { Ask { base: str, ask: BrainAsk }, Art { base: str, dir: Option<str>, want: ArtWant, wait: bool = false }, Hello { base: str } }
@@ -234,8 +244,13 @@ layer Apart: keeno.net.HttpsClient needs { keeno.net.HttpsClient } {
     }
 }
 
-fn work_apart(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) -> () needs { keeno.net.HttpsClient, std.sys.Fs, std.sys.Random } {
-    provide { Apart } { work(jobs, jobs, done) }
+fn work_apart(name: str, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) -> () needs { keeno.net.HttpsClient, std.sys.Fs, std.sys.Random } {
+    provide { NamedApp(name) } { provide { Apart } { work(jobs, jobs, done) } }
+}
+
+/// Works on questions to the brain in the name of the running app.
+fn answer_jobs(name: str, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) -> () needs { keeno.net.HttpsClient, std.sys.Fs, std.sys.Random } {
+    provide { NamedApp(name) } { work(jobs, jobs, done) }
 }
 
 /// A title to warm, at the brain of that moment.
@@ -270,13 +285,14 @@ pub fn run_app(brain_url: str, art_dir: Option<str>) -> u8 needs {
     // Without a bell phones can't reach the app, and everything else works.
     let bell: Option<std.os.Fd> = (try open_bell()).ok()
     let code: u8 = 0
+    let name = std.text.to_hex((try std.sys.Random.bytes(8)).ok() ?? [])
     // Three at once, so that a slow source doesn't hold up Home. Pictures have workers of their own:
     // Home's shelves want dozens, and a search or a dossier shouldn't queue behind them. So do the
     // pictures that the brain has to fetch first, or a slow picture host would hold up all the others.
     scope {
-        let a = fork { work(jobs, to_fetch, done) }
-        let b = fork { work(jobs, to_fetch, done) }
-        let c = fork { work(jobs, to_fetch, done) }
+        let a = fork { answer_jobs(name, jobs, done) }
+        let b = fork { answer_jobs(name, jobs, done) }
+        let c = fork { answer_jobs(name, jobs, done) }
         let d = fork { warm_up(warm) }
         let p = fork { work(pictures, to_fetch, done) }
         let q = fork { work(pictures, to_fetch, done) }
@@ -289,7 +305,7 @@ pub fn run_app(brain_url: str, art_dir: Option<str>) -> u8 needs {
         // What waits for addons and the online catalog has workers of its own as well: three pages
         // opened in a row would otherwise hold up everything else until the slowest addon answers.
         let lookups = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _i in 0..SLOW_AT_ONCE { lookups.push_linear(fork { work_apart(slow, done) }) }
+        for _i in 0..SLOW_AT_ONCE { lookups.push_linear(fork { work_apart(name, slow, done) }) }
         code = browse(brain_url, art_dir, jobs, pictures, done, warm, brains, orders, bell, slow)
         // Nobody waits for the rest: requests under way stop with the window.
         std.sync.Channel.close(jobs)

@@ -1,0 +1,270 @@
+/// Search and Discover while Cinemeta is slow, silent or away. Cinemeta is made up.
+namespace keeno.brain.api
+
+/// How the made-up Cinemeta behaves.
+priv const ANSWERS: u64 = 0
+priv const REFUSES: u64 = 1
+priv const HANGS: u64 = 2
+/// Films take longer than a quick failure, and series fail at once.
+priv const LIMPS: u64 = 3
+/// Every answer takes 0.8 seconds.
+priv const PLODS: u64 = 4
+
+/// A Cinemeta that finds one film and one series whatever it is asked, or fails as `mode` says. When it
+/// hangs, a request takes as long as it allows. `sent` counts requests.
+priv layer Moody(move mode: std.sync.Shared<std.sync.Atomic<u64>>, move sent: std.sync.Shared<std.sync.Atomic<u64>>): keeno.net.HttpsClient needs { std.tasks.Tasks } {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        sent.with { n => n.fetch_add(1, .Relaxed) }
+        let now = mode.with { m => m.load(.Relaxed) }
+        if now == REFUSES { fail .Unreachable }
+        if now == HANGS {
+            let _ = try std.tasks.sleep(std.time.millis(req.timeout_ms.to_i64()))
+            fail .TimedOut
+        }
+        if now == PLODS { std.tasks.sleep(std.time.millis(800)) catch { std.tasks.Cancelled {} => fail .TimedOut } }
+        let is_film = std.Redacted.expose(req.url).contains("/movie/")
+        if now == LIMPS {
+            if !is_film { return keeno.net.Response { status: 503, body: [] } }
+            let _ = try std.tasks.sleep(std.time.millis(550))
+        }
+        let found = if is_film { "{\"id\":\"tt0093164\",\"name\":\"Heat\"}" } else { "{\"id\":\"tt5344508\",\"name\":\"Heat Wave\"}" }
+        keeno.net.Response { status: 200, body: std.bytes.of_str("{\"metas\":[$found]}") }
+    }
+}
+
+/// With a wait just long enough to count as one.
+priv fn impatient(dir: str, timeout_ms: u32) -> Config needs { std.sys.Clock } {
+    Config { cinemeta: keeno.net.cinemeta.CinemetaConfig { timeout_ms }, ..online(dir) }
+}
+
+priv layer ApiOver(config: Config, state: State): http.WorkerHandler needs { Services } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        keeno.brain.server.reply_to(config, state, meta, req)
+    }
+}
+
+/// Whether a search has the library's film, and whether it has Cinemeta's too, without a note.
+priv fn search_for(server: http.TestServer, query: str) -> (bool, bool) needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    let found = server.get("/api/v1/search?q=$query").json<SearchReply>()?
+    let ids = [c.id.clone() for c in found.results]
+    assert ids.contains("imdb:tt0093164") == (found.note is .None)
+    (ids.contains("heat"), found.note is .None)
+}
+
+priv fn go_through_an_outage(config: Config, state: State, mode: std.sync.Shared<std.sync.Atomic<u64>>, sent: std.sync.Shared<std.sync.Atomic<u64>>) needs { Services } fails {
+    std.Malformed, std.json.Bad, http.RouteConflict
+} {
+    provide { ApiOver(config, state) } {
+        provide { keeno.brain.server.ApiExchange } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            // Asked once, and each kind by itself.
+            for _ in 0..3 { assert search_for(server, "heat")? == (true, true) }
+            assert count_of(sent) == 2
+            assert ids_of(server.get("/api/v1/search?q=heat&kind=series").json<SearchReply>()?.results) == ["imdb:tt5344508"] && count_of(sent) == 3
+
+            // A refusal costs nobody time, so every search asks, and the first one after it finds all.
+            mode.with { m => m.store(REFUSES, .Relaxed) }
+            for _ in 0..2 { assert search_for(server, "hea")? == (true, false) }
+            assert count_of(sent) == 7
+            mode.with { m => m.store(ANSWERS, .Relaxed) }
+            assert search_for(server, "hea")? == (true, true)
+
+            // A quick failure beside a slow answer isn't a silence either.
+            mode.with { m => m.store(LIMPS, .Relaxed) }
+            let half = server.get("/api/v1/search?q=hat").json<SearchReply>()?
+            assert ids_of(half.results) == ["imdb:tt0093164"] && half.note is .Some(_)
+            mode.with { m => m.store(ANSWERS, .Relaxed) }
+            assert server.get("/api/v1/search?q=hat").json<SearchReply>()?.note is .None
+
+            // After a silence nobody asks for a while, neither for a search nor for a page.
+            mode.with { m => m.store(HANGS, .Relaxed) }
+            assert search_for(server, "he")? == (true, false)
+            let asked = count_of(sent)
+            for query in ["he", "h", "eat"] { assert search_for(server, query)? == (true, false) }
+            let page = discover(server, "")?
+            assert ids_of(page.items) == ["heat", "mood"] && page.note is .Some(_) && count_of(sent) == asked
+            // What was found before is still there.
+            assert search_for(server, "heat")? == (true, true) && count_of(sent) == asked
+
+            // The same search finds everything once the pause is over.
+            mode.with { m => m.store(ANSWERS, .Relaxed) }
+            assert search_for(server, "he")? == (true, false)
+            state.catalog.miss(ONLINE, std.sys.Clock.now())
+            assert search_for(server, "he")? == (true, true) && discover(server, "")?.note is .None
+        }
+    }
+}
+
+test "an outage costs one search its wait, and searching again afterwards finds everything" {
+    let mode = std.sync.Shared.new_atomic<u64>(ANSWERS)
+    defer std.sync.Shared.release_atomic(move mode)
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    provide { Bench, Moody(mode.share(), sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-outage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let state = State.new()
+        defer State.close(move state)
+        go_through_an_outage(impatient(temp.path(), 600), state, mode, sent)?
+    }
+}
+
+/// Asks once, waits `ms`, and then has titles, or else `why` there are none. Whether they came, or
+/// `.None` if nobody asked.
+priv fn after_waiting(catalog: Catalog, ms: i64, why: Option<keeno.net.HttpsError>) -> Option<bool> needs { std.sys.Clock, std.tasks.Tasks } {
+    let place = catalog.take_place(catalog.searching, "ada") ?? return .None
+    defer leave_place(catalog.searching, place)
+    let titles = scope {
+        let token = std.tasks.scope_token()
+        catalog.ask(token, { =>
+            let _ = try std.tasks.sleep(std.time.millis(ms))
+            if why is .Some(error) { .Err(.Network { error }) } else { .Ok([]) }
+        })
+    }
+    .Some(titles is .Some(_))
+}
+
+test "the pause follows a silence alone, and ends 15 seconds after that began" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let catalog = Catalog.new()
+        defer Catalog.close(move catalog)
+        // One request got lost, but Cinemeta answered the one beside it.
+        let (lost, slow) = scope {
+            let lost = fork { after_waiting(catalog, 5_000, .Some(.TimedOut)) }
+            let slow = after_waiting(catalog, 4_000, .None)
+            ((move lost).join_ok(), slow)
+        }
+        assert lost == .Some(false) && slow == .Some(true)
+        // A slow answer is an answer, and a failure that says so is no silence.
+        assert after_waiting(catalog, 4_900, .None) == .Some(true) && after_waiting(catalog, 4_900, .Some(.Unreachable)) == .Some(false)
+        assert after_waiting(catalog, 5_000, .Some(.TimedOut)) == .Some(false)
+        assert after_waiting(catalog, 1, .None) is .None
+        let _ = try std.tasks.sleep(std.time.millis(9_900))
+        assert after_waiting(catalog, 1, .None) is .None
+        let _ = try std.tasks.sleep(std.time.millis(200))
+        assert after_waiting(catalog, 1, .None) == .Some(true)
+    }
+}
+
+test "a new request takes the place of the same person's oldest, or else of the oldest" {
+    let asking: fn(Vec<str>) -> Vec<Asking> = { who => [Asking { asker: a.clone(), number: 0 } for a in who] }
+    assert giving_way(asking(["ada", "bo"]), "bo") == 1 && giving_way(asking(["bo", "bo"]), "bo") == 0
+    assert giving_way(asking(["bo", "bo"]), "ada") == 0 && giving_way(asking(["ada", "bo"]), "cy") == 0
+}
+
+/// Answers with who asked.
+priv layer WhoAsks(): http.WorkerHandler {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(http.Response.json(200, asker_of(req))) }
+}
+
+test "a running app is told from another, and without its name a profile from another" {
+    provide { WhoAsks(), std.sys.Clock.Test, http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        provide { keeno.brain.server.ApiExchange } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            let named = http.TestReq.get("/api/v1/discover?profile_id=ada").header("X-Keeno-App", "1f")
+            assert server.call(named).json<str>()? == "1f"
+            assert server.get("/api/v1/discover?profile_id=ada").json<str>()? == "ada" && server.get("/api/v1/search?q=heat").json<str>()? == ""
+        }
+    }
+}
+
+test "searches are kept for 15 minutes, 64 at a time" {
+    let catalog = Catalog.new()
+    defer Catalog.close(move catalog)
+    let hits = CatalogHits { films: [], series: [], failed: false }
+    for i in 0..65u64 { catalog.keep_search("all/$i", hits, 1_000 + i) }
+    assert catalog.kept_search("all/0", 2_000) is .None && catalog.kept_search("all/1", 2_000) is .Some(_) && catalog.kept_search("movie/1", 2_000) is .None
+    assert catalog.kept_search("all/64", 1_064 + SEARCH_NS - 1) is .Some(_) && catalog.kept_search("all/64", 1_064 + SEARCH_NS) is .None
+}
+
+/// Sixteen different searches at once, and Home while Cinemeta keeps them waiting.
+priv fn search_all_at_once(port: u16, hang_ms: u64) -> str needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    let started = std.sys.Clock.now()
+    let answers = std.tasks.for_n_bounded(17, 17, { i =>
+        if i == 16 {
+            std.sys.Clock.sleep(std.time.millis(hang_ms.to_i64() / 3))
+            let home = ask(port, "GET", "/api/v1/home?profile_id=ada", "")
+            return (home, (std.sys.Clock.now() - started) / 1_000_000)
+        }
+        let found = ask(port, "GET", "/api/v1/search?q=heat%20199$i", "")
+        (found, (std.sys.Clock.now() - started) / 1_000_000)
+    })
+    let kept_waiting: u64 = 0
+    for i in 0..16u64 {
+        let (found, took_ms) = answers.get_cloned(i) ?? return "an answer is missing"
+        if !found.starts_with("HTTP/1.1 200") || !found.contains("\"note\":\"The online") { return "a search failed: $found" }
+        if took_ms >= hang_ms { kept_waiting += 1 }
+    }
+    if kept_waiting != MAX_ASKING { return "$kept_waiting searches waited" }
+    let (home, took_ms) = answers.get_cloned(16) ?? return "Home is missing"
+    if !home.starts_with("HTTP/1.1 200") { return "Home failed: $home" }
+    if took_ms >= hang_ms { return "Home took $took_ms ms" }
+    "ok"
+}
+
+/// Bo asks twice while Ada waits for `path` and `first`. Whether she and he get everything in the end.
+priv fn ask_at_once(port: u16, path: str, first: str, second: str, third: str) -> bool needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    let asks = [(first.clone(), "ada"), (second.clone(), "bo"), (third.clone(), "bo")].to_vec()
+    let answers = std.tasks.for_n_bounded(3, 3, { i =>
+        std.sys.Clock.sleep(std.time.millis(i.to_i64() * 150))
+        let (what, who) = asks.get_cloned(i) ?? ("", "")
+        ask(port, "GET", "/api/v1/$path$what&profile_id=$who", "")
+    })
+    [0u64, 2].all { i => (answers.get_cloned(i) ?? "").contains("\"note\":null") }
+}
+
+test "searches that wait for a silent Cinemeta leave workers for Home" {
+    let mode = std.sync.Shared.new_atomic<u64>(HANGS)
+    defer std.sync.Shared.release_atomic(move mode)
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    provide { Bench, Moody(mode.share(), sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-outage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_channel(temp.path())?
+        let signals = std.sys.Signals.open([])?
+        defer { signals.close() ?? () }
+        let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
+        let port = bound.port()
+        let outcome: str = scope {
+            let token = std.tasks.scope_token()
+            let client = fork { let result = search_all_at_once(port, 1_500); std.tasks.CancelToken.cancel(token); result }
+            let _ = try (move bound).serve(impatient(temp.path(), 1_500), signals)
+            match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => "the client task died" }
+        }
+        assert outcome == "ok"
+    }
+}
+
+test "a second person's searches and pages leave the first one's alone" {
+    let mode = std.sync.Shared.new_atomic<u64>(PLODS)
+    defer std.sync.Shared.release_atomic(move mode)
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    provide { Bench, Moody(mode.share(), sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-outage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_channel(temp.path())?
+        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+        defer keeno.store.Store.close(move store)
+        store.upsert_profile(keeno.store.Profile { id: "bo", name: "Bo", kind: .Solo, letterboxd_handle: .None, avatar_color: "#c8a45c", created_at: 2 })?
+        let signals = std.sys.Signals.open([])?
+        defer { signals.close() ?? () }
+        let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
+        let port = bound.port()
+        let (searches, pages) = scope {
+            let token = std.tasks.scope_token()
+            let client = fork {
+                let searches = ask_at_once(port, "search?q=", "heat", "he", "her")
+                let pages = ask_at_once(port, "discover?genre=", "Drama", "Crime", "Horror")
+                std.tasks.CancelToken.cancel(token)
+                (searches, pages)
+            }
+            let _ = try (move bound).serve(impatient(temp.path(), 3_000), signals)
+            match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => (false, false) }
+        }
+        assert searches
+        assert pages
+    }
+}
