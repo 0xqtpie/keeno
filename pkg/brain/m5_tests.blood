@@ -623,7 +623,7 @@ priv fn go_on_in_bed(dir: str, state: State) needs { Services } fails { http.Rou
                 let session = made.json<HlsReply>()?
                 assert session.start_sec == expected
                 // The key frames are five seconds apart.
-                assert session.origin_sec == (if expected > 40.0 { 40.0 } else if expected == 7.5 { 5.0 } else { 0.0 })
+                assert session.origin_sec == .Some(if expected > 40.0 { 40.0 } else if expected == 7.5 { 5.0 } else { 0.0 })
                 assert playlist_of(server, session.playlist)?.contains("seg_00000.m4s")
                 let url = "/api/v1/hls/${session.session_id}/subs.vtt"
                 assert session.subtitle_url == .Some(url.clone())
@@ -653,11 +653,14 @@ test "a phone goes on with a film or an episode where the Mac stopped, with its 
     }
 }
 
-/// Programs by the names of `ffmpeg`'s own that do what those do, but `ffprobe` only once there is a file `go`.
-priv fn slow_tools(dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+/// The start of a program that waits until there is a file `go` in `dir`.
+priv fn until_go(dir: str) -> str { "until [ -e '$dir/go' ]; do sleep 0.02; done" }
+
+/// Programs by the names of `ffmpeg`'s own that do what those do, after `before_film` and `before_probe`.
+priv fn tools_that(dir: str, before_film: str, before_probe: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     std.sys.Fs.make_dir_all(dir)?
-    for (name, before) in [("ffmpeg", ""), ("ffprobe", "until [ -e '$dir/go' ]; do sleep 0.02; done; ")] {
-        std.sys.Fs.write(std.path.join(dir, name), std.bytes.of_str("#!/bin/sh\n${before}exec /opt/homebrew/bin/$name \"$$@\"\n"))?
+    for (name, before) in [("ffmpeg", before_film.clone()), ("ffprobe", before_probe.clone())] {
+        std.sys.Fs.write(std.path.join(dir, name), std.bytes.of_str("#!/bin/sh\n$before\nexec /opt/homebrew/bin/$name \"$$@\"\n"))?
         let mark = std.sys.command("/bin/chmod")
         mark.args = ["755", std.path.join(dir, name)]
         let _ = std.sys.Process.run(mark)?
@@ -668,7 +671,7 @@ priv fn slow_tools(dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails 
 /// Starts a film whose tracks aren't known yet, and has them found after the answer. Returns what the subtitles are then.
 priv fn subtitles_found_late(dir: str, state: State) -> str needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad, std.sys.IoError, std.sys.Nonzero } {
     let tools = std.path.join(dir, "tools")
-    let config = Config { ffmpeg: slow_tools(tools)?, ..config_for(dir) }
+    let config = Config { ffmpeg: tools_that(tools, "", until_go(tools))?, ..config_for(dir) }
     provide { keeno.brain.server.ApiWorker(config, state) } {
         provide { keeno.brain.server.ApiExchange } {
             let server = http.TestServer.new(keeno.brain.server.http_config())?
@@ -693,6 +696,112 @@ test "subtitles that are found after the film has started are still shown, and o
             let state = State.new()
             defer State.close(move state)
             assert subtitles_found_late(temp.path(), state)? == expected
+        }
+    }
+}
+
+/// Starts a film 41 s in whose `ffmpeg` says nothing until after the answer. Returns what the playlist then says of
+/// where it begins.
+priv fn origin_found_late(dir: str, state: State) -> str needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad, std.sys.IoError, std.sys.Nonzero } {
+    let tools = std.path.join(dir, "tools")
+    let config = Config { ffmpeg: tools_that(tools, until_go(tools), "")?, hls_waits: keeno.brain.hls.Waits { origin_ns: 50_000_000 }, ..config_for(dir) }
+    provide { keeno.brain.server.ApiWorker(config, state) } {
+        provide { keeno.brain.server.ApiExchange } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            let made = post(server, "/api/v1/hls/start", "{\"media_id\":\"heat\",\"start_sec\":41}")
+            if !made.body_text()?.contains("\"origin_sec\":null") { return "said to be known" }
+            let session = made.json<HlsReply>()?
+            let early = server.get(session.playlist)
+            if !is_error(early, 503) || early.header("x-keeno-origin-sec") is .Some(_) { return "not pending" }
+            std.sys.Fs.write(std.path.join(tools, "go"), [])?
+            if !playlist_of(server, session.playlist)?.contains("seg_00000.m4s") { return "no film" }
+            // The subtitles, too, run on the clock that was found late.
+            let vtt = subtitles_of(server, session.subtitle_url ?? "")?
+            if vtt != "WEBVTT\n\n00:05.000 --> 00:07.000\nSecond\n" { return vtt }
+            server.get(session.playlist).header("x-keeno-origin-sec") ?? "nothing"
+        }
+    }
+}
+
+test "a film that takes too long to say where it begins says so with its playlist" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_places(temp.path())?
+        let state = State.new()
+        defer State.close(move state)
+        assert std.num.parse_f64(origin_found_late(temp.path(), state)?)? == 40.0
+    }
+}
+
+/// Starts a film whose `ffprobe` or `ffmpeg` does `before_film` or `before_probe` first. Returns each different answer
+/// for its subtitles, until there are some or it is certain that there won't be. Those programs go into `tools`.
+priv fn subtitle_answers(dir: str, tools: str, state: State, before_film: str, before_probe: str) -> Vec<str> needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad, std.sys.IoError, std.sys.Nonzero } {
+    let waits = keeno.brain.hls.Waits { probe_ns: 0, retry_ns: 50_000_000 }
+    let config = Config { ffmpeg: tools_that(tools, before_film, before_probe)?, hls_waits: waits, ..config_for(dir) }
+    provide { keeno.brain.server.ApiWorker(config, state) } {
+        provide { keeno.brain.server.ApiExchange } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            let session = post(server, "/api/v1/hls/start", "{\"media_id\":\"heat\",\"start_sec\":0}").json<HlsReply>()?
+            let url = session.subtitle_url ?? return ["none"]
+            let answers: Vec<str> = []
+            let deadline = std.sys.Clock.now() + 10_000_000_000
+            while std.sys.Clock.now() < deadline {
+                let res = server.get(url)
+                let stage = res.header("x-keeno-subtitles") ?? ""
+                let answer = std.text.trim("${res.status} $stage")
+                if !answers.contains(answer) { answers.push(answer) }
+                if stage == "complete" && !res.body_text()?.starts_with("WEBVTT\n\n00:45.000 --> 00:47.000\nSecond") { return ["wrong lines"] }
+                if stage == "complete" || stage == "unavailable" || res.status == 404 { break }
+                // `go` lets a program that waits for it go on, once an answer was given before that.
+                std.sys.Fs.write(std.path.join(tools, "go"), [])?
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            // The film itself plays all along.
+            if !playlist_of(server, session.playlist)?.contains("seg_00000.m4s") { return ["no film"] }
+            answers.retain { a => a != "200 partial" }
+            answers
+        }
+    }
+}
+
+/// The start of a program that notes each time it runs in `tries` beside it, and does `then` the first `count` times.
+priv fn at_first(count: u64, then: str) -> str {
+    "echo >> \"$$(dirname \"$$0\")/tries\"\nif [ $$(wc -l < \"$$(dirname \"$$0\")/tries\") -le $count ]; then $then; fi"
+}
+
+test "subtitles that can't be read at once are tried again, and only a film without any is said to have none" {
+    let is_writer = "case \"$$*\" in *subs.vtt) ;; *) exec /opt/homebrew/bin/ffmpeg \"$$@\";; esac"
+    let held = "until [ -e \"$$(dirname \"$$0\")/go\" ]; do sleep 0.02; done"
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let cases: Vec<(bool, str, str, Vec<str>, u64)> = [
+            // `ffprobe` fails once, or what it says is cut short.
+            (true, "", at_first(1, "$held; exit 1"), ["503", "200 complete"], 2)
+            (true, "", at_first(1, "$held; echo '{\"streams\":[' > probe.json; exit 0"), ["503", "200 complete"], 2)
+            // Each time.
+            (true, "", at_first(9, "$held; exit 1"), ["503", "503 unavailable"], 3)
+            (true, "", at_first(9, "$held; echo '{\"streams\":[' > probe.json; exit 0"), ["503", "503 unavailable"], 3)
+            // They are found, but `ffmpeg` fails to write them and leaves an empty file.
+            (true, "$is_writer\n${at_first(1, ": > subs.vtt; exit 1")}", held.clone(), ["503", "200 complete"], 2)
+            (true, "$is_writer\n${at_first(9, ": > subs.vtt; exit 1")}", held.clone(), ["503", "503 unavailable"], 3)
+            // There are none, which one good look settles.
+            (false, "", at_first(1, "$held; exit 1"), ["503", "404"], 2)
+            (false, "", "$held\n${at_first(0, ":")}", ["503", "404"], 1)
+        ]
+        let subtitled = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move subtitled)
+        seed_places(subtitled.path())?
+        let plain = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move plain)
+        seed_films(plain.path(), 6)?
+        for i in 0..cases.len() {
+            let (has_some, before_film, before_probe, expected, tries) = cases[i].clone()
+            let dir = if has_some { subtitled.path().clone() } else { plain.path().clone() }
+            let tools = std.path.join(dir, "tools$i")
+            let state = State.new()
+            defer State.close(move state)
+            assert subtitle_answers(dir, tools, state, before_film, before_probe)? == expected
+            assert std.sys.Fs.read_text(std.path.join(tools, "tries"))?.lines().len() == tries
         }
     }
 }
@@ -748,7 +857,7 @@ priv fn outcome_of(hls: keeno.brain.hls.HlsManager, id: str) -> str needs { std.
             .Ready(_) => return "ready"
             .Failed => return "failed"
             .Missing => return "missing"
-            .Growing(_) | .Damaged => return "damaged"
+            .Growing(_) | .Unreadable | .Damaged => return "damaged"
             .NotYet => std.sys.Clock.sleep(std.time.millis(20))
         }
     }

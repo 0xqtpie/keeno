@@ -169,9 +169,9 @@ test "of several subtitles the wanted language is taken, never pictures, and for
         let text = head.clone()
         for s in streams { text.push(",$s") }
         text.push("]}")
-        assert best_track(std.bytes.of_str(text), tongue) == expected
+        assert best_track(std.bytes.of_str(text), tongue)? == expected
     }
-    for odd in ["", "{", "[]", "{\"streams\":[{\"index\":-1}]}"] { assert best_track(std.bytes.of_str(odd), "en") is .None }
+    for odd in ["", "{", "[]", "{\"streams\":[{\"index\":-1}]}"] { assert (try { best_track(std.bytes.of_str(odd), "en")? }) is .Err(_) }
 }
 
 // ---------------------------------------------------------------- with a stand-in for ffmpeg
@@ -204,8 +204,33 @@ test "a film's origin is waited for while ffmpeg runs, and is the wanted second 
             defer HlsManager.close(move hls)
             let id = hls.start(temp.path(), stand_in(temp.path(), 1, after)?, .File("/films/heat.mkv"), .Flat, 41.0)?
             assert answer_to(hls, id, "index.m3u8") == "ready"
-            assert hls.origin_sec(id) == origin
+            assert hls.origin_sec(id) == .Some(origin)
         }
+    }
+}
+
+/// A session's origin once it is known. Gives up after ten seconds.
+priv fn late_origin(hls: HlsManager, id: str) -> Option<f64> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < deadline {
+        if hls.origin_now(id) is .Some(sec) { return .Some(sec) }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+test "a film's origin that comes after the wait is over still counts" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-hls")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let hls = HlsManager.new()
+        defer HlsManager.close(move hls)
+        let late = "until [ -e '${temp.path()}/go' ]; do sleep 0.02; done; printf '#tb 0: 1/1000\\n0, -1200, -1000, 100, 4572, 0x0\\n' > picture.txt; exec sleep 60"
+        let id = hls.start(temp.path(), stand_in(temp.path(), 1, late)?, .File("/films/heat.mkv"), .Flat, 41.0, "en", Waits { origin_ns: 50_000_000 })?
+        // Not known, rather than the wanted second.
+        assert hls.origin_sec(id) is .None && hls.origin_now(id) is .None
+        std.sys.Fs.write(temp.join("go")?, [])?
+        assert late_origin(hls, id) == .Some(40.0) && hls.origin_sec(id) == .Some(40.0)
     }
 }
 
@@ -219,6 +244,7 @@ priv fn answer_to(hls: HlsManager, id: str, name: str) -> str needs { std.sys.Cl
             .Failed => return "failed"
             .Damaged => return "damaged"
             .Missing => return "missing"
+            .Unreadable => return "unreadable"
             .NotYet => std.sys.Clock.sleep(std.time.millis(10))
         }
     }
@@ -418,7 +444,7 @@ test "a film's subtitles run on the clock of the session" {
         let id = hls.start(temp.path(), FFMPEG, .File(film), .Flat, 42.0)?
         assert hls.may_have_subtitles(id)
         // The film begins at the key frame at 40 s.
-        assert hls.origin_sec(id) == 40.0
+        assert hls.origin_sec(id) == .Some(40.0)
         assert whole_subtitles(hls, id)? == "WEBVTT\n\n00:05.000 --> 00:07.000\nSecond\n\n01:00.000 --> 01:02.000\nThird\n"
     }
 }

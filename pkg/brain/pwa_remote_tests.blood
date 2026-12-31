@@ -474,7 +474,7 @@ const film = { id: 'film', title: 'Film', kind: 'movie', runtime_min: 100, genre
 const show2 = { id: 'show', title: 'Show', kind: 'series', genres: ['Comedy'], in_library: true, progress: null };
 const episode = (season, n, more) => ({ id: 's' + season + 'e' + n, season, episode: n, title: 'Part ' + n, aired: true, runtime_min: 50, progress: null, ...more });
 const deals = ['one', 'two', 'three'].map(id => ({ media_id: id, title: id, kind: 'movie', runtime_min: 100 }));
-let players = 1, begins = 0, origin, subs = null, results = () => [200, { query: '', results: [show2, { id: 'imdb:tt1', title: 'Far', kind: 'movie', in_library: false }], note: null }];
+let players = 1, begins = 0, origin, subs = null, playlist = () => [200, {}], results = () => [200, { query: '', results: [show2, { id: 'imdb:tt1', title: 'Far', kind: 'movie', in_library: false }], note: null }];
 net = (path, options, times) => {
   const body = options.body && JSON.parse(options.body);
   if (path.endsWith('/profiles')) return [200, { profiles: [{ id: 'ana', name: 'Ana', kind: 'solo', created_at: 1, sub_pref: 'auto_en' }] }];
@@ -488,6 +488,7 @@ net = (path, options, times) => {
   if (path.includes('/match/')) return [200, { room_id: 'ABCDEF', candidates: deals, participants: [], matched_media_id: null }];
   if (path.endsWith('/hls/start')) return [201, { session_id: 'one', playlist: '/api/v1/hls/one/index.m3u8', start_sec: body.start_sec ?? begins, origin_sec: origin, subtitle_url: subs && '/api/v1/hls/one/subs.vtt' }];
   if (path.endsWith('.vtt')) return subs(times);
+  if (path.endsWith('/index.m3u8')) return playlist(times);
   return [200, {}];
 };
 globalThis.WebSocket = class { close() {} };
@@ -595,6 +596,30 @@ test "a film that can only begin before the wanted place is sent on to it, and t
     }
 }
 
+test "a film that tells only with its playlist where it begins is sent on and told from there" {
+    provide { std.sys.Host } {
+        // Nothing was known when it was started, or something that turns out wrong.
+        for early in ["null", "41"] {
+            let steps = r#"
+                playlist = times => times < 4 ? [503, {}] : [200, {}, 0, { 'X-Keeno-Origin-Sec': '40.0' }];
+                open(); [begins, origin] = [41, EARLY]; press('found', 0); press('ways', 0); pass(200);
+                const video = at('video'), told = () => sent('/watch/progress').map(b => b.position_sec);
+                check('not ready', video.src || '', ''); pass(200); check('ready', video.src, '/api/v1/hls/one/index.m3u8');
+                video.currentTime = 0; video.on.loadedmetadata(); check('sent on by a second', video.currentTime, 1);
+                // The player's fifth second is second 45 of the film, not 46.
+                video.currentTime = 5; video.on.pause(); check('where it is', told(), [45]);
+            "#
+            assert house(steps.replace("EARLY", early))? == "ok"
+        }
+        // What isn't a number changes nothing.
+        assert house(r#"
+            playlist = () => [200, {}, 0, { 'X-Keeno-Origin-Sec': 'soon' }];
+            open(); [begins, origin] = [41, 40]; press('found', 0); press('ways', 0); pass(100); const video = at('video');
+            video.currentTime = 0; video.on.loadedmetadata(); video.currentTime = 5; video.on.pause(); check('as it was', sent('/watch/progress')[0].position_sec, 45);
+        "#)? == "ok"
+    }
+}
+
 test "a player that gives up before it has shown anything is started again, and not for ever" {
     provide { std.sys.Host } {
         assert house(r#"
@@ -625,6 +650,12 @@ test "subtitles appear as soon as there are some, and grow while they are read" 
             subs = times => times < 3 ? [503, {}] : [404, {}];
             open(); press('found', 0); press('ways', 0); pass(300000);
             check('asked until it is known', [asksFor('.vtt').length, at('video').children.length], [3, 0]);
+        "#)? == "ok"
+        // The daemon has given up on them.
+        assert house(r#"
+            subs = times => times < 3 ? [503, {}] : [503, {}, 0, { 'X-Keeno-Subtitles': 'unavailable' }];
+            open(); press('found', 0); press('ways', 0); pass(300000);
+            check('asked until it gave up', [asksFor('.vtt').length, at('video').children.length, text('toast')], [3, 0, '']);
         "#)? == "ok"
     }
 }
