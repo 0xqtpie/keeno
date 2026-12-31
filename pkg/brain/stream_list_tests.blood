@@ -564,3 +564,141 @@ test "a list that was made while TorBox looked for the film goes when it isn't t
         assert find_warm(state.warmer, "same", now) is .None && find_warm(state.warmer, "other", now) is .Some(_)
     }
 }
+
+// ---------------------------------------------------------------- races that are overtaken or cut short
+
+/// Lets links go while the addon is asked for the `first` to the `last` time, as `way` says: somebody plays one,
+/// asks for a list again, or changes a source. The addon signs its link anew each time.
+priv layer Overtaking(state: State, key: str, way: u64, first: u64, last: u64, move asked: std.sync.Shared<std.sync.Atomic<u64>>): keeno.net.HttpsClient {
+    fn send(_req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        let n = asked.with({ n => n.fetch_add(1, .Relaxed) }) + 1
+        if n >= first && n <= last {
+            if way == 0 { let _ = try find_offer(state, "unknown", 0) }
+            if way == 1 { let_go(state.warmer); drop_warm(state.warmer, { e => e.key == key }) }
+            if way == 2 { forget_warm(state.warmer) }
+        }
+        keeno.net.Response { status: 200, body: std.bytes.of_str("{\"streams\":[{\"name\":\"[TB+] 1080p WEB-DL x264\",\"url\":\"https://cdn.test/heat?sig=$n\"}]}") }
+    }
+}
+
+priv fn warm_while(config: Config, state: State, job: WarmJob, way: u64, first: u64, last: u64, asked: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { WarmFailure } {
+    provide { Overtaking(state, job.key, way, first, last, asked.share()) } { warm(config, state, job)? }
+}
+
+/// Looks for *Heat* ahead of time, and returns how often the addon was asked and the links that Play has then.
+priv fn overtaken(way: u64, full: bool, first: u64, last: u64) -> (u64, Vec<str>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Refusal, WarmFailure, keeno.store.Error, std.sys.IoError } {
+    let asked = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move asked)
+    let temp = std.r#test.TempDir.with_prefix("keeno-list")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    seed(temp.path())?
+    with_addon(temp.path())?
+    let state = State.new()
+    defer State.close(move state)
+    let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+    defer keeno.store.Store.close(move store)
+    let wanted = what_to_find(mut store, heat())?
+    let key = warm_key(wanted, heat().client_caps)
+    let job = WarmJob { key: key.clone(), body: heat(), language: wanted.language, full }
+    warm_while(config_for(temp.path()), state, job, way, first, last, asked)?
+    let kept = find_warm(state.warmer, key, std.sys.Clock.now())
+    (count_of(asked), if kept is .Some(w) { [s.url.expose().to_owned() for s in w.streams] } else { [] })
+}
+
+test "a link that is let go while its title is looked for never answers Play" {
+    provide { Bench } {
+        for way in 0..3u64 {
+            // What was overtaken is asked for once more, and only that is kept.
+            assert overtaken(way, false, 1, 1)? == (2, ["https://cdn.test/heat?sig=2"])
+            // In full it looks for Play first, and then for the list. Either may be overtaken.
+            assert overtaken(way, true, 1, 1)? == (3, ["https://cdn.test/heat?sig=3"])
+            assert overtaken(way, true, 2, 2)? == (3, ["https://cdn.test/heat?sig=3"])
+            // Twice is enough: Play then looks for itself.
+            assert overtaken(way, false, 1, 9)? == (2, [])
+            assert overtaken(way, true, 1, 9)? == (4, [])
+        }
+    }
+}
+
+priv fn heights(streams: Vec<keeno.net.stremio.ResolvedStream>) -> Vec<u32> { [s.candidate.height for s in streams] }
+
+priv const UHD_LINK: str = "{\"streams\":[{\"name\":\"[TB+] 2160p WEB-DL\",\"url\":\"https://cdn.test/uhd\"}]}"
+
+test "a list that was cut short doesn't keep a full look ahead from the slow sources" {
+    let asked = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move asked)
+    // The second asks others in turn, and has the better version after the 2.5 s that a page waits.
+    let replies: Vec<Timed> = [Timed { url: HEAT_STREAMS, body: std.bytes.of_str(HEAT_LINK) }, Timed { url: OTHER_STREAMS, body: std.bytes.of_str(UHD_LINK), after_ms: 3_000 }]
+    provide { Bench, TimedHttps(move replies, asked.share()) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-list")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        with_addon(temp.path())?
+        let config = config_for(temp.path())
+        let state = State.new()
+        defer State.close(move state)
+        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+        defer keeno.store.Store.close(move store)
+        store.upsert_source(addon_at("other.test"))?
+        let wanted = what_to_find(mut store, heat())?
+        let list = ResolveRequest { fast: false, ..heat() }
+        let short = find_streams(config, state, mut store, list, wanted)?.result
+        assert heights(short.streams) == [1080] && short.source_errors.len() == 1 && short.source_errors[0].failure == .TimedOut && count_of(asked) == 2
+
+        warm(config, state, WarmJob { key: warm_key(wanted, heat().client_caps), body: heat(), language: wanted.language, full: true })?
+        assert count_of(asked) == 4
+        // From then on everybody has it, and nobody is asked.
+        for body in [ResolveRequest { patient: true, ..list.clone() }, list, heat()] {
+            assert heights(find_streams(config, state, mut store, body, wanted)?.result.streams) == [2160, 1080] && count_of(asked) == 4
+        }
+    }
+}
+
+test "somebody patient isn't content with a list that was cut short, and everybody else is" {
+    let asked = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move asked)
+    provide { Bench, TimedHttps(counted([page(HEAT_STREAMS, UHD_LINK)]), asked.share()) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-list")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        with_addon(temp.path())?
+        let config = config_for(temp.path())
+        let state = State.new()
+        defer State.close(move state)
+        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+        defer keeno.store.Store.close(move store)
+        let list = ResolveRequest { fast: false, ..heat() }
+        let wanted = what_to_find(mut store, list)?
+        let short = keeno.net.racer.RaceResult { streams: [titled(true, "short")], source_errors: [keeno.net.racer.SourceError { addon_id: "addon.test", failure: .TimedOut }] }
+        keep_new(state.warmer, list_key(wanted, list.client_caps, stream_sources(mut store)?), short, a_screen(), std.sys.Clock.now())
+        for body in [list.clone(), heat()] { assert find_streams(config, state, mut store, body, wanted)?.result.streams[0].candidate.title == "short" && count_of(asked) == 0 }
+        for body in [ResolveRequest { patient: true, ..list.clone() }, list] {
+            assert heights(find_streams(config, state, mut store, body, wanted)?.result.streams) == [2160] && count_of(asked) == 1
+        }
+    }
+}
+
+test "whoever is patient takes a list that is thorough, and a hasty one doesn't replace it" {
+    let warmer = Warmer.new()
+    defer Warmer.close(move warmer)
+    let missing: fn(keeno.net.racer.SourceFailure) -> keeno.net.racer.RaceResult = { failure => keeno.net.racer.RaceResult {
+        streams: [titled(true, "a")], source_errors: [keeno.net.racer.SourceError { addon_id: "s1", failure }]
+    } }
+    let era = list_era(warmer)
+    // A source that said no was heard. One that was still at work wasn't, unless it had its 8 seconds.
+    for (key, failure, patient, thorough) in [
+        ("refused", keeno.net.racer.SourceFailure.Addon(.Status { code: 503 }), false, true), ("late", .TimedOut, false, false)
+        ("checking", .TorBox(.TimedOut), false, false), ("late anyway", .TimedOut, true, true)
+    ] {
+        keep_list(warmer, era, key, missing(failure), a_screen(), 100, patient)
+        assert find_list(warmer, key, 100) is .Some(_) && find_list(warmer, key, 100, true).is_some() == thorough
+    }
+    // The patient one was asked for first, and is there last or first.
+    keep_list(warmer, era, "late", missing(.TimedOut), a_screen(), 90, true)
+    assert find_list(warmer, "late", 100, true) is .Some(_)
+    keep_list(warmer, era, "late", missing(.TimedOut), a_screen(), 200)
+    assert find_list(warmer, "late", 200, true) is .Some(w) && w.since_ns == 90
+    // Once its time is over anything is better.
+    keep_list(warmer, era, "late", missing(.TimedOut), a_screen(), 90 + PARTIAL_LIST_NS)
+    assert find_list(warmer, "late", 90 + PARTIAL_LIST_NS) is .Some(_)
+}
