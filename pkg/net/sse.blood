@@ -53,7 +53,7 @@ pub enum SseLine {
 /// to `http`: that one is itself the answer.
 ///
 /// Fails like `HttpsClient.send`, and `HttpsError.TimedOut` after `head_timeout_ms`.
-pub fn open_sse(url: std.Redacted<str>, headers: Vec<Header>, options: SseOptions) -> SseStream needs { UrlSession } fails { HttpsError } {
+pub fn open_sse(url: std.Redacted<str>, headers: Vec<Header>, options: SseOptions) -> SseStream needs { UrlSession, std.sys.Poll } fails { HttpsError } {
     let fields: Vec<Header> = [
         Header { name: "Accept", value: std.Redacted.new("text/event-stream") }
         // A compressed line may wait for the next one.
@@ -64,14 +64,16 @@ pub fn open_sse(url: std.Redacted<str>, headers: Vec<Header>, options: SseOption
     let id = UrlSession.stream_open(std.bytes.of_str(std.Redacted.expose(url)), encode_headers(fields), options.idle_ms, options.max_waiting)
     errdefer UrlSession.stream_close(id)
     let until = deadline_after(options.head_timeout_ms)
+    let c_wait_ms: u32 = 0
     while true {
         if std.tasks.scope_cancelled() { fail .TimedOut }
         let left = ms_until(until)
-        match UrlSession.stream_wait_head(id, std.num.min(left, SCOPE_CHECK_MS)) {
+        match UrlSession.stream_wait_head(id, std.num.min(left, c_wait_ms)) {
             0 => if left == 0 { fail .TimedOut }
             1 => break
             other => fail stream_error(other)
         }
+        if !await_bell(UrlSession.stream_bell(id), left) { c_wait_ms = C_WAIT_MS }
     }
     SseStream { id, status: UrlSession.stream_status(id), lines: LineSplitter {}, max_line: options.max_waiting }
 }
@@ -99,7 +101,7 @@ pub fn SseStream.close(move s: SseStream) needs { UrlSession } {
 /// Fails `HttpsError.TimedOut` after `SseOptions.idle_ms` of silence or when the task's scope is
 /// cancelled, which it notices within a second; `Unreachable` when the connection breaks; and
 /// `BodyTooLarge` when more arrived than `SseOptions.max_waiting` allows. The stream is over then.
-pub fn SseStream.next_chunk(mut s: SseStream, timeout_ms: u32) -> SseChunk needs { UrlSession } fails { HttpsError } {
+pub fn SseStream.next_chunk(mut s: SseStream, timeout_ms: u32) -> SseChunk needs { UrlSession, std.sys.Poll } fails { HttpsError } {
     let rest = s.lines.take_rest()
     if !rest.is_empty() { return .Bytes { data: rest } }
     receive(s.id, deadline_after(timeout_ms))?
@@ -108,7 +110,7 @@ pub fn SseStream.next_chunk(mut s: SseStream, timeout_ms: u32) -> SseChunk needs
 /// The next line, which `\n`, `\r\n` or `\r` ends. Waits up to `timeout_ms`; a line that has only
 /// begun by then is kept for the next call. One cut short by the end of the stream is dropped, as the
 /// standard asks. Fails like [[SseStream.next_chunk]], and `BodyTooLarge` for a line that is too long.
-pub fn SseStream.next_line(mut s: SseStream, timeout_ms: u32) -> SseLine needs { UrlSession } fails { HttpsError } {
+pub fn SseStream.next_line(mut s: SseStream, timeout_ms: u32) -> SseLine needs { UrlSession, std.sys.Poll } fails { HttpsError } {
     let until = deadline_after(timeout_ms)
     loop {
         if s.lines.next() is .Some(text) {
@@ -125,8 +127,6 @@ pub fn SseStream.next_line(mut s: SseStream, timeout_ms: u32) -> SseLine needs {
     }
 }
 
-/// How often a wait looks whether its task was cancelled. A [[SseStopper]] needs no such look.
-priv const SCOPE_CHECK_MS: u32 = 1_000
 priv const READ_BYTES: u64 = 16_384
 
 priv fn deadline_after(ms: u32) -> u64 { std.perf.now_ns() + ms.to_u64() * 1_000_000 }
@@ -137,12 +137,13 @@ priv fn ms_until(deadline: u64) -> u32 {
     if now >= deadline { 0 } else { ((deadline - now + 999_999) / 1_000_000).to_u32() }
 }
 
-priv fn receive(id: u64, until: u64) -> SseChunk needs { UrlSession } fails { HttpsError } {
+priv fn receive(id: u64, until: u64) -> SseChunk needs { UrlSession, std.sys.Poll } fails { HttpsError } {
     let buf: Vec<u8> = Vec.filled(READ_BYTES, 0)
+    let c_wait_ms: u32 = 0
     while true {
         if std.tasks.scope_cancelled() { fail .TimedOut }
         let left = ms_until(until)
-        let got = UrlSession.stream_read(id, mut buf, std.num.min(left, SCOPE_CHECK_MS))
+        let got = UrlSession.stream_read(id, mut buf, std.num.min(left, c_wait_ms))
         if got > 0 {
             buf.truncate(got.to_u64())
             return .Bytes { data: buf }
@@ -150,6 +151,7 @@ priv fn receive(id: u64, until: u64) -> SseChunk needs { UrlSession } fails { Ht
         if got == -7 { return .Ended }
         if got < 0 { fail stream_error((0 - got).to_i32()) }
         if left == 0 { return .Quiet }
+        if !await_bell(UrlSession.stream_bell(id), left) { c_wait_ms = C_WAIT_MS }
     }
     .Ended
 }

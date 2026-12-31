@@ -11,6 +11,7 @@ priv struct SessionRequest { priv raw: u64 }
 pub shareable extern service UrlSession {
     fn start(method: i32, url: [u8], headers: [u8], body: [u8], timeout_ms: u32, max_bytes: u64, follow_redirects: i32, is_slow: i32) -> SessionRequest = "keeno_https_start"
     fn wait(request: SessionRequest, slice_ms: u32) -> i32 = "keeno_https_wait"
+    fn bell(request: SessionRequest) -> i32 = "keeno_https_bell"
     fn status(request: SessionRequest) -> u16 = "keeno_https_response_status"
     fn body_len(request: SessionRequest) -> u64 = "keeno_https_response_body_len"
     fn copy_body(request: SessionRequest, mut out: [u8]) -> u64 = "keeno_https_response_copy_body"
@@ -22,6 +23,7 @@ pub shareable extern service UrlSession {
     fn stream_wait_head(id: u64, slice_ms: u32) -> i32 = "keeno_https_stream_wait_head"
     fn stream_status(id: u64) -> u16 = "keeno_https_stream_status"
     fn stream_read(id: u64, mut out: [u8], slice_ms: u32) -> i64 = "keeno_https_stream_read"
+    fn stream_bell(id: u64) -> i32 = "keeno_https_stream_bell"
     fn stream_stop(id: u64) = "keeno_https_stream_stop"
     fn stream_close(id: u64) = "keeno_https_stream_close"
 }
@@ -32,27 +34,30 @@ pub shareable extern service Verifier {
     fn ed25519(key: [u8], message: [u8], signature: [u8]) -> i32 = "keeno_verify_ed25519"
 }
 
-/// How long a cancelled task can keep waiting for its request.
-priv const CANCEL_CHECK_MS: u32 = 50
+/// How often a wait looks whether its task was cancelled, which mostly ends the wait by itself.
+priv const SCOPE_CHECK_MS: u32 = 1_000
+/// The same when it has to wait in C, which nothing ends early.
+priv const C_WAIT_MS: u32 = 50
 
 /// Sends through one process-wide `NSURLSession`, which reuses connections but keeps no cookies,
 /// cache or credentials. macOS checks certificates.
 ///
 /// Redirects are followed, except from `https` to `http` or to another origin with a body; those
 /// come back as their 3xx response, as every one does without `Request.follow_redirects`. Only harmless headers follow a redirect to another origin.
-pub layer LiveHttps: HttpsClient needs { UrlSession } {
+pub layer LiveHttps: HttpsClient needs { UrlSession, std.sys.Poll } {
     fn send(req: Request) -> Response fails { HttpsError } { send_live(req)? }
 }
 
-/// What a program's `main` provides: `provide { keeno.net.Live } { .. }`.
+/// What a program's `main` provides next to `std.sys.Host`, which has the `std.sys.Poll` that `LiveHttps`
+/// needs: `provide { std.sys.Host, keeno.net.Live } { .. }`.
 pub bundle Live = { UrlSession, LiveHttps, Verifier }
 
-priv fn send_live(req: Request) -> Response needs { UrlSession } fails { HttpsError } {
+priv fn send_live(req: Request) -> Response needs { UrlSession, std.sys.Poll } fails { HttpsError } {
     let method: i32 = match req.method { .Get => 0, .Post => 1, .Patch => 2 }
     let url = std.bytes.of_str(std.Redacted.expose(req.url))
     let request = UrlSession.start(method, url, encode_headers(req.headers), req.body, req.timeout_ms, req.max_bytes, if req.follow_redirects { 1 } else { 0 }, if req.is_slow { 1 } else { 0 })
     defer UrlSession.free(request)
-    settle(request)?
+    settle(request, req.timeout_ms)?
     let body: Vec<u8> = Vec.filled(UrlSession.body_len(request), 0)
     let _ = UrlSession.copy_body(request, mut body)
     let address: Vec<u8> = Vec.filled(UrlSession.location_len(request), 0)
@@ -62,10 +67,12 @@ priv fn send_live(req: Request) -> Response needs { UrlSession } fails { HttpsEr
 }
 
 /// Waits until `request` has a response to read.
-priv fn settle(request: SessionRequest) needs { UrlSession } fails { HttpsError } {
+priv fn settle(request: SessionRequest, timeout_ms: u32) needs { UrlSession, std.sys.Poll } fails { HttpsError } {
+    let until = deadline_after(timeout_ms)
+    let c_wait_ms: u32 = 0
     while true {
         // `keeno_https_outcome` in `c/keeno_https.h`.
-        match UrlSession.wait(request, CANCEL_CHECK_MS) {
+        match UrlSession.wait(request, c_wait_ms) {
             0 => if std.tasks.scope_cancelled() { fail .TimedOut }
             1 => return
             3 => fail .TimedOut
@@ -74,7 +81,25 @@ priv fn settle(request: SessionRequest) needs { UrlSession } fails { HttpsError 
             6 => fail .BodyTooLarge
             _ => fail .Unreachable
         }
+        if !await_bell(UrlSession.bell(request), ms_until(until)) { c_wait_ms = C_WAIT_MS }
     }
+}
+
+/// Waits until `bell`, a descriptor from `c/keeno_https.h`, rings, for up to `ms` and no longer than
+/// `SCOPE_CHECK_MS`. False if this Mac has no descriptor left to wait with.
+///
+/// `PoolTasks` runs as many tasks at once as there are CPUs. One that waits here makes room for another;
+/// one that waits in C doesn't, so on a Mac with three CPUs three slow requests would hold up the rest.
+fn await_bell(bell: i32, ms: u32) -> bool needs { std.sys.Poll } {
+    if bell < 0 { return false }
+    try {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        std.sys.Poll.register(mut poller, bell, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(ms, SCOPE_CHECK_MS).to_u64() * 1_000_000))?
+        true
+    } catch { std.sys.IoError { .. } => false }
 }
 
 /// Each name and value as a little-endian `u32` length and its bytes, `User-Agent` first so a
