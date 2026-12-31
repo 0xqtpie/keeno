@@ -11,6 +11,46 @@ static int number(CFDictionaryRef props, CFStringRef key) {
     return n && CFGetTypeID(n) == CFNumberGetTypeID() && CFNumberGetValue(n, kCFNumberIntType, &v) ? v : 0;
 }
 
+// SOI is already checked. Segment payloads can contain entire JPEGs (EXIF
+// thumbnails), so only search for marker prefixes inside entropy-coded scans.
+static bool jpeg_complete(const uint8_t *bytes, size_t len) {
+    size_t pos = 2;
+    bool in_scan = false, saw_data = false;
+    while (pos < len) {
+        if (in_scan) {
+            const uint8_t *prefix = memchr(bytes + pos, 0xff, len - pos);
+            if (!prefix) return false;
+            if (prefix != bytes + pos) saw_data = true;
+            pos = (size_t)(prefix - bytes);
+        }
+        if (bytes[pos] != 0xff) return false;
+        while (pos < len && bytes[pos] == 0xff) ++pos; // marker fill
+        if (pos == len) return false;
+        uint8_t marker = bytes[pos++];
+        if (marker == 0x00 || (marker >= 0xd0 && marker <= 0xd7)) {
+            if (!in_scan) return false;
+            if (marker == 0x00) saw_data = true;
+            continue; // stuffed FF or restart
+        }
+        if (marker == 0x01) continue; // standalone TEM
+        if (in_scan && !saw_data) return false;
+        if (marker == 0xd9) return saw_data;
+        if (marker < 0xc0 || marker == 0xd8 || len - pos < 2) return false;
+
+        // Length includes the length word. Progressive scans can have tables
+        // and other length-delimited segments between them.
+        size_t size = ((size_t)bytes[pos] << 8) | bytes[pos + 1];
+        if (size < 2 || size > len - pos) return false;
+        in_scan = marker == 0xda;
+        if (in_scan) {
+            if (size < 8 || size > 14 || size != 6u + 2u * bytes[pos + 2]) return false;
+            saw_data = false;
+        }
+        pos += size;
+    }
+    return false;
+}
+
 // Window.upload_image takes straight alpha. Opaque posters need no conversion.
 static void straighten(uint8_t *out, size_t count) {
     for (size_t i = 0; i < count; ++i, out += 4) {
@@ -32,7 +72,7 @@ int32_t keeno_image_frame(const uint8_t *bytes, size_t len, double aspect, uint3
     bool webp = len >= 12 && !memcmp(bytes, "RIFF", 4) && !memcmp(bytes + 8, "WEBP", 4);
     if (!jpeg && !png && !webp) return 0;
     // ImageIO will happily render part of a truncated picture. Never cache one.
-    if (jpeg && !memmem(bytes + 2, len - 2, "\xff\xd9", 2)) return -1;
+    if (jpeg && !jpeg_complete(bytes, len)) return -1;
     if (png && (len < 20 || memcmp(bytes + len - 8, "IEND\xae\x42\x60\x82", 8))) return -1;
 
     int32_t result = -1;
