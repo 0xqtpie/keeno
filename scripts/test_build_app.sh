@@ -4,21 +4,38 @@
 # launcher. Everything goes to a temporary folder. The keeno-brain on port 7878, the workspace's out/
 # and the library of whoever runs this are never touched, and no window opens.
 #
-# usage: scripts/test_build_app.sh [--use-existing-out [--bin-dir DIR]]
+# usage: scripts/test_build_app.sh [--use-existing-out [--bin-dir DIR]] [--app APP] [--skip-render]
 #
-# Without arguments it makes release builds first, which takes a minute or so.
+#   --use-existing-out   test with the keeno-brain and keeno-mac in out/, or in DIR. Otherwise it
+#                        makes release builds first, which takes a minute or so
+#   --app APP            test this Keeno.app, made with --bundle-libs, instead of bundling another
+#   --skip-render        draw nothing, for a Mac without a GPU, such as a virtual one. All else is
+#                        still checked
 
 set -euo pipefail
 export LC_ALL=C
 
 cd -- "$(dirname "$0")/.."
 build="$PWD/scripts/build-app.sh"
-existing=0
-case "${1:-}" in
-  "") ;;
-  --use-existing-out) existing=1 ;;
-  *) sed -n '7,9s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
-esac
+usage() { sed -n '7,13s/^# \{0,1\}//p' "$0"; }
+die_usage() { printf 'test_build_app: %s\n\n' "$1" >&2; usage >&2; exit 2; }
+existing=0 render=1 bins="" given=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --bin-dir | --app)
+      if [ $# -lt 2 ] || [ -z "$2" ]; then die_usage "$1 needs a value"; fi
+      [ -d "$2" ] || die_usage "$2 is not a folder"
+      if [ "$1" = --app ]; then given=$(cd -- "$2" && pwd -P); else bins=$(cd -- "$2" && pwd -P); fi
+      shift
+      ;;
+    --use-existing-out) existing=1 ;;
+    --skip-render) render=0 ;;
+    -h | --help) usage; exit 0 ;;
+    *) die_usage "unknown argument: $1" ;;
+  esac
+  shift
+done
+if [ -n "$bins" ] && [ "$existing" = 0 ]; then die_usage "--bin-dir goes with --use-existing-out"; fi
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/keeno-app-test.XXXXXX")
 tmp=$(cd -- "$tmp" && pwd -P)
@@ -79,12 +96,23 @@ renders() { # renders APP PNG, through the launcher, with a relative path as a t
   [ "$size" -gt 100000 ] || { echo "only $size bytes"; return 1; }
 }
 
+# Loads the app and all it links to. Without a GPU it can only be asked for something it refuses.
+opens_the_app() {
+  local rc=0
+  if [ "$render" = 1 ]; then
+    "$1/Contents/MacOS/keeno-mac-bin" --preview-home --headless-render "$tmp/loaded.png" --frames 3
+  else
+    "$1/Contents/MacOS/keeno-mac-bin" --brain nonsense || rc=$?
+    same "$rc" 2
+  fi
+}
+
 # What macOS really loads, which includes what a library opens by itself.
 stays_in_the_app() {
   local loaded="$tmp/loaded"
   {
-    DYLD_PRINT_LIBRARIES=1 "$1/Contents/MacOS/keeno-mac-bin" --preview-home --headless-render "$tmp/loaded.png" --frames 3
-    DYLD_PRINT_LIBRARIES=1 "$1/Contents/Helpers/ffmpeg" -v error -f lavfi -i testsrc=d=0.1 -f null -
+    DYLD_PRINT_LIBRARIES=1 opens_the_app "$1" &&
+    DYLD_PRINT_LIBRARIES=1 "$1/Contents/Helpers/ffmpeg" -v error -f lavfi -i testsrc=d=0.1 -f null - &&
     DYLD_PRINT_LIBRARIES=1 "$1/Contents/Helpers/keeno-brain" --version
   } >"$loaded" 2>&1 || { tail -n 5 "$loaded"; return 1; }
   grep -q 'Frameworks/libmpv' "$loaded" && ! grep '^dyld.*homebrew' "$loaded"
@@ -101,7 +129,7 @@ inspect() { # inspect MODE
   check "$1: signature holds" codesign --verify --deep --strict "$app"
   check "$1: icon has every size" icon_is_whole "$app" "$1"
   check "$1: no broken links" links_hold "$app" "$1"
-  check "$1: renders Home at 2560x1600" renders "$app" "$tmp/$1-png/home.png"
+  if [ "$render" = 1 ]; then check "$1: renders Home at 2560x1600" renders "$app" "$tmp/$1-png/home.png"; fi
   if [ "$1" = bundled ]; then check "$1: loads nothing from Homebrew" stays_in_the_app "$app"; fi
 }
 
@@ -221,13 +249,13 @@ refuses_nonsense() { ! "$build" --nonsense && ! "$build" --out && ! "$build" --u
 
 # --------------------------------------------------------------------- main
 
-bins="$tmp/bins"
-mkdir "$bins" "$tmp/home"
+mkdir "$tmp/home"
 if [ "$existing" = 1 ]; then
-  bins="$PWD/out"
-  if [ "${2:-}" = --bin-dir ]; then bins=$(cd -- "${3:?--bin-dir needs a value}" && pwd -P); fi
+  bins=${bins:-"$PWD/out"}
   "$build" --link-homebrew --use-existing-out --bin-dir "$bins" --out "$tmp/linked"
 else
+  bins="$tmp/bins"
+  mkdir "$bins"
   "$build" --link-homebrew --out "$tmp/linked"
   # Not bundled, so these are as they were built.
   cp "$tmp/linked/Keeno.app/Contents/MacOS/keeno-mac-bin" "$bins/keeno-mac"
@@ -241,7 +269,12 @@ try_launcher >"$tmp/report.2" 2>&1 &
   check "build-app: refuses to replace something else" refuses_a_stranger
   check "build-app: refuses bad arguments" refuses_nonsense
 } >"$tmp/report.3" 2>&1 &
-"$build" --bundle-libs --use-existing-out --bin-dir "$bins" --out "$tmp/bundled"
+if [ -n "$given" ]; then
+  mkdir "$tmp/bundled"
+  ditto "$given" "$tmp/bundled/Keeno.app"
+else
+  "$build" --bundle-libs --use-existing-out --bin-dir "$bins" --out "$tmp/bundled"
+fi
 inspect bundled >"$tmp/report.4" 2>&1 &
 try_launcher_for_real >"$tmp/report.5" 2>&1 &
 wait
@@ -249,6 +282,7 @@ cat "$tmp"/report.[1-5]
 
 passed=$(cat "$tmp"/report.[1-5] | grep -c '^ok ' || true)
 failed=$(cat "$tmp"/report.[1-5] | grep -c '^FAIL ' || true)
+if [ "$render" = 1 ]; then expected=38; else expected=36; echo "skip - the 2 checks that draw"; fi
 echo "$passed passed, $failed failed"
 # The count catches a group that died before its last check.
-[ "$failed" = 0 ] && [ "$passed" = 38 ]
+[ "$failed" = 0 ] && [ "$passed" = "$expected" ]
