@@ -595,14 +595,14 @@ priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_nam
     let to_fetch = std.sync.Channel.unbounded<Job>()
     let done = std.sync.Channel.unbounded<Done>()
     let warm = std.sync.Channel.unbounded<Warming>()
-    let brains = std.sync.Channel.unbounded<str>()
-    let orders = std.sync.Channel.unbounded<FeedEvent>()
+    let brains = std.sync.Channel.unbounded<FeedOf>()
+    let orders = std.sync.Channel.unbounded<FromFeed>()
     let slow = std.sync.Channel.unbounded<Job>()
     let films = std.sync.Channel.unbounded<Option<Beat>>()
     let aside = std.sync.Channel.unbounded<Slow>()
     let heard = std.sync.Channel.unbounded<BrainReply>()
     let renewals = std.sync.Channel.unbounded<UpdateJob>()
-    let stops = std.sync.Channel.unbounded<keeno.net.SseStopper>()
+    let line = FeedLine.new()
     // Without a bell phones can't reach the app, and everything else works.
     let bell: Option<std.os.Fd> = (try open_bell()).ok()
     let code: u8 = 0
@@ -622,7 +622,7 @@ priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_nam
         let v = fork { work(to_fetch, to_fetch, done) }
         let w = fork { work(to_fetch, to_fetch, done) }
         let quit = std.tasks.scope_token()
-        let e = fork { if bell is .Some(b) { follow(ring, brains, orders, b, quit, stops) } }
+        let e = fork { if bell is .Some(b) { follow(ring, brains, orders, b, quit, line) } }
         let g = fork { keep_place(films) }
         let h = fork { ask_aside(name, aside, heard, bell) }
         let i = fork { renew(updates, renewals, heard, bell) }
@@ -630,7 +630,7 @@ priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_nam
         // opened in a row would otherwise hold up everything else until the slowest addon answers.
         let lookups = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _i in 0..SLOW_AT_ONCE { lookups.push_linear(fork { work_apart(name, slow, done) }) }
-        code = browse(ring, device_name, name, brain_url, art_dir, jobs, pictures, done, warm, brains, orders, bell, slow, films, aside, heard, renewals, client_path, updates)
+        code = browse(ring, device_name, name, brain_url, art_dir, jobs, pictures, done, warm, brains, orders, line, bell, slow, films, aside, heard, renewals, client_path, updates)
         // Nobody waits for the rest: requests under way stop with the window.
         std.sync.Channel.close(jobs)
         std.sync.Channel.close(pictures)
@@ -642,7 +642,7 @@ priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_nam
         std.sync.Channel.close(aside)
         std.sync.Channel.close(renewals)
         std.tasks.CancelToken.cancel(quit)
-        stop_feeds(stops)
+        line.hang_up()
         let _ = (move a).join()
         let _ = (move b).join()
         let _ = (move c).join()
@@ -668,7 +668,7 @@ priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_nam
     std.sync.Channel.release(move aside)
     std.sync.Channel.release(move heard)
     std.sync.Channel.release(move renewals)
-    std.sync.Channel.release(move stops)
+    FeedLine.close(move line)
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move pictures)
     std.sync.Channel.release(move to_fetch)
@@ -676,15 +676,16 @@ priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_nam
     code
 }
 
-/// `brains` takes the address whose feed to read, empty for none, and `orders` is what it asks for.
+/// `brains` takes the address whose feed to read, empty for none, and `orders` is what it asks for. `line` ends the feed
+/// that is open.
 /// `films` takes the film whose place to keep, and `aside` questions whose answers come to `heard`.
 priv fn browse(
     ring: KeyRing, device_name: str, name: str, brain_url: str, art_dir: Option<str>, jobs: std.sync.Channel<Job>, pictures: std.sync.Channel<Job>, done: std.sync.Channel<Done>, warm: std.sync.Channel<Warming>
-    brains: std.sync.Channel<str>, orders: std.sync.Channel<FeedEvent>, bell: Option<std.os.Fd>, slow: std.sync.Channel<Job>
+    brains: std.sync.Channel<FeedOf>, orders: std.sync.Channel<FromFeed>, line: FeedLine, bell: Option<std.os.Fd>, slow: std.sync.Channel<Job>
     films: std.sync.Channel<Option<Beat>>, aside: std.sync.Channel<Slow>, heard: std.sync.Channel<BrainReply>
     renewals: std.sync.Channel<UpdateJob>, client_path: str, updates: UpdateConfig
 ) -> u8 needs {
-    ui.WindowHost, keeno.net.HttpsClient, keeno.player.Mpv, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random
+    ui.WindowHost, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.player.Mpv, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random
 } {
     let r = ui.app.Runner.open<ui.app.Main, AppMsg>()
     defer r.close()
@@ -699,7 +700,7 @@ priv fn browse(
     // Once, and without a word unless there is something newer.
     if updates.at_start { state.check_updates(true) }
     let a = App { state, reporter: name.clone(), bell: if bell is .Some(b) { .Some(b.borrow().raw_fd()) } else { .None } }
-    let followed = ""
+    let listening = Listening {}
     // Counts keys that came in: the feed starts anew with each.
     let new_key = false
     let was_fading = false
@@ -726,8 +727,10 @@ priv fn browse(
             r.invalidate(ui.app.MAIN)
         }
         if bell is .Some(b) { hush(b) }
+        // Before anything is taken from the feed: the app may be with another brain by now.
+        listening.keep_to(a.state, mut new_key, brains, line)
         loop {
-            let .Ok(event) = orders.try_recv() else { break }
+            let .Some(event) = listening.next(orders) else { break }
             let _ = r.send(mut a, ui.app.MAIN, AppMsg.Feed { event }, { mut a, move m, mut c => a.update(move m, mut c) })
             r.invalidate(ui.app.MAIN)
         }
@@ -783,15 +786,7 @@ priv fn browse(
             }
         }
         if a.due > due && a.needs_connection(r.now_ns()) { let _ = slow.send(.Hello { base: a.state.brain_url.clone() }) }
-        if a.state.brain is .Online {
-            let base = feed_of(a.state.brain_url)
-            if base != followed || new_key { let _ = brains.send(base.clone()); followed = base }
-            new_key = false
-        } else if a.state.enrol.is_some() && !followed.is_empty() {
-            // The door is shut until this Mac is let in.
-            let _ = brains.send("")
-            followed = ""
-        }
+        listening.keep_to(a.state, mut new_key, brains, line)
         if a.film.clone() is .Some(f) {
             let next = f.clone()
             next.scale = a.state.scale

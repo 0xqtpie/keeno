@@ -343,6 +343,31 @@ test "what another profile watched while the phone was away is news, also when s
     }
 }
 
+test "what another phone watches by itself never takes the place of what the Mac plays" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive(); line().say('watch_progress', { media_id: 'film', episode_id: null, position_sec: 2000, duration_sec: 8000, completed: false, watched_at: clockMs, reporter: 'mac-1' });
+            const mac = () => [text('now-title'), text('now-label'), text('now-at')]; check('the Mac', mac(), ['Film', 'Now playing', '33:20']);
+            // The phone in the bedroom is on another film, and said so last.
+            const entry = (id, reporter, position_sec, last_watched_at) => ({ id, title: id, progress: { position_sec, duration_sec: 8000, episode_id: null, last_watched_at, reporter } });
+            let items = [entry('Bedroom', 'phone-b2.1', 600, clockMs + 5000), entry('film', 'mac-1', 2000, clockMs)];
+            home = () => [200, { hero: [], shelves: [{ items }] }];
+            line().say('sync_complete', {}); pass(0);
+            check('asked again', asksFor('/home').length, 2);
+            check('still the Mac', mac(), ['Film', 'Now playing', '33:20']);
+            pass(10000); line().say('sync_complete', {}); pass(0); check('and its clock goes on', mac(), ['Film', 'Now playing', '33:30']);
+            // What the Mac said meanwhile is news, though the phone comes first.
+            items = [items[0], entry('Later', 'mac-1', 3000, clockMs + 1000)]; line().say('sync_complete', {}); pass(0);
+            check('its next film', [text('now-title'), text('now-at')], ['Later', '50:00']);
+        "#)? == "ok"
+        // With nothing but phones about, no Mac is made up.
+        assert remote(r#"
+            home = () => [200, { hero: [], shelves: [{ items: [{ id: 'x', title: 'X', progress: { position_sec: 600, duration_sec: 8000, episode_id: null, last_watched_at: 5, reporter: 'phone-b2.1' } }] }] }];
+            arrive(); check('nothing plays', text('now-title') === 'X', false);
+        "#)? == "ok"
+    }
+}
+
 /// The Mac as it plays `film`, which is 8000 s long. `report` is one of its reports, and `play` lets seconds go by
 /// with a beat every 15 s and, if it `reports`, a report every 20.
 priv const MAC: str = r#"
@@ -449,7 +474,7 @@ const film = { id: 'film', title: 'Film', kind: 'movie', runtime_min: 100, genre
 const show2 = { id: 'show', title: 'Show', kind: 'series', genres: ['Comedy'], in_library: true, progress: null };
 const episode = (season, n, more) => ({ id: 's' + season + 'e' + n, season, episode: n, title: 'Part ' + n, aired: true, runtime_min: 50, progress: null, ...more });
 const deals = ['one', 'two', 'three'].map(id => ({ media_id: id, title: id, kind: 'movie', runtime_min: 100 }));
-let players = 1, begins = 0, subs = null, results = () => [200, { query: '', results: [show2, { id: 'imdb:tt1', title: 'Far', kind: 'movie', in_library: false }], note: null }];
+let players = 1, begins = 0, origin, subs = null, results = () => [200, { query: '', results: [show2, { id: 'imdb:tt1', title: 'Far', kind: 'movie', in_library: false }], note: null }];
 net = (path, options, times) => {
   const body = options.body && JSON.parse(options.body);
   if (path.endsWith('/profiles')) return [200, { profiles: [{ id: 'ana', name: 'Ana', kind: 'solo', created_at: 1, sub_pref: 'auto_en' }] }];
@@ -461,7 +486,7 @@ net = (path, options, times) => {
   if (path.endsWith('/match/rooms')) return [201, { room_id: 'ABCDEF', deck_source: 'catalog' }];
   if (path.endsWith('/swipe')) return [200, { matched: false }];
   if (path.includes('/match/')) return [200, { room_id: 'ABCDEF', candidates: deals, participants: [], matched_media_id: null }];
-  if (path.endsWith('/hls/start')) return [201, { session_id: 'one', playlist: '/api/v1/hls/one/index.m3u8', start_sec: body.start_sec ?? begins, subtitle_url: subs && '/api/v1/hls/one/subs.vtt' }];
+  if (path.endsWith('/hls/start')) return [201, { session_id: 'one', playlist: '/api/v1/hls/one/index.m3u8', start_sec: body.start_sec ?? begins, origin_sec: origin, subtitle_url: subs && '/api/v1/hls/one/subs.vtt' }];
   if (path.endsWith('.vtt')) return subs(times);
   return [200, {}];
 };
@@ -544,6 +569,32 @@ test "what is watched on the phone is told every 15 s and when it stops, from th
     }
 }
 
+test "a film that can only begin before the wanted place is sent on to it, and told from its own beginning" {
+    provide { std.sys.Host } {
+        assert house(r#"
+            open(); [begins, origin] = [41, 40]; press('found', 0); press('ways', 0); pass(100);
+            const video = at('video'), told = () => sent('/watch/progress').map(b => b.position_sec);
+            video.on.pause(); check('nothing yet', [told(), video.currentTime], [[], undefined]);
+            video.currentTime = 0; video.on.loadedmetadata(); check('sent on by a second', video.currentTime, 1);
+            video.on.loadedmetadata(); check('once', video.currentTime, 1);
+            // Five seconds into the player is second 45 of the film, not 46.
+            video.currentTime = 5; video.on.pause(); check('where it is', told(), [45]);
+            // A browser that begins anew, before it showed anything, is sent on again.
+            video.setAttribute('src', 'x'); video.currentTime = 1; video.on.error(); pass(1000); video.currentTime = 0; video.on.loadedmetadata(); check('again', video.currentTime, 1);
+            video.currentTime = 30; video.on.error(); pass(1000); check('not in the middle', video.currentTime, 30);
+        "#)? == "ok"
+        // From the beginning, exactly on a key frame, and from a daemon that doesn't tell, nobody is sent anywhere.
+        assert house(r#"
+            open(); const video = at('video');
+            for (const [start, zero, place] of [[0, 0, 50], [40, 40, 90], [40, undefined, 90], [40, 42.5, 92]]) {
+              [begins, origin] = [start, zero]; press('found', 0); press('ways', 0); pass(100);
+              video.currentTime = 0; video.on.loadedmetadata(); check('stays', video.currentTime, 0);
+              video.currentTime = 50; go('stop'); check('told', sent('/watch/progress').at(-1).position_sec, place);
+            }
+        "#)? == "ok"
+    }
+}
+
 test "a player that gives up before it has shown anything is started again, and not for ever" {
     provide { std.sys.Host } {
         assert house(r#"
@@ -568,6 +619,12 @@ test "subtitles appear as soon as there are some, and grow while they are read" 
             pass(4000); check('there', tracks(), [['subtitles', '/api/v1/hls/one/subs.vtt', '']]);
             pass(300000); check('asked no more', asksFor('.vtt').length, 3);
             go('stop'); check('gone', tracks(), []);
+        "#)? == "ok"
+        // It was told to look before anybody knew that there are none.
+        assert house(r#"
+            subs = times => times < 3 ? [503, {}] : [404, {}];
+            open(); press('found', 0); press('ways', 0); pass(300000);
+            check('asked until it is known', [asksFor('.vtt').length, at('video').children.length], [3, 0]);
         "#)? == "ok"
     }
 }

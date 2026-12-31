@@ -255,8 +255,8 @@ async function loadHome(signal) {
   shelves = items;
   if (!$('query').value.trim()) showShelves();
   drawGenres();
-  const last = items.find(item => item.progress);
-  // What this phone played itself says nothing about the Mac.
+  // What any phone played by itself says nothing about the Mac, and neither does what this one said.
+  const last = items.find(item => item.progress && !isPhone(item.progress.reporter));
   if (!last || isOwn(last.id, last.progress.episode_id, last.progress.position_sec)) return true;
   // Once the Mac has been heard of, only a later place is news, whoever watched. If the Mac started something since
   // the last place, nobody says when, so there it takes one that is new for this profile too.
@@ -283,6 +283,9 @@ async function filmOf(id) {
  * every 20 s while it plays: not for a stream, or a film whose length it doesn't know. `nobody` counts the beats in a
  * row that said no player is there, and `left` is where the film was by then. */
 const now = { media_id: null, episode_id: null, stream: null, position_sec: 0, duration_sec: 0, playing: false, live: false, heard: 0, told: 0, dated: false, reports: false, nobody: 0, left: 0 };
+
+/** Whether a report came from a phone that plays by itself. */
+const isPhone = reporter => (reporter || '').startsWith('phone-');
 
 async function setNow(change, live) {
   if (change.media_id) change = { stream: null, ...change };
@@ -505,7 +508,7 @@ function connect() {
   });
   on('watch_progress', e => {
     // Phones report as well, and none of them is the Mac.
-    if ((e.reporter || '').startsWith('phone-') || isOwn(e.media_id, e.episode_id, e.position_sec)) return;
+    if (isPhone(e.reporter) || isOwn(e.media_id, e.episode_id, e.position_sec)) return;
     const isSame = e.media_id === now.media_id && (e.episode_id || null) === (now.episode_id || null);
     // While it plays the Mac reports every 20 s. One that comes sooner was made because somebody stopped it, and so
     // was the one that answers an order to pause.
@@ -1038,9 +1041,9 @@ async function watch(source, from, page = watching) {
   try {
     const made = await api('/hls/start', { ...source, audio_preset: preset, ...(from === undefined ? {} : { start_sec: Math.floor(from) }), ...ofEpisode(page), ...(who ? { profile_id: who } : {}) });
     if (isOvertaken()) return void await endSession(made.session_id);
-    const begins = made.start_sec ?? from ?? 0, last = (episode || film).progress, minutes = (episode || film).runtime_min;
+    const begins = made.start_sec ?? from ?? 0, origin = made.origin_sec ?? begins, last = (episode || film).progress, minutes = (episode || film).runtime_min;
     session = {
-      id: made.session_id, playlist: made.playlist, from: begins, told: Math.floor(begins), seq: 0, retries: 0, reporter: me + '.' + Date.now(),
+      id: made.session_id, playlist: made.playlist, from: begins, origin, lead: Math.max(0, begins - origin), placed: false, told: Math.floor(begins), seq: 0, retries: 0, reporter: me + '.' + Date.now(),
       of: { profile_id: who, media_id: film.id || film.media_id, ...ofEpisode(page) }, length: (last && last.duration_sec) || (minutes || 0) * 60,
     };
     // The first seconds are usually ready within one or two, so it asks more often at first. 40 s in all.
@@ -1085,8 +1088,9 @@ async function subtitles(path, isOvertaken) {
     if (isOvertaken()) return;
   }
 }
-/** Where in the film this screen is. Its player starts at 0 wherever the session began. */
-const placeHere = () => session ? session.from + (video.currentTime || 0) : wanted.from;
+/** Where in the film this screen is. Its player's 0 is the session's `origin`, the key frame before the wanted place,
+ * and until it was sent on from there nothing before that place counts. */
+const placeHere = () => !session ? wanted.from : session.lead && !session.placed ? session.from : session.origin + (video.currentTime || 0);
 /** What this phone said last, to know it again when it comes back as an event or from Home. */
 const own = [];
 const isOwn = (id, episode, place) => own.some(o => o.media_id === id && (o.episode_id || null) === (episode || null) && o.position_sec === place);
@@ -1096,7 +1100,7 @@ function tell() {
   if (!s || !s.of.profile_id || at < 30 || at === s.told) return;
   s.told = at;
   // A playlist that is still growing has no length.
-  const length = Math.round(s.length || (Number.isFinite(video.duration) && s.from + video.duration) || 0);
+  const length = Math.round(s.length || (Number.isFinite(video.duration) && s.origin + video.duration) || 0);
   const place = { ...s.of, position_sec: length ? Math.min(at, length) : at, duration_sec: length };
   own.push(place);
   if (own.length > 4) own.shift();
@@ -1119,14 +1123,20 @@ async function stop() {
   world('watch', null);
   if (old) await endSession(old.id);
 }
+video.addEventListener('loadedmetadata', () => {
+  if (!session || session.placed) return;
+  session.placed = true;
+  if (session.lead) video.currentTime = session.lead;
+});
 video.addEventListener('pause', tell);
 video.addEventListener('ended', tell);
 video.addEventListener('error', async () => {
   const mine = session;
   if (!mine || !video.getAttribute('src')) return;
   // Chrome gives up on a playlist that has only its first segment yet. A second later there are more.
-  if (!video.currentTime && mine.retries < 3) {
+  if ((video.currentTime || 0) <= mine.lead && mine.retries < 3) {
     mine.retries++;
+    mine.placed = false;
     await wait(1000);
     if (session !== mine) return;
     video.src = signed(mine.playlist);

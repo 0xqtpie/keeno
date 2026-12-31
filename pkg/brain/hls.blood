@@ -30,6 +30,12 @@ pub const SUBTITLES: str = "subs.vtt"
 /// What `ffprobe` found in the film.
 priv const PROBED: str = "probe.json"
 
+/// When the first picture is due that `ffmpeg` copied, in its `framecrc` format.
+priv const PICTURE: str = "picture.txt"
+
+/// When each piece of sound is due, one number to a line.
+priv const SOUND: str = "sound.txt"
+
 /// Most of a film a session keeps on the disk: 4 GB. An hour of a usual stream, or seven minutes of a UHD
 /// Blu-ray copy.
 pub const SESSION_BYTES: u64 = 4_000_000_000
@@ -48,6 +54,13 @@ priv const GO_ON: i32 = 19
 /// How long a new session waits to hear whether the film has subtitles: a second and a half.
 priv const PROBE_NS: u64 = 1_500_000_000
 
+/// How long one that begins inside the film waits to hear where: ten seconds. A file says so within a tenth of a
+/// second, and a stream once its host answers.
+priv const ORIGIN_NS: u64 = 10_000_000_000
+
+/// Sound that begins this much before the first picture is what the session's clock begins with, in seconds.
+priv const SOUND_AHEAD: f64 = 0.5
+
 /// Largest segment served. Four seconds of a UHD Blu-ray copy are about 60 MB.
 pub const MAX_SEGMENT_BYTES: u64 = 167_772_160
 
@@ -62,7 +75,7 @@ pub enum Input {
 /// How far a session is with the subtitles.
 @derive(Copy, std.Eq)
 priv enum Subtitles {
-    /// `ffprobe` is looking for them.
+    /// `ffprobe` is looking for them, or has looked and it isn't known yet where the film begins.
     Sought
     /// `ffmpeg` is writing them.
     Growing
@@ -85,6 +98,8 @@ priv struct Session {
     /// Whoever is at work on the subtitles: nobody or one.
     priv helpers: Vec<std.sys.IoChild>
     priv subtitles: Subtitles
+    /// Which second of the film is 0 on the session's clock, once that is known.
+    priv origin_sec: Option<f64>
     /// The size of each segment made so far, those removed included.
     priv sizes: Vec<u64>
     /// The first segment that is still there.
@@ -161,9 +176,10 @@ priv fn opened(input: Input) -> Vec<str> {
 }
 
 /// The same for `ffmpeg`, from `from_sec` on. The picture can only begin at the key frame before that. The sound
-/// and the subtitles then begin there too, or the first segments would be silent.
+/// and the subtitles then begin there too, or the first segments would be silent. Either way `ffmpeg` counts time
+/// from `from_sec`, so that whatever comes before it is due at less than 0.
 priv fn opened_at(input: Input, from_sec: f64) -> Vec<str> {
-    let args: Vec<str> = if input is .File(_) { ["-nostdin", "-noaccurate_seek", "-ss", seconds(from_sec)] } else { [] }
+    let args: Vec<str> = if input is .File(_) { ["-nostdin", "-noaccurate_seek", "-ss", seconds(from_sec)] } else { ["-seek_timestamp", "1"] }
     args.append_cloned(opened(input))
     args
 }
@@ -179,38 +195,37 @@ priv fn arguments(input: Input, preset: keeno.core.models.AudioPreset, from_sec:
     args.append_cloned(["-tag:v", "hvc1"])
     let filter = audio_filter(preset)
     if !filter.is_empty() { args.append_cloned(["-af", filter]) }
+    if from_sec > 0.0 { args.append_cloned(["-stats_mux_pre:a", SOUND.clone(), "-stats_mux_pre_fmt:a", "{t}"]) }
     // `ffmpeg` removes nothing, since it can't know that somebody paused. [[HlsManager.tend]] does.
     args.append_cloned(["-f", "hls", "-hls_time", "4", "-hls_list_size", "0", "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", INIT.clone()])
     args.append_cloned(["-movflags", "+frag_keyframe+empty_moov+default_base_moof"])
     args.append_cloned(["-hls_flags", "independent_segments+temp_file", "-hls_segment_filename", "seg_%05d.m4s", "index.m3u8"])
+    // Only the one that copies the film can say which key frame it found, so it notes the first picture twice.
+    if from_sec > 0.0 { args.append_cloned(["-map", "0:V:0", "-c", "copy", "-frames:v", "1", "-flush_packets", "1", "-f", "framecrc", PICTURE.clone()]) }
     args
 }
 
-/// `ffprobe` listing the film's tracks, and the packets from which the key frame at `from_sec` can be told.
-priv fn probe_arguments(input: Input, from_sec: f64) -> Vec<str> {
+/// `ffprobe` listing the film's tracks.
+priv fn probe_arguments(input: Input) -> Vec<str> {
     let args: Vec<str> = ["-v", "error", "-of", "json", "-o", PROBED.clone()]
-    args.append_cloned(["-show_entries", "stream=index,codec_type,codec_name:stream_tags=language:stream_disposition=forced:packet=codec_type,pts_time"])
-    args.append_cloned(["-read_intervals", if input is .File(_) { "${seconds(from_sec)}%+#50" } else { "%+#1" }])
+    args.append_cloned(["-show_entries", "stream=index,codec_type,codec_name:stream_tags=language:stream_disposition=forced"])
     args.append_cloned(opened(input))
     args
 }
 
-/// `ffmpeg` writing one track of subtitles as WebVTT, on the clock of the session's film.
-priv fn subtitle_arguments(input: Input, from_sec: f64, track: Track) -> Vec<str> {
+/// `ffmpeg` writing track `index` of the subtitles as WebVTT, on a clock that is 0 at second `origin_sec` of the film.
+priv fn subtitle_arguments(input: Input, from_sec: f64, origin_sec: f64, index: u64) -> Vec<str> {
     let args: Vec<str> = ["-hide_banner", "-loglevel", "error"]
     // A stream is fetched a second time for this. Ten minutes at once and then eight times as fast as it plays
     // is always ahead, and leaves room for the film itself.
     if input is .Address(_) { args.append_cloned(["-readrate", "8", "-readrate_initial_burst", "600"]) }
     args.append_cloned(opened_at(input, from_sec))
-    args.append_cloned(["-map", "0:${track.index}", "-c:s", "webvtt", "-output_ts_offset", seconds(track.lead_sec), "-flush_packets", "1", "-f", "webvtt", SUBTITLES.clone()])
+    args.append_cloned(["-map", "0:$index", "-c:s", "webvtt", "-output_ts_offset", if origin_sec > from_sec { "-${seconds(origin_sec - from_sec)}" } else { seconds(from_sec - origin_sec) }, "-flush_packets", "1", "-f", "webvtt", SUBTITLES.clone()])
     args
 }
 
 @derive(std.Json)
-priv struct Probed { packets: Vec<ProbedPacket> = [], streams: Vec<ProbedStream> = [] }
-
-@derive(std.Json)
-priv struct ProbedPacket { codec_type: str = "", pts_time: str = "" }
+priv struct Probed { streams: Vec<ProbedStream> = [] }
 
 @derive(std.Json)
 priv struct ProbedStream { index: u64, codec_type: str = "", codec_name: str = "", disposition: ProbedUse = ProbedUse {}, tags: ProbedTags = ProbedTags {} }
@@ -221,20 +236,12 @@ priv struct ProbedUse { forced: i64 = 0 }
 @derive(std.Json)
 priv struct ProbedTags { language: str = "" }
 
-/// Subtitles to write.
-@derive(Copy, std.Eq, std.Show)
-priv struct Track {
-    index: u64
-    /// How long before the wanted second the session's film begins.
-    lead_sec: f64
-}
-
 /// Subtitles that are text. The others are pictures, which WebVTT can't hold.
 priv const TEXT_CODECS: Vec<str> = ["subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"]
 
-/// The track to show, from what `ffprobe` said: one in the language `tongue` if there is one, and one that
+/// The number of the track to show, from what `ffprobe` said: one in the language `tongue` if there is one, and one that
 /// holds only the foreign lines last of all.
-priv fn best_track(probed: Vec<u8>, input: Input, from_sec: f64, tongue: str) -> Option<Track> {
+priv fn best_track(probed: Vec<u8>, tongue: str) -> Option<u64> {
     let found = std.json.decode_bytes<Probed>(probed) catch { std.json.Bad { .. } => return .None }
     let long = std.text.ascii_lower_str(keeno.core.models.language_label(tongue))
     let best: Option<(u64, u64)> = .None
@@ -245,20 +252,59 @@ priv fn best_track(probed: Vec<u8>, input: Input, from_sec: f64, tongue: str) ->
         if best is .Some((_, top)) && top >= rank { continue }
         best = .Some((s.index, rank))
     }
-    let .Some((index, _)) = best else { return .None }
-    // Times in a list already count from the key frame.
-    let lead_sec = if input is .File(_) { from_sec - first_picture(found.packets, from_sec) } else { 0.0 }
-    .Some(Track { index, lead_sec: if lead_sec > 0.0 && lead_sec < 60.0 { lead_sec } else { 0.0 } })
+    if best is .Some((index, _)) { .Some(index) } else { .None }
 }
 
-/// When the first picture is due, or `otherwise`.
-priv fn first_picture(packets: Vec<ProbedPacket>, otherwise: f64) -> f64 {
-    for p in packets { if p.codec_type == "video" { return std.num.parse_f64(p.pts_time) ?? otherwise } }
-    otherwise
+/// When the first picture is due, in seconds, from what `framecrc` wrote. It gives the length of a tick, as in
+/// `#tb 0: 1/1000`, and then a line for the picture that begins with its track, when to decode it and when to show it.
+priv fn first_picture(noted: str) -> Option<f64> {
+    let tick: Option<f64> = .None
+    // The last line may still be under way.
+    let whole = noted[..std.text.rfind(noted, "\n") catch { std.NotFound { .. } => return .None }]
+    for line in whole.lines() {
+        if (try line.strip_prefix("#tb 0: ")) is .Ok(ratio) {
+            let parts = ratio.split("/")
+            let over = std.num.parse_f64((parts.get_cloned(1) ?? return .None).trim()) ?? return .None
+            if !(over > 0.0) { return .None }
+            tick = .Some((std.num.parse_f64((parts.get_cloned(0) ?? return .None).trim()) ?? return .None) / over)
+        }
+        if line.starts_with("#") { continue }
+        let due = std.num.parse_f64((line.split(",").get_cloned(2) ?? return .None).trim()) ?? return .None
+        return .Some(due * (tick ?? return .None))
+    }
+    .None
 }
 
-/// The `ffprobe` that came with `ffmpeg`.
-priv fn probe_program(ffmpeg: str) -> str { "${ffmpeg.strip_suffix("ffmpeg") ?? ""}ffprobe" }
+/// When the first sound is due, in seconds, from the list of when each piece is.
+priv fn first_sound(noted: str) -> Option<f64> {
+    let end = std.text.find(noted, "\n") catch { std.NotFound { .. } => return .None }
+    .Some(std.num.parse_f64(noted[..end].trim()) ?? return .None)
+}
+
+/// Which second of the film is 0 on the clock of a session that was to begin at `from_sec`, if the first picture and
+/// the first sound are due at `picture` and `sound`, counted from there. That is the key frame, unless the sound
+/// begins well before it: a stream that was recorded has no list of key frames, and the picture may join in late.
+priv fn origin_of(from_sec: f64, picture: f64, sound: Option<f64>) -> f64 {
+    let begins = from_sec + (if sound is .Some(s) && s < picture - SOUND_AHEAD { s } else { picture })
+    // Also if it isn't a number.
+    if begins >= 0.0 && begins < 1_000_000_000.0 { begins } else if begins < 0.0 { 0.0 } else { from_sec }
+}
+
+/// The `ffprobe` that came with `ffmpeg`: the one in the same folder, if there is one, or else whichever is found.
+priv fn probe_program(ffmpeg: str) -> str needs { std.sys.Fs } {
+    let folder = ffmpeg.strip_suffix("ffmpeg") ?? return "ffprobe"
+    if folder.is_empty() || !(std.sys.Fs.exists("${folder}ffprobe") ?? false) { "ffprobe" } else { "${folder}ffprobe" }
+}
+
+/// The `ffmpeg` to use: Homebrew's, which a daemon started by `launchd` doesn't have in its `$PATH`, or the one that
+/// came in the folder of the daemon itself, `own_dir`, or else whichever is found. An app that was opened from the
+/// Finder has only the second.
+pub fn ffmpeg_program(own_dir: Option<str>, homebrew: str = "/opt/homebrew/bin/ffmpeg") -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists(homebrew) ?? false { return homebrew.clone() }
+    let .Some(dir) = own_dir else { return "ffmpeg" }
+    let beside = std.path.join(dir, "ffmpeg")
+    if std.sys.Fs.exists(beside) ?? false { beside } else { "ffmpeg" }
+}
 
 /// The graphs of `keeno.player.audio_filter`, without mpv's `lavfi=[..]`. A test holds the two together:
 /// the daemon can't use that function itself, because `keeno.player` needs `libmpv`.
@@ -324,12 +370,14 @@ priv fn launch(data_dir: str, preset: keeno.core.models.AudioPreset, move source
     let child = begin(source.program, arguments(source.input, preset, source.from_sec), dir, source)?
     let helpers = Vec.new_linear<std.sys.IoChild>()
     // The film is under way already, whatever becomes of this.
-    let subtitles = match move (try begin(probe_program(source.program), probe_arguments(source.input, source.from_sec), dir, source)) {
+    let subtitles = match move (try begin(probe_program(source.program), probe_arguments(source.input), dir, source)) {
         .Ok(probe) => { helpers.push_linear(move probe); Subtitles.Sought }
         .Err(_) => Subtitles.Absent
     }
+    // From the beginning there is no key frame to look for.
+    let origin_sec: Option<f64> = if source.from_sec > 0.0 { .None } else { .Some(0.0) }
     Session {
-        id, dir, child, used_ns: std.sys.Clock.now(), source, helpers, subtitles
+        id, dir, child, used_ns: std.sys.Clock.now(), source, helpers, subtitles, origin_sec
         sizes: [], first: 0, kept_bytes: 0, wanted: 0, is_resting: false
     }
 }
@@ -353,29 +401,64 @@ priv fn begin(program: str, args: Vec<str>, dir: str, source: Source) -> std.sys
     child
 }
 
-/// Goes on with the subtitles if whoever was at work on them is done.
-priv fn Session.step(mut s: Session) needs { std.sys.Fs, std.sys.Process } {
-    if s.helpers.len_linear() == 0 { return }
-    let ended = s.helpers[0].try_wait() catch { std.sys.IoError { .. } => return }
-    if ended is .None { return }
-    if s.helpers.try_remove(0) is .Some(done) { done.abort() }
-    if s.subtitles == .Growing {
-        s.subtitles = if size_of(std.path.join(s.dir, SUBTITLES)) > 0 { .Whole } else { .Absent }
-        return
+/// Finds out where the film begins, if `ffmpeg` has said so by now.
+priv fn Session.find_origin(mut s: Session) needs { std.sys.Fs, std.sys.Process } {
+    if s.origin_sec is .Some(_) { return }
+    // Asked before the files are read, so that nothing that counts is written after that.
+    let is_over = !((try s.child.try_wait()) is .Ok(.None))
+    let has_segment = size_of(std.path.join(s.dir, "index.m3u8")) > 0
+    let sound = first_sound(std.sys.Fs.read_text(std.path.join(s.dir, SOUND)) ?? "")
+    // A film without sound says nothing of it, which is certain once there is a segment.
+    if sound is .None && !is_over && !has_segment { return }
+    match first_picture(std.sys.Fs.read_text(std.path.join(s.dir, PICTURE)) ?? "") {
+        .Some(picture) => { s.origin_sec = .Some(origin_of(s.source.from_sec, picture, sound)) }
+        .None => { if is_over { s.origin_sec = .Some(s.source.from_sec) } }
     }
+}
+
+/// Goes on with the subtitles if whoever was at work on them is done. They are written only once it is known where
+/// the film begins, since their clock is the film's.
+priv fn Session.step(mut s: Session) needs { std.sys.Fs, std.sys.Process } {
+    s.find_origin()
+    if s.helpers.len_linear() > 0 {
+        let ended = s.helpers[0].try_wait() catch { std.sys.IoError { .. } => return }
+        if ended is .None { return }
+        if s.helpers.try_remove(0) is .Some(done) { done.abort() }
+        if s.subtitles == .Growing { s.subtitles = if size_of(std.path.join(s.dir, SUBTITLES)) > 0 { .Whole } else { .Absent } }
+    }
+    if s.subtitles != .Sought { return }
+    let probed = std.sys.Fs.read(std.path.join(s.dir, PROBED)) catch { std.sys.IoError { .. } => { s.subtitles = .Absent; return } }
+    let .Some(index) = best_track(probed, s.source.tongue) else { s.subtitles = .Absent; return }
+    let .Some(origin_sec) = s.origin_sec else { return }
     s.subtitles = .Absent
-    let probed = std.sys.Fs.read(std.path.join(s.dir, PROBED)) catch { std.sys.IoError { .. } => return }
-    let .Some(track) = best_track(probed, s.source.input, s.source.from_sec, s.source.tongue) else { return }
-    match move (try begin(s.source.program, subtitle_arguments(s.source.input, s.source.from_sec, track), s.dir, s.source)) {
+    match move (try begin(s.source.program, subtitle_arguments(s.source.input, s.source.from_sec, origin_sec, index), s.dir, s.source)) {
         .Ok(writer) => { s.helpers.push_linear(move writer); s.subtitles = .Growing }
         .Err(_) => {}
     }
 }
 
-/// Whether the session has subtitles to fetch. For a file it waits until that is known, but no longer than
-/// [[PROBE_NS]]. For a stream it stops waiting as soon as the film can start. Subtitles that are found later
-/// can still be fetched.
-pub fn HlsManager.has_subtitles(hls: HlsManager, id: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+/// Which second of the film is 0 on the session's clock. That is the key frame at or before the wanted second. Waits
+/// until `ffmpeg` has found it, but no longer than [[ORIGIN_NS]], and then takes the wanted second for it.
+pub fn HlsManager.origin_sec(hls: HlsManager, id: str) -> f64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let deadline = std.sys.Clock.now() + ORIGIN_NS
+    while true {
+        let found: Option<(Option<f64>, f64)> = hls.desk.with { mut d =>
+            let at = position(d.sessions, id) ?? return .None
+            d.sessions[at].step()
+            .Some((d.sessions[at].origin_sec, d.sessions[at].source.from_sec))
+        }
+        let .Some((origin, wanted)) = found else { return 0.0 }
+        if origin is .Some(sec) { return sec }
+        if std.sys.Clock.now() >= deadline { return wanted }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    0.0
+}
+
+/// Whether the session has subtitles to fetch, or may turn out to have some: only a film that is known to have none
+/// says no. For a file it waits until that is known, but no longer than [[PROBE_NS]]. For a stream it stops waiting
+/// as soon as the film can start.
+pub fn HlsManager.may_have_subtitles(hls: HlsManager, id: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let deadline = std.sys.Clock.now() + PROBE_NS
     while true {
         let found: Option<(Subtitles, bool, str)> = hls.desk.with { mut d =>
@@ -385,7 +468,7 @@ pub fn HlsManager.has_subtitles(hls: HlsManager, id: str) -> bool needs { std.sy
         }
         let .Some((subtitles, is_file, dir)) = found else { return false }
         if subtitles != .Sought { return subtitles != .Absent }
-        if std.sys.Clock.now() >= deadline || (!is_file && size_of(std.path.join(dir, "index.m3u8")) > 0) { return false }
+        if std.sys.Clock.now() >= deadline || (!is_file && size_of(std.path.join(dir, "index.m3u8")) > 0) { return true }
         std.sys.Clock.sleep(std.time.millis(10))
     }
     false
@@ -527,20 +610,55 @@ priv fn read_media(look: Look, name: str) -> Served needs { std.sys.Fs } {
     }
     if found.len > MAX_SEGMENT_BYTES { return .Failed }
     let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .Missing }
-    if is_whole(bytes) { .Ready(bytes) } else if is_listed || look.has_ended { .Damaged } else { .NotYet }
+    if (if name == INIT { is_whole_init(bytes) } else { is_whole_segment(bytes) }) { .Ready(bytes) } else if is_listed || look.has_ended { .Damaged } else { .NotYet }
 }
 
-/// Whether an MP4 file is there to its end. It is a row of boxes, and each begins with its own size.
-priv fn is_whole(mp4: Vec<u8>) -> bool {
+/// One of the boxes an MP4 file is a row of.
+priv struct Mp4Box { name: str, body_bytes: u64 }
+
+/// The boxes of an MP4 file, or `.None` if it isn't there to the end of its last one. Each begins with its own size.
+priv fn boxes(mp4: Vec<u8>) -> Option<Vec<Mp4Box>> {
+    let found: Vec<Mp4Box> = []
     let at: u64 = 0
     while at < mp4.len() {
-        let size = big_endian(mp4, at, 4) ?? return false
+        let size = big_endian(mp4, at, 4) ?? return .None
+        let head: u64 = 8
         // 1 stands for a size that needs eight bytes, which come after the box's name.
-        if size == 1 { size = big_endian(mp4, at + 8, 8) ?? return false }
-        if size < 8 || size > mp4.len() - at { return false }
+        if size == 1 { head = 16; size = big_endian(mp4, at + 8, 8) ?? return .None }
+        if size < head || size > mp4.len() - at { return .None }
+        found.push(Mp4Box { name: std.text.from_utf8_lossy(mp4.slice(at + 4, at + 8)), body_bytes: size - head })
         at += size
     }
-    at > 0
+    .Some(found)
+}
+
+/// Whether what every segment needs is there: what kind of file it is, and then its tracks.
+priv fn is_whole_init(mp4: Vec<u8>) -> bool {
+    let has_kind = false
+    for b in boxes(mp4) ?? return false {
+        if b.name == "ftyp" && b.body_bytes > 0 { has_kind = true }
+        if b.name == "moov" { return has_kind && b.body_bytes > 0 }
+    }
+    false
+}
+
+/// Whether a segment is there to its end. One that was cut between two boxes looks whole but for what is missing:
+/// each `moof` says what is in the `mdat` after it, which holds the picture and the sound.
+priv fn is_whole_segment(mp4: Vec<u8>) -> bool {
+    let has_film = false
+    let is_owed = false
+    for b in boxes(mp4) ?? return false {
+        if b.name == "moof" {
+            if is_owed || b.body_bytes == 0 { return false }
+            is_owed = true
+        }
+        if b.name == "mdat" {
+            if !is_owed || b.body_bytes == 0 { return false }
+            is_owed = false
+            has_film = true
+        }
+    }
+    has_film && !is_owed
 }
 
 /// The number in `count` bytes from `at` on.

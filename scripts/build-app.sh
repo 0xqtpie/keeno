@@ -5,7 +5,8 @@
 #   Contents/MacOS/Keeno           launcher: starts keeno-brain if none answers, then the app
 #   Contents/MacOS/keeno-mac-bin   the app (keeno.mac)
 #   Contents/Helpers/keeno-brain   the server (keeno.brain)
-#   Contents/Helpers/ffmpeg        for Watch Here            } only with
+#   Contents/Helpers/ffmpeg        for Watch Here            }
+#   Contents/Helpers/ffprobe       finds its subtitles       } only with
 #   Contents/Frameworks/*.dylib    libmpv and what it needs  } --bundle-libs
 #   Contents/Resources/Keeno.icns  drawn by this script
 #
@@ -19,8 +20,8 @@ usage() {
 usage: scripts/build-app.sh [options]
 
   --out DIR            where Keeno.app goes (default: out/ in this repository)
-  --bundle-libs        put libmpv, ffmpeg and their libraries in the app, so that it runs on a Mac
-                       without Homebrew (default)
+  --bundle-libs        put libmpv, ffmpeg, ffprobe and their libraries in the app, so that it runs
+                       on a Mac without Homebrew (default)
   --link-homebrew      use Homebrew's mpv and ffmpeg where they are: a small app for this Mac, or
                        for the Homebrew cask, which installs both
   --use-existing-out   package keeno-brain and keeno-mac as they are, and build nothing
@@ -205,7 +206,8 @@ contents=$(CDPATH='' cd -- "$(dirname "$self")/.." && pwd -P) || exit 1
 KEENO_BUILD_COMMIT='@KEENO_BUILD_COMMIT@'
 export KEENO_BUILD_COMMIT
 
-# keeno-brain looks for ffmpeg in Homebrew, then on $PATH. An app opened from the Finder has a short one.
+# keeno-brain looks for ffmpeg and ffprobe in Homebrew, beside itself, and then on $PATH. An app opened from the
+# Finder has a short one.
 PATH="${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}:$contents/Helpers"
 export PATH
 
@@ -469,16 +471,18 @@ bring() {
 
 if [ "$bundle_libs" = 1 ]; then
   say "Bundling libmpv, ffmpeg and their libraries"
-  for file in "$homebrew/bin/ffmpeg" "$homebrew/lib/libMoltenVK.dylib"; do
+  for file in "$homebrew/bin/ffmpeg" "$homebrew/bin/ffprobe" "$homebrew/lib/libMoltenVK.dylib"; do
     [ -f "$file" ] || die "$file is missing. Run: brew install mpv ffmpeg molten-vk"
   done
   mkdir "$contents/Frameworks" "$work/edits"
   : >"$work/queue"
-  cp -X "$homebrew/bin/ffmpeg" "$contents/Helpers/ffmpeg"
-  chmod 755 "$contents/Helpers/ffmpeg"
+  for name in ffmpeg ffprobe; do
+    cp -X "$homebrew/bin/$name" "$contents/Helpers/$name"
+    chmod 755 "$contents/Helpers/$name"
+  done
   adopt "$contents/MacOS/keeno-mac-bin" "$bin_dir/keeno-mac"
   adopt "$contents/Helpers/keeno-brain" "$bin_dir/keeno-brain"
-  adopt "$contents/Helpers/ffmpeg" "$(realpath "$homebrew/bin/ffmpeg")"
+  for name in ffmpeg ffprobe; do adopt "$contents/Helpers/$name" "$(realpath "$homebrew/bin/$name")"; done
 
   # mpv draws with Vulkan, whose loader finds its Metal driver through this file. See the launcher.
   bring "$(realpath "$homebrew/lib/libMoltenVK.dylib")" libMoltenVK.dylib

@@ -157,6 +157,43 @@ test "pasted addresses are added together, and each that isn't says why" {
     }
 }
 
+/// A collection of three addons as Stremio exports it, whose descriptions make it `bytes` long or a little longer.
+priv fn long_export(bytes: u64) -> str {
+    let filler = "All the films there are. ".repeat(bytes / 75 + 1)
+    let items = ["{\"transportUrl\":\"$url\",\"flags\":{},\"manifest\":{\"id\":\"$id\",\"name\":\"$id\",\"description\":\"$filler\",\"resources\":[\"stream\"]}}" for (id, url) in [
+        ("a", "https://one.test/s3cret-a/manifest.json"), ("b", "https://two.test/s3cret-b/manifest.json"), ("c", "https://three.test/s3cret,c|d/manifest.json")
+    ]]
+    "{\"addons\":[${std.text.join(items, ",")}]}"
+}
+
+test "a long export from Stremio is taken in, and nothing else may be as long" {
+    provide { Bench, keeno.net.FakeHttps(addons()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m10")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let body: fn(u64) -> str = { bytes => "{\"raw_text\":${quoted(long_export(bytes))},\"skip_utility\":true}" }
+                let usual = body(73 * 1_024)
+                assert usual.len() > 73 * 1_024 && usual.len() < 100_000
+                let res = post(server, "/api/v1/sources/import", usual)
+                assert res.status == 200 && res.json<ImportReply>()?.added.len() == 3
+                let most = body(1_500_000)
+                assert most.len() < keeno.brain.server.MAX_IMPORT_BODY && post(server, "/api/v1/sources/import", most).json<ImportReply>()?.skipped.len() == 3
+                assert post(server, "/api/v1/sources/import", body(1_600_000)).status == 413
+                // The same on any other route, known or not.
+                for (_, path, route) in routes() {
+                    if route == .ImportSources || path.contains(":") || path.contains("{") { continue }
+                    let status = post(server, path, usual).status
+                    assert status == 413 || status == 405
+                }
+                assert post(server, "/api/v1/sources", usual).status == 413 && post(server, "/api/v1/watch/progress", usual).status == 413
+                assert post(server, "/api/v1/sources/import/more", usual).status == 413
+            }
+        }
+    }
+}
+
 test "a collection from Stremio is read in each of its forms" {
     provide { Bench, keeno.net.FakeHttps(addons()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
         let list = """
@@ -509,6 +546,45 @@ test "a channel mixes films with shows, and no film comes twice before the rest 
                 }
             }
         }
+    }
+}
+
+test "a film that isn't out yet never comes up in a channel" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m10")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        {
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            let _ = new_owner(mut store)?
+            for (id, year) in [("mood", 2099i64), ("ran", 12_000)] {
+                store.upsert_media(keeno.store.MediaItem { id: id.clone(), title: id.clone(), year: .Some(year), ..store.get_media("heat")? ?? fail std.NotFound {} })?
+            }
+        }
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let channel: fn(str) -> str = { shows => "{\"profile_id\":\"ada\",\"name\":\"Films\",\"shows\":[$shows]}" }
+                let far = "{\"series_id\":\"mood\",\"kind\":\"movie\",\"weight\":9},{\"series_id\":\"ran\",\"kind\":\"movie\",\"weight\":9}"
+                let ahead = post(server, "/api/v1/channels", channel(far)).json<ChannelView>()?
+                // Rather nothing.
+                assert is_error(post(server, "/api/v1/channels/${ahead.id}/next", "{\"count\":3}"), 409)
+                let mixed = post(server, "/api/v1/channels", channel("$far,{\"series_id\":\"heat\",\"kind\":\"movie\"}")).json<ChannelView>()?
+                for _ in 0..8 {
+                    let reply = post(server, "/api/v1/channels/${mixed.id}/next", "{\"count\":4}").json<NextReply>()?
+                    assert reply.next.media_id == "heat" && reply.next.episode.aired && reply.next.episode.air_date is .None
+                    assert reply.upcoming.all({ p => p.media_id == "heat" })
+                }
+            }
+        }
+        for (year, date) in [(Option<i64>.None, Option<str>.None), (.Some(1995), .None), (.Some(2026), .None), (.Some(2027), .Some("2027-01-01")), (.Some(12_000), .Some("9999-01-01")), (.Some(-5), .None)] {
+            assert release_date(year, "2026-12-30") == date
+            // And whoever shows one says that it isn't out.
+            let film = Playable { entry: keeno.core.shuffle.EpisodeEntry.movie("m", date), title: "M", episode: .None, runtime_min: .None }
+            assert film_as_episode(film, "2026-12-30").aired == date.is_none() && film_as_episode(film, "2026-12-30").air_date == date
+        }
+        assert release_date(.Some(2027), "2027-01-01") is .None && release_date(.Some(2027), "") is .None
     }
 }
 

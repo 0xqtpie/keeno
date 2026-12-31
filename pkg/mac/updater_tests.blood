@@ -91,6 +91,9 @@ test "the updater offers only what is newer and runs here" {
         assert (try here.newer()) == .Err(NoUpdate { why: "The release page has no release this app can read." })
     }
     assert beside("https://x/a/latest.json?token=1/2", "K.zip") == "https://x/a/K.zip"
+    // Letters of more than one byte, also right at the last slash and at the end.
+    for url in ["https://example.com/releases/dernière.json", "https://example.com/releases/é", "https://example.com/releases/?q=é/è"] { assert beside(url, "K.zip") == "https://example.com/releases/K.zip" }
+    assert beside("https://example.com/été/dernière.json", "K.zip") == "https://example.com/été/K.zip" && beside("é", "K.zip") == "K.zip" && beside("", "K.zip") == "K.zip"
     assert bundle_of("/Applications/Keeno.app/Contents/MacOS/keeno-mac-bin") == "/Applications/Keeno.app"
     assert bundle_of("/usr/local/bin/keeno-mac") == "" && bundle_of("Keeno.app/Contents/MacOS/x") == ""
 }
@@ -142,9 +145,9 @@ test "a signed release is staged beside the app, and nothing else gets in or lea
 }
 
 /// Runs the script as if the app had ended: no process has this number.
-priv fn swap_in(app: str, fresh: str, stage: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn swap_in(app: str, fresh: str, stage: str, opener: str = "/usr/bin/true") -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     std.sys.Fs.write_atomic("$stage/swap.sh", std.bytes.of_str(SWAP))?
-    run_tool("/bin/sh", ["$stage/swap.sh", "999999", app.clone(), fresh.clone(), stage.clone(), "/usr/bin/true"])
+    run_tool("/bin/sh", ["$stage/swap.sh", "999999", app.clone(), fresh.clone(), stage.clone(), opener.clone()])
 }
 
 /// An unpacked app in a stage of its own.
@@ -183,6 +186,26 @@ test "the new app takes the old one's place in one step, and the old one stays b
         let next = place_for(root, "0.5.0")?
         assert Staged { app: app.clone(), fresh: next, stage: "$root/.keeno-update-0.5.0" }.take_over("/usr/bin/true")
         assert plist_value(app, "CFBundleShortVersionString") == .Some("0.3.0")
+    }
+}
+
+@target(os: "macos")
+test "a new app that doesn't open gives its place back to the old one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("keeno-update")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let app = Fake { version: "0.1.0", signed: false }.build(root)?
+        assert !swap_in(app, place_for(root, "0.2.0")?, "$root/.keeno-update-0.2.0", "/usr/bin/false")?
+        assert plist_value(app, "CFBundleShortVersionString") == .Some("0.1.0") && names_in(root) == "Keeno.app"
+        // An opener that takes only the old one: it is what is opened in the end, and the update still counts as failed.
+        std.sys.Fs.write_atomic("$root/opener", std.bytes.of_str("#!/bin/sh\ngrep -q '<string>0.1.0</string>' \"$$1/Contents/Info.plist\" && touch \"$$(dirname \"$$0\")/opened\"\n"))?
+        assert run_tool("/bin/chmod", ["755", "$root/opener"])
+        assert !swap_in(app, place_for(root, "0.3.0")?, "$root/.keeno-update-0.3.0", "$root/opener")?
+        assert plist_value(app, "CFBundleShortVersionString") == .Some("0.1.0") && names_in(root) == "Keeno.app\nopened\nopener"
+        // The next one that opens is taken as ever.
+        assert swap_in(app, place_for(root, "0.4.0")?, "$root/.keeno-update-0.4.0")?
+        assert plist_value(app, "CFBundleShortVersionString") == .Some("0.4.0") && plist_value("$app.old", "CFBundleShortVersionString") == .Some("0.1.0")
     }
 }
 

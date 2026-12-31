@@ -26,15 +26,57 @@ test "a file may be only a film, and may open only files" {
 }
 
 test "the helpers open a film under the same rules, and never show its address" {
-    let track = Track { index: 2, lead_sec: 1.5 }
     for input in [Input.File("/films/heat.mkv"), Input.Address(std.Redacted.new("https://cdn.test/film?token=x"))] {
-        for args in [probe_arguments(input, 7.5), subtitle_arguments(input, 7.5, track)] {
+        for args in [probe_arguments(input), subtitle_arguments(input, 7.5, 6.0, 2)] {
             for flag in ["-protocol_whitelist", "-format_whitelist", "-safe"] {
                 let given = [args.get_cloned(i + 1) ?? "" for i in 0..args.len() if args[i] == flag]
                 assert (given.get_cloned(0) ?? "") == value_of(input, flag)
             }
             assert !args.any({ a => a.contains("cdn.test") })
         }
+        // The film begins at its key frame, a second and a half early, or else a little late.
+        for (origin_sec, shift) in [(6.0f64, "1.500"), (7.5, "0.000"), (7.75, "-0.250")] {
+            let args = subtitle_arguments(input, 7.5, origin_sec, 2)
+            let given = [args.get_cloned(i + 1) ?? "" for i in 0..args.len() if args[i] == "-output_ts_offset"]
+            assert given == [shift.clone()]
+        }
+    }
+}
+
+test "a session's clock begins at the picture ffmpeg copied, or at sound that comes well before it" {
+    let noted = "#software: Lavf62.1.100\n#tb 0: 1/16000\n#media_type 0: video\n#sar 0: 1/1\n0,     -19200,     -16000,     1600,     4572, 0xd41cfa55\n"
+    assert first_picture(noted) == .Some(-1.0) && first_picture("#tb 0: 1/90000\n0, 254070, 272070, 9000, 4410, 0x949fc7b4, S=1, MPEGTS Stream ID, 1, 0x00e0\n") == .Some(272_070.0 / 90_000.0)
+    // Not yet written to its end, or never.
+    for odd in ["", "#tb 0: 1/1000\n", "#tb 0: 1/1000\n0, -1200, -10", "0, 1, 2, 3, 4, 0x0\n", "#tb 0: 1/0\n0, 1, 2, 3, 4, 0x0\n", "#tb 0: 1\n0, 1, 2, 3\n", "#tb 0: 1/1000\n0, 1\n", "#tb 0: 1/1000\n0, 1, x, 3\n"] { assert first_picture(odd) is .None }
+    assert first_sound("-1.20122\n-1.178\n") == .Some(-1.20122) && first_sound("-1.2") is .None && first_sound("") is .None && first_sound("nan?\n") is .None
+    for (from_sec, picture, sound, origin) in [
+        (41.0f64, -1.0f64, Option<f64>.Some(-1.2), 40.0f64), (41.0, -1.0, .None, 40.0), (41.0, -1.0, .Some(-0.4), 40.0), (41.0, 0.0, .Some(0.0), 41.0)
+        // A recorded stream: the picture joins in three seconds after the sound.
+        (41.0, 3.0, .Some(-0.5), 40.5), (41.0, 3.0, .None, 44.0), (0.5, -1.0, .None, 0.0), (41.0, std.f64.NAN, .None, 41.0)
+    ] { assert origin_of(from_sec, picture, sound) == origin }
+}
+
+/// A folder that holds a file by each of these names.
+priv fn folder_of(names: Vec<str>) -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("keeno-hls")?
+    errdefer std.r#test.TempDir.close_quiet(move temp)
+    for name in names { std.sys.Fs.write(std.path.join(temp.path(), name), [1])? }
+    temp
+}
+
+test "ffprobe and ffmpeg are found beside each other and beside the daemon, as in an app from the Finder" {
+    provide { std.sys.Host } {
+        let both = folder_of(["ffmpeg", "ffprobe", "keeno-brain"])?
+        defer std.r#test.TempDir.close_quiet(move both)
+        let alone = folder_of(["ffmpeg"])?
+        defer std.r#test.TempDir.close_quiet(move alone)
+        assert probe_program("${both.path()}/ffmpeg") == "${both.path()}/ffprobe"
+        // Without one of its own, whichever `$PATH` has.
+        for ffmpeg in ["${alone.path()}/ffmpeg", "ffmpeg", "/opt/tools/ff", ""] { assert probe_program(ffmpeg) == "ffprobe" }
+        let missing = "${both.path()}/homebrew/ffmpeg"
+        assert ffmpeg_program(.Some(both.path().clone()), missing) == "${both.path()}/ffmpeg"
+        assert ffmpeg_program(.Some(both.path().clone()), "${alone.path()}/ffmpeg") == "${alone.path()}/ffmpeg"
+        assert ffmpeg_program(.Some("${both.path()}/homebrew"), missing) == "ffmpeg" && ffmpeg_program(.None, missing) == "ffmpeg"
     }
 }
 
@@ -68,16 +110,43 @@ test "only the names a session uses can be asked for" {
     for (number, name) in [(0u64, "seg_00000.m4s"), (41, "seg_00041.m4s"), (123_456, "seg_123456.m4s")] { assert segment_name(number) == name && segment_number(name) == .Some(number) }
 }
 
-test "a film's part is whole only if each box is there to its end" {
-    let small: Vec<u8> = [0, 0, 0, 12, 'm', 'o', 'o', 'f', 1, 2, 3, 4]
+/// A box by this name that holds `count` bytes.
+priv fn a_box(name: str, count: u8) -> Vec<u8> {
+    let bytes: Vec<u8> = [0, 0, 0, 8 + count]
+    bytes.append_cloned(std.bytes.of_str(name))
+    bytes.append_move(Vec.filled(count.to_u64(), 9))
+    bytes
+}
+
+priv fn row(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for part in parts { all.append_cloned(part) }
+    all
+}
+
+test "a segment is whole only with its film after what describes it, each to its end" {
     let large: Vec<u8> = [0, 0, 0, 1, 'm', 'd', 'a', 't', 0, 0, 0, 0, 0, 0, 0, 18, 9, 9]
-    let both = small.clone()
-    both.append_cloned(large)
-    assert is_whole(small) && is_whole(large) && is_whole(both)
-    // Cut anywhere but between the two.
-    for end in 0..both.len() { assert is_whole(both.slice(0, end)) == (end == small.len()) }
-    let odd: Vec<Vec<u8>> = [[0, 0, 0, 0, 'm', 'd', 'a', 't'], [0, 0, 0, 7, 'm', 'd', 'a', 't'], [0, 0, 0, 1, 'm', 'd', 'a', 't', 255, 255, 255, 255, 255, 255, 255, 255], Vec.filled(64, 0)]
-    for bytes in odd { assert !is_whole(bytes) }
+    let plain = row([a_box("styp", 8), a_box("sidx", 4), a_box("moof", 4), a_box("mdat", 3)])
+    for whole in [plain.clone(), row([a_box("moof", 4), large]), row([plain.clone(), a_box("moof", 4), a_box("mdat", 1)])] {
+        assert is_whole_segment(whole) && !is_whole_init(whole)
+    }
+    // Cut anywhere at all, also between two boxes.
+    for end in 0..plain.len() { assert !is_whole_segment(plain.slice(0, end)) }
+    for odd in [
+        // Nothing in it, or nothing that says what it is.
+        row([a_box("moof", 4), a_box("mdat", 0)]), row([a_box("moof", 4), [0, 0, 0, 1, 'm', 'd', 'a', 't', 0, 0, 0, 0, 0, 0, 0, 16]]), row([a_box("moof", 0), a_box("mdat", 4)]), a_box("mdat", 4)
+        row([a_box("moof", 4), a_box("moof", 4), a_box("mdat", 4)]), row([plain.clone(), a_box("moof", 4)]), row([a_box("moof", 4), a_box("free", 4)])
+        // A size that can't be.
+        row([a_box("moof", 4), [0, 0, 0, 0, 'm', 'd', 'a', 't']]), row([a_box("moof", 4), [0, 0, 0, 7, 'm', 'd', 'a', 't']]), row([a_box("moof", 4), [0, 0, 0, 1, 'm', 'd', 'a', 't', 0, 0, 0, 0, 0, 0, 0, 15, 9]])
+        row([a_box("moof", 4), [0, 0, 0, 1, 'm', 'd', 'a', 't', 255, 255, 255, 255, 255, 255, 255, 255]]), Vec.filled(64, 0)
+    ] { assert !is_whole_segment(odd) }
+}
+
+test "a film's beginning is whole only with its kind and its tracks" {
+    let whole = row([a_box("ftyp", 8), a_box("free", 0), a_box("moov", 5)])
+    assert is_whole_init(whole) && !is_whole_segment(whole)
+    for end in 0..whole.len() { assert !is_whole_init(whole.slice(0, end)) }
+    for odd in [a_box("moov", 5), row([a_box("moov", 5), a_box("ftyp", 8)]), row([a_box("ftyp", 0), a_box("moov", 5)]), row([a_box("ftyp", 8), a_box("moov", 0)]), row([a_box("ftyp", 8), a_box("mdat", 5)])] { assert !is_whole_init(odd) }
 }
 
 /// A track of subtitles in `ffprobe`'s words.
@@ -86,8 +155,7 @@ priv fn stream(index: u64, codec: str, tongue: str, forced: u64) -> str {
 }
 
 test "of several subtitles the wanted language is taken, never pictures, and foreign lines only as a last resort" {
-    let film = Input.File("/films/heat.mkv")
-    let head = "{\"packets\":[{\"codec_type\":\"audio\",\"pts_time\":\"5.8\"},{\"codec_type\":\"video\",\"pts_time\":\"6.000000\"}],\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"codec_name\":\"hevc\"}"
+    let head = "{\"programs\":[],\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"codec_name\":\"hevc\"}"
     let cases: Vec<(Vec<str>, str, Option<u64>)> = [
         ([], "en", .None)
         ([stream(2, "hdmv_pgs_subtitle", "eng", 0)], "en", .None)
@@ -101,25 +169,21 @@ test "of several subtitles the wanted language is taken, never pictures, and for
         let text = head.clone()
         for s in streams { text.push(",$s") }
         text.push("]}")
-        let found = best_track(std.bytes.of_str(text), film, 7.5, tongue)
-        let index: Option<u64> = if found is .Some(t) { .Some(t.index) } else { .None }
-        assert index == expected
-        // The film begins at its key frame, a second and a half early.
-        if found is .Some(t) { assert seconds(t.lead_sec) == "1.500" }
+        assert best_track(std.bytes.of_str(text), tongue) == expected
     }
-    for odd in ["", "{", "[]", "{\"streams\":[{\"index\":-1}]}"] { assert best_track(std.bytes.of_str(odd), film, 7.5, "en") is .None }
+    for odd in ["", "{", "[]", "{\"streams\":[{\"index\":-1}]}"] { assert best_track(std.bytes.of_str(odd), "en") is .None }
 }
 
 // ---------------------------------------------------------------- with a stand-in for ffmpeg
 
-/// Writes a program that makes `count` segments of 16 bytes at once and then does `after`.
+/// Writes a program that makes `count` segments of 32 bytes at once and then does `after`.
 priv fn stand_in(dir: str, count: u64, after: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let path = std.path.join(dir, "maker")
     let script = r#"#!/bin/sh
-        box() { printf '\000\000\000\020mdat12345678'; }
-        box > init.mp4
+        box() { printf '\000\000\000\020%s12345678' $1; }
+        { box ftyp; box moov; } > init.mp4
         { printf '#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI="init.mp4"\n'
-        i=0; while [ $i -lt COUNT ]; do n=$(printf 'seg_%05d.m4s' $i); box > $n; printf '#EXTINF:4.000000,\n%s\n' $n; i=$((i+1)); done; } > index.tmp
+        i=0; while [ $i -lt COUNT ]; do n=$(printf 'seg_%05d.m4s' $i); { box moof; box mdat; } > $n; printf '#EXTINF:4.000000,\n%s\n' $n; i=$((i+1)); done; } > index.tmp
         mv index.tmp index.m3u8
         AFTER
         "#
@@ -128,6 +192,21 @@ priv fn stand_in(dir: str, count: u64, after: str) -> str needs { std.sys.Fs, st
     mark.args = ["755", path.clone()]
     let _ = std.sys.Process.run(mark)?
     path
+}
+
+test "a film's origin is waited for while ffmpeg runs, and is the wanted second if it never says" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-hls")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let late = "sleep 0.3; printf '#tb 0: 1/1000\\n0, -1200, -1000, 100, 4572, 0x0\\n' > picture.txt; exec sleep 60"
+        for (after, origin) in [(late, 40.0f64), ("exit 0", 41.0)] {
+            let hls = HlsManager.new()
+            defer HlsManager.close(move hls)
+            let id = hls.start(temp.path(), stand_in(temp.path(), 1, after)?, .File("/films/heat.mkv"), .Flat, 41.0)?
+            assert answer_to(hls, id, "index.m3u8") == "ready"
+            assert hls.origin_sec(id) == origin
+        }
+    }
 }
 
 /// Asks for a file until it is there or can't be. Gives up after ten seconds.
@@ -172,7 +251,7 @@ test "a paused phone keeps all it may still play, and a full session waits for i
         for name in ["init.mp4", "seg_00000.m4s", "seg_00020.m4s", "seg_00099.m4s"] { assert answer_to(hls, id, name) == "ready" }
         // It watches on. What lies more than two minutes behind makes room, and only as much as is needed.
         assert answer_to(hls, id, "seg_00050.m4s") == "ready"
-        hls.tend(90 * 16)
+        hls.tend(90 * 32)
         assert answer_to(hls, id, "seg_00009.m4s") == "missing" && answer_to(hls, id, "seg_00010.m4s") == "ready"
         assert answer_to(hls, id, "seg_00050.m4s") == "ready"
         hls.tend(100)
@@ -205,7 +284,8 @@ test "a part that is empty, cut short or lost is refused, also while ffmpeg says
             assert answer_to(hls, id, "index.m3u8") == "ready"
             let dir = std.path.join(root_of(temp.path()), id)
             std.sys.Fs.write(std.path.join(dir, "seg_00001.m4s"), [])?
-            std.sys.Fs.write(std.path.join(dir, "seg_00002.m4s"), [0, 0, 0, 16, 'm', 'd', 'a', 't', 1])?
+            // As good as whole, but the film is missing.
+            std.sys.Fs.write(std.path.join(dir, "seg_00002.m4s"), a_box("moof", 8))?
             std.sys.Fs.remove(std.path.join(dir, "seg_00003.m4s"))?
             for (name, expected) in [("seg_00000.m4s", "ready"), ("seg_00001.m4s", "damaged"), ("seg_00002.m4s", "damaged"), ("seg_00003.m4s", "damaged"), ("seg_00004.m4s", "ready"), ("seg_00005.m4s", "missing")] {
                 assert answer_to(hls, id, name) == expected
@@ -268,7 +348,7 @@ test "HEVC goes into segments an iPhone plays, and H.264 as well" {
                 let dir = std.path.join(root_of(temp.path()), id)
                 assert first_segment(dir)? == expected
                 // A film without subtitles plays all the same.
-                assert !hls.has_subtitles(id) && answer_to(hls, id, "subs.vtt") == "missing"
+                assert !hls.may_have_subtitles(id) && answer_to(hls, id, "subs.vtt") == "missing"
                 assert hls.stop(id)
             }
         }
@@ -336,8 +416,9 @@ test "a film's subtitles run on the clock of the session" {
         let hls = HlsManager.new()
         defer HlsManager.close(move hls)
         let id = hls.start(temp.path(), FFMPEG, .File(film), .Flat, 42.0)?
-        assert hls.has_subtitles(id)
+        assert hls.may_have_subtitles(id)
         // The film begins at the key frame at 40 s.
+        assert hls.origin_sec(id) == 40.0
         assert whole_subtitles(hls, id)? == "WEBVTT\n\n00:05.000 --> 00:07.000\nSecond\n\n01:00.000 --> 01:02.000\nThird\n"
     }
 }

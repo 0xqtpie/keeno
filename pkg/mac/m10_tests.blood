@@ -82,6 +82,14 @@ test "pasted addons are tried by the brain, counted, and what is wrong is said w
     let (no, _) = trade(.Sources { change: .Add { text: std.Redacted.new("https://a.example/account-key"), many: false }, gen: 2 }, [canned("sources/import", 422, "{\"error\":\"That addon has no manifest.\",\"validation_error\":{\"code\":\"no_manifest\",\"message\":\"That addon has no manifest.\"}}")])
     assert no is .Failed { reason, .. } && reason.contains("no manifest") && !reason.contains("account-key")
 
+    // What gets too long on the way is refused here, in words. The brain would only hang up on it.
+    assert MOST_SENT == keeno.brain.server.MAX_IMPORT_BODY
+    for (pasted, goes) in [("x".repeat(900_000), true), ("\"\n".repeat(400_000), false), ("x".repeat(1_000_001), false)] {
+        let (said, out) = trade(.Sources { change: .Add { text: std.Redacted.new(pasted.clone()), many: true }, gen: 3 }, [canned("sources/import", 200, answer), canned("sources", 200, TWO_SOURCES), canned("settings", 200, SETTINGS)])
+        if goes { assert said is .Sources { .. } } else { assert said is .Failed { reason, .. } && reason.contains("too much text") }
+        assert out.any({ line => line.contains("sources/import") }) == goes
+    }
+
     let s = at_home([])
     s.brain = .Online
     s.brain_url = BRAIN
@@ -223,25 +231,25 @@ test "a feed by way of macOS says it is a player, carries the key, and ends with
         let port = std.sys.Net.local_port(listener)?
         let bell = open_bell()?
         defer std.sys.Net.close_quiet(move bell)
-        let brains = std.sync.Channel.unbounded<str>()
-        let orders = std.sync.Channel.unbounded<FeedEvent>()
+        let brains = std.sync.Channel.unbounded<FeedOf>()
+        let orders = std.sync.Channel.unbounded<FromFeed>()
         let go = std.sync.Channel.unbounded<bool>()
         let heads = std.sync.Channel.unbounded<str>()
-        let stops = std.sync.Channel.unbounded<keeno.net.SseStopper>()
-        let got: Vec<FeedEvent> = []
+        let line = FeedLine.new()
+        let got: Vec<FromFeed> = []
         let rang = false
         let ended = false
         let took: i64 = 0
         scope {
             let server = fork { serve_headed_feed(listener, "event: remote_command\ndata: {\"command\":\"pause\"}\n\n", go, heads) }
             let quit = std.tasks.scope_token()
-            let reader = fork { attend_session(feed_url("http://127.0.0.1:$port"), .Some(std.Redacted.new(TOKEN.clone())), brains, orders, bell, quit, stops) }
+            let reader = fork { attend_session(FeedOf { base: "http://127.0.0.1:$port", generation: 1 }, .Some(std.Redacted.new(TOKEN.clone())), brains, orders, bell, quit, line) }
             rang = rings(bell, 5000)
             let _ = go.send(true)
             rang = rang && rings(bell, 5000)
             let began = std.sys.Clock.now()
             std.tasks.CancelToken.cancel(quit)
-            stop_feeds(stops)
+            line.hang_up()
             ended = (move reader).join() is .Ok(_)
             took = (std.sys.Clock.now() - began).to_i64()
             std.sync.Channel.close(go)
@@ -252,12 +260,12 @@ test "a feed by way of macOS says it is a player, carries the key, and ends with
         let _ = heads.drain(mut said)
         let head = std.text.lower(said.get_cloned(0) ?? "")
         assert head.starts_with("get /api/v1/events?role=player ") && head.contains("authorization: bearer $TOKEN") && head.contains("text/event-stream")
-        assert rang && ended && took < 2_000_000_000 && got == [FeedEvent.LibraryChanged, .Pause]
+        assert rang && ended && took < 2_000_000_000 && [h.event.clone() for h in got] == [FeedEvent.LibraryChanged, .Pause]
         std.sync.Channel.release(move brains)
         std.sync.Channel.release(move orders)
         std.sync.Channel.release(move go)
         std.sync.Channel.release(move heads)
-        std.sync.Channel.release(move stops)
+        FeedLine.close(move line)
     }
 }
 

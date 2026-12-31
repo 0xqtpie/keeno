@@ -2445,6 +2445,118 @@ priv fn rings(bell: std.os.Fd, ms: u64) -> bool needs { std.sys.Clock, std.sys.N
     false
 }
 
+test "what the last brain still says after the app moved on is dropped" {
+    provide { keeno.net.UrlSession } {
+        let brains = std.sync.Channel.unbounded<FeedOf>()
+        let orders = std.sync.Channel.unbounded<FromFeed>()
+        let line = FeedLine.new()
+        let listening = Listening {}
+        let new_key = false
+        let s = AppState.opening("http://one.test:7878")
+        listening.keep_to(s, mut new_key, brains, line)
+        assert listening.generation == 0 && brains.try_recv().is_err()
+        s.brain = .Online
+        for _ in 0..3 { listening.keep_to(s, mut new_key, brains, line) }
+        assert brains.try_recv() is .Ok(to) && to.base == "http://one.test:7878" && to.generation == 1 && brains.try_recv().is_err()
+        for event in [FeedEvent.Play, .Pause] { let _ = orders.send(FromFeed { generation: 1, event: event.clone() }) }
+        assert listening.next(orders) == .Some(.Play)
+
+        // Setup names another brain while a pause from the first is on its way. The new one hasn't answered yet.
+        s.brain_url = "http://two.test:7878"
+        s.brain = .Connecting
+        listening.keep_to(s, mut new_key, brains, line)
+        assert brains.try_recv() is .Ok(rest) && rest.base == "" && rest.generation == 2
+        assert listening.next(orders) is .None
+        s.brain = .Online
+        listening.keep_to(s, mut new_key, brains, line)
+        assert brains.try_recv() is .Ok(to) && to.base == "http://two.test:7878" && to.generation == 3
+        for (generation, event) in [(1u64, FeedEvent.Pause), (2, .Next), (3, .TogglePause), (1, .Next)] { let _ = orders.send(FromFeed { generation, event: event.clone() }) }
+        assert listening.next(orders) == .Some(.TogglePause) && listening.next(orders) is .None
+
+        // A new key starts the feed anew, a brain that is away for a while keeps it, and a shut door ends it.
+        new_key = true
+        listening.keep_to(s, mut new_key, brains, line)
+        assert !new_key && listening.generation == 4
+        s.brain = .Offline
+        listening.keep_to(s, mut new_key, brains, line)
+        assert listening.generation == 4
+        s.enrol = .Some(Enrolment {})
+        for _ in 0..2 { listening.keep_to(s, mut new_key, brains, line) }
+        assert listening.generation == 5 && listening.base == ""
+        std.sync.Channel.release(move brains)
+        std.sync.Channel.release(move orders)
+        FeedLine.close(move line)
+    }
+}
+
+/// The next thing the app takes from the feed, within `ms`.
+priv fn next_order(l: Listening, orders: std.sync.Channel<FromFeed>, ms: u64) -> Option<FeedEvent> needs { std.sys.Clock } {
+    for _i in 0..ms / 5 {
+        if l.next(orders) is .Some(event) { return .Some(event) }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    .None
+}
+
+@target(os: "macos")
+@timeout(ms: 30000)
+test "a silent feed is hung up on as soon as the app moves to another brain" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, keeno.net.UrlSession } {
+        let (first, second) = (std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?, std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?)
+        defer std.sys.Net.close_quiet(move first)
+        defer std.sys.Net.close_quiet(move second)
+        let (from, to) = ("http://127.0.0.1:${std.sys.Net.local_port(first)?}", "http://127.0.0.1:${std.sys.Net.local_port(second)?}")
+        let bell = open_bell()?
+        defer std.sys.Net.close_quiet(move bell)
+        let ring_of_keys = KeyRing.open("")
+        defer KeyRing.close(move ring_of_keys)
+        let brains = std.sync.Channel.unbounded<FeedOf>()
+        let orders = std.sync.Channel.unbounded<FromFeed>()
+        let (go_first, go_second) = (std.sync.Channel.unbounded<bool>(), std.sync.Channel.unbounded<bool>())
+        let line = FeedLine.new()
+        let listening = Listening {}
+        let new_key = false
+        let s = AppState.opening(from)
+        s.brain = .Online
+        let heard: Vec<Option<FeedEvent>> = []
+        let took: u64 = 0
+        let pause = "event: remote_command\ndata: {\"command\":\"pause\"}\n\n"
+        scope {
+            let one = fork { serve_feed(first, "", pause, go_first) }
+            let two = fork { serve_feed(second, "", "event: remote_command\ndata: {\"command\":\"next\"}\n\n", go_second) }
+            let quit = std.tasks.scope_token()
+            let reader = fork { follow(ring_of_keys, brains, orders, bell, quit, line) }
+            listening.keep_to(s, mut new_key, brains, line)
+            heard.push(next_order(listening, orders, 5_000))
+            // The first says nothing more until the app has moved on, and then wants the film paused.
+            let began = std.sys.Clock.now()
+            s.brain_url = to.clone()
+            listening.keep_to(s, mut new_key, brains, line)
+            let _ = go_first.send(true)
+            heard.push(next_order(listening, orders, 5_000))
+            took = std.sys.Clock.now() - began
+            let _ = go_second.send(true)
+            heard.push(next_order(listening, orders, 5_000))
+            std.sync.Channel.close(brains)
+            std.tasks.CancelToken.cancel(quit)
+            line.hang_up()
+            let _ = (move reader).join()
+            std.sync.Channel.close(go_first)
+            std.sync.Channel.close(go_second)
+            let _ = (move one).join()
+            let _ = (move two).join()
+        }
+        assert heard == [.Some(FeedEvent.LibraryChanged), .Some(.LibraryChanged), .Some(.Next)]
+        // The next heartbeat would have been up to 15 s away.
+        assert took < 3_000_000_000
+        std.sync.Channel.release(move brains)
+        std.sync.Channel.release(move orders)
+        std.sync.Channel.release(move go_first)
+        std.sync.Channel.release(move go_second)
+        FeedLine.close(move line)
+    }
+}
+
 @target(os: "macos")
 test "the feed rings only for what matters, and ends with the app" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, keeno.net.UrlSession } {
@@ -2455,19 +2567,19 @@ test "the feed rings only for what matters, and ends with the app" {
         defer std.sys.Net.close_quiet(move bell)
         let ring_of_keys = KeyRing.open("")
         defer KeyRing.close(move ring_of_keys)
-        let brains = std.sync.Channel.unbounded<str>()
-        let orders = std.sync.Channel.unbounded<FeedEvent>()
+        let brains = std.sync.Channel.unbounded<FeedOf>()
+        let orders = std.sync.Channel.unbounded<FromFeed>()
         let go = std.sync.Channel.unbounded<bool>()
-        let stops = std.sync.Channel.unbounded<keeno.net.SseStopper>()
+        let line = FeedLine.new()
         let quiet = false
         let rang = false
-        let got: Vec<FeedEvent> = []
+        let got: Vec<FromFeed> = []
         let took: i64 = 0
         scope {
             let server = fork { serve_feed(listener, "event: progress\ndata: {}\n\n", "event: remote_command\ndata: {\"command\":\"pause\"}\n\n", go) }
             let quit = std.tasks.scope_token()
-            let reader = fork { follow(ring_of_keys, brains, orders, bell, quit, stops) }
-            let _ = brains.send("http://127.0.0.1:$port")
+            let reader = fork { follow(ring_of_keys, brains, orders, bell, quit, line) }
+            let _ = brains.send(FeedOf { base: "http://127.0.0.1:$port", generation: 7 })
             // The first ring is about whatever happened before the feed was open.
             let caught_up = rings(bell, 3000)
             quiet = caught_up && !rings(bell, 300)
@@ -2478,12 +2590,13 @@ test "the feed rings only for what matters, and ends with the app" {
             let began = std.sys.Clock.now()
             std.sync.Channel.close(brains)
             std.tasks.CancelToken.cancel(quit)
+            line.hang_up()
             let _ = (move reader).join()
             took = (std.sys.Clock.now() - began).to_i64()
             std.sync.Channel.close(go)
             let _ = (move server).join()
         }
-        assert quiet && rang && got == [FeedEvent.LibraryChanged, .Pause]
+        assert quiet && rang && got.all({ h => h.generation == 7 }) && [h.event.clone() for h in got] == [FeedEvent.LibraryChanged, .Pause]
         assert took < 2_000_000_000
         // Rung many times and hushed once, it is quiet.
         for _i in 0..5000 { ring(bell) }
@@ -2492,7 +2605,7 @@ test "the feed rings only for what matters, and ends with the app" {
         std.sync.Channel.release(move brains)
         std.sync.Channel.release(move orders)
         std.sync.Channel.release(move go)
-        std.sync.Channel.release(move stops)
+        FeedLine.close(move line)
     }
     assert feed_of("http://b:1") == "http://b:1" && feed_of("https://b") == "https://b" && feed_of("b") == ""
 }

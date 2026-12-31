@@ -121,9 +121,23 @@ stays_in_the_app() {
   {
     DYLD_PRINT_LIBRARIES=1 opens_the_app "$1" &&
     DYLD_PRINT_LIBRARIES=1 "$1/Contents/Helpers/ffmpeg" -v error -f lavfi -i testsrc=d=0.1 -f null - &&
+    DYLD_PRINT_LIBRARIES=1 "$1/Contents/Helpers/ffprobe" -v error -f lavfi -i testsrc=d=0.1 &&
     DYLD_PRINT_LIBRARIES=1 "$1/Contents/Helpers/keeno-brain" --version
   } >"$loaded" 2>&1 || { tail -n 5 "$loaded"; return 1; }
   grep -q 'Frameworks/libmpv' "$loaded" && ! grep '^dyld.*homebrew' "$loaded"
+}
+
+# With the environment of an app that was opened from the Finder, where nothing of Homebrew's is found.
+brings_ffprobe() { # brings_ffprobe APP
+  local helpers="$1/Contents/Helpers" libraries film="$tmp/probed.mkv"
+  local bare=(env -i "HOME=$tmp/home" PATH=/usr/bin:/bin)
+  [ -f "$helpers/ffprobe" ] && [ -x "$helpers/ffprobe" ] || { echo "no ffprobe beside ffmpeg"; return 1; }
+  libraries=$(otool -L "$helpers/ffprobe" | tail -n +2 | awk '{ print $1 }') || return 1
+  grep -q '^@executable_path/../Frameworks/libavformat' <<<"$libraries" || { echo "it brings no libavformat: $libraries"; return 1; }
+  ! grep -Ev '^(@executable_path/\.\./Frameworks/|/usr/lib/|/System/Library/)' <<<"$libraries" || return 1
+  codesign --verify --strict "$helpers/ffprobe" || return 1
+  "${bare[@]}" "$helpers/ffmpeg" -v error -y -f lavfi -i testsrc=d=0.2 -f lavfi -i sine=d=0.2 -c:v mpeg4 -c:a aac "$film" || return 1
+  same "$("${bare[@]}" "$helpers/ffprobe" -v error -show_entries stream=codec_type -of csv=p=0 "$film" | tr '\n' ' ')" "video audio "
 }
 
 inspect() { # inspect MODE
@@ -139,7 +153,10 @@ inspect() { # inspect MODE
   check "$1: icon has every size" icon_is_whole "$app" "$1"
   check "$1: no broken links" links_hold "$app" "$1"
   if [ "$render" = 1 ]; then check "$1: renders Home at 2560x1600" renders "$app" "$tmp/$1-png/home.png"; fi
-  if [ "$1" = bundled ]; then check "$1: loads nothing from Homebrew" stays_in_the_app "$app"; fi
+  if [ "$1" = bundled ]; then
+    check "$1: loads nothing from Homebrew" stays_in_the_app "$app"
+    check "$1: brings an ffprobe that runs without Homebrew" brings_ffprobe "$app"
+  fi
 }
 
 # ------------------------------------------------------------- the launcher
@@ -302,7 +319,7 @@ cat "$tmp"/report.[1-5]
 
 passed=$(cat "$tmp"/report.[1-5] | grep -c '^ok ' || true)
 failed=$(cat "$tmp"/report.[1-5] | grep -c '^FAIL ' || true)
-if [ "$render" = 1 ]; then expected=41; else expected=39; echo "skip - the 2 checks that draw"; fi
+if [ "$render" = 1 ]; then expected=42; else expected=40; echo "skip - the 2 checks that draw"; fi
 echo "$passed passed, $failed failed"
 # The count catches a group that died before its last check.
 [ "$failed" = 0 ] && [ "$passed" = "$expected" ]
