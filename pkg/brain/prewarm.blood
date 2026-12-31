@@ -2,7 +2,8 @@ namespace keeno.brain.api
 
 // Pre-warming: looks for a title's streams before anybody presses Play, so that Play finds them ready.
 // A client asks for it when somebody lingers on a title, and a channel does for the episode after next.
-// Full lists are kept here too, so that opening a title again doesn't ask every source again.
+// Full lists are kept here too, so that opening a title again doesn't ask every source again. Play is
+// answered from one as well, and a list from which a source is missing is completed with what Play found.
 
 /// Titles whose streams are kept at once. The oldest go first.
 priv const MAX_WARM: u64 = 64
@@ -10,11 +11,15 @@ priv const MAX_WARM: u64 = 64
 /// Titles waiting to be looked for. More are turned away.
 priv const MAX_WARM_WAITING: u64 = 32
 
-/// How long streams stay good: five minutes. The links in them expire, so they are not kept for longer.
-priv const WARM_NS: u64 = 300_000_000_000
+/// How long streams stay good: 15 minutes, about as long as somebody takes to choose. The links in them
+/// expire, so they are not kept for longer, and one that was used is not handed out again.
+priv const WARM_NS: u64 = 900_000_000_000
 
-/// How long a full list stays good: two minutes, for going back and forth between titles.
-priv const LIST_NS: u64 = 120_000_000_000
+/// How long a full list stays good: as long.
+priv const LIST_NS: u64 = WARM_NS
+
+/// Streams of one title that are kept for Play, the best ones. It starts the first, and the others stand in.
+priv const MAX_WARM_STREAMS: u64 = 100
 
 /// The same when a source failed, or when nothing in it both starts at once and plays on the client that
 /// asked: thirty seconds. The source may be back by then, or TorBox may have finished the film.
@@ -40,6 +45,9 @@ priv struct PrewarmRequest {
     /// As in [[ResolveRequest]]. Changes nothing yet: all streams are kept, and the request for them says
     /// again which release comes first.
     binge_group: Option<str> = .None
+    /// Hear from every source, slow ones too, and keep the list as well: for a title that somebody is about
+    /// to open. Left out, one good stream for Play is enough.
+    full: bool = false
 }
 
 @derive(Copy, std.Json)
@@ -61,6 +69,8 @@ priv struct KeptList {
     source_errors: Vec<keeno.net.racer.SourceError>
     since_ns: u64
     lasts_ns: u64
+    /// Slow sources had their time, or none needed it. Otherwise whoever is patient asks again.
+    is_thorough: bool
 }
 
 /// A [[keeno.net.stremio.ResolvedStream]] with its address in the clear, which only [[KeptList]] may hold.
@@ -79,7 +89,8 @@ priv struct WarmShelf {
     entries: Vec<Warm>
     /// By [[list_key]]. Kept apart from `entries`, so that neither pushes the other out.
     lists: Vec<KeptList>
-    /// Goes up whenever lists are let go. One that was being looked for by then isn't kept or shared.
+    /// Goes up whenever lists are let go. What was being looked for by then isn't kept or shared, whether it
+    /// is a list or for Play: a link that was just refused may be in it.
     era: u64
     /// Keys being looked for, or about to be.
     pending: Set<str>
@@ -90,7 +101,10 @@ priv struct WarmShelf {
 }
 
 /// `language` is what `key` was made with. The profile may prefer another by the time a job's turn comes.
-priv struct WarmJob { key: str, body: ResolveRequest, language: keeno.core.models.Language }
+priv struct WarmJob { key: str, body: ResolveRequest, language: keeno.core.models.Language, full: bool = false }
+
+/// What a job waits under. A full one is more work than a quick one for the same title, so each has its own.
+priv fn ticket_of(job: WarmJob) -> str { if job.full { "full ${job.key}" } else { job.key.clone() } }
 
 /// Streams found ahead of time. Has to be closed.
 pub struct Warmer {
@@ -119,6 +133,9 @@ priv fn find_warm(warmer: Warmer, key: str, now_ns: u64) -> Option<Warm> {
     warmer.shelf.with { shelf => shelf.entries.find({ e => e.key == key && e.since_ns + WARM_NS > now_ns }) }
 }
 
+/// Forgets the titles whose streams `is_stale` says so of.
+priv fn drop_warm(warmer: Warmer, is_stale: |Warm| -> bool) { warmer.shelf.with { mut shelf => shelf.entries.retain { e => !is_stale(e) } } }
+
 /// Forgets every stream found so far, and those being looked for. For when the sources changed.
 priv fn forget_warm(warmer: Warmer) {
     warmer.shelf.with { mut shelf => shelf.generation += 1; shelf.entries.clear() }
@@ -135,17 +152,20 @@ priv fn remember_caps(warmer: Warmer, caps: CapsBody) {
 priv fn last_caps(warmer: Warmer) -> CapsBody { warmer.shelf.with { shelf => shelf.caps.clone() } ?? CapsBody {} }
 
 /// Lines a title up. False if too many wait.
-fn Warmer.queue(warmer: Warmer, wanted: Wanted, body: ResolveRequest, now_ns: u64) -> bool {
-    let key = warm_key(wanted, body.client_caps)
+fn Warmer.queue(warmer: Warmer, wanted: Wanted, body: ResolveRequest, now_ns: u64, full: bool = false) -> bool {
+    let job = WarmJob { key: warm_key(wanted, body.client_caps), body: body.clone(), language: wanted.language, full }
     // Nothing on the internet has a title without an IMDb id.
-    if wanted.imdb_id.is_empty() || find_warm(warmer, key, now_ns) is .Some(_) { return true }
+    if wanted.imdb_id.is_empty() { return true }
+    // Whether there is a full list depends on the sources, which the job reads.
+    if !full && find_warm(warmer, job.key, now_ns) is .Some(_) { return true }
+    let ticket = ticket_of(job)
     let (is_new, is_full) = warmer.shelf.with { mut shelf =>
-        if shelf.pending.contains(key) { return (false, false) }
+        if shelf.pending.contains(ticket) { return (false, false) }
         if shelf.pending.len() >= MAX_WARM_WAITING { return (false, true) }
-        (shelf.pending.insert(key.clone()), false)
+        (shelf.pending.insert(ticket.clone()), false)
     }
-    if is_new && warmer.jobs.try_send(WarmJob { key: key.clone(), body: body.clone(), language: wanted.language }) is .Err(_) {
-        warmer.shelf.with { mut shelf => shelf.pending.remove(key) }
+    if is_new && warmer.jobs.try_send(move job) is .Err(_) {
+        warmer.shelf.with { mut shelf => shelf.pending.remove(ticket) }
         return false
     }
     !is_full
@@ -161,7 +181,7 @@ priv fn prewarm_streams(state: State, mut store: keeno.store.Store, req: http.Re
     }
     body = name_title(state, mut store, body)?
     let wanted = what_to_find(mut store, body)?
-    http.Response.json(202, PrewarmReply { queued: state.warmer.queue(wanted, body, std.sys.Clock.now()) })
+    http.Response.json(202, PrewarmReply { queued: state.warmer.queue(wanted, body, std.sys.Clock.now(), asked.full) })
 }
 
 /// Lines up an episode that a channel of `profile_id` is going to play.
@@ -185,7 +205,7 @@ pub fn run_warmer(config: Config, state: State, stop: std.sync.WaitFlag) needs {
         match move state.warmer.jobs.recv_timeout(250_000_000) {
             .Ok(job) => {
                 if (try { warm(config, state, job)? }) is .Err(.Library) { std.sys.Stdio.eprintln("keeno-brain: the library failed while streams were looked for ahead of time") }
-                state.warmer.shelf.with { mut shelf => shelf.pending.remove(job.key) }
+                state.warmer.shelf.with { mut shelf => shelf.pending.remove(ticket_of(job)) }
             }
             .Err(.Timeout) => continue
             .Err(.Closed) => return
@@ -196,35 +216,60 @@ pub fn run_warmer(config: Config, state: State, stop: std.sync.WaitFlag) needs {
 @derive(Copy)
 priv enum WarmFailure { Library }
 
+/// Play is seen to first. A full job then hears from every source, which leaves a list to choose from, and
+/// for Play the best of all instead of the first good one.
 priv fn warm(config: Config, state: State, job: WarmJob) needs {
     keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
 } fails { WarmFailure } {
-    // Read before the sources are, so that an edit in between is noticed.
-    let generation = state.warmer.shelf.with { shelf => shelf.generation }
+    look_for(config, state, job, job.body)?
+    if job.full { look_for(config, state, job, ResolveRequest { fast: false, patient: true, ..job.body.clone() })? }
+}
+
+/// Looks for what `body` asks, and has the streams ready for Play under the key of `job`. Once more if links
+/// were let go meanwhile: that happens whenever something starts to play, which is just when the episode after
+/// it is looked for.
+priv fn look_for(config: Config, state: State, job: WarmJob, body: ResolveRequest) needs {
+    keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
+} fails { WarmFailure } {
+    if !look_once(config, state, job, body)? { let _ = look_once(config, state, job, body)? }
+}
+
+/// False if what was found is out of date already, and so wasn't kept.
+priv fn look_once(config: Config, state: State, job: WarmJob, body: ResolveRequest) -> bool needs {
+    keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
+} fails { WarmFailure } {
+    // Read before the sources are, so that an edit in between is noticed, and a link that was used.
+    let (generation, era) = state.warmer.shelf.with { shelf => (shelf.generation, shelf.era) }
     let found = try {
         let store = keeno.store.Store.open(keeno.store.db_path(config.data_dir))?
         defer keeno.store.Store.close(move store)
-        let wanted = Wanted { language: job.language, ..what_to_find(mut store, job.body)? }
+        let wanted = Wanted { language: job.language, ..what_to_find(mut store, body)? }
         // The library may have learned meanwhile that this is another title. Its streams don't belong under this key.
-        if warm_key(wanted, job.body.client_caps) != job.key { return }
-        find_streams(config, state, mut store, job.body, wanted)?.result
+        if warm_key(wanted, body.client_caps) != job.key { return true }
+        find_streams(config, state, mut store, body, wanted)?
     } catch {
         // The title is gone.
-        Refusal { .. } => return
+        Refusal { .. } => return true
         _ => fail .Library
     }
     // Files are looked up when they are needed: a drive can be unplugged in the meantime.
-    let streams = [s.clone() for s in found.streams if !(s.candidate.source_kind is .Local | .CachedLocal)]
+    let streams = [s.clone() for s in found.result.streams if !(s.candidate.source_kind is .Local | .CachedLocal)]
     // Kept, streams keep Play from looking for itself. So one of them has to start at once on that screen.
-    let caps = client_caps(job.body.client_caps, job.language)
-    if keeno.core.ranker.pick_best([s.candidate.clone() for s in streams if s.candidate.is_instant()], caps) is .None { return }
+    if !has_start(streams, client_caps(body.client_caps, job.language)) { return true }
+    if streams.len() > MAX_WARM_STREAMS { streams.truncate(MAX_WARM_STREAMS) }
     let now = std.sys.Clock.now()
     state.warmer.shelf.with { mut shelf =>
-        if shelf.generation != generation { return }
+        if shelf.generation != generation || shelf.era != era { return false }
         shelf.entries.retain { e => e.key != job.key && e.since_ns + WARM_NS > now }
         while shelf.entries.len() >= MAX_WARM { let _ = shelf.entries.try_remove(0) }
-        shelf.entries.push(Warm { key: job.key.clone(), streams, source_errors: found.source_errors.clone(), since_ns: now })
+        shelf.entries.push(Warm { key: job.key.clone(), streams, source_errors: found.result.source_errors.clone(), since_ns: found.since_ns })
+        true
     }
+}
+
+/// Whether one of the streams starts at once and plays on that client.
+priv fn has_start(streams: Vec<keeno.net.stremio.ResolvedStream>, caps: keeno.core.models.ClientCaps) -> bool {
+    keeno.core.ranker.pick_best([s.candidate.clone() for s in streams if s.candidate.is_instant()], caps) is .Some(_)
 }
 
 // ---------------------------------------------------------------- full lists
@@ -251,9 +296,9 @@ priv fn let_go(warmer: Warmer) {
 /// To be read before the sources are, for [[keep_list]].
 priv fn list_era(warmer: Warmer) -> u64 { warmer.shelf.with { shelf => shelf.era } }
 
-/// The full list for `key`, while it is good.
-priv fn find_list(warmer: Warmer, key: str, now_ns: u64) -> Option<Warm> {
-    let list = warmer.shelf.with { shelf => shelf.lists.find({ l => l.key == key && l.since_ns + l.lasts_ns > now_ns }) } ?? return .None
+/// The full list for `key`, while it is good. With `thorough`, only one for which slow sources had their time.
+priv fn find_list(warmer: Warmer, key: str, now_ns: u64, thorough: bool = false) -> Option<Warm> {
+    let list = warmer.shelf.with { shelf => shelf.lists.find({ l => l.key == key && l.since_ns + l.lasts_ns > now_ns && (l.is_thorough || !thorough) }) } ?? return .None
     let kept = std.json.decode<Vec<KeptStream>>(list.streams.expose()) ?? return .None
     let streams = [keeno.net.stremio.ResolvedStream {
         candidate: k.candidate.clone(), url: std.Redacted.new(k.url.clone()), info_hash: k.info_hash.clone(), addon_id: k.addon_id.clone()
@@ -263,8 +308,8 @@ priv fn find_list(warmer: Warmer, key: str, now_ns: u64) -> Option<Warm> {
 }
 
 /// Keeps what every source said to a client with `caps` who asked at `since_ns`, unless lists were let go
-/// since `era`. Handing a list out doesn't make it last longer.
-priv fn keep_list(warmer: Warmer, era: u64, key: str, result: keeno.net.racer.RaceResult, caps: keeno.core.models.ClientCaps, since_ns: u64) {
+/// since `era`. Handing a list out doesn't make it last longer. `patient` says that slow sources had their time.
+priv fn keep_list(warmer: Warmer, era: u64, key: str, result: keeno.net.racer.RaceResult, caps: keeno.core.models.ClientCaps, since_ns: u64, patient: bool = false) {
     // Files and copies are looked up when they are needed.
     let kept = [KeptStream {
         candidate: s.candidate.clone(), url: s.url.expose().to_owned(), info_hash: s.info_hash.clone(), addon_id: s.addon_id.clone()
@@ -273,17 +318,22 @@ priv fn keep_list(warmer: Warmer, era: u64, key: str, result: keeno.net.racer.Ra
     // Whoever finds nothing and looks again wants the sources to be asked again.
     if kept.is_empty() { return }
     let is_whole = result.source_errors.is_empty() && kept.any({ k => k.candidate.is_instant() && keeno.core.ranker.pick_best([k.candidate.clone()], caps) is .Some(_) })
+    let is_thorough = patient || !result.source_errors.any({ e => e.failure is .TimedOut | .TorBox(.TimedOut) })
     let text = std.json.encode(kept)
     if text.len() > MAX_LIST_BYTES { return }
     let room = MAX_LIST_BYTES - text.len()
     let list = KeptList {
         key: key.clone(), streams: std.Redacted.new(text), source_errors: result.source_errors.clone(), since_ns
-        lasts_ns: if is_whole { LIST_NS } else { PARTIAL_LIST_NS }
+        lasts_ns: if is_whole { LIST_NS } else { PARTIAL_LIST_NS }, is_thorough
     }
     warmer.shelf.with { mut shelf =>
         if shelf.era != era { return }
-        // Answers can overtake each other. The one that was asked for last counts.
-        if shelf.lists.any({ l => l.key == key && l.since_ns > since_ns }) { return }
+        // Answers can overtake each other. A thorough one counts for more, and of two alike the one that was
+        // asked for last.
+        let is_beaten = shelf.lists.any { l =>
+            l.key == key && l.since_ns + l.lasts_ns > since_ns && (if l.is_thorough == is_thorough { l.since_ns > since_ns } else { l.is_thorough })
+        }
+        if is_beaten { return }
         shelf.lists.retain { l => l.key != key && l.since_ns + l.lasts_ns > since_ns }
         let held: u64 = 0
         for l in shelf.lists { held += l.streams.expose().len() }

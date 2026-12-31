@@ -8,6 +8,9 @@ namespace keeno.net.torbox
 /// Hashes asked about in one request. TorBox takes them in the URL, which must stay short.
 const HASHES_PER_REQUEST: u64 = 100
 
+/// Such requests at the same time, for one list of hashes.
+const CHECKS_AT_ONCE: u64 = 4
+
 @derive(std.Show)
 pub struct TorBoxConfig {
     pub api_key: std.Redacted<str>
@@ -58,9 +61,10 @@ pub struct CloudTorrent {
 }
 
 /// Which of `hashes` TorBox can play at once. Every valid hash is in the result, in lowercase;
-/// anything that is not 40 hex digits is left out.
+/// anything that is not 40 hex digits is left out. Asks about 100 at a time, four times at once. If
+/// one of those requests fails, so does the whole.
 pub fn check_cached(config: TorBoxConfig, hashes: Vec<str>) -> std.SecureMap<str, bool>
-    needs { keeno.net.HttpsClient } fails { Error } {
+    needs { keeno.net.HttpsClient, std.tasks.Tasks } fails { Error } {
     let cached = keyed_map<bool>(config.api_key.expose())
     let wanted: Vec<str> = []
     for given in hashes {
@@ -69,23 +73,34 @@ pub fn check_cached(config: TorBoxConfig, hashes: Vec<str>) -> std.SecureMap<str
         cached.insert(hash.clone(), false)
         wanted.push(hash)
     }
-    let from: u64 = 0
-    while from < wanted.len() {
-        let to = std.num.min(from + HASHES_PER_REQUEST, wanted.len())
-        let batch = std.text.join(wanted.slice(from, to), ",")
-        let body = fetch(config, "torrents/checkcached?hash=$batch&format=list")?
-        let doc = read_json(body)?
-        // `data` is null when nothing is cached.
-        if doc.root().get("data") is .Some(data) {
-            let it = data.elems()
-            while it.next(data) is .Some(entry) {
-                let .Some(hash) = keeno.net.stremio.normal_hash(text_field(entry, "hash")) else { continue }
-                if cached.contains_str(hash) { cached.insert(hash, true) }
-            }
+    let batches = (wanted.len() + HASHES_PER_REQUEST - 1) / HASHES_PER_REQUEST
+    let answers = std.tasks.for_n_bounded(batches, CHECKS_AT_ONCE, { i =>
+        let from = i * HASHES_PER_REQUEST
+        try ask_which_cached(config, wanted.slice(from, std.num.min(from + HASHES_PER_REQUEST, wanted.len())))
+    })
+    for answer in answers {
+        match answer {
+            .Ok(held) => { for hash in held { if cached.contains_str(hash) { cached.insert(hash.clone(), true) } } }
+            .Err(error) => fail error
         }
-        from = to
     }
     cached
+}
+
+/// Those of `hashes` that TorBox says it holds, in one request. They have to be normal ones. It may name
+/// others as well.
+priv fn ask_which_cached(config: TorBoxConfig, hashes: Vec<str>) -> Vec<str>
+    needs { keeno.net.HttpsClient } fails { Error } {
+    let held: Vec<str> = []
+    let body = fetch(config, "torrents/checkcached?hash=${std.text.join(hashes, ",")}&format=list")?
+    let doc = read_json(body)?
+    // `data` is null when nothing is cached.
+    let .Some(data) = doc.root().get("data") else { return held }
+    let it = data.elems()
+    while it.next(data) is .Some(entry) {
+        if keeno.net.stremio.normal_hash(text_field(entry, "hash")) is .Some(hash) { held.push(hash) }
+    }
+    held
 }
 
 /// The user's cloud library. Entries without an id are left out.
@@ -140,7 +155,7 @@ pub fn resolve_cached_hash(config: TorBoxConfig, info_hash: str, choose: Vec<Clo
         let .Some(file_id) = choose(torrent.files) else { fail .NoSuchFile }
         return request_download_link(config, torrent.id, file_id)?
     }
-    if check_cached(config, [hash.clone()])?.get_cloned_str(hash) != .Some(true) { fail .NotCached }
+    if !ask_which_cached(config, [hash.clone()])?.contains(hash) { fail .NotCached }
     let added = add_cached(config, hash)?
     // TorBox keeps the plain list for ten minutes, so it wouldn't have the new torrent yet.
     if added.files.is_empty() {

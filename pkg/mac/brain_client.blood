@@ -20,7 +20,7 @@ pub enum BrainAsk {
     /// `quick` settles for the first version that starts at once, to play it: `gen` is
     /// `AppState.play_gen`. Otherwise every source answers, for the dossier `gen` names.
     /// `caps` says what this Mac's screen can show, and `profile_id` whose languages count.
-    Streams { media_id: str, episode_id: Option<str>, quick: bool, gen: u64, kind: str = "", caps: keeno.core.models.ClientCaps = keeno.core.models.ClientCaps.dell_sdr(), profile_id: str = "", binge_group: str = "" }
+    Streams { media_id: str, episode_id: Option<str>, quick: bool, gen: u64, kind: str = "", caps: keeno.core.models.ClientCaps = keeno.core.models.ClientCaps.dell_sdr(), profile_id: str = "", binge_group: str = "", first: bool = false }
     /// A series' episodes and the one to go on with, for Play. `gen` is `AppState.play_gen`.
     Series { media_id: str, profile_id: str, gen: u64 }
     /// The intro, recap and credits of what plays. `gen` is `Playable.gen`.
@@ -70,7 +70,7 @@ pub enum BrainAsk {
 
 /// `Resolve` is `BrainAsk.Streams` for playing, and `Streams` the same for a dossier.
 @derive(Copy, std.Eq, std.Show)
-pub enum Topic { Profiles, Home, Channels, Media, Streams, Resolve, Search, SearchAll, Discover, Next, SaveChannel, DeleteChannel, Library, Cache, CheckCache, OpenRoom, Progress, Setup, Sync, Series, Skips, Pair, Enrol, CheckEnrol, Sources, Aspect, MixSearch, Health }
+pub enum Topic { Profiles, Home, Channels, Media, Streams, FirstStreams, Resolve, Search, SearchAll, Discover, Next, SaveChannel, DeleteChannel, Library, Cache, CheckCache, OpenRoom, Progress, Setup, Sync, Series, Skips, Pair, Enrol, CheckEnrol, Sources, Aspect, MixSearch, Health }
 
 /// What one person's Letterboxd says about a title.
 pub struct Rating { pub profile_id: str, pub half_stars: u8, pub wants: bool }
@@ -91,7 +91,7 @@ pub enum BrainReply {
     /// The code to show for this Mac, and what somebody said to it.
     Code { request_id: str, code: str, gen: u64 }
     Enrolled { request_id: str, answer: EnrolAnswer, gen: u64 }
-    Streams { media_id: str, episode_id: Option<str>, streams: Vec<StreamOption>, quick: bool, gen: u64 }
+    Streams { media_id: str, episode_id: Option<str>, streams: Vec<StreamOption>, quick: bool, gen: u64, first: bool = false }
     /// `note` says why something may be missing.
     Found { films: Vec<FilmCard>, note: str, gen: u64 }
     FoundAll { films: Vec<FilmCard>, note: str, gen: u64 }
@@ -368,6 +368,9 @@ priv struct ResolveWire {
     profile_id: Option<str>
     @std.Json(omit_empty)
     binge_group: Option<str>
+    /// Slow sources may take their time: the quick ones are on screen already.
+    @std.Json(omit_empty)
+    patient: Option<bool>
 }
 
 /// `keeno.core.models.ClientCaps` as the brain reads it.
@@ -405,6 +408,8 @@ priv struct PrewarmWire {
     profile_id: Option<str>
     @std.Json(omit_empty)
     binge_group: Option<str>
+    @std.Json(omit_empty)
+    full: Option<bool>
 }
 
 @derive(std.Json)
@@ -535,7 +540,7 @@ fn escaped(id: str) -> str {
 pub fn BrainAsk.topic(a: BrainAsk) -> Topic {
     match a {
         .Profiles { .. } => .Profiles, .Home { .. } => .Home, .Channels { .. } => .Channels, .Media { .. } => .Media
-        .Streams { quick, .. } => if quick { .Resolve } else { .Streams }
+        .Streams { quick, first, .. } => if first { .FirstStreams } else if quick { .Resolve } else { .Streams }
         .Search { .. } => .Search, .SearchAll { .. } => .SearchAll, .Discover { .. } => .Discover, .DeleteChannel { .. } => .DeleteChannel, .Library { .. } => .Library, .Cache { .. } => .Cache, .CheckCache { .. } => .CheckCache, .OpenRoom { .. } => .OpenRoom
         .Next { .. } => .Next, .SaveChannel { .. } => .SaveChannel, .Progress { .. } => .Progress, .Setup { .. } => .Setup, .Sync => .Sync
         .Series { .. } => .Series, .Skips { .. } => .Skips, .Pair { .. } => .Pair, .Enrol { .. } => .Enrol, .CheckEnrol { .. } => .CheckEnrol
@@ -601,11 +606,11 @@ priv fn answer(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsClie
             let w = std.json.decode_bytes<PageWire>(get_within(base, path, SEARCH_MS)?) ?? fail BrainError.Garbled
             .Page { films: [film_of(x) for x in w.items], more: w.has_more, note: w.note ?? "", skip, next: (w.next_skip ?? 0).to_u64(), gen }
         }
-        .Streams { media_id, episode_id, quick, gen, kind, caps, profile_id, binge_group } => {
+        .Streams { media_id, episode_id, quick, gen, kind, caps, profile_id, binge_group, first } => {
             let far = is_catalog_id(media_id) && !kind.is_empty()
-            let body = std.json.encode(ResolveWire { media_id: media_id.clone(), episode_id: episode_id.clone(), kind: if far { .Some(kind.clone()) } else { .None }, fast: quick, client_caps: CapsWire.of(caps), profile_id: known_id(profile_id), binge_group: known_id(binge_group) })
+            let body = std.json.encode(ResolveWire { media_id: media_id.clone(), episode_id: episode_id.clone(), kind: if far { .Some(kind.clone()) } else { .None }, fast: quick, client_caps: CapsWire.of(caps), profile_id: known_id(profile_id), binge_group: known_id(binge_group), patient: if quick { .None } else { .Some(true) } })
             let w = std.json.decode_bytes<StreamsWire>(post(base, "streams/resolve", body, SOURCES_MS)?) ?? fail BrainError.Garbled
-            .Streams { media_id: media_id.clone(), episode_id: episode_id.clone(), streams: [stream_of(x) for x in w.streams], quick, gen }
+            .Streams { media_id: media_id.clone(), episode_id: episode_id.clone(), streams: [stream_of(x) for x in w.streams], quick, gen, first }
         }
         .Series { media_id, profile_id, gen } => {
             let w = std.json.decode_bytes<DossierWire>(get_within(base, "media/${escaped(media_id)}?profile_id=${escaped(profile_id)}", SOURCES_MS)?) ?? fail BrainError.Garbled
@@ -796,9 +801,10 @@ pub fn play_url(base: str, token: str) -> str { "$base/api/v1/streams/play/${esc
 /// Where phones join a Match Night room.
 pub fn join_url(base: str, room: str) -> str { "$base/remote/match?room=${escaped(room)}" }
 
-/// A title worth having ready before Play is pressed: a film, or one episode of a series.
+/// A title worth having ready before Play is pressed: a film, or one episode of a series. With `full` its
+/// whole list as well, for an episode that is likely to be opened next.
 @derive(std.Eq, std.Show)
-pub struct Prewarm { pub media_id: str, pub episode_id: Option<str> = .None, pub series: bool, pub imdb_id: str, pub caps: keeno.core.models.ClientCaps = keeno.core.models.ClientCaps.dell_sdr(), pub profile_id: str = "", pub binge_group: str = "" }
+pub struct Prewarm { pub media_id: str, pub episode_id: Option<str> = .None, pub series: bool, pub imdb_id: str, pub caps: keeno.core.models.ClientCaps = keeno.core.models.ClientCaps.dell_sdr(), pub profile_id: str = "", pub binge_group: str = "", pub full: bool = false }
 
 /// Has the brain find and open a title's best version. Nobody waits for the answer: without it Play
 /// only takes longer.
@@ -812,6 +818,7 @@ pub fn prewarm(base: str, want: Prewarm) needs { keeno.net.HttpsClient } {
         client_caps: CapsWire.of(want.caps)
         profile_id: known_id(want.profile_id)
         binge_group: known_id(want.binge_group)
+        full: if want.full { .Some(true) } else { .None }
     }
     let _ = try post(base, "streams/prewarm", std.json.encode(body), SOURCES_MS)
 }
@@ -1180,14 +1187,16 @@ fn AppState.heard(mut s: AppState, move reply: BrainReply, mut c: ui.Cmds<AppMsg
             next.next_up_ms = next_up_ms
             if film.series { next.seeking_streams = false }
             s.dossier = .Some(next)
-            if film.series { s.list_episodes(episodes); s.rest_on_episode(mut c) }
+            if film.series { s.list_episodes(episodes); s.look_ahead(); s.rest_on_episode(mut c) }
             if !d.film.in_library {
                 // It is the household's now. Its picture may have a better source, too.
                 s.ask(.Library { profile_id: s.who() })
                 for i in 0..s.art.len() { if s.art[i].id == film.id && s.art[i].art.wide.is_none() { s.art[i].art.asked_wide = false } }
             }
         }
-        .Streams { media_id, episode_id, streams, quick, gen } => s.heard_streams(media_id, episode_id, streams, quick, gen, mut c)
+        .Streams { media_id, episode_id, streams, quick, gen, first } => {
+            if first { s.heard_first(episode_id, streams, gen) } else { s.heard_streams(media_id, episode_id, streams, quick, gen, mut c) }
+        }
         .Found { films, note, gen } => {
             // Of a query typed since, there will be another answer.
             if s.search is .Some(o) && gen == s.search_gen { s.search = .Some(SearchOverlay { found: films, note, searching: false, ..o.clone() }) }
@@ -1288,21 +1297,37 @@ fn AppState.meet(mut s: AppState, people: Vec<Person>, fresh: bool) {
     if s.setup.is_some() { s.look_at_sources() }
 }
 
+/// The versions the quick sources have, while the whole list is still being made. The best of them takes the
+/// first row, and from then on keeps it: whoever is about to click there gets what they saw.
+fn AppState.heard_first(mut s: AppState, episode_id: Option<str>, streams: Vec<StreamOption>, gen: u64) {
+    let .Some(d) = s.dossier.clone() else { return }
+    // The whole list may have been quicker.
+    if gen != s.dossier_gen || (episode_id ?? "") != d.episode || !d.streams.is_empty() { return }
+    let .Some(best) = streams.find({ o => o.starts_itself() }) else { return }
+    // A dub, a recording of a cinema screen or a slow start is no first row to keep, while better may come.
+    if d.seeking_streams && (!best.instant || best.cam || s.is_dub(d, best)) { return }
+    let next = d.clone()
+    next.streams = [best.clone()]
+    next.streams.append_cloned([o.clone() for o in streams if !o.is_same(best)])
+    next.selected = 0
+    next.picked = false
+    next.problem = ""
+    s.dossier = .Some(next)
+}
+
 fn AppState.heard_streams(mut s: AppState, media_id: str, episode_id: Option<str>, streams: Vec<StreamOption>, quick: bool, gen: u64, mut c: ui.Cmds<AppMsg>) {
     if !quick {
         let .Some(d) = s.dossier.clone() else { return }
         if gen != s.dossier_gen || (episode_id ?? "") != d.episode { return }
-        let next = d.clone()
-        next.streams = streams.clone()
-        next.seeking_streams = false
-        next.selected = 0
-        next.picked = false
-        // Best first, except that a version that can't play is no default, nor one that has to download.
-        next.selected = next.streams.find_index({ o => o.starts_itself() }) ?? next.streams.find_index({ o => o.can_start() }) ?? 0
+        let next = d.with_list(streams)
         if next.streams.is_empty() { next.problem = "No source has this ${if d.film.series { "episode" } else { "film" }} right now." }
-        s.dossier = .Some(next)
+        s.dossier = .Some(next.clone())
         // Play was pressed meanwhile, and waits for this.
-        if s.pending_play.clone() is .Some(p) && p.sheet == gen { s.end_list(p, streams, none_plays(p.title, streams), mut c) }
+        if s.pending_play.clone() is .Some(p) && p.sheet == gen {
+            // It was pressed before there was a first row, so the best of all plays, unless one was picked since.
+            if next.picked && next.streams.get_cloned(next.selected) is .Some(o) && o.can_start() { s.start(p, o, next.streams) }
+            else { s.end_list(p, if streams.is_empty() { next.streams } else { streams }, none_plays(p.title, next.streams), mut c) }
+        }
         return
     }
     let .Some(p) = s.pending_play.clone() else { return }
@@ -1347,9 +1372,10 @@ fn AppState.heard_failure(mut s: AppState, topic: Topic, reason: str, gen: u64, 
             if s.dossier is .Some(d) && gen == s.dossier_gen {
                 let next = d.clone()
                 next.seeking_streams = false
-                next.problem = reason.clone()
-                s.dossier = .Some(next)
-                if s.pending_play.clone() is .Some(p) && p.sheet == gen { s.end_list(p, [], reason, mut c) }
+                // What the quick sources have still plays.
+                if next.streams.is_empty() { next.problem = reason.clone() }
+                s.dossier = .Some(next.clone())
+                if s.pending_play.clone() is .Some(p) && p.sheet == gen { s.end_list(p, next.streams, reason, mut c) }
             }
         }
         // An episode is all these two are for, so a Play that waits for one ends the same way.
@@ -1375,8 +1401,9 @@ fn AppState.heard_failure(mut s: AppState, topic: Topic, reason: str, gen: u64, 
         }
         // The page can be asked for again.
         .Discover => { if gen == s.discover.gen { s.discover.loading = false; s.discover.more = true; s.discover.note = reason.clone() } }
-        // Without a list of its own, everything Home mentions is the library.
-        .Progress | .Library | .CheckCache | .Skips | .Aspect | .Health => {}
+        // Without a list of its own, everything Home mentions is the library. And without the first versions
+        // the whole list is still to come.
+        .FirstStreams | .Progress | .Library | .CheckCache | .Skips | .Aspect | .Health => {}
         .Sources => s.sources_failed(reason, gen)
         .MixSearch => { if gen == s.mix.gen { s.mix.searching = false; s.mix.asked = ""; s.mix.note = "The online catalog can’t be reached. These are your own titles." } }
         .Pair => s.tell(reason, mut c)

@@ -422,6 +422,7 @@ priv fn warm_up(port: u16, sent: std.sync.Shared<std.sync.Atomic<u64>>) -> str n
     if !wait_for_sent(sent, 1) { return "never asked the addon" }
     if !ask(port, "POST", resolve, "{\"media_id\":\"heat\"}").contains("\"play_path\":") || count_of(sent) != 1 { return "didn't join the search: ${count_of(sent)}" }
     std.sys.Clock.sleep(std.time.millis(50))
+    if !ask(port, "POST", "/api/v1/streams/prewarm", "{\"media_id\":\"heat\",\"full\":1}").starts_with("HTTP/1.1 400") { return "took a number for `full`" }
     let again = std.sys.Clock.now()
     let warm = ask(port, "POST", resolve, "{\"media_id\":\"heat\"}")
     let took_ms = (std.sys.Clock.now() - again) / 1_000_000
@@ -485,7 +486,7 @@ test "streams looked for ahead of time are there when somebody presses Play" {
     }
 }
 
-test "streams are forgotten after five minutes, and when the sources changed meanwhile" {
+test "streams are forgotten after 15 minutes, and when the sources changed meanwhile" {
     let warmer = Warmer.new()
     defer Warmer.close(move warmer)
     warmer.shelf.with { mut shelf => shelf.entries.push(Warm { key: "k", streams: [], source_errors: [], since_ns: 100 }) }
@@ -525,11 +526,67 @@ priv fn on_the_shelf(state: State, mut store: keeno.store.Store, body: ResolveRe
 }
 
 /// Lines `body` up and looks for it, if it was lined up at all.
-priv fn look_ahead(dir: str, state: State, mut store: keeno.store.Store, body: ResolveRequest) needs { Services } fails { Refusal, keeno.store.Error, WarmFailure } {
-    let _ = state.warmer.queue(what_to_find(mut store, body)?, body, std.sys.Clock.now())
+priv fn look_ahead(dir: str, state: State, mut store: keeno.store.Store, body: ResolveRequest, full: bool = false) needs { Services } fails { Refusal, keeno.store.Error, WarmFailure } {
+    let _ = state.warmer.queue(what_to_find(mut store, body)?, body, std.sys.Clock.now(), full)
     while state.warmer.jobs.try_recv() is .Ok(job) {
+        let ticket = ticket_of(job)
         warm(config_for(dir), state, job)?
-        state.warmer.shelf.with { mut shelf => shelf.pending.remove(job.key) }
+        state.warmer.shelf.with { mut shelf => shelf.pending.remove(ticket) }
+    }
+}
+
+test "looked for in full, a title has its list ready and the best of all sources for Play" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    // The slow addon has the better version, long after Play would have settled for the other one.
+    let replies: Vec<Timed> = []
+    for (host, name, after_ms) in [("quick", "1080p WEB-DL x264", 0i64), ("late", "2160p WEB-DL x265", 700)] {
+        replies.push(Timed { url: "https://$host.test/s3cret-config/stream/movie/tt0113277.json", body: std.bytes.of_str("{\"streams\":[{\"name\":\"[TB+] $name\",\"url\":\"https://cdn.test/$host\"}]}"), after_ms })
+    }
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-ahead")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let state = State.new()
+        defer State.close(move state)
+        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+        defer keeno.store.Store.close(move store)
+        for host in ["quick", "late"] { store.upsert_source(addon_at("$host.test"))? }
+        let body = heat()
+        look_ahead(temp.path(), state, mut store, body)?
+        assert on_the_shelf(state, mut store, body)?.len() == 1 && count_of(sent) == 2
+
+        // Being warm already is no reason not to look in full.
+        look_ahead(temp.path(), state, mut store, body, true)?
+        assert on_the_shelf(state, mut store, body)?.len() == 2 && count_of(sent) == 4
+        let wanted = what_to_find(mut store, body)?
+        for fast in [true, false] {
+            let started = std.sys.Clock.now()
+            let found = find_streams(config_for(temp.path()), state, mut store, ResolveRequest { fast, ..body.clone() }, wanted)?.result.streams
+            assert found.len() == 2 && found[0].candidate.width == 3840 && std.sys.Clock.now() - started < 100_000_000
+        }
+        // Once more, there is nothing left to do, and nothing gets younger.
+        let since = state.warmer.shelf.with { shelf => shelf.entries[0].since_ns }
+        look_ahead(temp.path(), state, mut store, body, true)?
+        assert count_of(sent) == 4 && state.warmer.shelf.with { shelf => shelf.entries.len() == 1 && shelf.entries[0].since_ns == since }
+
+        // Playing another episode lets the lists go, but Play still has the best of them.
+        let_go(state.warmer)
+        assert find_streams(config_for(temp.path()), state, mut store, body, wanted)?.result.streams[0].candidate.width == 3840 && count_of(sent) == 4
+    }
+}
+
+test "a full search waits beside a quick one for the same title, and each only once" {
+    provide { Bench } {
+        let warmer = Warmer.new()
+        defer Warmer.close(move warmer)
+        let wanted = Wanted { kind: .Movie, imdb_id: "tt0113277", season: .None, episode: .None, language: keeno.core.models.Language.english() }
+        for full in [false, true, false, true] { assert warmer.queue(wanted, heat(), 100, full) }
+        let waiting: Vec<bool> = []
+        while warmer.jobs.try_recv() is .Ok(job) { waiting.push(job.full) }
+        assert waiting == [false, true]
+        // Nobody on the internet has a title without an IMDb id.
+        assert warmer.queue(Wanted { imdb_id: "", ..wanted }, heat(), 100, true) && warmer.jobs.try_recv() is .Err(_)
     }
 }
 
@@ -552,7 +609,7 @@ test "streams the screen can't play are not kept, so that Play looks for itself"
 }
 
 /// On a clock that starts at 0, as a Mac's does when it has only just started.
-test "streams found ahead of time last five minutes from then, and nothing worse takes their place" {
+test "streams found ahead of time last 15 minutes from then, and nothing worse takes their place" {
     let sent = std.sync.Shared.new_atomic<u64>(0)
     defer std.sync.Shared.release_atomic(move sent)
     provide { Bench } {
@@ -570,10 +627,10 @@ test "streams found ahead of time last five minutes from then, and nothing worse
             let good = on_the_shelf(state, mut store, body)?
             assert count_of(sent) == 1 && good.len() == 1
 
-            // Four minutes later the addon has lost that release for a moment, or returns the same link, which
+            // 14 minutes later the addon has lost that release for a moment, or returns the same link, which
             // is no younger for that.
             let found_at = state.warmer.shelf.with { shelf => shelf.entries[0].since_ns }
-            std.sys.Clock.Test.advance(std.time.seconds(240))
+            std.sys.Clock.Test.advance(std.time.seconds(840))
             for host in ["dv", "small", "good"] {
                 answers_from(mut store, host)?
                 look_ahead(temp.path(), state, mut store, body)?
@@ -582,7 +639,7 @@ test "streams found ahead of time last five minutes from then, and nothing worse
             }
             assert count_of(sent) == 1
 
-            // After five they are gone, and looked for afresh.
+            // After 15 they are gone, and looked for afresh.
             std.sys.Clock.Test.advance(std.time.seconds(60))
             assert on_the_shelf(state, mut store, body)?.is_empty()
             look_ahead(temp.path(), state, mut store, body)?
