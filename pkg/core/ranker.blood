@@ -6,6 +6,9 @@
 /// language. Below those, resolution comes before being on disk, and on disk before finer quality.
 /// Streams still equal after that go by their size.
 ///
+/// A resolution only counts if the stream has the data for it: an upscale squeezed into 2 Mbps of 4K
+/// ranks with the 1080p ones.
+///
 /// So a 4K dub on disk loses to the right language in SD, and also to one that doesn't say how sharp
 /// it is.
 namespace keeno.core.ranker
@@ -50,8 +53,8 @@ priv fn compare(
     b.playable.cmp(a.playable)
         .then(b.score.cmp(a.score))
         .then(b.candidate.cached.cmp(a.candidate.cached))
-        .then(b.candidate.height.cmp(a.candidate.height))
         .then(heft(b.candidate).cmp(heft(a.candidate)))
+        .then(b.candidate.height.cmp(a.candidate.height))
         .then(b.candidate.bitrate_kbps.cmp(a.candidate.bitrate_kbps))
         .then(b.candidate.seeders.cmp(a.candidate.seeders))
         .then(a.candidate.id.cmp(b.candidate.id))
@@ -62,6 +65,14 @@ priv fn compare(
 /// Without a size, it is what the bitrate comes to over two hours.
 priv fn heft(candidate: keeno.core.models.StreamCandidate) -> u64 {
     if candidate.size_bytes > 0 { candidate.size_bytes } else { candidate.bitrate_kbps.to_u64() * 900_000 }
+}
+
+/// The average bitrate of a file of `size_bytes` that runs for `runtime_min` minutes, or 0 if either
+/// is unknown.
+pub fn average_kbps(size_bytes: u64, runtime_min: u32) -> u32 {
+    if runtime_min == 0 { return 0 }
+    // 1 kbps comes to 7_500 bytes a minute.
+    std.num.min(size_bytes / (runtime_min.to_u64() * 7_500), std.u32.MAX.to_u64()).to_u32()
 }
 
 priv fn rank(
@@ -127,8 +138,28 @@ priv fn resolution_score(
 ) -> i64 {
     let tier = resolution_tier(candidate.width, candidate.height)
     let limit = resolution_tier(caps.max_width, caps.max_height)
-    let steps = if tier <= limit { tier } else { limit - tier }
+    let steps = if tier <= limit { effective_tier(candidate) } else { limit - tier }
     steps * RESOLUTION_STEP
+}
+
+/// Whether the stream has too little data for the resolution it claims, as fan-made upscales do.
+pub fn is_starved(candidate: keeno.core.models.StreamCandidate) -> bool {
+    effective_tier(candidate) < resolution_tier(candidate.width, candidate.height)
+}
+
+/// The highest [[resolution_tier]], up to the claimed one, that the bitrate is enough for. An unknown
+/// bitrate says nothing against the claim.
+priv fn effective_tier(candidate: keeno.core.models.StreamCandidate) -> i64 {
+    let claimed = resolution_tier(candidate.width, candidate.height)
+    let kbps = candidate.bitrate_kbps
+    if kbps == 0 { return claimed }
+    if claimed == 6 && kbps >= 20_000 { return 6 }
+    if claimed >= 5 && kbps >= 6_000 { return 5 }
+    // Starved 4K counts as 1080p at best, not as 1440p.
+    if claimed == 4 && kbps >= 3_500 { return 4 }
+    if claimed >= 3 && kbps >= 1_500 { return 3 }
+    if claimed >= 2 && kbps >= 700 { return 2 }
+    std.num.min(claimed, 1)
 }
 
 /// 0 for unknown, 1 for SD, up to 6 for 8K. Either dimension can qualify, because widescreen
