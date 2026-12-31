@@ -5,8 +5,12 @@
 /// load current state over the API when they connect.
 namespace keeno.brain.sse
 
-/// The one topic everybody subscribes to.
+/// What players subscribe to, and whoever doesn't say what it is.
 pub const TOPIC: str = "events"
+
+/// What phones subscribe to: pages that show and order, and can't play anything on the big screen. They hear the
+/// same as players, but an order that only they hear has reached nobody.
+pub const REMOTES: str = "remotes"
 
 /// How often everybody hears a [[BEAT]]: fifteen seconds. A page can't see comments, and without
 /// something to miss it would take a dead connection for a quiet evening.
@@ -30,6 +34,9 @@ pub struct WatchProgress {
     pub completed: bool
     /// Unix milliseconds.
     pub watched_at: i64
+    /// Which player said so, if that is known. Phones watch too, and theirs starts with `phone-`.
+    @std.Json(omit_empty: true)
+    pub reporter: str = ""
 }
 
 /// Something started to play. `channel_id` is set when a Comfort Channel chose it.
@@ -72,11 +79,14 @@ pub struct RemoteCommand {
     pub title: Option<str> = .None
     /// `seek`: how far to jump, back if negative.
     pub seek_by_sec: Option<i64> = .None
+    /// `seek`: the place to jump to, instead of `seek_by_sec`.
+    @std.Json(omit_empty: true)
+    pub seek_to_sec: Option<i64> = .None
     /// `audio_preset`: `flat`, `dialogue_boost` or `night_mode`.
     pub audio_preset: Option<str> = .None
 }
 
-/// Two people picked the same film in Tonight's Pick.
+/// Two people picked the same title in Match Night.
 @derive(std.Eq, std.Json, std.Show)
 pub struct MatchFound {
     pub room_id: str
@@ -115,21 +125,61 @@ pub fn Event.frame(event: Event) -> http.SseFrame {
     }
 }
 
+/// How many heard something.
+@derive(Copy, std.Eq, std.Show)
+pub struct Heard { pub players: u64, pub remotes: u64 }
+
 /// Sends `event` to everyone listening. Returns how many that is.
-pub fn publish(event: Event) -> u64 needs { http.SseHub } { http.SseHub.publish(TOPIC, event.frame()) }
+pub fn publish(event: Event) -> u64 needs { http.SseHub } {
+    let frame = event.frame()
+    let players = http.SseHub.publish(TOPIC, frame)
+    players + http.SseHub.publish(REMOTES, frame)
+}
+
+/// Sends an order to the players, and shows it to the phones if any player heard it. Otherwise nothing will come of
+/// it, and phones shouldn't show a film that nobody plays.
+pub fn publish_order(order: RemoteCommand) -> Heard needs { http.SseHub } {
+    let frame = Event.RemoteCommand(order.clone()).frame()
+    let players = http.SseHub.publish(TOPIC, frame)
+    Heard { players, remotes: if players > 0 { http.SseHub.publish(REMOTES, frame) } else { 0 } }
+}
 
 priv fn beat() -> http.SseFrame { http.SseFrame { event: BEAT, data: "{}" } }
+
+/// A beat for phones, which also says how many players there are. One that is gone can't say so itself.
+priv fn remote_beat(players: u64) -> http.SseFrame { http.SseFrame { event: BEAT, data: "{\"players\":$players}" } }
+
+/// Sends a beat to everyone listening.
+pub fn beat_once() needs { http.SseHub } {
+    let players = http.SseHub.publish(TOPIC, beat())
+    let _ = http.SseHub.publish(REMOTES, remote_beat(players))
+}
 
 /// Sends a beat to everyone listening, `every_ns`, until `stop` is set. Runs on its own, since a scan or a drive
 /// that is slow would hold it up elsewhere, and phones would think the daemon gone.
 pub fn keep_beating(every_ns: u64, stop: std.sync.WaitFlag) needs { http.SseHub } {
-    while !stop.wait_timeout(every_ns) { let _ = http.SseHub.publish(TOPIC, beat()) }
+    while !stop.wait_timeout(every_ns) { beat_once() }
+}
+
+/// What a client of the feed is there for.
+@derive(Copy, std.Eq, std.Show)
+pub enum Role { Player, Remote }
+
+/// What a request for the feed says it is with `?role=player` or `?role=remote`. One that doesn't say is a player,
+/// as every Mac was before there were roles, unless it is a browser. Any other word is no player.
+pub fn role_of(req: http.Request) -> Role {
+    let query = http.Form.parse(http.query_text(req.rx.view_of(), req.head()))
+    match http.Form.get_cloned(query, "role") ?? "" {
+        "player" => .Player
+        "" => if (req.header("user-agent") ?? "").starts_with("Mozilla/") { .Remote } else { .Player }
+        _ => .Remote
+    }
 }
 
 /// Turns a request into a live stream, which starts with a beat. `.None` when the hub can't take
 /// another listener.
-pub fn open(conn: http.ConnId) -> Option<http.Outcome> needs { http.SseHub } {
-    if !http.SseHub.subscribe(conn, TOPIC) { return .None }
-    let _ = http.SseHub.push_to(conn, beat())
+pub fn open(conn: http.ConnId, role: Role = .Player) -> Option<http.Outcome> needs { http.SseHub } {
+    if !http.SseHub.subscribe(conn, match role { .Player => TOPIC, .Remote => REMOTES }) { return .None }
+    let _ = http.SseHub.push_to(conn, match role { .Player => beat(), .Remote => remote_beat(http.SseHub.subscriber_count(TOPIC)) })
     .Some(http.Outcome.Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: HEARTBEAT_MS } })
 }

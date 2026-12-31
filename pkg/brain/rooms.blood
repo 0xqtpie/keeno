@@ -1,9 +1,9 @@
 namespace keeno.brain.api
 
-// Tonight's Pick: which films a room gets, and the plain requests next to its WebSocket. The rooms
+// Match Night: which films and series a room gets, and the plain requests next to its WebSocket. The rooms
 // themselves are in `keeno.brain.matchmaker`.
 
-/// Films in a deck. More than anybody swipes through in an evening.
+/// Titles in a deck. More than anybody swipes through in an evening.
 priv const DECK_LEN: u64 = 40
 
 @derive(std.Json)
@@ -13,10 +13,13 @@ priv struct NewRoom {
     profile_id: Option<str>
     /// Only films on every member's watchlist, if there are any that fit.
     together_overlap: bool = false
+    /// Goes for films only: nobody watches a whole series in an evening.
     max_runtime_min: Option<i64>
     /// Only films that can start in 4K at once.
     cached_4k_only: bool = false
     genre: Option<str>
+    /// `movie`, `series` or `both`.
+    kind: str = "movie"
 }
 
 @derive(std.Json)
@@ -32,8 +35,9 @@ priv struct RoomMade {
 priv fn create_room(state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Refusal, keeno.store.Error } {
     let wish = read_json<NewRoom>(req)?
     if wish.max_runtime_min is .Some(most) && (most < 1 || most > 1_440) { fail bad("`max_runtime_min` runs from 1 to 1440") }
+    if wish.kind != "movie" && wish.kind != "series" && wish.kind != "both" { fail bad("`kind` should be `movie`, `series` or `both`") }
     let (deck, source) = deal(mut store, wish)?
-    if deck.is_empty() { fail Refusal { status: 422, message: "no film fits, try fewer filters" } }
+    if deck.is_empty() { fail Refusal { status: 422, message: "nothing fits, try fewer filters" } }
     let id = state.matches.create(deck, std.sys.Clock.now()) catch { _ => fail Refusal { status: 503, message: "too many rooms are open" } }
     http.Response.json(201, RoomMade { room_id: id.clone(), join_path: "/remote/match?room=$id", deck_source: source, candidates: deck })
 }
@@ -64,7 +68,7 @@ priv fn deal(mut store: keeno.store.Store, wish: NewRoom) -> (Vec<keeno.brain.ma
     let at: Map<str, u64> = []
     for i in 0..library.len() { if library.get_view(i) is .Some(m) { at.insert(m.id.clone(), i) } }
     let fitting: Map<str, bool> = []
-    for t in catalog { if t.kind == .Movie && !seen.contains(t.media_id) && fits(wish, t) { fitting.insert(t.media_id.clone(), t.cached_4k) } }
+    for t in catalog { if !seen.contains(t.media_id) && fits(wish, t) { fitting.insert(t.media_id.clone(), t.cached_4k) } }
 
     if wish.together_overlap {
         let agreed = candidates_for(library, at, overlap, fitting)
@@ -90,8 +94,9 @@ priv fn who_picks(mut store: keeno.store.Store, profile_id: Option<str>) -> (Opt
 }
 
 priv fn fits(wish: NewRoom, t: keeno.core.recs.CatalogTitle) -> bool {
+    if wish.kind != "both" && wish.kind != media_kind_name(t.kind) { return false }
     // A film whose length nobody knows may well be a long one.
-    if wish.max_runtime_min is .Some(most) && (t.runtime_min == 0 || t.runtime_min.to_i64() > most) { return false }
+    if wish.max_runtime_min is .Some(most) && t.kind == .Movie && (t.runtime_min == 0 || t.runtime_min.to_i64() > most) { return false }
     if wish.cached_4k_only && !t.cached_4k { return false }
     let genre = (wish.genre ?? "").trim()
     genre.is_empty() || t.genres.any({ g => std.text.eq_ignore_ascii_case(g, genre) })
@@ -106,7 +111,7 @@ priv fn candidates_for(library: Vec<keeno.store.MediaItem>, at: Map<str, u64>, i
         let .Some(m) = find_title(library, at, id) else { continue }
         let c = card(m, .None, .None)
         deck.push(keeno.brain.matchmaker.Candidate {
-            media_id: c.id, title: c.title, original_title: c.original_title, year: c.year, runtime_min: c.runtime_min
+            media_id: c.id, kind: c.kind, title: c.title, original_title: c.original_title, year: c.year, runtime_min: c.runtime_min
             aspect_ratio: c.aspect_ratio, director: c.director, overview: m.overview.clone(), genres: c.genres, palette: c.palette, in_4k
         })
     }
@@ -120,7 +125,12 @@ priv fn get_room(state: State, req: http.Request) -> http.Response needs { std.s
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct SwipeRequest { participant_id: str, media_id: str, vote: str }
+priv struct SwipeRequest {
+    participant_id: str
+    media_id: str
+    /// `yes`, `no`, or `undo` to take the answer back.
+    vote: str
+}
 
 @derive(std.Json)
 priv struct SwipeReply {
@@ -134,8 +144,8 @@ priv fn swipe_film(state: State, req: http.Request) -> http.Response needs { htt
     let room = path_param(req, 0)?
     let body = read_json<SwipeRequest>(req)?
     if !keeno.brain.matchmaker.is_participant_id(body.participant_id) { fail bad("`participant_id` takes 1 to 64 letters, digits, - and _") }
-    if body.vote != "yes" && body.vote != "no" { fail bad("`vote` should be `yes` or `no`") }
-    let swiped = state.matches.swipe(room, body.participant_id, body.media_id, body.vote == "yes", std.sys.Clock.now()) catch {
+    if body.vote != "yes" && body.vote != "no" && body.vote != "undo" { fail bad("`vote` should be `yes`, `no` or `undo`") }
+    let swiped = state.matches.vote(room, body.participant_id, body.media_id, body.vote, std.sys.Clock.now()) catch {
         keeno.brain.matchmaker.Error.NoRoom => fail missing("room")
         keeno.brain.matchmaker.Error.NoFilm => fail bad("that film isn't in this room")
         keeno.brain.matchmaker.Error.Full => fail Refusal { status: 409, message: "this room is full" }
