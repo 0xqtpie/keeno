@@ -51,6 +51,7 @@ priv fn draw_channel(mut t: std.Tape) -> Channel {
     let episodes: Vec<EpisodeEntry> = []
     for i in 0..t.pick(15) {
         episodes.push(EpisodeEntry {
+            is_movie: t.pick(4) == 0
             episode_id: "ep$i"
             series_id: "show${t.pick(5)}"
             season: t.pick(4).to_u32()
@@ -86,9 +87,11 @@ priv fn pick_from(c: Channel) -> Option<Pick> {
 priv fn oracle_eligible(c: Channel, entry: EpisodeEntry) -> bool {
     for s in c.shows {
         if s.series_id == entry.series_id {
-            if s.weight == 0 || s.blocked_seasons.contains(entry.season) { return false }
-            if entry.season == 0 && !c.config.include_specials { return false }
+            if s.weight == 0 { return false }
             if entry.air_date is .Some(date) && date == TOMORROW { return false }
+            if entry.is_movie { return true }
+            if s.blocked_seasons.contains(entry.season) { return false }
+            if entry.season == 0 && !c.config.include_specials { return false }
             return s.allowed_seasons.is_empty() || s.allowed_seasons.contains(entry.season)
         }
     }
@@ -352,4 +355,77 @@ test "history from outside the channel does not use up the window" {
     let .Some(pick) = pick_next(shows, episodes, history, config, NOW, 3) else { assert false; return }
     assert !pick.fallback_used
     assert pick.episode.episode >= 4
+}
+
+// ---- Films in a channel ----
+
+/// A series with specials and an episode to come, and three films, one of which isn't out yet.
+priv fn mixed_entries() -> Vec<EpisodeEntry> {
+    let out = both(season_of("trek", 0, 12), season_of("trek", 1, 40))
+    out.append_cloned(aired_on(season_of("trek", 2, 5), TOMORROW))
+    out.push(EpisodeEntry.movie("alien", .Some("1979-05-25")))
+    out.push(EpisodeEntry.movie("totoro", .None))
+    out.push(EpisodeEntry.movie("sequel", .Some(TOMORROW)))
+    out
+}
+
+test "a channel mixes films with a series by weight, without specials or what isn't out yet" {
+    let shows: Vec<ShowWeight> = [show_of("trek", 50), show_of("alien", 30), show_of("totoro", 20), show_of("sequel", 100)]
+    let all = mixed_entries()
+    let (trek, alien, totoro): (u64, u64, u64) = (0, 0, 0)
+    let seed: u64 = 5
+    for _ in 0..2_000 {
+        let .Some(pick) = pick_next(shows, all, [], Config {}, NOW, seed) else { fail NotFound {} }
+        match pick.episode.series_id {
+            "trek" => { assert pick.episode.season == 1 && !pick.episode.is_movie; trek += 1 }
+            "alien" => { assert pick.episode.is_movie; alien += 1 }
+            "totoro" => { assert pick.episode.is_movie; totoro += 1 }
+            _ => assert false
+        }
+        seed = pick.next_seed
+    }
+    // 1000, 600 and 400 expected.
+    assert trek > 900 && trek < 1_100 && alien > 520 && alien < 680 && totoro > 330 && totoro < 470
+    // The day it comes out, it is in.
+    assert pick_sequence(shows, all, [], Config {}, NOW + DAY, 7, 20).any({ p => p.episode.episode_id == "sequel" })
+}
+
+test "a film rests for 30 days like an episode" {
+    let shows: Vec<ShowWeight> = [show_of("trek", 1), show_of("alien", 1_000)]
+    let all = mixed_entries()
+    let film = EpisodeEntry.movie("alien", .None)
+    // Without the back-to-back rule, so that only the window can hold it back.
+    let config = Config { avoid_back_to_back_show: false, repeat_window_pct: 0 }
+    for seed in 0u64..100 {
+        let .Some(rests) = pick_next(shows, all, [played(film, NOW - 30 * DAY)], config, NOW, seed) else { fail NotFound {} }
+        assert rests.episode.series_id == "trek" && !rests.fallback_used
+    }
+    let .Some(again) = pick_next(shows, all, [played(film, NOW - 30 * DAY - 1)], config, NOW, 1) else { fail NotFound {} }
+    assert again.episode.episode_id == "alien" && !again.fallback_used
+
+    // In one evening it plays once, however heavy it is.
+    let evening = pick_sequence(shows, all, [], config, NOW, 3, 30)
+    let films: u64 = 0
+    for p in evening { if p.episode.is_movie { films += 1 } }
+    assert evening.len() == 30 && films == 1
+}
+
+test "a channel of films only plays each once before any comes back" {
+    let ids: Vec<str> = ["totoro", "kiki", "ponyo", "porco"]
+    let shows = [show_of(id, 1) for id in ids]
+    let films = [EpisodeEntry.movie(id, .None) for id in ids]
+    let queue = pick_sequence(shows, films, [], Config {}, NOW, 21, 8)
+    let first: Set<str> = []
+    for i in 0..4 { assert !queue[i].fallback_used && first.insert(queue[i].episode.episode_id.clone()) }
+    // Then the one that rested longest.
+    for i in 4..8 { assert queue[i].fallback_used && queue[i].episode.episode_id == queue[i - 4].episode.episode_id }
+}
+
+test "season lists say nothing about a film, and an entry of season 0 is only a film if it says so" {
+    let listed: Vec<ShowWeight> = [ShowWeight { series_id: "alien", weight: 1, allowed_seasons: [3], blocked_seasons: [0] }]
+    let film = EpisodeEntry.movie("alien", .None)
+    assert film.season == 0 && film.episode == 0 && film.is_movie
+    assert pick_next(listed, [film.clone()], [], Config {}, NOW, 1).is_some()
+    assert pick_next([show_of("alien", 0)], [film.clone()], [], Config {}, NOW, 1).is_none()
+    assert pick_next([show_of("alien", 1)], [EpisodeEntry { is_movie: false, ..film.clone() }], [], Config {}, NOW, 1).is_none()
 }

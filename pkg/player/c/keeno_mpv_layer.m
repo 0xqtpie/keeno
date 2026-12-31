@@ -960,6 +960,7 @@ static const struct {
     {"sub-delay", AS_DOUBLE, FIELD(sub_delay), 0},
     {"sub-scale", AS_DOUBLE, FIELD(sub_scale), 1},
     {"speed", AS_DOUBLE, FIELD(speed), 1},
+    {"video-params/aspect", AS_DOUBLE, FIELD(video_aspect), 0},
     {"video-params/dw", AS_INT, FIELD(width), 0},
     {"video-params/dh", AS_INT, FIELD(height), 0},
     {"cache-buffering-state", AS_INT, FIELD(cache_percent), 100},
@@ -1011,7 +1012,7 @@ static void push_event(KeenoPlayer *p, uint32_t kind, int32_t detail, int32_t er
 static bool of_the_film(int kind, size_t at) {
     return kind == AS_INT || (kind == AS_TEXT && (at == KEENO_MPV_TEXT_TRACKS || at == KEENO_MPV_TEXT_CHAPTERS)) ||
            (kind == AS_DOUBLE && (at == offsetof(keeno_mpv_snapshot_t, time_pos) || at == offsetof(keeno_mpv_snapshot_t, duration) ||
-                                  at == offsetof(keeno_mpv_snapshot_t, fps)));
+                                  at == offsetof(keeno_mpv_snapshot_t, fps) || at == offsetof(keeno_mpv_snapshot_t, video_aspect)));
 }
 
 static void try_afresh_locked(KeenoPlayer *p);

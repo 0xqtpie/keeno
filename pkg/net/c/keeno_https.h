@@ -19,6 +19,7 @@ typedef enum {
     KEENO_HTTPS_INVALID_URL = 4,
     KEENO_HTTPS_INVALID_HEADER = 5,
     KEENO_HTTPS_BODY_TOO_LARGE = 6,
+    KEENO_HTTPS_ENDED = 7, // streams only: the server finished, or we stopped listening
 } keeno_https_outcome;
 
 typedef enum {
@@ -60,5 +61,32 @@ uint64_t keeno_https_response_copy_location(const keeno_https_request *request, 
 
 // Cancels the request if it is still running, and releases it with its response.
 void keeno_https_response_free(keeno_https_request *request);
+
+// ---- Answers that never end, such as an event stream ----
+//
+// Streams are named by id, never by pointer, so stopping one from another thread is always safe: an id
+// that was closed, or never existed, answers ENDED. One thread reads a stream; any may stop it.
+
+// Starts a GET and returns at once. A request that can't be sent has already failed. Inputs are as for
+// `keeno_https_start`. TLS and redirects are too: checked by macOS, and never from https to http. The
+// server may stay silent for `idle_ms` at any time. `max_waiting` bounds the bytes that arrived and
+// weren't read yet; more fails with BODY_TOO_LARGE.
+uint64_t keeno_https_stream_open(const uint8_t *url, size_t url_len, const uint8_t *headers,
+                                 size_t headers_len, uint32_t idle_ms, uint64_t max_waiting);
+
+// Waits up to `slice_ms` for the answer's head: PENDING, OK, or why there will be none. macOS holds the
+// head back until the first byte of the body is here, or its end.
+int32_t keeno_https_stream_wait_head(uint64_t id, uint32_t slice_ms);
+// The answer's status, 0 until its head is here.
+uint16_t keeno_https_stream_status(uint64_t id);
+
+// Waits up to `slice_ms` for bytes and moves up to `out_len` of them to `out`. Returns how many, 0 if
+// none came, or a negated outcome once all are read and no more will come.
+int64_t keeno_https_stream_read(uint64_t id, uint8_t *out, size_t out_len, uint32_t slice_ms);
+
+// Ends the stream and wakes its reader. What already arrived is dropped.
+void keeno_https_stream_stop(uint64_t id);
+// Stops the stream and releases it.
+void keeno_https_stream_close(uint64_t id);
 
 #endif

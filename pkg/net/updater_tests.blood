@@ -1,0 +1,217 @@
+namespace keeno.net.updater
+
+const SHA: str = "4643d18a0b1c2d3e4f5061728394a5b6c7d8e9f0"
+const FEED_URL: str = "https://feed.test/latest.json"
+
+/// The archive in these tests, and the seed of the key that signed it.
+const ARCHIVE: str = "PK: not really Keeno.app"
+priv const SEED: [u8; 32] = [7; 32]
+
+/// By another implementation than the one under test.
+priv fn digest_of(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
+
+/// The release of [[ARCHIVE]], signed.
+priv fn release() -> Manifest {
+    Manifest {
+        version: "0.2.0", tag: "v0.2.0", commit: SHA, built_at: "2026-12-30T12:00:00Z", min_macos: "15.0", asset: "Keeno-macos-arm64.zip"
+        sha256: digest_of(std.bytes.of_str(ARCHIVE)), size_bytes: ARCHIVE.len()
+        signature_ed25519: .Some(std.enc.base64_str(std.crypto.ed25519_sign_bytes(SEED, std.bytes.of_str(ARCHIVE)), .Standard))
+    }
+}
+
+priv fn our_key() -> PublicKey { PublicKey { bytes: std.crypto.ed25519_public(SEED).to_vec() } }
+
+priv fn verdict(m: Manifest, archive: [u8], key: PublicKey) -> Result<(), Error> needs { keeno.net.Verifier } { try verify_archive(m, archive, key) }
+
+priv fn bytes_of(hex: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(hex)? }
+
+// ---- Signatures ----
+
+test "RFC 8032's own signatures are accepted, and none of them after any one bit changed" {
+    // Section 7.1: name, public key, message, signature.
+    let vectors: Vec<(str, str, str, str)> = [
+        ("1", "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "", "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+        ("2", "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", "72", "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")
+        ("3", "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025", "af82", "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a")
+        ("SHA(abc)", "ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf", "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f", "dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b58909351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704")
+    ]
+    provide { keeno.net.Verifier } {
+        for (_name, key, message, signature) in vectors {
+            let k = PublicKey.parse(key)?
+            let (m, s) = (bytes_of(message)?, bytes_of(signature)?)
+            assert is_signed_by(k, m, s)
+            for i in 0..64u64 {
+                s[i] ^= 1 << (i % 8).to_u8()
+                assert !is_signed_by(k, m, s)
+                s[i] ^= 1 << (i % 8).to_u8()
+            }
+            for i in 0..m.len() {
+                m[i] ^= 128
+                assert !is_signed_by(k, m, s)
+                m[i] ^= 128
+            }
+            for i in 0..32u64 {
+                let other = k.bytes.clone()
+                other[i] ^= 1
+                assert !is_signed_by(PublicKey { bytes: other }, m, s)
+            }
+            m.push(0)
+            assert !is_signed_by(k, m, s) && !is_signed_by(k, [], s[..63]) && !is_signed_by(k, [], [])
+        }
+    }
+}
+
+test "what another implementation signs is accepted, whatever its length" {
+    provide { keeno.net.Verifier } {
+        let message: Vec<u8> = []
+        for n in 0u64..40 {
+            let seed: [u8; 32] = [(n * 5 + 1).to_u8(); 32]
+            let key = PublicKey { bytes: std.crypto.ed25519_public(seed).to_vec() }
+            assert is_signed_by(key, message, std.crypto.ed25519_sign_bytes(seed, message))
+            assert !is_signed_by(our_key(), message, std.crypto.ed25519_sign_bytes(seed, message))
+            for i in 0..=n { message.push((i * 31 + n).to_u8()) }
+        }
+    }
+}
+
+test "a second name for a signature, and keys that anybody can sign for, are refused" {
+    provide { keeno.net.Verifier } {
+        // RFC 8032's test 2 with the order of the group added to S, which a careless check takes for the same.
+        let key = PublicKey.parse("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")?
+        assert !is_signed_by(key, [0x72u8], bytes_of("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69daf52db7415978abc61b2c2eb6aeebfca0387b2eaeb4302aeeb00d291612bb0c10")?)
+        // A key nobody filled in is a point of order 4. With S = 0, many messages have a signature by it.
+        let nothing: Vec<u8> = Vec.filled(64, 0)
+        let one = nothing.clone()
+        one[0] = 1
+        for (first, last) in [(0u8, 0u8), (1, 0), (1, 128), (0, 128)] {
+            let weak: Vec<u8> = Vec.filled(32, 0)
+            weak[0] = first
+            weak[31] = last
+            let k = PublicKey { bytes: weak }
+            for n in 0u8..16 { assert !is_signed_by(k, [n], nothing) && !is_signed_by(k, [n], one) }
+        }
+    }
+}
+
+// ---- Archives ----
+
+test "only the archive that was announced and signed gets through" {
+    provide { keeno.net.Verifier } {
+        let good = release()
+        let archive = std.bytes.of_str(ARCHIVE)
+        assert verdict(good, archive, our_key()) == .Ok(())
+
+        let tampered = archive.clone()
+        tampered[4] ^= 1
+        assert verdict(good, tampered, our_key()) == .Err(Error.WrongChecksum)
+        assert verdict(good, archive.view_of()[..10], our_key()) == .Err(Error.WrongSize)
+        // Somebody who can change the feed as well still can't sign.
+        let forged = Manifest { sha256: digest_of(tampered), ..good.clone() }
+        assert verdict(forged, tampered, our_key()) == .Err(Error.BadSignature)
+        let resigned = Manifest { signature_ed25519: .Some(std.enc.hex_str(std.crypto.ed25519_sign_bytes([8; 32], tampered))), ..forged.clone() }
+        assert verdict(resigned, tampered, our_key()) == .Err(Error.BadSignature)
+        assert verdict(resigned, tampered, PublicKey { bytes: std.crypto.ed25519_public([8; 32]).to_vec() }) == .Ok(())
+        assert verdict(Manifest { sha256: good.sha256.replace(good.sha256[..2], "zz"), ..good.clone() }, archive, our_key()).is_err()
+    }
+}
+
+test "a release without a usable signature is never let through" {
+    provide { keeno.net.Verifier } {
+        let good = release()
+        let archive = std.bytes.of_str(ARCHIVE)
+        assert verdict(Manifest { signature_ed25519: .None, ..good.clone() }, archive, our_key()) == .Err(Error.Unsigned)
+        for odd in ["", "AAAA", "not base64!", good.sha256.clone()] {
+            assert verdict(Manifest { signature_ed25519: .Some(odd.clone()), ..good.clone() }, archive, our_key()) == .Err(Error.BadSignature)
+        }
+        // Hex, and the line break a tool may leave, are fine.
+        let hex = std.enc.hex_str(std.crypto.ed25519_sign_bytes(SEED, archive))
+        assert verdict(Manifest { signature_ed25519: .Some("$hex\n"), ..good.clone() }, archive, our_key()) == .Ok(())
+    }
+}
+
+test "a public key is 32 bytes, in hex or base64" {
+    let key = our_key()
+    assert PublicKey.parse(std.enc.hex_str(key.bytes))? == key && PublicKey.parse(std.enc.base64_str(key.bytes, .Standard))? == key
+    for odd in ["", "abc", "00", "${std.enc.hex_str(key.bytes)}00"] { assert (try PublicKey.parse(odd)) == .Err(Error.BadKey) }
+}
+
+// ---- The feed ----
+
+test "latest.json is read as the release workflow writes it" {
+    let digest = std.text.repeat("AB", 32)
+    let json = r"{ 'version': '0.2.0', 'tag': 'latest', 'commit': 'COMMIT', 'built_at': '2026-12-30T12:00:00Z', 'min_macos': '15.0', 'asset': 'Keeno-macos-arm64.zip', 'sha256': 'DIGEST', 'size_bytes': 31457280, 'added_later': [1] }"
+    json = json.replace("'", "\"").replace("COMMIT", SHA).replace("DIGEST", digest)
+    let m = parse_manifest(std.bytes.of_str(json))?
+    assert m.version == "0.2.0" && m.tag == "latest" && m.commit == SHA && m.built_at == "2026-12-30T12:00:00Z" && m.min_macos == "15.0"
+    assert m.asset == "Keeno-macos-arm64.zip" && m.sha256 == std.text.repeat("ab", 32) && m.size_bytes == 31_457_280 && m.signature_ed25519.is_none()
+    assert parse_manifest(std.bytes.of_str(std.json.encode(release())))? == release()
+}
+
+test "a feed that can't be relied on is refused, never trapped on" {
+    let good = release()
+    let bad: Vec<Manifest> = [
+        Manifest { version: "", ..good.clone() }
+        Manifest { version: "latest", ..good.clone() }
+        Manifest { version: "1.2.3.4", ..good.clone() }
+        Manifest { version: "99999999999999999999.0.0", ..good.clone() }
+        Manifest { commit: "main", ..good.clone() }
+        Manifest { min_macos: "Sequoia", ..good.clone() }
+        Manifest { sha256: "abcd", ..good.clone() }
+        Manifest { size_bytes: 0, ..good.clone() }
+        Manifest { asset: "", ..good.clone() }
+        Manifest { asset: "../../Applications/Keeno.app", ..good.clone() }
+        Manifest { asset: "..", ..good.clone() }
+        Manifest { asset: "https://evil.test/x.zip", ..good.clone() }
+    ]
+    for m in bad { assert (try parse_manifest(std.bytes.of_str(std.json.encode(m)))) == .Err(Error.Malformed) }
+    for odd in ["", "[]", "null", "{}", "<html>", "{\"version\":\"1.0.0\"}"] { assert (try parse_manifest(std.bytes.of_str(odd))) == .Err(Error.Malformed) }
+    assert (try parse_manifest([255u8, 0, 128])) == .Err(Error.Malformed)
+}
+
+test "a newer version or another build of this one is newer, and an older one never" {
+    let feed: fn(str) -> Manifest = { version => Manifest { version: version.clone(), ..release() } }
+    let steps: Vec<str> = ["0.1.0", "0.1.1-alpha", "0.1.1-rc.2", "0.1.1-rc.10", "0.1.1-rc.x", "0.1.1", "0.2", "0.10.0", "1.0.0", "10.0.0"]
+    for i in 0..steps.len() {
+        for j in 0..steps.len() { assert is_newer(steps[i], "abcdef0", feed(steps[j])) == (j >= i) }
+        assert !is_newer(steps[i], SHA, feed(steps[i])) && !is_newer(steps[i], SHA[..7].clone(), feed("v${steps[i]}"))
+        assert !is_newer(steps[i], std.text.upper(SHA), feed(steps[i]))
+    }
+    // An app that doesn't know what it was built from isn't offered its own version, only a higher one.
+    for unknown in ["", "dev", "4643d18-dirty"] { assert !is_newer("0.2.0", unknown, feed("0.2.0+7")) && is_newer("0.2.0", unknown, feed("0.2.1")) }
+    for odd in ["", "x", "1..2", "-1", "1.0.0-", "1.2.3.4"] { assert !is_newer(odd, SHA, feed("9.0.0")) && !is_newer("0.0.1", SHA, feed(odd)) }
+}
+
+test "a release says which macOS it runs on" {
+    let m = release()
+    assert m.runs_on("15.0") && m.runs_on("15.0.1") && m.runs_on("26.5.2") && !m.runs_on("14.7.1") && !m.runs_on("")
+}
+
+/// Answers with the feed, if it was asked for as GitHub's API wants to be.
+priv layer Feed(token: Option<str>): keeno.net.HttpsClient {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        let (accept, auth): (str, Option<str>) = ("", .None)
+        for h in req.headers {
+            if h.name == "Accept" { accept = std.Redacted.expose(h.value).to_owned() }
+            if h.name == "Authorization" { auth = .Some(std.Redacted.expose(h.value).to_owned()) }
+        }
+        let is_right = std.Redacted.eq_str(req.url, FEED_URL) && accept == "application/octet-stream" && auth == token && req.max_bytes <= 65_536
+        keeno.net.Response { status: if is_right { 200 } else { 404 }, body: std.bytes.of_str(std.json.encode(release())) }
+    }
+}
+
+test "the feed is fetched with the token, if there is one" {
+    provide { Feed(.Some("Bearer s3cret")) } {
+        assert fetch_latest_manifest(FEED_URL, .Some(std.Redacted.new("s3cret")))? == release()
+        assert (try fetch_latest_manifest(FEED_URL, .None)) == .Err(Error.Refused { status: 404 })
+    }
+    provide { Feed(.None) } { assert fetch_latest_manifest(FEED_URL, .None)? == release() }
+}
+
+test "a feed that is down, missing or something else says so" {
+    provide { keeno.net.FakeHttpsError(.TimedOut) } { assert (try fetch_latest_manifest(FEED_URL, .None)) == .Err(Error.Offline { why: .TimedOut }) }
+    for (status, body, want) in [(404u16, "Not Found", Error.Refused { status: 404 }), (200, "<html>", Error.Malformed)] {
+        provide { keeno.net.FakeHttps([keeno.net.Canned { url: FEED_URL, response: keeno.net.Response { status, body: std.bytes.of_str(body) } }]) } {
+            assert (try fetch_latest_manifest(FEED_URL, .None)) == .Err(want)
+        }
+    }
+}

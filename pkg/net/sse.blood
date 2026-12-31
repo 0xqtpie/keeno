@@ -1,0 +1,219 @@
+/// Event streams: answers that arrive line by line and never end, over the same `NSURLSession` as
+/// `LiveHttps`, so an `https://` address works and macOS checks its certificate.
+///
+/// Open one, take lines or chunks from it, and close it. `keeno.net.Live` provides what it needs.
+/// Nothing runs while a stream is quiet but a wait that macOS ends when something arrives.
+namespace keeno.net
+
+/// How to listen.
+@derive(Copy, std.Eq, std.Show)
+pub struct SseOptions {
+    /// Limit on the wait for the answer to begin, redirects included. macOS doesn't tell of an answer
+    /// before the first byte of its body, so a server should send a comment at once, as `keeno-brain` does.
+    pub head_timeout_ms: u32 = 10_000
+    /// The longest silence. A server that keeps its stream alive sends a heartbeat more often than this.
+    pub idle_ms: u32 = 45_000
+    /// Most bytes to hold that nobody has read yet, and the longest line.
+    pub max_waiting: u64 = 1_048_576
+}
+
+/// An open event stream. One task reads it.
+pub linear struct SseStream {
+    priv id: u64
+    priv status: u16
+    priv lines: LineSplitter
+    priv max_line: u64
+}
+
+/// Ends a stream from another task while one waits in it. Harmless after the stream was closed.
+@derive(Copy)
+pub struct SseStopper { priv id: u64 }
+
+/// What a wait for bytes came to.
+@derive(std.Eq)
+pub enum SseChunk {
+    Bytes { data: Vec<u8> }
+    /// Nothing arrived in time. The stream is still open.
+    Quiet
+    /// The server finished, or an [[SseStopper]] ended it.
+    Ended
+}
+
+/// What a wait for a line came to.
+@derive(std.Eq)
+pub enum SseLine {
+    /// One line, without its end. An empty one ends an event.
+    Line { text: str }
+    Quiet
+    Ended
+}
+
+/// Asks `url` for an event stream and waits until its answer begins. Any status is an answer: look at
+/// [[SseStream.is_ok]]. Headers follow a redirect to the same origin only, and none leads from `https`
+/// to `http`: that one is itself the answer.
+///
+/// Fails like `HttpsClient.send`, and `HttpsError.TimedOut` after `head_timeout_ms`.
+pub fn open_sse(url: std.Redacted<str>, headers: Vec<Header>, options: SseOptions) -> SseStream needs { UrlSession } fails { HttpsError } {
+    let fields: Vec<Header> = [
+        Header { name: "Accept", value: std.Redacted.new("text/event-stream") }
+        // A compressed line may wait for the next one.
+        Header { name: "Accept-Encoding", value: std.Redacted.new("identity") }
+        Header { name: "Cache-Control", value: std.Redacted.new("no-cache") }
+    ]
+    fields.append_cloned(headers)
+    let id = UrlSession.stream_open(std.bytes.of_str(std.Redacted.expose(url)), encode_headers(fields), options.idle_ms, options.max_waiting)
+    errdefer UrlSession.stream_close(id)
+    let until = deadline_after(options.head_timeout_ms)
+    while true {
+        if std.tasks.scope_cancelled() { fail .TimedOut }
+        let left = ms_until(until)
+        match UrlSession.stream_wait_head(id, std.num.min(left, SCOPE_CHECK_MS)) {
+            0 => if left == 0 { fail .TimedOut }
+            1 => break
+            other => fail stream_error(other)
+        }
+    }
+    SseStream { id, status: UrlSession.stream_status(id), lines: LineSplitter {}, max_line: options.max_waiting }
+}
+
+/// The answer's status, such as `401`.
+pub fn SseStream.status(s: SseStream) -> u16 { s.status }
+
+/// Whether the answer is a stream of events and not a refusal.
+pub fn SseStream.is_ok(s: SseStream) -> bool { s.status >= 200 && s.status < 300 }
+
+/// A handle that ends this stream from another task, such as one that waits for the app to quit.
+pub fn SseStream.stopper(s: SseStream) -> SseStopper { SseStopper { id: s.id } }
+
+/// Ends the stream. Its reader stops waiting at once and gets `Ended`.
+pub fn SseStopper.stop(s: SseStopper) needs { UrlSession } { UrlSession.stream_stop(s.id) }
+
+/// Hangs up.
+pub fn SseStream.close(move s: SseStream) needs { UrlSession } {
+    let SseStream { id, .. } = move s
+    UrlSession.stream_close(id)
+}
+
+/// The next bytes, as soon as there are any, for a parser of the caller's own. Waits up to `timeout_ms`.
+///
+/// Fails `HttpsError.TimedOut` after `SseOptions.idle_ms` of silence or when the task's scope is
+/// cancelled, which it notices within a second; `Unreachable` when the connection breaks; and
+/// `BodyTooLarge` when more arrived than `SseOptions.max_waiting` allows. The stream is over then.
+pub fn SseStream.next_chunk(mut s: SseStream, timeout_ms: u32) -> SseChunk needs { UrlSession } fails { HttpsError } {
+    let rest = s.lines.take_rest()
+    if !rest.is_empty() { return .Bytes { data: rest } }
+    receive(s.id, deadline_after(timeout_ms))?
+}
+
+/// The next line, which `\n`, `\r\n` or `\r` ends. Waits up to `timeout_ms`; a line that has only
+/// begun by then is kept for the next call. One cut short by the end of the stream is dropped, as the
+/// standard asks. Fails like [[SseStream.next_chunk]], and `BodyTooLarge` for a line that is too long.
+pub fn SseStream.next_line(mut s: SseStream, timeout_ms: u32) -> SseLine needs { UrlSession } fails { HttpsError } {
+    let until = deadline_after(timeout_ms)
+    loop {
+        if s.lines.next() is .Some(text) { return .Line { text } }
+        if s.lines.waiting() > s.max_line { fail .BodyTooLarge }
+        match receive(s.id, until)? {
+            .Bytes { data } => s.lines.push(data)
+            .Quiet => return .Quiet
+            .Ended => return .Ended
+        }
+    }
+}
+
+/// How often a wait looks whether its task was cancelled. A [[SseStopper]] needs no such look.
+priv const SCOPE_CHECK_MS: u32 = 1_000
+priv const READ_BYTES: u64 = 16_384
+
+priv fn deadline_after(ms: u32) -> u64 { std.perf.now_ns() + ms.to_u64() * 1_000_000 }
+
+/// Rounded up, so that a wait of this long doesn't end just before `deadline`.
+priv fn ms_until(deadline: u64) -> u32 {
+    let now = std.perf.now_ns()
+    if now >= deadline { 0 } else { ((deadline - now + 999_999) / 1_000_000).to_u32() }
+}
+
+priv fn receive(id: u64, until: u64) -> SseChunk needs { UrlSession } fails { HttpsError } {
+    let buf: Vec<u8> = Vec.filled(READ_BYTES, 0)
+    while true {
+        if std.tasks.scope_cancelled() { fail .TimedOut }
+        let left = ms_until(until)
+        let got = UrlSession.stream_read(id, mut buf, std.num.min(left, SCOPE_CHECK_MS))
+        if got > 0 {
+            buf.truncate(got.to_u64())
+            return .Bytes { data: buf }
+        }
+        if got == -7 { return .Ended }
+        if got < 0 { fail stream_error((0 - got).to_i32()) }
+        if left == 0 { return .Quiet }
+    }
+    .Ended
+}
+
+/// `keeno_https_outcome` in `c/keeno_https.h`, for all that aren't an answer.
+priv fn stream_error(outcome: i32) -> HttpsError {
+    match outcome {
+        3 => .TimedOut
+        4 => .InvalidUrl
+        5 => .InvalidHeader
+        6 => .BodyTooLarge
+        _ => .Unreachable
+    }
+}
+
+// ---- Lines ----
+
+/// Cuts bytes into lines, however they were cut on the way here.
+struct LineSplitter {
+    bytes: Vec<u8> = []
+    /// Where the current line starts, and how far it was searched for its end.
+    start: u64 = 0
+    seen: u64 = 0
+    /// The last line ended with `\r`, so a `\n` that follows belongs to it.
+    after_cr: bool = false
+    /// The first line was returned. Before that comes the place for a byte order mark.
+    begun: bool = false
+}
+
+fn LineSplitter.waiting(s: LineSplitter) -> u64 { s.bytes.len() - s.start }
+
+fn LineSplitter.push(mut s: LineSplitter, more: [u8]) {
+    if s.start > 0 {
+        s.bytes = s.bytes.slice(s.start, s.bytes.len())
+        s.seen -= s.start
+        s.start = 0
+    }
+    for b in more { s.bytes.push(b) }
+}
+
+fn LineSplitter.next(mut s: LineSplitter) -> Option<str> {
+    if s.after_cr && s.seen < s.bytes.len() {
+        s.after_cr = false
+        if s.bytes[s.seen] == '\n' {
+            s.seen += 1
+            s.start = s.seen
+        }
+    }
+    while s.seen < s.bytes.len() {
+        let b = s.bytes[s.seen]
+        s.seen += 1
+        if b != '\n' && b != '\r' { continue }
+        let text = std.text.from_utf8_lossy(s.bytes.view_of()[s.start..s.seen - 1])
+        s.start = s.seen
+        s.after_cr = b == '\r'
+        if !s.begun && text.starts_with("\u{feff}") { text = text[3..text.len()].clone() }
+        s.begun = true
+        return .Some(text)
+    }
+    .None
+}
+
+/// Everything not yet returned as a line.
+fn LineSplitter.take_rest(mut s: LineSplitter) -> Vec<u8> {
+    if s.waiting() == 0 { return [] }
+    let rest = s.bytes.slice(s.start, s.bytes.len())
+    s.bytes.clear()
+    s.start = 0
+    s.seen = 0
+    rest
+}
