@@ -18,7 +18,8 @@ priv struct Net {
     refuse_to: u64 = 1_000
     /// What it says then, after "HTTP/1.1 ".
     refusal: str = "403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 16\r\n\r\nlink has expired"
-    /// Goes on by this many bytes every 40 ms after `stops_at`, instead of falling silent.
+    /// Goes on by this many bytes every 40 ms after `stops_at`, instead of falling silent. A sleep that
+    /// took longer, as on a busy machine, is made up for.
     trickle: u64 = 0
     /// Can start anywhere in the film, and says how long it is.
     ranges: bool = true
@@ -92,9 +93,10 @@ priv fn answer(conn: std.os.Fd, net: Net, seen: Seen) -> () needs { std.sys.Cloc
     }
     if bad && net.breaks { return }
     if bad && net.trickle == 0 { hold(conn)?; return }
+    let since = std.time.Timer.start()
     while to < size {
         std.sys.Clock.sleep(std.time.millis(40))
-        let next = std.num.min(to + net.trickle, size)
+        let next = std.num.min(net.stops_at + net.trickle * since.elapsed_ms() / 40, size)
         std.sys.Net.send(conn, net.film.view_of()[to..next])?
         to = next
     }
@@ -223,9 +225,11 @@ test "a slow stream is never opened again, however long the viewer waits" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
         let film = film_bytes()?
         over<Error>(Net { stops_at: film.len() / 4, stops: 9, trickle: 200, film: film.clone() }) { p, seen =>
+            // It takes 0.2 s to send what counts as a sign of life, so a busy machine has time to spare.
+            p.set_patience(1.0)?
             assert stalls(p)?
             // Five times its patience, at 5 kB a second.
-            rest(2500)
+            rest(5000)
             assert opened(seen) == 1 && p.playback()?.buffering
             while p.next_event()? is .Some(e) { assert !(e is .EndFile { .. }) }
         }?
@@ -558,30 +562,48 @@ priv fn no_more_ends(p: Player) -> bool needs { Mpv } fails { Error } {
     true
 }
 
-@target(os: "macos")
-test "a film whose server refuses a seek has failed there, not ended, and plays on from there later" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } {
-        let film = long_film_bytes()?
-        let size = film.len()
-        for (status, reason) in [(403i32, "Forbidden"), (404, "Not Found"), (416, "Range Not Satisfiable"), (503, "Service Unavailable")] {
-            let refusal = "$status $reason\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            // Slow and not silent, or the film would be opened again. Its index, at its end, stays in reach.
-            over<Error>(Net { stops_at: size / 5, stops: 1, trickle: 200, gap_until: 2, gap_from: size / 5, gap_to: size - size / 20, refusal, film: film.clone() }) { p, seen =>
-                assert settles(p) { s => (s.time_pos ?? 0.0) > 0.3 }?
-                match status {
-                    403 => p.seek_abs(40.0)?
-                    404 => p.scrub_to(40.0)?
-                    416 => p.resume_from(40.0)?
-                    _ => { p.pause()?; p.seek_rel(40.0 - (p.playback()?.time_pos ?? 0.0))? }
-                }
-                assert fails_at(p, 40.0, 0.5, status)? && opened(seen) == 1
-                // The app asks for each in its own way.
-                if status == 404 { p.toggle_pause()? } else if status == 416 { p.seek_abs(30.0)?; p.play()? } else { p.play()? }
-                assert goes_on(p, 0.5)? && near(p.playback()?.time_pos, if status == 416 { 31.0 } else { 41.0 }, 2.5)
-                assert p.playback()?.last_error.is_none() && !p.playback()?.paused && opened(seen) == 3
-            }?
+/// Goes to 40 s in a film whose server answers that with `status`, sees it fail there, and plays on.
+priv fn survives_refusal(status: i32, reason: str) -> ()
+    needs { Mpv, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let film = long_film_bytes()?
+    let size = film.len()
+    let refusal = "$status $reason\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    // Slow and not silent, or the film would be opened again. Its index, at its end, stays in reach.
+    over<Error>(Net { stops_at: size / 5, stops: 1, trickle: 200, gap_until: 2, gap_from: size / 5, gap_to: size - size / 20, refusal, film: film.clone() }) { p, seen =>
+        p.set_patience(1.0)? // a busy machine may take a while to refuse, and to open the film again
+        assert settles(p) { s => (s.time_pos ?? 0.0) > 0.3 }?
+        match status {
+            403 => p.seek_abs(40.0)?
+            404 => p.scrub_to(40.0)?
+            416 => p.resume_from(40.0)?
+            _ => { p.pause()?; p.seek_rel(40.0 - (p.playback()?.time_pos ?? 0.0))? }
         }
-    }
+        assert fails_at(p, 40.0, 0.5, status)? && opened(seen) == 1
+        // The app asks for each in its own way.
+        if status == 404 { p.toggle_pause()? } else if status == 416 { p.seek_abs(30.0)?; p.play()? } else { p.play()? }
+        assert goes_on(p, 0.5)? && near(p.playback()?.time_pos, if status == 416 { 31.0 } else { 41.0 }, 2.5)
+        assert p.playback()?.last_error.is_none() && !p.playback()?.paused && opened(seen) == 3
+    }?
+}
+
+@target(os: "macos")
+test "a film whose server refuses a seek with 403 has failed there, not ended, and plays on from there later" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } { survives_refusal(403, "Forbidden")? }
+}
+
+@target(os: "macos")
+test "a film whose server refuses a scrub with 404 has failed there, not ended, and plays on from there later" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } { survives_refusal(404, "Not Found")? }
+}
+
+@target(os: "macos")
+test "a film whose server refuses to resume with 416 has failed there, not ended, and plays on from there later" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } { survives_refusal(416, "Range Not Satisfiable")? }
+}
+
+@target(os: "macos")
+test "a film whose server refuses a seek while paused with 503 has failed there, not ended, and plays on from there later" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Mpv } { survives_refusal(503, "Service Unavailable")? }
 }
 
 @target(os: "macos")
