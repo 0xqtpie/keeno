@@ -162,6 +162,11 @@ fn App.learn_series(mut a: App, series: FilmCard, episodes: Vec<EpisodeItem>, ge
     a.playing = .Some(next)
 }
 
+/// Learns a title's true shape from the film that plays.
+fn App.note_shape(mut a: App) {
+    if a.film is .Some(f) && a.playing is .Some(on) && f.play.video_aspect > 0.0 { a.state.learn_shape(on.media_id, f.play.video_aspect) }
+}
+
 /// Closes a film that is over: left, asleep, at its end on a channel, or with nothing to follow after
 /// all. Returns what the app does then.
 fn App.settle(mut a: App) -> Option<AppMsg> needs { keeno.player.Mpv, std.sys.Clock } {
@@ -259,7 +264,7 @@ fn local_minute() -> (u32, i64) needs { std.sys.Clock } {
 
 /// The window, and the timers this state needs.
 pub fn App.shell(a: App, mut sh: ui.app.Shell<ui.app.Main, AppMsg>) {
-    sh.window(ui.app.MAIN, keeno.core.brand(), 1280.0, 800.0)
+    sh.window_with(ui.app.MAIN, keeno.core.brand(), main_window())
     let browsing = if a.film is .Some(f) { f.mini } else { true }
     // A film that fills the window sleeps through a sync. Its answer waits until the film is left.
     if a.due > a.syncs { sh.every("answers", std.time.millis(ANSWER_POLL_MS), .Poll) }
@@ -287,7 +292,7 @@ pub fn show_sample(move s: AppState, film: Option<Screen>, art_dir: Option<str>)
     while r.next(mut a, { a, mut sh => a.shell(mut sh) }, { _id, a, mut v => draw_app(a, mut v) }, { mut a, move m, mut c => a.update(move m, mut c) }) {
         a.state.outbox = []
         let .Some(dir) = art_dir else { continue }
-        look_at(mut a.state, mut r)
+        look_at(mut a, mut r)
         let fresh = false
         for want in wanted_art(a.state) {
             let found = art_from_dir(dir, want)
@@ -314,18 +319,57 @@ fn hang(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, AppMsg>, want: ArtWan
     }
 }
 
-/// Notes what the window shows, and asks for a new frame once the wall needs rows that aren't drawn.
-/// It runs between the input and its frame, so scrolling shows no gap.
-fn look_at(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, AppMsg>) -> () needs { ui.WindowHost } {
-    let window = if r.window(ui.app.MAIN) is .Some(w) { ui.Size { w: w.w, h: w.h } } else { s.window() }
+/// Notes what the window shows, scrolls to where the arrow keys went, and asks for a new frame once the
+/// wall needs rows that aren't drawn. It runs between the input and its frame, so scrolling shows no gap.
+fn look_at(mut a: App, mut r: ui.app.Runner<ui.app.Main, AppMsg>) -> () needs { ui.WindowHost } {
+    let window = if r.window(ui.app.MAIN) is .Some(w) { ui.Size { w: w.w, h: w.h } } else { a.state.window() }
+    a.fit_room(window, mut r)
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
     let slot = r.take_slot(ix)
     let stale = false
     if move slot is .Some(lw) {
-        stale = s.look(lw.session.scene, window, lw.sh.window_display())
+        let moved = a.bring_into_view(mut lw.session.scene)
+        stale = a.state.look(lw.session.scene, window, lw.sh.window_display()) || moved
         r.restore_slot(ix, move lw)
     }
     if stale { r.invalidate(ui.app.MAIN) }
+}
+
+/// Sets how large the window draws, by its size and by what was asked for.
+fn App.fit_room(mut a: App, window: ui.Size, mut r: ui.app.Runner<ui.app.Main, AppMsg>) -> () needs { ui.WindowHost } {
+    let now: f32 = 1.0
+    if !r.with_window(ui.app.MAIN, { mut w => now = w.ui_scale() }) { return }
+    a.state.scale = now
+    // The page has its new size only once the window has answered.
+    let from = a.state.resized_from
+    if from.w > 0.0 && from.w == window.w && from.h == window.h { return }
+    a.state.resized_from = ui.Size { w: 0.0, h: 0.0 }
+    let want = room_scale(window.w * now, window.h * now, a.state.zoom)
+    if std.f32.abs(want - now) < 0.015 { return }
+    let done = false
+    let _ = r.with_window(ui.app.MAIN) { mut w => done = w.set_ui_scale(std.f32.round(want * 1000.0).to_u64()) }
+    if !done { return }
+    a.state.scale = want
+    a.state.resized_from = window
+    r.invalidate(ui.app.MAIN)
+}
+
+/// Scrolls as far as the arrow keys' place needs. `ui` has no call for that, so it is a turn of the wheel.
+/// True if another frame has to follow.
+fn App.bring_into_view(mut a: App, mut scene: ui.Scene<AppMsg>) -> bool {
+    if a.state.reveal == 0 { return false }
+    a.state.reveal -= 1
+    let (page, item) = a.state.spotted()
+    let by = a.state.nudge
+    a.state.nudge = 0.0
+    let .Some(view) = scene.rect_of(page) else { return a.state.reveal > 0 }
+    if by == 0.0 && item is .Some(id) && scene.rect_of(id) is .Some(at) { by = scroll_to_show(at, view) }
+    // Back on the hero, the whole of it is in view.
+    if a.state.dossier.is_none() && a.state.tab is .Home && a.state.spot is .Some(at) && at.row == 0 { by = 0.0 - TO_TOP }
+    if by != 0.0 {
+        scene.input_with(mut a, ui.Input.Wheel { x: view.x + view.w / 2.0, y: view.y + view.h / 2.0, dy: by, dx: 0.0 }, { a, mut v => draw_app(a, mut v) }, { mut _a, move _m, move c => c })
+    }
+    true
 }
 
 /// Notes the size of the window and of its screen, and how far its lists are scrolled, which says what
@@ -526,24 +570,25 @@ fn ask_aside(name: str, asks: std.sync.Channel<Slow>, heard: std.sync.Channel<Br
 }
 
 /// Runs the app until its window closes. Returns the exit code. `key_path` is the file with the keys to
-/// brains on other machines, and `device_name` what they are to call this Mac.
-pub fn run_app(brain_url: str, art_dir: Option<str>, key_path: str, device_name: str) -> u8 needs {
-    ui.WindowHost, keeno.net.HttpsClient, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+/// brains on other machines, and `device_name` what they are to call this Mac. `client_path` remembers
+/// the brain Setup reaches, and `updates` says where newer versions of the app come from.
+pub fn run_app(brain_url: str, art_dir: Option<str>, key_path: str, device_name: str, client_path: str, updates: UpdateConfig) -> u8 needs {
+    ui.WindowHost, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.net.Verifier, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks
 } {
     let ring = KeyRing.open(key_path)
     defer KeyRing.close(move ring)
-    run_with_keys(ring, brain_url, art_dir, device_name)
+    run_with_keys(ring, brain_url, art_dir, device_name, client_path, updates)
 }
 
 /// Whatever a worker sends goes through the keys, pictures and progress as well.
-priv fn run_with_keys(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_name: str) -> u8 needs {
-    ui.WindowHost, keeno.net.HttpsClient, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+priv fn run_with_keys(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_name: str, client_path: str, updates: UpdateConfig) -> u8 needs {
+    ui.WindowHost, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.net.Verifier, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks
 } {
-    provide { WithKeys(ring) } { run_with(ring, brain_url, art_dir, device_name) }
+    provide { WithKeys(ring) } { run_with(ring, brain_url, art_dir, device_name, client_path, updates) }
 }
 
-priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_name: str) -> u8 needs {
-    ui.WindowHost, keeno.net.HttpsClient, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_name: str, client_path: str, updates: UpdateConfig) -> u8 needs {
+    ui.WindowHost, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.net.Verifier, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks
 } {
     let jobs = std.sync.Channel.unbounded<Job>()
     let pictures = std.sync.Channel.unbounded<Job>()
@@ -556,6 +601,8 @@ priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_nam
     let films = std.sync.Channel.unbounded<Option<Beat>>()
     let aside = std.sync.Channel.unbounded<Slow>()
     let heard = std.sync.Channel.unbounded<BrainReply>()
+    let renewals = std.sync.Channel.unbounded<UpdateJob>()
+    let stops = std.sync.Channel.unbounded<keeno.net.SseStopper>()
     // Without a bell phones can't reach the app, and everything else works.
     let bell: Option<std.os.Fd> = (try open_bell()).ok()
     let code: u8 = 0
@@ -575,14 +622,15 @@ priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_nam
         let v = fork { work(to_fetch, to_fetch, done) }
         let w = fork { work(to_fetch, to_fetch, done) }
         let quit = std.tasks.scope_token()
-        let e = fork { if bell is .Some(b) { follow(ring, brains, orders, b, quit) } }
+        let e = fork { if bell is .Some(b) { follow(ring, brains, orders, b, quit, stops) } }
         let g = fork { keep_place(films) }
         let h = fork { ask_aside(name, aside, heard, bell) }
+        let i = fork { renew(updates, renewals, heard, bell) }
         // What waits for addons and the online catalog has workers of its own as well: three pages
         // opened in a row would otherwise hold up everything else until the slowest addon answers.
         let lookups = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _i in 0..SLOW_AT_ONCE { lookups.push_linear(fork { work_apart(name, slow, done) }) }
-        code = browse(ring, device_name, name, brain_url, art_dir, jobs, pictures, done, warm, brains, orders, bell, slow, films, aside, heard)
+        code = browse(ring, device_name, name, brain_url, art_dir, jobs, pictures, done, warm, brains, orders, bell, slow, films, aside, heard, renewals, client_path, updates)
         // Nobody waits for the rest: requests under way stop with the window.
         std.sync.Channel.close(jobs)
         std.sync.Channel.close(pictures)
@@ -592,7 +640,9 @@ priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_nam
         std.sync.Channel.close(slow)
         std.sync.Channel.close(films)
         std.sync.Channel.close(aside)
+        std.sync.Channel.close(renewals)
         std.tasks.CancelToken.cancel(quit)
+        stop_feeds(stops)
         let _ = (move a).join()
         let _ = (move b).join()
         let _ = (move c).join()
@@ -600,6 +650,7 @@ priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_nam
         let _ = (move e).join()
         let _ = (move g).join()
         let _ = (move h).join()
+        let _ = (move i).join()
         lookups.drain_with { move one => let _ = (move one).join() }
         let _ = (move p).join()
         let _ = (move q).join()
@@ -616,6 +667,8 @@ priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_nam
     std.sync.Channel.release(move films)
     std.sync.Channel.release(move aside)
     std.sync.Channel.release(move heard)
+    std.sync.Channel.release(move renewals)
+    std.sync.Channel.release(move stops)
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move pictures)
     std.sync.Channel.release(move to_fetch)
@@ -629,8 +682,9 @@ priv fn browse(
     ring: KeyRing, device_name: str, name: str, brain_url: str, art_dir: Option<str>, jobs: std.sync.Channel<Job>, pictures: std.sync.Channel<Job>, done: std.sync.Channel<Done>, warm: std.sync.Channel<Warming>
     brains: std.sync.Channel<str>, orders: std.sync.Channel<FeedEvent>, bell: Option<std.os.Fd>, slow: std.sync.Channel<Job>
     films: std.sync.Channel<Option<Beat>>, aside: std.sync.Channel<Slow>, heard: std.sync.Channel<BrainReply>
+    renewals: std.sync.Channel<UpdateJob>, client_path: str, updates: UpdateConfig
 ) -> u8 needs {
-    ui.WindowHost, keeno.net.HttpsClient, keeno.player.Mpv, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random
+    ui.WindowHost, keeno.net.HttpsClient, keeno.player.Mpv, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random
 } {
     let r = ui.app.Runner.open<ui.app.Main, AppMsg>()
     defer r.close()
@@ -641,19 +695,23 @@ priv fn browse(
     state.caps = keeno.player.screen_caps()
     state.device_name = device_name.clone()
     state.key = ring.key_for(state.brain_url)
+    state.update.commit = updates.commit.clone()
+    // Once, and without a word unless there is something newer.
+    if updates.at_start { state.check_updates(true) }
     let a = App { state, reporter: name.clone(), bell: if bell is .Some(b) { .Some(b.borrow().raw_fd()) } else { .None } }
     let followed = ""
     // Counts keys that came in: the feed starts anew with each.
     let new_key = false
     let was_fading = false
     let opened = false
+    let relaunch = false
     let kept: Option<Beat> = .None
     defer { if a.film is .Some(f) && f.player is .Some(p) { p.close() } }
     while r.next(mut a, { a, mut sh => a.shell(mut sh) }, { _id, a, mut v => draw_app(a, mut v) }, { mut a, move m, mut c => a.update(move m, mut c) }) {
         opened = true
         // The window may have moved to another screen.
         a.state.caps = keeno.player.screen_caps()
-        look_at(mut a.state, mut r)
+        look_at(mut a, mut r)
         loop {
             let .Ok(result) = done.try_recv() else { break }
             a.due -= 1
@@ -682,6 +740,7 @@ priv fn browse(
             let then = a.settle()
             if then is .Some(m) { let _ = r.send(mut a, ui.app.MAIN, m.clone(), { mut a, move m, mut c => a.update(move m, mut c) }) }
             if a.film.is_none() { r.invalidate(ui.app.MAIN) }
+            a.note_shape()
         }
         let effects = a.state.take_work()
         for effect in effects {
@@ -699,8 +758,12 @@ priv fn browse(
                 .Prewarm { want } => { let _ = warm.send(Warming { base: a.state.brain_url.clone(), want: want.clone() }) }
                 .Aside { ask } => { let _ = aside.send(Slow { base: a.state.brain_url.clone(), ask: ask.clone() }) }
                 .Play { film } => { a.play(film); was_fading = false; r.invalidate(ui.app.MAIN) }
+                .Update { job } => { let _ = renewals.send(job.clone()) }
+                .KeepBrain { base } => { if !remember_brain(client_path, base) { let _ = r.send(mut a, ui.app.MAIN, AppMsg.BrainUnsaved, { mut a, move m, mut c => a.update(move m, mut c) }) } }
+                .Relaunch { now } => { if now || a.film.is_none() { relaunch = true } }
             }
         }
+        if relaunch { break }
         // Starting a film asks for more, and tells where the last one stopped.
         for effect in a.state.take_work() {
             match effect {
@@ -731,6 +794,7 @@ priv fn browse(
         }
         if a.film.clone() is .Some(f) {
             let next = f.clone()
+            next.scale = a.state.scale
             next.tend(mut r, mut was_fading)
             a.film = .Some(next)
         }
@@ -738,6 +802,8 @@ priv fn browse(
     // The workers are about to stop, so the place in the film is reported from here.
     let _ = films.send(.None)
     if a.last_progress() is .Some(report) { let _ = ask_brain(a.state.brain_url, a.stamped(report)) }
+    // A release that is ready takes over in any case, and opens again only if that was asked for.
+    if a.state.update.staged is .Some(st) { let _ = st.take_over(if relaunch { "/usr/bin/open" } else { "/usr/bin/true" }) }
     if opened { 0 } else { 2 }
 }
 
@@ -820,8 +886,8 @@ fn App.stop(mut a: App) -> () needs { keeno.player.Mpv, std.sys.Clock } {
     a.event_fd = .None
 }
 
-/// The brain to follow, or nothing for one whose feed this app can't read.
-fn feed_of(brain_url: str) -> str { if brain_url.starts_with("http://") { brain_url.clone() } else { "" } }
+/// The brain to follow, or nothing for what isn't the address of one.
+fn feed_of(brain_url: str) -> str { if brain_url.starts_with("http://") || brain_url.starts_with("https://") { brain_url.clone() } else { "" } }
 
 /// The file if it is on this Mac, and otherwise the brain's stream of it.
 fn Playable.source(p: Playable) -> str needs { std.sys.Fs } {

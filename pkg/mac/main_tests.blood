@@ -535,7 +535,7 @@ test "a channel's mix can be edited, renamed, made and deleted" {
     assert s.channels[1].shows[1].allowed == [6]
     send(mut s, [.ToggleSeason { show: 1, season: 6 }])
     assert s.channels[1].shows[1].allowed.is_empty()
-    send(mut s, [.AddShow { id: "rome" }, .AddShow { id: "rome" }, .AddShow { id: "arrival" }])
+    send(mut s, [.AddShow { id: "rome" }, .AddShow { id: "rome" }])
     assert s.channels[1].shows.len() == 3
     send(mut s, [.RemoveShow { show: 0 }, .RemoveShow { show: 0 }, .RemoveShow { show: 0 }, .RemoveShow { show: 9 }])
     assert s.channels[1].shows.len() == 1 && s.channels[1].shows[0].series_id == "rome"
@@ -846,16 +846,16 @@ test "a missing, refusing or confused brain is told apart, and never trusted" {
             assert reason == want.message()
         }
     }
-    // Without a brain the sample library is up, and the app looks again.
+    // Without a brain the app says so and looks again. The sample library doesn't stand in for the household's.
     let s = AppState.opening(" http://b:1/ ")
     assert s.brain_url == "http://b:1" && s.home().heroes.is_empty() && s.channels.is_empty() && s.outbox.len() == 1
     s.outbox = []
     send(mut s, [.Brain { reply: .Failed { topic: .Profiles, reason: "", gen: s.look_gen } }, .Minute { now_min: 7, now_sec: 0 }])
-    assert s.brain is .Offline && s.outbox.len() == 1 && !s.home().heroes.is_empty() && !s.channels.is_empty() && s.now_min == 7
+    assert s.brain is .Offline && s.outbox.len() == 1 && s.home().heroes.is_empty() && s.channels.is_empty() && s.is_cut_off() && s.now_min == 7
 }
 
 test "Setup on a known household adds the sources and keeps the people" {
-    let replies = [canned("profiles", 200, HOUSEHOLD), canned("sources", 200, "{\"sources\":[{\"id\":\"s\",\"kind\":\"torbox\",\"name\":\"TorBox\"}]}")].to_vec()
+    let replies = [canned("sources/import", 200, "{\"added\":[{\"id\":\"a\",\"kind\":\"stremio_addon\",\"name\":\"A\"}],\"skipped\":[],\"errors\":[]}"), canned("profiles", 200, HOUSEHOLD), canned("sources", 200, "{\"sources\":[{\"id\":\"s\",\"kind\":\"torbox\",\"name\":\"TorBox\"}]}")].to_vec()
     provide { std.sys.Host, keeno.net.FakeHttps(replies) } {
         let .SetUp { people, .. } = ask_brain(BRAIN, .Setup { form: filled_form(), gen: 0 }) else { fail std.NotFound {} }
         assert people[0].id == "p0" && people[2].id == "p2"
@@ -871,12 +871,12 @@ priv layer EmptyBrain(): keeno.net.HttpsClient {
         let url = req.url.expose()
         let body = std.text.from_utf8_lossy(req.body.view_of())
         // Credentials belong in the body of one kind of request.
-        assert !url.contains("not-a-real-key") && (!body.contains("not-a-real-key") || url.ends_with("/sources"))
+        assert !url.contains("not-a-real-key") && (!body.contains("not-a-real-key") || url.ends_with("/sources")) && (!body.contains("addon.example") || url.ends_with("/sources/import"))
         let said = if req.method is .Get { if url.ends_with("/profiles") { "{\"profiles\":[]}" } else { "{\"sources\":[]}" } }
             else if url.ends_with("/profiles") {
                 let id = if body.contains("\"Ada\"") { "p0" } else if body.contains("\"Bo\"") { "p1" } else { "p2" }
                 "{\"id\":\"$id\",\"name\":\"N\",\"kind\":\"solo\",\"letterboxd_handle\":null,\"member_ids\":[]}"
-            } else if url.ends_with("/profiles/p2/members") || url.ends_with("/sources") { "{}" } else { fail .Unreachable }
+            } else if url.ends_with("/sources/import") { "{\"added\":[],\"skipped\":[],\"errors\":[]}" } else if url.ends_with("/profiles/p2/members") || url.ends_with("/sources") { "{}" } else { fail .Unreachable }
         keeno.net.Response { status: 200, body: std.bytes.of_str(said) }
     }
 }
@@ -893,7 +893,7 @@ test "Setup makes a new household" {
 
 test "every screen draws at every size, with and without anything to show" {
     for (w, h) in [(1280.0f32, 800.0f32), (2560.0, 1440.0), (700.0, 460.0)] {
-        for screen in ["home", "dossier", "channels", "library", "match", "search", "setup", "discover", "search-grid", "pair"] {
+        for screen in ["home", "dossier", "channels", "library", "match", "search", "setup", "discover", "search-grid", "pair", "offline"] {
             for bare in [false, true] {
                 let s = sample_screen(screen, "")
                 if bare {
@@ -931,8 +931,8 @@ test "a shelf with nothing on it isn't there" {
 
 test "every screen and choice is a key away" {
     let s = AppState.sample()
-    // 1 to 5, with Command.
-    for (key, tab) in [(50u32, Tab.Channels), (51, .Library), (52, .Match), (53, .Discover), (49, .Home)] { type_into(mut s, [cmd_key(key)]); assert s.tab == tab }
+    // 1 to 5, with Command, as the rail has them.
+    for (key, tab) in [(50u32, Tab.Discover), (51, .Channels), (52, .Library), (53, .Match), (49, .Home)] { type_into(mut s, [cmd_key(key)]); assert s.tab == tab }
     for (key, who) in [(49u32, ProfileTab.You), (50, .Partner), (51, .Together)] { type_into(mut s, [char_key(key)]); assert s.profile == who }
     type_into(mut s, [char_key('n')])
     assert s.hero == 1
@@ -951,7 +951,7 @@ test "every screen and choice is a key away" {
     assert s.setup.is_some()
     type_into(mut s, [.Key { key: .Escape }])
     assert s.setup.is_none()
-    type_into(mut s, [cmd_key('2')])
+    type_into(mut s, [cmd_key('3')])
     assert s.tab is .Channels && s.dossier.is_none()
     let was = s.channels[0].on_air.clone()
     type_into(mut s, [char_key('n')])
@@ -1065,13 +1065,12 @@ test "without a brain the app looks again every second, then less often, one try
     assert looks_in(a) == .Some(1)
 }
 
-test "looking for a brain leaves the sample library as it was put, and rests during Setup" {
+test "looking for a brain leaves the screen as it is, and rests during Setup" {
     let a = alone()?
-    send(mut a.state, [.Go { tab: .Channels }, .DeleteChannel, .FindBrain])
-    let left = a.state.channels.len()
+    send(mut a.state, [.Go { tab: .Channels }, .FindBrain])
     let out = only(mut a.state)?
     send(mut a.state, [heard_from(OLD_BRAIN, out, false)])
-    assert left > 0 && a.state.channels.len() == left && a.state.tab is .Channels
+    assert a.state.channels.is_empty() && a.state.tab is .Channels
     send(mut a.state, [.OpenSetup, .FindBrain])
     assert looks_in(a).is_none() && a.state.outbox.is_empty()
     send(mut a.state, [.Back])
@@ -1639,12 +1638,14 @@ test "Setup is followed by a sync, and the sync by a new Home" {
     provide { std.sys.Host, Recorder(log, replies) } {
         let s = at_home([])
         send(mut s, [.OpenSetup, .SaveSetup])
-        let setup = asked(mut s)
-        assert setup.len() == 1 && setup[0] is .Setup { .. }
+        let setup = [a.clone() for a in asked(mut s) if a is .Setup { .. }]
+        assert setup.len() == 1
         // A form that couldn't be saved syncs nothing.
         send(mut s, [.Brain { reply: .Failed { topic: .Setup, reason: "No.", gen: s.look_gen } }])
-        assert asked(mut s).is_empty()
-        send(mut s, [.Brain { reply: ask_brain(BRAIN, setup[0]) }])
+        // It only looks again who lives there, since that brain did answer.
+        assert only(mut s)? is .Profiles { .. }
+        send(mut s, [.SaveSetup])
+        send(mut s, [.Brain { reply: ask_brain(BRAIN, only(mut s)?) }])
         let after = asked(mut s)
         assert [a.topic() for a in after if a is .Sync].len() == 1
         let _ = s.keep_art(ArtWant { id: "m", key: "m", aspect: 1.85, wide: false }, .None)
@@ -1687,7 +1688,7 @@ priv fn patches(log: std.sync.Channel<str>, edits: Vec<(SetupField, str)>) -> Ve
     send(mut s, [.OpenSetup])
     for (field, text) in edits { send(mut s, [.SetupType { field, text: text.clone() }]) }
     send(mut s, [.SaveSetup])
-    let form = asked(mut s).get_cloned(0) ?? fail std.NotFound {}
+    let form = asked(mut s).find({ a => a is .Setup { .. } }) ?? fail std.NotFound {}
     if !(ask_brain(BRAIN, form) is .SetUp { .. }) { fail std.NotFound {} }
     let sent: Vec<str> = []
     let _ = log.drain(mut sent)
@@ -2446,7 +2447,7 @@ priv fn rings(bell: std.os.Fd, ms: u64) -> bool needs { std.sys.Clock, std.sys.N
 
 @target(os: "macos")
 test "the feed rings only for what matters, and ends with the app" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, keeno.net.UrlSession } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -2457,6 +2458,7 @@ test "the feed rings only for what matters, and ends with the app" {
         let brains = std.sync.Channel.unbounded<str>()
         let orders = std.sync.Channel.unbounded<FeedEvent>()
         let go = std.sync.Channel.unbounded<bool>()
+        let stops = std.sync.Channel.unbounded<keeno.net.SseStopper>()
         let quiet = false
         let rang = false
         let got: Vec<FeedEvent> = []
@@ -2464,7 +2466,7 @@ test "the feed rings only for what matters, and ends with the app" {
         scope {
             let server = fork { serve_feed(listener, "event: progress\ndata: {}\n\n", "event: remote_command\ndata: {\"command\":\"pause\"}\n\n", go) }
             let quit = std.tasks.scope_token()
-            let reader = fork { follow(ring_of_keys, brains, orders, bell, quit) }
+            let reader = fork { follow(ring_of_keys, brains, orders, bell, quit, stops) }
             let _ = brains.send("http://127.0.0.1:$port")
             // The first ring is about whatever happened before the feed was open.
             let caught_up = rings(bell, 3000)
@@ -2490,6 +2492,7 @@ test "the feed rings only for what matters, and ends with the app" {
         std.sync.Channel.release(move brains)
         std.sync.Channel.release(move orders)
         std.sync.Channel.release(move go)
+        std.sync.Channel.release(move stops)
     }
-    assert feed_of("http://b:1") == "http://b:1" && feed_of("https://b") == ""
+    assert feed_of("http://b:1") == "http://b:1" && feed_of("https://b") == "https://b" && feed_of("b") == ""
 }

@@ -57,11 +57,20 @@ pub enum BrainAsk {
     Setup { form: SetupState, gen: u64 }
     /// Has the brain read its folders, Letterboxd and TMDb. It answers once that is done.
     Sync
+    /// Reads or changes what the brain gets films from, and its settings. Each is answered with all of
+    /// them as they are then. `gen` is `SourcesState.gen`.
+    Sources { change: SourceChange, gen: u64 }
+    /// The film's shape as the player measured it, so that every screen shows the true one.
+    Aspect { media_id: str, aspect: f64 }
+    /// What `THE MIX` could take in. `gen` is `MixSearch.gen`.
+    MixSearch { query: str, gen: u64 }
+    /// Which build the brain is.
+    Health
 }
 
 /// `Resolve` is `BrainAsk.Streams` for playing, and `Streams` the same for a dossier.
 @derive(Copy, std.Eq, std.Show)
-pub enum Topic { Profiles, Home, Channels, Media, Streams, Resolve, Search, SearchAll, Discover, Next, SaveChannel, DeleteChannel, Library, Cache, CheckCache, OpenRoom, Progress, Setup, Sync, Series, Skips, Pair, Enrol, CheckEnrol }
+pub enum Topic { Profiles, Home, Channels, Media, Streams, Resolve, Search, SearchAll, Discover, Next, SaveChannel, DeleteChannel, Library, Cache, CheckCache, OpenRoom, Progress, Setup, Sync, Series, Skips, Pair, Enrol, CheckEnrol, Sources, Aspect, MixSearch, Health }
 
 /// What one person's Letterboxd says about a title.
 pub struct Rating { pub profile_id: str, pub half_stars: u8, pub wants: bool }
@@ -101,8 +110,15 @@ pub enum BrainReply {
     SetUp { people: Vec<Person>, gen: u64 }
     /// The brain has read all its sources.
     Synced
-    /// `locked` says that the brain only answers devices it has let in, and this Mac isn't one.
-    Failed { topic: Topic, reason: str, gen: u64, locked: bool = false }
+    Sources { items: Vec<SourceItem>, settings: Option<BrainSettings>, told: SourcesTold, gen: u64 }
+    Measured { media_id: str, aspect: f64 }
+    MixFound { films: Vec<FilmCard>, note: str, gen: u64 }
+    Health { commit: str }
+    /// From the updater, which is no brain but reports the same way.
+    Update { news: UpdateNews }
+    /// `locked` says that the brain only answers devices it has let in, and this Mac isn't one. `away` says
+    /// that nothing answered at all.
+    Failed { topic: Topic, reason: str, gen: u64, locked: bool = false, away: bool = false }
 }
 
 @derive(std.Eq, std.Show)
@@ -130,8 +146,12 @@ pub fn BrainError.message(e: BrainError) -> str {
 
 // ---------------------------------------------------------------- wire
 
+/// What was wrong with an address or a key that the brain tried.
 @derive(std.Json)
-priv struct ErrorWire { error: str }
+priv struct ValidationWire { code: str, message: str }
+
+@derive(std.Json)
+priv struct ErrorWire { error: str, validation_error: Option<ValidationWire> }
 
 @derive(std.Json)
 priv struct ProfileWire {
@@ -189,6 +209,8 @@ priv struct CardWire {
     year: Option<i64>
     runtime_min: Option<i64>
     aspect_ratio: Option<f64>
+    /// Whether that is the film's own, and no guess. An older brain doesn't say.
+    aspect_measured: Option<bool>
     director: Option<str>
     palette: keeno.core.color_world.ColorWorld
     reason: Option<str>
@@ -222,6 +244,7 @@ priv struct LibraryItemWire {
     year: Option<i64>
     runtime_min: Option<i64>
     aspect_ratio: Option<f64>
+    aspect_measured: Option<bool>
     director: Option<str>
     cinematographer: Option<str>
     palette: Option<keeno.core.color_world.ColorWorld>
@@ -279,7 +302,15 @@ priv struct CodeWire { request_id: str, code: str }
 priv struct EnrolledWire { status: str, token: Option<str> }
 
 @derive(std.Json)
-priv struct ShowWire { series_id: str, weight: i64, allowed_seasons: Vec<u32>, blocked_seasons: Vec<u32> }
+priv struct ShowWire {
+    series_id: str
+    /// `series` or `movie`. An older brain has only series.
+    @std.Json(omit_empty)
+    kind: Option<str>
+    weight: i64
+    allowed_seasons: Vec<u32>
+    blocked_seasons: Vec<u32>
+}
 
 @derive(std.Json)
 priv struct ChannelWire { id: str, name: str, shows: Vec<ShowWire>, audio_preset: str, sleep_min: Option<i64> }
@@ -303,7 +334,7 @@ priv struct ChannelDraftWire {
 priv struct NextWire { count: u32 }
 
 @derive(std.Json)
-priv struct PickWire { media_id: str, series_title: str, episode: EpisodeWire }
+priv struct PickWire { media_id: str, kind: Option<str>, episode_id: Option<str>, series_title: str, episode: EpisodeWire }
 
 @derive(std.Json)
 priv struct OnAirWire { channel_id: str, next: PickWire, upcoming: Vec<PickWire> }
@@ -397,7 +428,7 @@ priv struct NewRoomWire {
 }
 
 @derive(std.Json)
-priv struct DealtWire { media_id: str, title: str, original_title: Option<str>, year: Option<i64>, runtime_min: Option<i64>, aspect_ratio: Option<f64>, palette: Option<keeno.core.color_world.ColorWorld> }
+priv struct DealtWire { media_id: str, title: str, original_title: Option<str>, year: Option<i64>, runtime_min: Option<i64>, aspect_ratio: Option<f64>, aspect_measured: Option<bool>, palette: Option<keeno.core.color_world.ColorWorld> }
 
 @derive(std.Json)
 priv struct RoomWire { room_id: str, candidates: Option<Vec<DealtWire>> }
@@ -432,29 +463,10 @@ priv struct StreamWire {
 priv struct StreamsWire { streams: Vec<StreamWire> }
 
 @derive(std.Json)
-priv struct SourceWire { id: str, kind: str, name: str }
+priv struct AspectWire { aspect: f64 }
 
 @derive(std.Json)
-priv struct SourcesWire { sources: Vec<SourceWire> }
-
-@derive(std.Json)
-priv struct SourceConfigWire {
-    @std.Json(omit_empty)
-    manifest_url: Option<str>
-    @std.Json(omit_empty)
-    api_key: Option<str>
-    @std.Json(omit_empty)
-    path: Option<str>
-}
-
-@derive(std.Json)
-priv struct NewSourceWire {
-    @std.Json(omit_empty)
-    id: Option<str>
-    kind: str
-    name: str
-    config: SourceConfigWire
-}
+priv struct HealthWire { build_commit: Option<str> }
 
 // ---------------------------------------------------------------- requests
 
@@ -475,19 +487,21 @@ priv fn exchange(req: keeno.net.Request) -> Vec<u8> needs { keeno.net.HttpsClien
     let .Ok(res) = sent else { fail BrainError.Away }
     if res.status >= 200 && res.status < 300 { return res.body }
     let told = std.json.decode_bytes<ErrorWire>(res.body) ?? fail BrainError.Garbled
-    // One line at most, whatever the server sent.
-    let reason = std.text.replace(told.error, "\n", " ")
+    // One line at most, whatever the server sent. What it found out about an address says more than that
+    // it refused it.
+    let why = if told.validation_error is .Some(e) && !e.message.is_empty() { e.message.clone() } else { told.error.clone() }
+    let reason = std.text.replace(why, "\n", " ")
     if reason.is_empty() || reason.len() > 200 { fail BrainError.Garbled }
     if res.status == 401 && reason == "pairing_required" { fail BrainError.Locked }
     if res.status == 503 { fail BrainError.Busy { reason } }
     fail BrainError.Refused { reason }
 }
 
-priv fn get(base: str, path: str) -> Vec<u8> needs { keeno.net.HttpsClient } fails { BrainError } {
+fn get(base: str, path: str) -> Vec<u8> needs { keeno.net.HttpsClient } fails { BrainError } {
     get_within(base, path, ANSWER_MS)?
 }
 
-priv fn get_within(base: str, path: str, timeout_ms: u32) -> Vec<u8> needs { keeno.net.HttpsClient } fails { BrainError } {
+fn get_within(base: str, path: str, timeout_ms: u32) -> Vec<u8> needs { keeno.net.HttpsClient } fails { BrainError } {
     let req = keeno.net.Request.get("$base/api/v1/$path")
     req.timeout_ms = timeout_ms
     exchange(req)?
@@ -497,11 +511,11 @@ priv fn get_within(base: str, path: str, timeout_ms: u32) -> Vec<u8> needs { kee
 /// then looks it up and adds it before it answers.
 fn is_catalog_id(id: str) -> bool { id.starts_with("imdb:") }
 
-priv fn post(base: str, path: str, json: str, timeout_ms: u32) -> Vec<u8> needs { keeno.net.HttpsClient } fails { BrainError } {
+fn post(base: str, path: str, json: str, timeout_ms: u32) -> Vec<u8> needs { keeno.net.HttpsClient } fails { BrainError } {
     send_json(.Post, base, path, json, timeout_ms)?
 }
 
-priv fn send_json(method: keeno.net.Method, base: str, path: str, json: str, timeout_ms: u32) -> Vec<u8> needs { keeno.net.HttpsClient } fails { BrainError } {
+fn send_json(method: keeno.net.Method, base: str, path: str, json: str, timeout_ms: u32) -> Vec<u8> needs { keeno.net.HttpsClient } fails { BrainError } {
     let req = keeno.net.Request.get("$base/api/v1/$path")
     req.method = method
     req.timeout_ms = timeout_ms
@@ -524,6 +538,7 @@ pub fn BrainAsk.topic(a: BrainAsk) -> Topic {
         .Search { .. } => .Search, .SearchAll { .. } => .SearchAll, .Discover { .. } => .Discover, .DeleteChannel { .. } => .DeleteChannel, .Library { .. } => .Library, .Cache { .. } => .Cache, .CheckCache { .. } => .CheckCache, .OpenRoom { .. } => .OpenRoom
         .Next { .. } => .Next, .SaveChannel { .. } => .SaveChannel, .Progress { .. } => .Progress, .Setup { .. } => .Setup, .Sync => .Sync
         .Series { .. } => .Series, .Skips { .. } => .Skips, .Pair { .. } => .Pair, .Enrol { .. } => .Enrol, .CheckEnrol { .. } => .CheckEnrol
+        .Sources { .. } => .Sources, .Aspect { .. } => .Aspect, .MixSearch { .. } => .MixSearch, .Health => .Health
     }
 }
 
@@ -532,21 +547,23 @@ pub fn BrainAsk.topic(a: BrainAsk) -> Topic {
 fn BrainAsk.is_slow(a: BrainAsk) -> bool {
     match a {
         .Media { is_far, .. } => is_far
-        .Streams { .. } | .Search { .. } | .SearchAll { .. } | .Discover { .. } | .Cache { .. } | .Sync | .Series { .. } | .Skips { .. } => true
+        .Streams { .. } | .Search { .. } | .SearchAll { .. } | .Discover { .. } | .Cache { .. } | .Sync | .Series { .. } | .Skips { .. } | .MixSearch { .. } => true
+        // A new address is tried out before it is taken.
+        .Sources { change, .. } => change is .Add { .. }
         _ => false
     }
 }
 
 /// The request's `gen`, 0 for a kind that has none.
 fn BrainAsk.gen_of(a: BrainAsk) -> u64 {
-    match a { .Profiles { gen } => gen, .Media { gen, .. } => gen, .Streams { gen, .. } => gen, .Search { gen, .. } => gen, .SearchAll { gen, .. } => gen, .Discover { gen, .. } => gen, .Next { gen, .. } => gen, .Cache { gen, .. } => gen, .CheckCache { gen, .. } => gen, .OpenRoom { gen, .. } => gen, .Setup { gen, .. } => gen, .Series { gen, .. } => gen, .Skips { gen, .. } => gen, .Enrol { gen, .. } => gen, .CheckEnrol { gen, .. } => gen, _ => 0 }
+    match a { .Profiles { gen } => gen, .Media { gen, .. } => gen, .Streams { gen, .. } => gen, .Search { gen, .. } => gen, .SearchAll { gen, .. } => gen, .Discover { gen, .. } => gen, .Next { gen, .. } => gen, .Cache { gen, .. } => gen, .CheckCache { gen, .. } => gen, .OpenRoom { gen, .. } => gen, .Setup { gen, .. } => gen, .Series { gen, .. } => gen, .Skips { gen, .. } => gen, .Enrol { gen, .. } => gen, .CheckEnrol { gen, .. } => gen, .Sources { gen, .. } => gen, .MixSearch { gen, .. } => gen, _ => 0 }
 }
 
 /// Asks the brain at `base`. A failure is an answer too.
 pub fn ask_brain(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsClient, std.sys.Random } {
     match try answer(base, a) {
         .Ok(reply) => reply
-        .Err(e) => .Failed { topic: a.topic(), reason: e.message(), gen: a.gen_of(), locked: e is .Locked }
+        .Err(e) => .Failed { topic: a.topic(), reason: e.message(), gen: a.gen_of(), locked: e is .Locked, away: e is .Away }
     }
 }
 
@@ -629,7 +646,7 @@ priv fn answer(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsClie
                 id: if channel.id.is_empty() { .None } else { .Some(channel.id.clone()) }
                 profile_id: profile_id.clone()
                 name: channel.name.clone()
-                shows: [ShowWire { series_id: m.series_id.clone(), weight: m.weight.to_i64(), allowed_seasons: m.allowed.clone(), blocked_seasons: m.blocked.clone() } for m in channel.shows]
+                shows: [ShowWire { series_id: m.series_id.clone(), kind: .Some(if m.film { "movie" } else { "series" }), weight: m.weight.to_i64(), allowed_seasons: m.allowed.clone(), blocked_seasons: m.blocked.clone() } for m in channel.shows]
                 audio_preset: match channel.audio { .Flat => "flat", .DialogueBoost => "dialogue_boost", .NightMode => "night_mode" }
                 sleep_min: if channel.sleep_min > 0 { .Some(channel.sleep_min.to_i64()) } else { .None }
             }
@@ -673,6 +690,23 @@ priv fn answer(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsClie
             let _ = post(base, "sources/sync", "{}", SYNC_MS)?
             .Synced
         }
+        .Sources { change, gen } => {
+            let told = change_sources(base, change)?
+            let (items, settings) = read_sources(base)?
+            .Sources { items, settings, told, gen }
+        }
+        .Aspect { media_id, aspect } => {
+            let _ = post(base, "media/${escaped(media_id)}/aspect", std.json.encode(AspectWire { aspect }), ANSWER_MS)?
+            .Measured { media_id: media_id.clone(), aspect }
+        }
+        .MixSearch { query, gen } => {
+            let w = std.json.decode_bytes<SearchWire>(get_within(base, "search?q=${escaped(query)}", SEARCH_MS)?) ?? fail BrainError.Garbled
+            .MixFound { films: [film_of(x) for x in w.results], note: w.note ?? "", gen }
+        }
+        .Health => {
+            let w = std.json.decode_bytes<HealthWire>(get(base, "health")?) ?? fail BrainError.Garbled
+            .Health { commit: w.build_commit.clone() ?? "unknown" }
+        }
     }
 }
 
@@ -700,8 +734,8 @@ priv fn SetupState.voice_changes(form: SetupState, ix: u64, p: ProfileWire) -> (
 }
 
 /// Creates whoever and whatever the form names and the brain lacks, and stores what was typed over
-/// somebody it knows. Running it again changes nothing twice: people are found by their place,
-/// sources by their kind and name.
+/// somebody it knows. Running it again changes nothing twice: people are found by their place, and
+/// sources by what they lead to.
 priv fn set_up(base: str, form: SetupState) -> Vec<Person> needs { keeno.net.HttpsClient } fails { BrainError } {
     let known = profiles(base)?
     let solo = [p.clone() for p in known if p.kind == "solo"]
@@ -751,19 +785,7 @@ priv fn set_up(base: str, form: SetupState) -> Vec<Person> needs { keeno.net.Htt
         if !pair.member_ids.contains(id) { let _ = post(base, "profiles/${escaped(pair.id)}/members", std.json.encode(NewMemberWire { member_id: id.clone() }), ANSWER_MS)? }
     }
 
-    let sources = std.json.decode_bytes<SourcesWire>(get(base, "sources")?) ?? fail BrainError.Garbled
-    let wanted: Vec<(str, str, SourceConfigWire)> = []
-    let addon = std.text.trim(form.addon.expose())
-    let torbox = std.text.trim(form.torbox.expose())
-    let folder = std.text.trim(form.ssd_path)
-    if !addon.is_empty() { wanted.push(("stremio_addon", "Stremio addon", SourceConfigWire { manifest_url: .Some(addon), api_key: .None, path: .None })) }
-    if !torbox.is_empty() { wanted.push(("torbox", "TorBox", SourceConfigWire { manifest_url: .None, api_key: .Some(torbox), path: .None })) }
-    if !folder.is_empty() { wanted.push(("local_dir", "Films on this Mac", SourceConfigWire { manifest_url: .None, api_key: .None, path: .Some(folder) })) }
-    for (kind, name, config) in wanted {
-        let id: Option<str> = .None
-        for src in sources.sources { if src.kind == kind && src.name == name { id = .Some(src.id.clone()) } }
-        let _ = post(base, "sources", std.json.encode(NewSourceWire { id, kind: kind.clone(), name: name.clone(), config: config.clone() }), ANSWER_MS)?
-    }
+    save_sources(base, form)?
     people_of(profiles(base)?)
 }
 
@@ -856,6 +878,7 @@ priv fn film_of(w: CardWire) -> FilmCard {
         in_library: w.in_library ?? true
     }
     if !(f.aspect >= 1.0 && f.aspect <= 3.0) { f.aspect = 0.0 }
+    f.aspect_measured = f.aspect > 0.0 && (w.aspect_measured ?? false)
     let (progress, left_min) = place_in(w.progress)
     f.progress = progress
     f.left_min = left_min
@@ -879,7 +902,7 @@ priv fn episode_of(w: EpisodeWire) -> EpisodeItem {
 priv fn dealt_film(w: DealtWire) -> FilmCard {
     film_of(CardWire {
         id: w.media_id.clone(), kind: "movie", title: w.title.clone(), original_title: w.original_title.clone(), original_language: .None, year: w.year, runtime_min: w.runtime_min
-        aspect_ratio: w.aspect_ratio, director: .None, palette: w.palette ?? keeno.core.color_world.default_world(), reason: .None, progress: .None, imdb_id: .None, overview: .None, in_library: .None
+        aspect_ratio: w.aspect_ratio, aspect_measured: w.aspect_measured, director: .None, palette: w.palette ?? keeno.core.color_world.default_world(), reason: .None, progress: .None, imdb_id: .None, overview: .None, in_library: .None
     })
 }
 
@@ -887,7 +910,7 @@ priv fn dealt_film(w: DealtWire) -> FilmCard {
 priv fn listed_film(w: LibraryItemWire) -> FilmCard {
     let f = film_of(CardWire {
         id: w.media_id.clone(), kind: w.kind.clone(), title: w.title.clone(), original_title: w.original_title.clone(), original_language: w.original_language.clone(), year: w.year, runtime_min: w.runtime_min
-        aspect_ratio: w.aspect_ratio, director: w.director.clone(), palette: w.palette ?? keeno.core.color_world.default_world(), reason: .None, progress: .None, imdb_id: w.imdb_id.clone(), overview: .None, in_library: .None
+        aspect_ratio: w.aspect_ratio, aspect_measured: w.aspect_measured, director: w.director.clone(), palette: w.palette ?? keeno.core.color_world.default_world(), reason: .None, progress: .None, imdb_id: w.imdb_id.clone(), overview: .None, in_library: .None
     })
     f.cinematographer = w.cinematographer.clone() ?? ""
     f.wished = w.in_watchlist ?? false
@@ -990,7 +1013,7 @@ priv fn channel_of(w: ChannelWire) -> ChannelItem {
     ChannelItem {
         id: w.id.clone()
         name: w.name.clone()
-        shows: [ShowMix { series_id: x.series_id.clone(), title: "", weight: std.num.max(small(.Some(x.weight)), 1), allowed: x.allowed_seasons.clone(), blocked: x.blocked_seasons.clone() } for x in w.shows]
+        shows: [ShowMix { series_id: x.series_id.clone(), title: "", film: x.kind == .Some("movie"), weight: std.num.max(small(.Some(x.weight)), 1), allowed: x.allowed_seasons.clone(), blocked: x.blocked_seasons.clone() } for x in w.shows]
         audio: match w.audio_preset { "dialogue_boost" => .DialogueBoost, "night_mode" => .NightMode, _ => .Flat }
         sleep_min: small(w.sleep_min)
     }
@@ -1006,6 +1029,10 @@ fn episode_code(season: u32, episode: u32) -> str {
 }
 
 priv fn airing_of(p: PickWire) -> Airing {
+    // A film comes as the one episode of itself.
+    if p.kind == .Some("movie") {
+        return Airing { film: true, episode_id: "", series_id: p.media_id.clone(), series: p.series_title.clone(), code: "FILM", title: p.series_title.clone(), runtime_min: small(p.episode.runtime_min) }
+    }
     Airing {
         episode_id: p.episode.id.clone()
         series_id: p.media_id.clone()
@@ -1067,11 +1094,18 @@ fn AppState.heard(mut s: AppState, move reply: BrainReply, mut c: ui.Cmds<AppMsg
             if gen != s.look_gen { return }
             s.setup = .None
             s.meet(people, true)
+            s.outbox.push(.KeepBrain { base: s.brain_url.clone() })
             // Watchlists, folders and artwork come in only when asked for.
             s.ask(.Sync)
             s.tell("Setup is saved. keeno-brain is getting your films ready.", mut c)
         }
         .Synced => s.see_synced()
+        .Update { news } => s.heard_update(news, mut c)
+        .Sources { items, settings, told, gen } => s.heard_sources(items, settings, told, gen)
+        .Health { commit } => s.update.brain_commit = commit
+        // It was noted when it was sent.
+        .Measured { .. } => {}
+        .MixFound { films, note, gen } => { if gen == s.mix.gen { s.mix.found = films; s.mix.note = note; s.mix.searching = false } }
         .Home { profile_id, data } => {
             for i in 0..s.people.len() {
                 if s.people[i].id != profile_id { continue }
@@ -1119,6 +1153,7 @@ fn AppState.heard(mut s: AppState, move reply: BrainReply, mut c: ui.Cmds<AppMsg
                 for j in 0..s.channels[i].shows.len() {
                     if s.channels[i].shows[j].series_id == film.id {
                         s.channels[i].shows[j].title = film.title.clone()
+                        s.channels[i].shows[j].film = !film.series
                         s.channels[i].shows[j].seasons = seasons.clone()
                     }
                 }
@@ -1182,7 +1217,7 @@ fn AppState.heard(mut s: AppState, move reply: BrainReply, mut c: ui.Cmds<AppMsg
             s.match_night.dealt = films
         }
         .Noted { profile_id } => s.ask(.Home { profile_id })
-        .Failed { topic, reason, gen, locked } => if locked { s.locked_out(topic, reason, gen, mut c) } else { s.heard_failure(topic, reason, gen, mut c) }
+        .Failed { topic, reason, gen, locked, away } => if locked { s.locked_out(topic, reason, gen, mut c) } else { s.heard_failure(topic, reason, gen, away, mut c) }
     }
 }
 
@@ -1217,6 +1252,7 @@ fn AppState.meet(mut s: AppState, people: Vec<Person>, fresh: bool) {
     s.brain = .Online
     s.enrol = .None
     s.missed = 0
+    s.away = ""
     // From here on nothing from the sample library may show.
     if !was_online || fresh {
         s.homes = [HomeData {}, HomeData {}, HomeData {}]
@@ -1227,6 +1263,9 @@ fn AppState.meet(mut s: AppState, people: Vec<Person>, fresh: bool) {
         s.on_disk = []
         s.warmed = []
         s.close_room()
+        s.spot = .None
+        s.mix = MixSearch { gen: s.mix.gen + 1 }
+        s.forget_sources()
         // Nor what the grid shows, except that a new brain is asked the same.
         s.discover.gen += 1
         s.discover.items = []
@@ -1244,6 +1283,7 @@ fn AppState.meet(mut s: AppState, people: Vec<Person>, fresh: bool) {
         }
     }
     s.refresh_profile()
+    if s.setup.is_some() { s.look_at_sources() }
 }
 
 fn AppState.heard_streams(mut s: AppState, media_id: str, episode_id: Option<str>, streams: Vec<StreamOption>, quick: bool, gen: u64, mut c: ui.Cmds<AppMsg>) {
@@ -1279,22 +1319,19 @@ fn AppState.heard_streams(mut s: AppState, media_id: str, episode_id: Option<str
     if best.is_none() { s.tell(still_looking(p.title), mut c) }
 }
 
-fn AppState.heard_failure(mut s: AppState, topic: Topic, reason: str, gen: u64, mut c: ui.Cmds<AppMsg>) {
+fn AppState.heard_failure(mut s: AppState, topic: Topic, reason: str, gen: u64, away: bool, mut c: ui.Cmds<AppMsg>) {
     match topic {
         .Profiles => {
             if gen != s.look_gen { return }
             s.looking = false
             s.missed += 1
             s.brain = .Offline
-            // With nothing of the household's own to show, the sample library stands in.
-            if !s.homes.any({ h => h.loaded }) {
-                s.homes = [sample_home(.You), sample_home(.Partner), sample_home(.Together)]
-                s.channels = sample_channels()
-            }
+            s.away = reason.clone()
         }
         .Setup => {
             if gen != s.look_gen { return }
-            s.brain = .Offline
+            // A brain that says no is there. Whoever lives there comes with the next look.
+            if away { s.brain = .Offline; s.away = reason.clone() } else { s.start_look() }
             if s.setup is .Some(f) {
                 let next = f.clone()
                 next.saving = false
@@ -1337,7 +1374,9 @@ fn AppState.heard_failure(mut s: AppState, topic: Topic, reason: str, gen: u64, 
         // The page can be asked for again.
         .Discover => { if gen == s.discover.gen { s.discover.loading = false; s.discover.more = true; s.discover.note = reason.clone() } }
         // Without a list of its own, everything Home mentions is the library.
-        .Progress | .Library | .CheckCache | .Skips => {}
+        .Progress | .Library | .CheckCache | .Skips | .Aspect | .Health => {}
+        .Sources => s.sources_failed(reason, gen)
+        .MixSearch => { if gen == s.mix.gen { s.mix.searching = false; s.mix.asked = ""; s.mix.note = "The online catalog can’t be reached. These are your own titles." } }
         .Pair => s.tell(reason, mut c)
         .Enrol | .CheckEnrol => s.enrolment_failed(topic, reason, gen)
         .Cache => { if gen == s.dossier_gen { s.cache_step(.No) }; s.tell(reason, mut c) }

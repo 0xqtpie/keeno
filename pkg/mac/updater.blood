@@ -1,0 +1,339 @@
+/// Keeps Keeno.app up to date. The new app is downloaded next to the running one, and nothing of it is
+/// unpacked before its length, checksum and signature are right (`keeno.net.updater`). Its place it takes
+/// only once this app has closed, by a small script, in two renames within one folder.
+namespace keeno.mac
+
+/// This app's version. `package.blood` has the same one, which ends up in the bundle's `Info.plist`.
+pub const APP_VERSION: str = "0.1.0"
+
+/// The public half of the key that signs releases, in base64 or hex. Empty until there is one, and
+/// without it nothing can be installed: `KEENO_UPDATE_PUBKEY` names one for a build of one's own.
+const RELEASE_KEY: str = ""
+
+const RELEASE_FEED: str = "https://github.com/0xqtpie/keeno/releases/download/latest/latest.json"
+
+/// The bundle's name for the commit it was built from.
+priv const COMMIT_KEY: str = "KeenoBuildCommit"
+priv const BUNDLE_ID: str = "com.keeno.app"
+
+/// An archive with every library in it is well below this.
+priv const MOST_BYTES: u64 = 1_073_741_824
+priv const DOWNLOAD_MS: u32 = 1_800_000
+priv const TOOL_NS: u64 = 180_000_000_000
+
+/// What this app is, and where it gets a newer one from.
+pub struct UpdateConfig {
+    pub feed_url: str = RELEASE_FEED
+    pub token: Option<std.Redacted<str>> = .None
+    pub key: str = RELEASE_KEY
+    pub version: str = APP_VERSION
+    pub commit: str = "unknown"
+    /// The running `Keeno.app`, or empty for a bare program.
+    pub app: str = ""
+    pub macos: str = ""
+    /// Whether to look once at the start, without being asked.
+    pub at_start: bool = false
+}
+
+/// Reads all of that from the environment and the bundle this program is in.
+pub fn UpdateConfig.here() -> UpdateConfig needs { std.sys.Env, std.sys.Process } {
+    let feed = std.sys.Env.var_non_empty("KEENO_UPDATE_URL")
+    let key = std.sys.Env.var_non_empty("KEENO_UPDATE_PUBKEY") ?? RELEASE_KEY
+    let app = bundle_of((try std.sys.Process.self_path()).ok() ?? "")
+    let commit = std.sys.Env.var_non_empty("KEENO_BUILD_COMMIT") ?? (if app.is_empty() { Option<str>.None } else { plist_value(app, COMMIT_KEY) }) ?? "unknown"
+    UpdateConfig {
+        feed_url: feed.clone() ?? RELEASE_FEED
+        token: if std.sys.Env.var_non_empty("KEENO_UPDATE_TOKEN") is .Some(t) { .Some(std.Redacted.new(t.clone())) } else { .None }
+        key: key.clone(), commit, app
+        macos: std.text.trim(said_by("/usr/bin/sw_vers", ["-productVersion"]) ?? "")
+        at_start: feed.is_some() || !key.is_empty()
+    }
+}
+
+/// The app a program belongs to: `/Applications/Keeno.app` for `…/Keeno.app/Contents/MacOS/keeno-mac-bin`.
+fn bundle_of(program: str) -> str {
+    let at = (try program.find(".app/Contents/MacOS/")).ok() ?? return ""
+    if program.starts_with("/") { program[..at + 4].clone() } else { "" }
+}
+
+/// What a tool prints, or nothing if it fails.
+priv fn said_by(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = TOOL_NS
+    let .Ok(out) = (try std.sys.Process.run_status(cmd)) else { return .None }
+    if out.status == (std.sys.Exit.Code { code: 0 }) { .Some(out.stdout) } else { .None }
+}
+
+/// One text of a bundle's `Info.plist`.
+priv fn plist_value(app: str, key: str) -> Option<str> needs { std.sys.Process } {
+    let text = std.text.trim(said_by("/usr/bin/plutil", ["-extract", key.clone(), "raw", "-o", "-", "$app/Contents/Info.plist"])?)
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+// ---------------------------------------------------------------- what the screens know
+
+@derive(Copy, std.Eq, std.Show)
+pub enum UpdateStep {
+    Idle
+    Checking
+    /// There is nothing newer.
+    Current
+    Found
+    Installing
+    /// It is ready, and takes over once this app closes.
+    Ready
+    Failed
+}
+
+@derive(std.Eq, std.Show)
+pub struct UpdateState {
+    pub step: UpdateStep = .Idle
+    pub manifest: Option<keeno.net.updater.Manifest> = .None
+    pub note: str = ""
+    /// The commits this app and the brain were built from, as far as they say.
+    pub commit: str = "unknown"
+    pub brain_commit: str = "unknown"
+    staged: Option<Staged> = .None
+}
+
+/// A new app that passed every check, still in its own folder.
+@derive(std.Eq, std.Show)
+pub struct Staged { pub app: str, pub fresh: str, pub stage: str }
+
+pub enum UpdateNews {
+    /// `quiet` as in the job: nobody asked, so there is nothing to say unless there is an update.
+    Current { quiet: bool }
+    Found { manifest: keeno.net.updater.Manifest, quiet: bool }
+    Staged { staged: Staged }
+    Failed { why: str, quiet: bool }
+}
+
+pub enum UpdateJob { Check { quiet: bool }, Install { manifest: keeno.net.updater.Manifest } }
+
+fn is_known_commit(commit: str) -> bool { commit.len() >= 7 && commit.len() <= 64 && std.bytes.of_str(commit).all({ b => std.enc.hex_nibble(b).is_some() }) }
+
+/// Says so if the brain comes from another commit than this app, when both know theirs.
+pub fn UpdateState.mismatch(u: UpdateState) -> str {
+    let (mac, brain) = (std.text.lower(u.commit), std.text.lower(u.brain_commit))
+    if !is_known_commit(mac) || !is_known_commit(brain) || mac.starts_with(brain) || brain.starts_with(mac) { return "" }
+    "keeno-brain is build ${brain[..7]} and this app ${mac[..7]}. They catch up once keeno-brain restarts from the same release."
+}
+
+/// `Update available (v0.2.0)`
+pub fn UpdateState.headline(u: UpdateState) -> str {
+    let version = if u.manifest is .Some(m) { "v${m.version}" } else { "" }
+    match u.step {
+        .Idle => "Keeno v$APP_VERSION"
+        .Checking => "Looking for a newer Keeno"
+        .Current => "Keeno v$APP_VERSION is the newest"
+        .Found => "Update available ($version)"
+        .Installing => "Getting Keeno $version ready"
+        .Ready => "Keeno $version is ready"
+        .Failed => "Keeno v$APP_VERSION"
+    }
+}
+
+fn AppState.check_updates(mut s: AppState, quiet: bool) {
+    if s.update.step is .Checking | .Installing | .Ready { return }
+    // Nobody asked for the quiet one, so it leaves the screen alone.
+    if !quiet { s.update.step = .Checking; s.update.note = "" }
+    s.outbox.push(.Update { job: .Check { quiet } })
+}
+
+fn AppState.install_update(mut s: AppState) {
+    let .Some(m) = s.update.manifest.clone() else { return }
+    if !(s.update.step is .Found) { return }
+    s.update.step = .Installing
+    s.update.note = ""
+    s.outbox.push(.Update { job: .Install { manifest: m } })
+}
+
+fn AppState.heard_update(mut s: AppState, news: UpdateNews, mut c: ui.Cmds<AppMsg>) {
+    // An answer nobody waits for doesn't disturb what goes on meanwhile.
+    let busy = s.update.step is .Installing | .Ready
+    match news {
+        .Current { quiet } => { if !quiet && !busy { s.update.step = .Current; s.update.manifest = .None } }
+        .Found { manifest, quiet } => {
+            if busy { return }
+            s.update.step = .Found
+            s.update.manifest = .Some(manifest.clone())
+            s.update.note = ""
+            if quiet { s.tell("Update available (v${manifest.version}). Setup has it.", mut c) }
+        }
+        .Staged { staged } => {
+            s.update.step = .Ready
+            s.update.staged = .Some(staged.clone())
+            // `INSTALL & RELAUNCH` was one press.
+            s.outbox.push(.Relaunch { now: false })
+        }
+        .Failed { why, quiet } => {
+            if quiet { return }
+            // What was found is still there to try again.
+            s.update.step = if s.update.manifest.is_some() { .Found } else { .Failed }
+            s.update.note = why.clone()
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the work
+
+/// Why there is no update, ready to show.
+@derive(std.Eq, std.Show)
+priv struct NoUpdate { why: str }
+
+fn update_fault(e: keeno.net.updater.Error) -> str {
+    match e {
+        .Offline { .. } => "The release page can’t be reached."
+        .Refused { status } => "The release page answered with ${status}."
+        .Malformed => "The release page has no release this app can read."
+        .BadKey => "This build doesn’t know the key that signs releases, so it installs none."
+        .WrongSize | .WrongChecksum => "The download isn’t the announced release. Nothing was installed."
+        .Unsigned => "The release isn’t signed. Nothing was installed."
+        .BadSignature => "The release isn’t signed by Keeno’s key. Nothing was installed."
+    }
+}
+
+/// Does what is asked, one after the other, and rings when there is news.
+fn renew(config: UpdateConfig, jobs: std.sync.Channel<UpdateJob>, heard: std.sync.Channel<BrainReply>, bell: Option<std.os.Fd>) -> () needs { keeno.net.HttpsClient, keeno.net.Verifier, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
+    loop {
+        let .Ok(job) = (try jobs.recv()) else { return }
+        // The window is gone, and nobody would close the app for it.
+        if std.tasks.scope_cancelled() { return }
+        if heard.send(BrainReply.Update { news: config.answer(job) }).is_err() { return }
+        if bell is .Some(b) { ring(b) }
+    }
+}
+
+fn UpdateConfig.answer(config: UpdateConfig, job: UpdateJob) -> UpdateNews needs { keeno.net.HttpsClient, keeno.net.Verifier, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    match job {
+        .Check { quiet } => match try config.newer() {
+            .Ok(.Some(manifest)) => .Found { manifest, quiet }
+            .Ok(.None) => .Current { quiet }
+            .Err(e) => .Failed { why: e.why.clone(), quiet }
+        }
+        .Install { manifest } => match try config.stage(manifest) {
+            .Ok(staged) => .Staged { staged }
+            .Err(e) => .Failed { why: e.why.clone(), quiet: false }
+        }
+    }
+}
+
+/// The newest release, if it is newer than this app and runs on this Mac.
+fn UpdateConfig.newer(config: UpdateConfig) -> Option<keeno.net.updater.Manifest> needs { keeno.net.HttpsClient } fails { NoUpdate } {
+    let url = config.feed_url
+    if !url.starts_with("https://") && !is_loopback(url) { fail NoUpdate { why: "The release page’s address has to start with https://." } }
+    let m = match try keeno.net.updater.fetch_latest_manifest(url, config.token) { .Ok(m) => m, .Err(e) => fail NoUpdate { why: update_fault(e) } }
+    if !keeno.net.updater.is_newer(config.version, config.commit, m) { return .None }
+    if !m.runs_on(config.macos) { fail NoUpdate { why: "Keeno v${m.version} needs macOS ${m.min_macos}." } }
+    .Some(m)
+}
+
+/// The address of a file next to the feed.
+fn beside(feed_url: str, name: str) -> str {
+    let end = std.text.find_byte_from(feed_url, 0, { b => b == '?' || b == '#' }) ?? feed_url.len()
+    let path = feed_url[..end]
+    let at = path.len()
+    while at > 0 && path[at - 1..at] != "/" { at -= 1 }
+    "${path[..at]}$name"
+}
+
+/// Downloads a release and unpacks it beside the running app, once it is sure to be ours. Whatever goes
+/// wrong leaves nothing behind.
+fn UpdateConfig.stage(config: UpdateConfig, m: keeno.net.updater.Manifest) -> Staged needs { keeno.net.HttpsClient, keeno.net.Verifier, std.sys.Fs, std.sys.Process, std.sys.Random } fails { NoUpdate } {
+    let key = match try keeno.net.updater.PublicKey.parse(config.key) { .Ok(k) => k, .Err(e) => fail NoUpdate { why: update_fault(e) } }
+    if !keeno.net.updater.is_newer(config.version, config.commit, m) { fail NoUpdate { why: "This app is as new already." } }
+    if config.app.is_empty() { fail NoUpdate { why: "Only Keeno.app updates itself. This one runs outside of it." } }
+    // Where macOS runs an app from that was never moved out of its download.
+    if config.app.contains("/AppTranslocation/") { fail NoUpdate { why: "Move Keeno to the Applications folder and open it there first." } }
+    let folder = std.path.parent_view(config.app) ?? fail NoUpdate { why: "This app has no folder to update it in." }
+    if m.size_bytes > MOST_BYTES { fail NoUpdate { why: "The release is too large to be Keeno." } }
+
+    let req = keeno.net.Request.get(beside(config.feed_url, m.asset))
+    req.headers = [keeno.net.Header { name: "Accept", value: std.Redacted.new("application/octet-stream") }]
+    if config.token is .Some(t) { req.headers.push(keeno.net.Header { name: "Authorization", value: std.Redacted.new("Bearer ${t.expose()}") }) }
+    req.timeout_ms = DOWNLOAD_MS
+    req.max_bytes = m.size_bytes
+    req.is_slow = true
+    let res = match try keeno.net.HttpsClient.send(req) { .Ok(r) => r, .Err(_) => fail NoUpdate { why: "The download broke off. Try again." } }
+    if res.status != 200 { fail NoUpdate { why: "The release page answered with ${res.status}." } }
+    if (try keeno.net.updater.verify_archive(m, res.body, key)) is .Err(e) { fail NoUpdate { why: update_fault(e) } }
+
+    let id = std.text.to_hex((try std.sys.Random.bytes(8)).ok() ?? fail NoUpdate { why: "This Mac gave no random name for the download." })
+    let stage = "$folder/$STAGE_NAME$id"
+    if (try std.sys.Fs.create_dir_mode(stage, 0o700)).is_err() { fail NoUpdate { why: "Keeno can’t write to the folder it is in." } }
+    let fresh = try config.unpack(m, res.body, stage)
+    match fresh {
+        .Ok(at) => Staged { app: config.app.clone(), fresh: at.clone(), stage }
+        .Err(e) => { let _ = try std.sys.Fs.remove_tree(stage); fail NoUpdate { why: e.why.clone() } }
+    }
+}
+
+priv const STAGE_NAME: str = ".keeno-update-"
+
+/// Unpacks a verified archive in `stage`, and makes sure that it holds the release it was announced as:
+/// the announcement itself isn't signed, and could offer an old release as a new one.
+priv fn UpdateConfig.unpack(config: UpdateConfig, m: keeno.net.updater.Manifest, archive: Vec<u8>, stage: str) -> str needs { std.sys.Fs, std.sys.Process } fails { NoUpdate } {
+    let zip = "$stage/Keeno.zip"
+    let into = "$stage/unpacked"
+    let written = try std.sys.Fs.write_atomic(zip, archive)
+    if written.is_err() || (try std.sys.Fs.create_dir(into)).is_err() { fail NoUpdate { why: "There is no room for the update." } }
+    if said_by("/usr/bin/ditto", ["-x", "-k", zip.clone(), into.clone()]) is .None { fail NoUpdate { why: "The release couldn’t be unpacked." } }
+    let _ = try std.sys.Fs.remove(zip)
+
+    let app = "$into/Keeno.app"
+    let is_folder = if (try std.sys.Fs.lstat(app)) is .Ok(st) { st.kind is .Dir } else { false }
+    if !is_folder { fail NoUpdate { why: "There is no Keeno.app in the release." } }
+    if plist_value(app, "CFBundleIdentifier") != .Some(BUNDLE_ID) { fail NoUpdate { why: "The release holds another app. Nothing was installed." } }
+    let version = plist_value(app, "CFBundleShortVersionString") ?? ""
+    if version != m.version { fail NoUpdate { why: "The release says v${m.version}, but holds ${if version.is_empty() { "no version" } else { "v$version" }}. Nothing was installed." } }
+    // A build that knows its commit has to be the announced one. That tells two builds of a version apart.
+    if plist_value(app, COMMIT_KEY) is .Some(commit) && is_known_commit(commit) && !m.commit.starts_with(std.text.lower(commit)) {
+        fail NoUpdate { why: "The release holds another build than it says. Nothing was installed." }
+    }
+    if said_by("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.clone()]) is .None { fail NoUpdate { why: "The new app is damaged. Nothing was installed." } }
+    app
+}
+
+/// Waits for process $1 to end, and puts the app $3 where $2 is. $4 is the folder with this script, and
+/// $5 what opens the app then. `mv` within one folder is one step, and the old app is back if the second
+/// one fails.
+priv const SWAP: str = """
+#!/bin/sh
+trap '' HUP
+pid=$$1 app=$$2 new=$$3 stage=$$4 opener=$$5
+old="$$app.old"
+
+swap() {
+  tries=600
+  while kill -0 "$$pid" 2>/dev/null; do
+    tries=$$((tries - 1))
+    [ "$$tries" -gt 0 ] || return 1
+    sleep 0.1
+  done
+  # The version before last, if it is one. Anything else by that name stays, and so does this version.
+  if [ -L "$$old" ]; then return 1; fi
+  if [ -e "$$old" ]; then
+    [ -f "$$old/Contents/MacOS/keeno-mac-bin" ] || return 1
+    rm -rf -- "$$old"
+  fi
+  mv -- "$$app" "$$old" || return 1
+  mv -- "$$new" "$$app" || mv -- "$$old" "$$app"
+}
+
+swap
+case "$$stage" in
+  */.keeno-update-*) rm -rf -- "$$stage" ;;
+esac
+"$$opener" "$$app"
+"""
+
+/// Starts what puts the new app in place as soon as this process has ended. `opener` opens it then.
+/// False if it couldn't be started, and the old app stays.
+fn Staged.take_over(st: Staged, opener: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let script = "${st.stage}/swap.sh"
+    if (try std.sys.Fs.write_atomic(script, std.bytes.of_str(SWAP))).is_err() { return false }
+    // The outer shell ends at once, and leaves the inner one to itself.
+    let args = ["-c", "\"$$@\" </dev/null >/dev/null 2>&1 &", "sh", "/bin/sh", script, "${std.sys.Process.pid()}", st.app.clone(), st.fresh.clone(), st.stage.clone(), opener.clone()]
+    said_by("/bin/sh", args.to_vec()).is_some()
+}

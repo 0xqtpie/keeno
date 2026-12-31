@@ -186,13 +186,15 @@ priv const SILENCE_MS: u64 = 45_000
 /// The longest wait before another try, in seconds.
 priv const LONGEST_WAIT_S: u64 = 30
 
-priv enum Ended { Quit, Lost, Moved { to: str } }
+enum Ended { Quit, Lost, Moved { to: str } }
 
 /// Reads the feed of whichever brain `brains` named last, and connects again whenever it breaks
 /// off. An empty address rests it. Returns once `quit` is cancelled or `brains` closes. `ring_of_keys` has
 /// the key for a brain on another machine.
-fn follow(ring_of_keys: KeyRing, brains: std.sync.Channel<str>, heard: std.sync.Channel<FeedEvent>, bell: std.os.Fd, quit: std.tasks.CancelToken) needs {
-    std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.tasks.Tasks
+///
+/// `stops` gets what ends the wait on an `https://` feed, for whoever cancels `quit`.
+fn follow(ring_of_keys: KeyRing, brains: std.sync.Channel<str>, heard: std.sync.Channel<FeedEvent>, bell: std.os.Fd, quit: std.tasks.CancelToken, stops: std.sync.Channel<keeno.net.SseStopper>) needs {
+    keeno.net.UrlSession, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.tasks.Tasks
 } {
     let base = ""
     let wait: u64 = 1
@@ -204,7 +206,8 @@ fn follow(ring_of_keys: KeyRing, brains: std.sync.Channel<str>, heard: std.sync.
             continue
         }
         let began = std.sys.Clock.now()
-        match attend(ring_of_keys, base, brains, heard, bell, quit) {
+        let ended = if base.starts_with("https://") { attend_session(feed_url(base), ring_of_keys.key_for(base), brains, heard, bell, quit, stops) } else { attend(ring_of_keys, base, brains, heard, bell, quit) }
+        match ended {
             .Quit => return
             .Moved { to } => { base = to.clone(); wait = 1; continue }
             .Lost => {}
@@ -219,14 +222,63 @@ fn follow(ring_of_keys: KeyRing, brains: std.sync.Channel<str>, heard: std.sync.
     }
 }
 
+/// The feed's address. It says that this is a player, which phones can then choose.
+fn feed_url(base: str) -> str { "$base/api/v1/events?role=player" }
+
+/// Ends the waits that `follow` handed out. Cancel its token first: a feed that opens later sees that.
+fn stop_feeds(stops: std.sync.Channel<keeno.net.SseStopper>) needs { keeno.net.UrlSession } {
+    loop {
+        let .Ok(one) = stops.try_recv() else { return }
+        one.stop()
+    }
+}
+
+/// Reads one connection to a brain behind `https://` until it ends. macOS does the TLS, as for everything
+/// else that carries a key.
+fn attend_session(
+    url: str, key: Option<std.Redacted<str>>, brains: std.sync.Channel<str>, heard: std.sync.Channel<FeedEvent>, bell: std.os.Fd, quit: std.tasks.CancelToken, stops: std.sync.Channel<keeno.net.SseStopper>
+) -> Ended needs { keeno.net.UrlSession, std.sys.Net, std.tasks.Tasks } {
+    let headers: Vec<keeno.net.Header> = []
+    if key is .Some(token) { headers.push(keeno.net.Header { name: "Authorization", value: std.Redacted.new("Bearer ${token.expose()}") }) }
+    let options = keeno.net.SseOptions { head_timeout_ms: 5_000, idle_ms: SILENCE_MS.to_u32() }
+    let .Ok(stream) = move (try keeno.net.open_sse(std.Redacted.new(url.clone()), headers, options)) else { return .Lost }
+    defer stream.close()
+    let _ = stops.send(stream.stopper())
+    if quit.is_cancelled() { return .Quit }
+    if !stream.is_ok() {
+        if stream.status() == 401 && heard.send(.ShutOut).is_ok() { ring(bell) }
+        return .Lost
+    }
+    // What the brain said before this feed was open went unheard.
+    if heard.send(.LibraryChanged).is_err() { return .Quit }
+    ring(bell)
+    let parser = http.SseParser.new()
+    loop {
+        // Heartbeats end this wait well before its time.
+        match try stream.next_chunk(SILENCE_MS.to_u32()) {
+            .Ok(.Bytes { data }) => for event in feed_events(mut parser, data.view_of()) {
+                if heard.send(event.clone()).is_err() { return .Quit }
+                ring(bell)
+            }
+            .Ok(.Quiet) => {}
+            .Ok(.Ended) | .Err(_) => return if quit.is_cancelled() { .Quit } else { .Lost }
+        }
+        if quit.is_cancelled() { return .Quit }
+        match brains.try_recv() {
+            .Ok(to) => return .Moved { to: to.clone() }
+            .Err(.Closed) => return .Quit
+            .Err(.Empty) => {}
+        }
+    }
+}
+
 /// Reads one connection until it ends.
 priv fn attend(ring_of_keys: KeyRing, base: str, brains: std.sync.Channel<str>, heard: std.sync.Channel<FeedEvent>, bell: std.os.Fd, quit: std.tasks.CancelToken) -> Ended needs {
     std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.tasks.Tasks
 } {
-    let req = http.ClientRequest.get(with_key("$base/api/v1/events", base, ring_of_keys.key_for(base)))
+    let req = http.ClientRequest.get(with_key(feed_url(base), base, ring_of_keys.key_for(base)))
     req.timeout = http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 0, idle_ms: SILENCE_MS }
-    // The brain is on this Mac or in the house. `keeno.net.HttpsClient` can't read an answer that
-    // never ends, so a brain behind https:// has no feed here.
+    // The brain is on this Mac or in the house.
     let config = http.StreamConfig { allow_http: true, allow_private_ips: true }
     provide { http.TlsNone, http.DnsLookup } {
         let .Ok(stream) = (try http.HttpStream.open_with_cancel(req, config, quit)) else { return .Lost }
