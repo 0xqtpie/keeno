@@ -1209,10 +1209,10 @@ test "pictures are cut to the film's shape, and only plain names are opened" {
     assert wide.w == 4 && wide.h == 1
     // Sizes that don't match the bytes are no picture.
     assert cut_to(rgba, 4, 3, 1.0).is_none() && cut_to(rgba, 0, 0, 1.0).is_none()
-    assert framed(std.bytes.of_str("not a picture"), ArtWant { id: "x", key: "x", aspect: 1.85, wide: true }).is_none()
+    provide { ImageIO } { assert framed(std.bytes.of_str("not a picture"), ArtWant { id: "x", key: "x", aspect: 1.85, wide: true }).is_none() }
     for bad in ["", "../x", "a/b", ".hidden", "a\0"] { assert !is_plain_name(bad) }
     assert is_plain_name("drive_my_car")
-    provide { std.sys.Host, keeno.net.FakeHttps([canned("art/a%2Fb/backdrop_hd", 200, "damaged")]) } {
+    provide { ImageIO, std.os.Libc, std.sys.Host, keeno.net.FakeHttps([canned("art/a%2Fb/backdrop_hd", 200, "damaged")]) } {
         assert art_from_brain(BRAIN, ArtWant { id: "a/b", key: "x", aspect: 1.85, wide: false }).is_none()
         assert art_from_brain(BRAIN, ArtWant { id: "none", key: "x", aspect: 1.85, wide: false }).is_none()
     }
@@ -1297,7 +1297,7 @@ priv layer SlowBrain(log: std.sync.Channel<str>, here: Vec<str>, picture: Vec<u8
     }
 }
 
-priv fn poster_job(id: str) -> Job { .Art { base: BRAIN, dir: .None, want: ArtWant { id: id.clone(), key: "", aspect: POSTER_ASPECT, wide: false, poster: true } } }
+priv fn poster_job(id: str) -> ArtJob { ArtJob { base: BRAIN, dir: .None, want: ArtWant { id: id.clone(), key: "", aspect: POSTER_ASPECT, wide: false, poster: true } } }
 
 /// The next `n` answers for pictures, as `id` or `id: none`, sorted.
 priv fn next_pictures(done: std.sync.Channel<Done>, n: u64) -> Vec<str> {
@@ -1315,20 +1315,21 @@ test "pictures the brain has don't wait for those it must fetch, which come late
     defer std.sync.Channel.release(move log)
     let fetched = std.sync.Channel.unbounded<u64>()
     defer std.sync.Channel.release(move fetched)
-    let pictures = std.sync.Channel.unbounded<Job>()
+    let pictures = std.sync.Channel.unbounded<ArtJob>()
     defer std.sync.Channel.release(move pictures)
-    let to_fetch = std.sync.Channel.unbounded<Job>()
+    let to_fetch = std.sync.Channel.unbounded<ArtJob>()
     defer std.sync.Channel.release(move to_fetch)
     let done = std.sync.Channel.unbounded<Done>()
     defer std.sync.Channel.release(move done)
     let (first, second): (Vec<str>, Vec<str>) = ([], [])
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, SlowBrain(log, ["a", "b", "c", "d"], picture(500, 750)?, fetched, false) } {
+    let pool = ArtPool.new("")
+    provide { ImageIO, std.os.Libc, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, SlowBrain(log, ["a", "b", "c", "d"], picture(500, 750)?, fetched, false) } {
         // More to fetch than there are workers for it, and all of them first in line.
         for id in ["u1", "u2", "u3", "u4", "a", "b", "none", "c"] { let _ = pictures.send(poster_job(id)) }
         scope {
-            let p = fork { work(pictures, to_fetch, done) }
-            let q = fork { work(to_fetch, to_fetch, done) }
-            let r = fork { work(to_fetch, to_fetch, done) }
+            let p = fork { picture_work(pool, pictures, to_fetch, done) }
+            let q = fork { picture_work(pool, to_fetch, to_fetch, done) }
+            let r = fork { picture_work(pool, to_fetch, to_fetch, done) }
             first = next_pictures(done, 4)
             // One that is asked for while the others are still being fetched.
             let _ = pictures.send(poster_job("d"))
@@ -1347,8 +1348,8 @@ test "pictures the brain has don't wait for those it must fetch, which come late
     let sent: Vec<str> = []
     let _ = log.drain(mut sent)
     // One that is there costs one request, and one that isn't a second, on a connection for slow ones.
-    assert [x.clone() for x in sent if x.starts_with("a/")] == ["a/poster_md?cached=1"]
-    assert [x.clone() for x in sent if x.starts_with("u1/")] == ["u1/poster_md?cached=1", "u1/poster_md slow"]
+    assert [x.clone() for x in sent if x.starts_with("a/")] == ["a/poster_sm?cached=1"]
+    assert [x.clone() for x in sent if x.starts_with("u1/")] == ["u1/poster_sm?cached=1", "u1/poster_sm slow"]
 }
 
 test "pictures still in line when the window closes are not asked for" {
@@ -1356,16 +1357,17 @@ test "pictures still in line when the window closes are not asked for" {
     defer std.sync.Channel.release(move log)
     let fetched = std.sync.Channel.unbounded<u64>()
     defer std.sync.Channel.release(move fetched)
-    let to_fetch = std.sync.Channel.unbounded<Job>()
+    let to_fetch = std.sync.Channel.unbounded<ArtJob>()
     defer std.sync.Channel.release(move to_fetch)
     let done = std.sync.Channel.unbounded<Done>()
     defer std.sync.Channel.release(move done)
     let under_way: Option<str> = .None
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, SlowBrain(log, [], picture(500, 750)?, fetched, false) } {
-        for n in 0..20u64 { let _ = to_fetch.send(.Art { base: BRAIN, dir: .None, want: ArtWant { id: "u$n", key: "", aspect: POSTER_ASPECT, wide: false, poster: true }, wait: true }) }
+    let pool = ArtPool.new("")
+    provide { ImageIO, std.os.Libc, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, SlowBrain(log, [], picture(500, 750)?, fetched, false) } {
+        for n in 0..20u64 { let _ = to_fetch.send(ArtJob { base: BRAIN, dir: .None, want: ArtWant { id: "u$n", key: "", aspect: POSTER_ASPECT, wide: false, poster: true }, wait: true }) }
         scope {
             let quit = std.tasks.scope_token()
-            let p = fork { work(to_fetch, to_fetch, done) }
+            let p = fork { picture_work(pool, to_fetch, to_fetch, done) }
             under_way = log.recv_timeout(5_000_000_000).ok()
             std.sync.Channel.close(to_fetch)
             std.tasks.CancelToken.cancel(quit)
@@ -1373,7 +1375,7 @@ test "pictures still in line when the window closes are not asked for" {
             let _ = (move p).join()
         }
     }
-    assert under_way == .Some("u0/poster_md slow") && log.len() == 0 && to_fetch.len() == 0
+    assert under_way == .Some("u0/poster_sm slow") && log.len() == 0 && to_fetch.len() == 0
 }
 
 test "a brain that knows nothing of cached pictures still gives them all, asked once each" {
@@ -1382,13 +1384,14 @@ test "a brain that knows nothing of cached pictures still gives them all, asked 
     let fetched = std.sync.Channel.unbounded<u64>()
     defer std.sync.Channel.release(move fetched)
     std.sync.Channel.close(fetched)
-    provide { std.sys.Host, SlowBrain(log, ["a"], picture(500, 750)?, fetched, true) } {
-        for id in ["a", "u1"] { assert cached_art(BRAIN, ArtWant { id: id.clone(), key: "", aspect: POSTER_ASPECT, wide: false, poster: true }) is .Here { .. } }
-        assert cached_art(BRAIN, ArtWant { id: "none", key: "", aspect: POSTER_ASPECT, wide: false, poster: true }) is .Missing
+    let pool = ArtPool.new("")
+    provide { ImageIO, std.os.Libc, std.sys.Host, SlowBrain(log, ["a"], picture(500, 750)?, fetched, true) } {
+        for id in ["a", "u1"] { assert ask_for_art(pool, BRAIN, ArtWant { id: id.clone(), key: "", aspect: POSTER_ASPECT, wide: false, poster: true }, false) is .Here { .. } }
+        assert ask_for_art(pool, BRAIN, ArtWant { id: "none", key: "", aspect: POSTER_ASPECT, wide: false, poster: true }, false) is .Missing
     }
     let sent: Vec<str> = []
     let _ = log.drain(mut sent)
-    assert sent == ["a/poster_md?cached=1", "u1/poster_md?cached=1", "none/poster_md?cached=1", "none/backdrop_hd?cached=1"]
+    assert sent == ["a/poster_sm?cached=1", "u1/poster_sm?cached=1", "none/poster_sm?cached=1", "none/poster_md?cached=1", "none/backdrop_hd?cached=1"]
 }
 
 /// A household of three with `films` in everybody's Home, and nothing asked yet.
@@ -1726,7 +1729,7 @@ test "live pictures are the ones the brain makes: the backdrop, then the poster"
     let poster = keeno.net.Canned { url: "$BRAIN/api/v1/art/p/poster_md", response: keeno.net.Response { status: 200, body: picture(500, 750)? } }
     let log = std.sync.Channel.unbounded<str>()
     defer std.sync.Channel.release(move log)
-    provide { std.sys.Host, Recorder(log, [backdrop, canned("art/p/backdrop_hd", 404, "{}"), poster, canned("art/n/backdrop_hd", 404, "{}"), canned("art/n/poster_md", 404, "{}")]) } {
+    provide { ImageIO, std.os.Libc, std.sys.Host, Recorder(log, [backdrop, canned("art/p/backdrop_hd", 404, "{}"), poster, canned("art/n/backdrop_hd", 404, "{}"), canned("art/n/poster_md", 404, "{}")]) } {
         let s = at_home([])
         s.homes[2].shelves = [Shelf { kind: .Other, title: "S", items: [FilmCard { aspect: 2.39, ..card("m") }] }]
         s.homes[2].library = [FilmCard { aspect: 2.39, ..card("m") }, FilmCard { aspect: 1.85, ..card("p") }, card("n")]

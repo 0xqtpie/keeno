@@ -205,8 +205,8 @@ static BOOL is_public_header(NSString *name) {
 @end
 
 // Sessions for the whole process, so connections and TLS sessions are reused. They keep no cookies,
-// cache or credentials. macOS opens six connections to a host in each, so requests that take long have
-// one of their own, and so do streams, which keep theirs for hours.
+// cache or credentials. Requests that take a long time have a session of
+// their own, and so do streams, which keep theirs for hours.
 typedef enum { SESSION_QUICK, SESSION_SLOW, SESSION_STREAMS } session_kind;
 
 static NSURLSession *shared_session(session_kind kind) {
@@ -214,6 +214,7 @@ static NSURLSession *shared_session(session_kind kind) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
       NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+      config.HTTPMaximumConnectionsPerHost = 16;
       config.HTTPCookieStorage = nil;
       config.HTTPShouldSetCookies = NO;
       config.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;

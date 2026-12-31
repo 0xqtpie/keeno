@@ -1,0 +1,227 @@
+namespace keeno.mac
+
+priv fn art_from_brain(base: str, want: ArtWant) -> Option<Pixels> needs { PictureServices } {
+    let pool = ArtPool.new("")
+    if ask_for_art(pool, base, want, true) is .Here { picture } { .Some(move picture) } else { .None }
+}
+
+priv const PUBLIC_ART: str = "https://images.metahub.space/poster/medium/tt1/img"
+
+priv fn wall_want() -> ArtWant {
+    ArtWant { id: "m", key: "", aspect: POSTER_ASPECT, wide: false, poster: true, poster_url: .Some(PUBLIC_ART.clone()) }
+}
+
+test "ImageIO decodes JPEG and transparent PNG, center crops, rotates EXIF and survives 200 frames" {
+    provide { ImageIO } {
+        let want = wall_want()
+        let pixels: Vec<u8> = []
+        for _ in 0..60 { for x in 0..90 {
+            pixels.append_copy(if x < 25 || x >= 65 { [0u8, 0, 255, 255] } else { [255u8, 0, 0, 128] })
+        } }
+        let source = image.Image { w: 90, h: 60, pixels }
+        let png = image.png_encode(source)?
+        let p = framed(png, want) ?? fail std.NotFound {}
+        assert p.w == 40 && p.h == 60 && p.rgba.len() == 40 * 60 * 4
+        assert p.rgba[0] == 255 && p.rgba[2] == 0 && p.rgba[3] == 128
+        let jpg = image.jpeg_encode(source, 92)?
+        // APP1, little-endian TIFF with one SHORT orientation tag (6, rotate right).
+        let rotated = std.bytes.Bytes.new()
+        rotated.push_bytes(jpg.view_of()[..2])
+        rotated.push_bytes([255,225,0,34,69,120,105,102,0,0,73,73,42,0,8,0,0,0,1,0,18,1,3,0,1,0,0,0,6,0,0,0,0,0,0,0])
+        rotated.push_bytes(jpg.view_of()[2..])
+        let upright = framed(rotated.view_of(), want) ?? fail std.NotFound {}
+        assert upright.w == 60 && upright.h == 90 && upright.rgba[2] > 200
+        for _ in 0..200 {
+            let frame = framed(jpg, want) ?? fail std.NotFound {}
+            assert frame.w == 40 && frame.h == 60 && frame.rgba[3] == 255
+        }
+        // Mutate the encoder's SOF dimensions, leaving a tiny compressed payload.
+        let bomb = jpg.clone()
+        let changed = false
+        for i in 0..bomb.len() - 9 {
+            if bomb[i] == 255 && bomb[i + 1] == 192 {
+                for j in 5..9 { bomb[i + j] = 64 }
+                changed = true
+                break
+            }
+        }
+        assert changed && framed(bomb, want).is_none()
+        for bytes in [jpg, png] { assert framed(bytes.view_of()[..bytes.len() - 5], want).is_none() }
+        assert framed(b"not an image", want).is_none()
+        assert framed(b"P6\n40000 40000\n255\n", want).is_none()
+    }
+}
+
+test "Mac cache uses only its own files, refreshes mtime and evicts the least recently read" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-art-lru")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = ArtCache.new(tmp.path(), 8)
+        let key = "../../sneaky"
+        assert c.read(key).is_none()
+        c.put(key, b"1111")
+        c.put("old", b"2222")
+        for (name, sec) in [(key.clone(), 1i64), ("old", 2)] {
+            let stamp = std.os.Timespec { sec, nsec: 0 }
+            std.os.utimens(c.path(name), std.os.FileTimes { access: stamp, modified: stamp }, std.os.AT_SYMLINK_NOFOLLOW)?
+        }
+        assert c.read(key).is_some()
+        assert std.sys.Fs.lstat(c.path(key))?.modified.ns > std.sys.Fs.lstat(c.path("old"))?.modified.ns
+        c.put("new", b"3333")
+        assert c.read("old").is_none() && c.read("new").is_some() && c.read(key).is_some()
+        assert std.sys.Fs.list(tmp.path())?.len() == 2
+        c.put("oversize", b"123456789")
+        assert c.read("oversize").is_none()
+    }
+}
+
+test "twelve writers race for the same cache name and readers get whole files" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-art-race")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = ArtCache.new(tmp.path(), ART_BYTES)
+        let outcomes = std.tasks.for_n_bounded(12, 12, { i =>
+            let bytes = Vec.filled(32_768, i.to_u8())
+            c.put("one", bytes)
+            let hit = c.read("one") ?? return false
+            let data = std.bytes.Bytes.into_vec(move hit)
+            let value = data.get_cloned(0) ?? return false
+            data.len() == bytes.len() && data.all({ b => b == value })
+        })
+        assert outcomes.all({ ok => ok }) && std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}
+
+/// A request recorder with explicit per-hop redirects and no live transport.
+priv layer ArtServer(log: std.sync.Channel<str>, replies: Vec<keeno.net.Canned>): keeno.net.HttpsClient {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        let url = req.url.expose()
+        let _ = log.send("$url")
+        if keeno.net.cinemeta.is_image_url(url) { assert req.headers.is_empty() && !req.follow_redirects }
+        for r in replies { if r.url == url { return r.response.clone() } }
+        fail .Unreachable
+    }
+}
+
+priv fn art_response(url: str, status: u16, body: Vec<u8>, location: Option<str>) -> keeno.net.Canned {
+    keeno.net.Canned { url: url.clone(), response: keeno.net.Response { status, body: body.clone(), location: location.clone() } }
+}
+
+test "public wall follows validated hops, repairs corrupt hits and never authenticates a CDN" {
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let hosts = [PUBLIC_ART.clone(), "https://live.metahub.space/x", "https://image.tmdb.org/y", "https://m.media-amazon.com/z"]
+    let replies: Vec<keeno.net.Canned> = []
+    for i in 0..3 { replies.push(art_response(hosts[i], 302, [], .Some(hosts[i+1].clone()))) }
+    replies.push(art_response(hosts[3], 200, picture(342, 513)?, .None))
+    provide { std.sys.Host, std.os.Libc, ImageIO, ArtServer(log, replies) } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-art-public")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let pool = ArtPool.new(tmp.path())
+        let ring = KeyRing.open("")
+        defer KeyRing.close(move ring)
+        ring.select_brain(BRAIN)
+        for base in hosts { let _ = ring.keep(base, std.Redacted.new("a".repeat(32))) }
+        let _ = ring.keep(BRAIN, std.Redacted.new("b".repeat(32)))
+        check_public(ring, pool, log)
+        assert wire(log) == hosts.to_vec()
+    }
+}
+
+priv fn check_public(ring: KeyRing, pool: ArtPool, log: std.sync.Channel<str>) needs { PictureServices } {
+    provide { WithKeys(ring) } {
+        let want = wall_want()
+        pool.cache.put(PUBLIC_ART, b"corrupt")
+        assert ask_for_art(pool, BRAIN, want, false) is .NotYet && log.len() == 0
+        assert ask_for_art(pool, BRAIN, want, true) is .Here { .. }
+        assert pool.cache.tile(PUBLIC_ART).is_some()
+        pool.cache.put("rgba342x513 $PUBLIC_ART", Vec.zeroed_u8(342 * 513 * 4 + 32))
+        assert pool.cache.tile(PUBLIC_ART).is_none()
+        assert ask_for_art(pool, BRAIN, want, false) is .Here { .. }
+        assert pool.cache.tile(PUBLIC_ART).is_some()
+        assert ask_for_art(pool, BRAIN, want, false) is .Here { .. }
+    }
+}
+
+test "untrusted URLs, redirects, cycles, offline and broken CDN replies fall back to Brain" {
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let bad = "https://127.0.0.1/secret"
+    let brain = art_url(BRAIN, "m", "poster_sm")
+    let fallback = art_response(brain, 200, picture(40, 60)?, .None)
+    for (status, location, count) in [(302u16, bad.clone(), 1u64), (301, PUBLIC_ART, 5), (503, "", 1), (200, "", 1), (0, "", 1)] {
+        let replies = [fallback.clone()].to_vec()
+        if status > 0 { replies.push(art_response(PUBLIC_ART, status, std.bytes.of_str("broken"), .Some(location.clone()))) }
+        provide { std.sys.Host, std.os.Libc, ImageIO, ArtServer(log, replies) } {
+            let pool = ArtPool.new("")
+            assert ask_for_art(pool, BRAIN, wall_want(), true) is .Here { .. }
+            let sent = wire(log)
+            assert sent.len() == count + 1 && !sent.contains(bad) && sent.get_cloned(count) == .Some(brain.clone())
+            assert ask_for_art(pool, BRAIN, ArtWant { poster_url: .Some(bad.clone()), ..wall_want() }, true) is .Here { .. }
+            assert wire(log) == [brain.clone()]
+        }
+    }
+}
+
+test "scrolling away drops a queued batch without I/O and returning reloads the same posters" {
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let jobs = std.sync.Channel.unbounded<ArtJob>()
+    defer std.sync.Channel.release(move jobs)
+    let done = std.sync.Channel.unbounded<Done>()
+    defer std.sync.Channel.release(move done)
+    provide { std.sys.Host, std.os.Libc, ImageIO, ArtServer(log, [art_response(PUBLIC_ART, 200, picture(40, 60)?, .None)]) } {
+        let pool = ArtPool.new("")
+        let s = long_wall(336)
+        for f in mut s.discover.items { f.poster_url = .Some(PUBLIC_ART.clone()) }
+        let pos = WallPosition.of(s)
+        let before = [w.clone() for w in wanted_art(s) if w.poster]
+        assert before.len() > 1
+        for w in before {
+            s.mark_asked(w)
+            let _ = jobs.send(ArtJob { base: BRAIN, dir: .None, want: w.clone(), wait: true })
+        }
+        s.wall_scroll = 9000.0
+        pos.follow(mut s, pool)
+        s.wall_scroll = 0.0
+        pos.follow(mut s, pool)
+        std.sync.Channel.close(jobs)
+        picture_work(pool, jobs, jobs, done)
+        assert log.len() == 0 && done.len() == before.len()
+        let again = [w.clone() for w in wanted_art(s) if w.poster]
+        assert [w.id.clone() for w in again] == [w.id.clone() for w in before]
+        for w in again {
+            let fresh = ArtWant { gen: pool.art_gen.load(.SeqCst), ..w.clone() }
+            assert fresh.gen == 2 && ask_for_art(pool, BRAIN, fresh, true) is .Here { .. }
+        }
+        assert log.len() == before.len()
+        s.discover.gen += 1
+        pos.follow(mut s, pool)
+        s.tab = .Home
+        pos.follow(mut s, pool)
+        assert pool.art_gen.load(.SeqCst) == 4
+    }
+}
+
+test "only the configured cache is used and Brain hits stay scoped to their origin" {
+    provide { std.sys.Env.Test } {
+        assert art_cache_dir().is_empty()
+        std.sys.Env.Test.set("HOME", "/test")
+        assert art_cache_dir() == "/test/Library/Caches/Keeno/art"
+        std.sys.Env.Test.set("KEENO_ART_CACHE_DIR", "/override")
+        assert art_cache_dir() == "/override"
+    }
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let url = art_url(BRAIN, "m", "backdrop_hd")
+    provide { std.sys.Host, std.os.Libc, ImageIO, ArtServer(log, [art_response(url, 200, picture(80, 40)?, .None)]) } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-art-local")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let pool = ArtPool.new(tmp.path())
+        let want = ArtWant { id: "m", key: "m", aspect: 2.0, wide: true, poster_url: .Some(PUBLIC_ART.clone()) }
+        assert ask_for_art(pool, BRAIN, want, true) is .Here { .. }
+        assert ask_for_art(pool, BRAIN, want, false) is .Here { .. }
+        assert wire(log) == [url.clone()]
+        assert ask_for_art(pool, "http://elsewhere", want, false) is .Missing && log.len() == 1
+    }
+}

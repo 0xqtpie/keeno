@@ -1,0 +1,91 @@
+namespace keeno.mac
+
+const ART_BYTES: u64 = 250 * 1024 * 1024
+
+fn art_cache_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("KEENO_ART_CACHE_DIR") is .Some(dir) { return dir.clone() }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) { "$home/Library/Caches/Keeno/art" } else { "" }
+}
+
+/// Each app owns one counter. Empty directory disables all cache I/O (including in worker tests).
+struct ArtCache {
+    dir: str
+    limit: u64
+    written: std.sync.Atomic<u64>
+}
+
+fn ArtCache.new(dir: str, limit: u64) -> ArtCache {
+    ArtCache { dir: dir.clone(), limit, written: std.sync.Atomic.new<u64>(0) }
+}
+
+fn ArtCache.path(c: ArtCache, key: str) -> str {
+    let digest = std.text.to_hex(std.hash.blake3(std.bytes.of_str(key)).to_vec())
+    "${c.dir}/$digest.art"
+}
+
+fn ArtCache.read(c: ArtCache, key: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.os.Libc } {
+    if c.dir.is_empty() { return .None }
+    let path = c.path(key)
+    let .Ok(bytes) = (try std.sys.Fs.read_regular_bounded_nofollow(path, std.num.min(MAX_FILE, c.limit))) else { return .None }
+    let times = std.os.FileTimes { access: std.os.Timespec { sec: 0, nsec: std.os.UTIME_OMIT }, modified: std.os.Timespec { sec: 0, nsec: std.os.UTIME_NOW } }
+    // A read-only cache still serves valid hits.
+    std.os.utimens(path, times, std.os.AT_SYMLINK_NOFOLLOW) ?? ()
+    .Some(move bytes)
+}
+
+/// A second entry for full-sized wall textures avoids decoding a JPEG on every revisit.
+/// Store straight RGBA plus a digest. Validate both length and digest before GPU upload.
+priv const TILE_BYTES: u64 = 342 * 513 * 4
+
+fn ArtCache.tile(c: ArtCache, key: str) -> Option<Pixels> needs { std.sys.Fs, std.os.Libc } {
+    let bytes = c.read("rgba342x513 $key") ?? return .None
+    if bytes.len() != TILE_BYTES + 32 { return .None }
+    let digest = std.hash.blake3(bytes.view_of()[..TILE_BYTES])
+    if !std.bytes.ends_with(bytes.view_of(), digest) { return .None }
+    let rgba = std.bytes.Bytes.into_vec(move bytes)
+    rgba.truncate(TILE_BYTES)
+    .Some(Pixels { w: 342, h: 513, rgba: move rgba })
+}
+
+fn ArtCache.keep_tile(c: ArtCache, key: str, p: Pixels) needs { std.sys.Fs } {
+    if c.dir.is_empty() || p.w != 342 || p.h != 513 || p.rgba.len() != TILE_BYTES { return }
+    let bytes = std.bytes.Bytes.with_capacity(TILE_BYTES + 32)
+    bytes.push_bytes(p.rgba)
+    bytes.push_bytes(std.hash.blake3(p.rgba))
+    c.put("rgba342x513 $key", bytes.view_of())
+}
+
+/// Atomic sibling temp + rename. Sweep on the first write, then per 4 MiB of traffic at most
+/// (per byte for tiny test caches). No directory walks on hits, no timer or idle wakeup.
+fn ArtCache.put(c: ArtCache, key: str, bytes: [u8]) needs { std.sys.Fs } {
+    if c.dir.is_empty() || bytes.is_empty() || bytes.len() > std.num.min(MAX_FILE, c.limit) { return }
+    if (try std.sys.Fs.make_dir_all(c.dir)).is_err() || (try std.sys.Fs.write_atomic(c.path(key), bytes)).is_err() { return }
+    let step = std.num.clamp(c.limit / 60, 1, 4 * 1024 * 1024)
+    let before = c.written.fetch_add(bytes.len(), .SeqCst)
+    if before == 0 || before % step + bytes.len() >= step { c.trim() }
+}
+
+priv struct CacheFile { path: str, size: u64, used: i64 }
+
+priv fn ArtCache.trim(c: ArtCache) needs { std.sys.Fs } {
+    let files: Vec<CacheFile> = []
+    let total: u64 = 0
+    let entries = std.sys.Fs.list(c.dir) ?? return
+    for e in entries {
+        if e.name.len() != 68 || !e.name.ends_with(".art") { continue }
+        if !std.bytes.of_str(e.name[..64]).all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }) { continue }
+        let path = "${c.dir}/${e.name}"
+        let stat = std.sys.Fs.lstat(path) ?? continue
+        if stat.kind != .File { continue }
+        files.push(CacheFile { path, size: stat.len, used: stat.modified.ns })
+        total = std.u64.saturating_add(total, stat.len)
+    }
+    if total <= c.limit { return }
+    files.sort_by { a, b => a.used.cmp(b.used) }
+    for file in files {
+        if total <= c.limit { break }
+        let now = std.sys.Fs.lstat(file.path) ?? continue
+        if now.modified.ns != file.used || now.kind != .File { continue }
+        if (try std.sys.Fs.remove(file.path)).is_ok() { total -= std.num.min(total, file.size) }
+    }
+}
