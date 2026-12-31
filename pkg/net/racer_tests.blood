@@ -173,9 +173,70 @@ test "race_to_play returns at the first stream in full quality" {
     }
 }
 
-test "race_to_play asks nobody when the film is already on disk" {
-    let sent = counter()
-    let local = keeno.net.stremio.ResolvedStream {
+test "race_to_play doesn't settle for a starved upscale, and says what its bitrate comes to" {
+    let weighing: fn(str, str, u64) -> str = { name, url, bytes => "{\"streams\":[{\"name\":\"$name\",\"url\":\"$url\",\"behaviorHints\":{\"videoSize\":$bytes}}]}" }
+    let replies: Vec<Reply> = [
+        film("quick", weighing("[TB+] 2160p", "https://cdn.test/upscale", 700_000_000), 50),
+        film("good", weighing("[TB+] 1080p", "https://cdn.test/hd", 2_200_000_000), 300),
+        film("real", weighing("[TB+] 2160p", "https://cdn.test/uhd", 6_000_000_000), 900),
+        film("slow", linked("[TB+] 2160p", "https://cdn.test/late"), 2_000),
+    ]
+    let addons: Vec<keeno.net.stremio.AddonConfig> = [addon("quick", 0), addon("good", 0), addon("real", 0), addon("slow", 0)]
+    let again = replies.clone()
+    provide { std.tasks.Tasks.Deterministic, SlowHttps(move replies, counter()) } {
+        let started = std.tasks.fiber_now()
+        let result = race_to_play(addons, .None, [], .Movie, "tt1", .None, .None, .macbook_xdr(), 44)
+        assert std.tasks.fiber_now() - started == 900_000_000
+        assert urls(result) == ["https://cdn.test/uhd", "https://cdn.test/hd", "https://cdn.test/upscale"]
+        assert [s.candidate.bitrate_kbps for s in result.streams] == [18_181, 6_666, 2_121]
+        // What is at hand already is no different.
+        let local = race_to_play([], .None, [keeno.net.stremio.ResolvedStream {
+            candidate: keeno.core.models.StreamCandidate { bitrate_kbps: 0, ..s.candidate.clone() }, ..s.clone()
+        } for s in result.streams], .Movie, "tt1", .None, .None, .macbook_xdr(), 44)
+        assert [s.candidate.bitrate_kbps for s in local.streams] == [18_181, 6_666, 2_121]
+    }
+    // Without a length nothing is known against the first one.
+    provide { std.tasks.Tasks.Deterministic, SlowHttps(move again, counter()) } {
+        let result = race_to_play(addons, .None, [], .Movie, "tt1", .None, .None, .macbook_xdr())
+        assert urls(result) == ["https://cdn.test/upscale"] && result.streams[0].candidate.bitrate_kbps == 0
+    }
+}
+
+test "a bitrate far below what the size comes to is that of the audio, and doesn't cost real 4K its place" {
+    let stating: fn(str, str, str, u64) -> str = { name, url, rate, bytes => "{\"streams\":[{\"name\":\"$name\",\"title\":\"$rate\",\"url\":\"$url\",\"behaviorHints\":{\"videoSize\":$bytes}}]}" }
+    let replies: Vec<Reply> = [
+        film("disc", stating("[TB+] 1080p Remux", "https://cdn.test/hd", "22000 kb/s", 20_000_000_000), 50),
+        film("audio", stating("[TB+] 2160p", "https://cdn.test/uhd", "862 kb/s", 8_700_000_000), 100),
+        film("slow", linked("[TB+] 2160p", "https://cdn.test/late"), 2_000),
+    ]
+    provide { std.tasks.Tasks.Deterministic, SlowHttps(move replies, counter()) } {
+        let started = std.tasks.fiber_now()
+        let result = race_to_play([addon("disc", 0), addon("audio", 0), addon("slow", 0)], .None, [], .Movie, "tt1", .None, .None, .macbook_xdr(), 120)
+        // In full quality, so nobody waits for the slow one.
+        assert std.tasks.fiber_now() - started == 100_000_000
+        assert urls(result) == ["https://cdn.test/uhd", "https://cdn.test/hd"]
+        assert [s.candidate.bitrate_kbps for s in result.streams] == [9_666, 22_000]
+        assert !keeno.core.ranker.is_starved(result.streams[0].candidate)
+    }
+}
+
+test "a stated bitrate stands unless it is less than half of what size and length come to" {
+    let stated: fn(u32, u64) -> keeno.net.stremio.ResolvedStream = { bitrate_kbps, size_bytes => keeno.net.stremio.ResolvedStream {
+        candidate: keeno.core.models.StreamCandidate { bitrate_kbps, size_bytes, ..local_film().candidate.clone() }, ..local_film()
+    } }
+    // 8.7 GB in two hours are 9_666 kb/s.
+    let size = 8_700_000_000u64
+    for (bitrate_kbps, size_bytes, runtime_min, want) in [
+        (862u32, size, 120u32, 9_666u32), (0, size, 120, 9_666), (4_832, size, 120, 9_666), (4_833, size, 120, 4_833), (15_000, size, 120, 15_000)
+        (862, size, 0, 862), (862, 0, 120, 862), (0, 0, 120, 0), (std.u32.MAX, std.u64.MAX, 1, std.u32.MAX)
+    ] {
+        assert with_bitrates([stated(bitrate_kbps, size_bytes)], runtime_min)[0].candidate.bitrate_kbps == want
+    }
+}
+
+/// A 4K film on disk that doesn't say its bitrate.
+priv fn local_film() -> keeno.net.stremio.ResolvedStream {
+    keeno.net.stremio.ResolvedStream {
         candidate: keeno.core.models.StreamCandidate {
             id: "local:1"
             source_kind: .Local
@@ -199,8 +260,12 @@ test "race_to_play asks nobody when the film is already on disk" {
         addon_id: "local"
         binge_group: .None
     }
+}
+
+test "race_to_play asks nobody when the film is already on disk" {
+    let sent = counter()
     provide { std.tasks.Tasks.Deterministic, SlowHttps([], sent.share()) } {
-        let result = race(Query { local_candidates: [local], ..film_query([addon("one", 0)]) }, .FirstPick, DEADLINES)
+        let result = race(Query { local_candidates: [local_film()], ..film_query([addon("one", 0)]) }, .FirstPick, DEADLINES)
         assert result.streams.len() == 1
         assert result.streams[0].candidate.id == "local:1"
         assert result.source_errors == [SourceError { addon_id: "one", failure: .NotNeeded }]
@@ -333,6 +398,7 @@ test "different requests never share a race" {
     assert key == query_key(base)
     assert key != query_key(Query { imdb_id: "tt2", ..base.clone() })
     assert key != query_key(Query { caps: .dell_sdr(), ..base.clone() })
+    assert key != query_key(Query { runtime_min: 44, ..base.clone() })
     assert key != query_key(Query { torbox: .Some(torbox()), ..base.clone() })
     assert key != query_key(Query { addons: [other_token], ..base.clone() })
     assert !key.contains("s3cret")

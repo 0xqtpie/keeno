@@ -235,8 +235,98 @@ test "between equals the larger file wins, whether or not a bitrate is known" {
     let gb = 1_000_000_000u64
     // The middle one states only a bitrate: 40 Mbps for two hours are 36 GB.
     let want = ["disc", "stated", "tiny", "unknown"]
-    assert ranked_ids([sized("tiny", 862, 87 * gb / 10), sized("unknown", 0, 0), sized("stated", 40_000, 0), sized("disc", 0, 90 * gb)], caps) == want
-    assert ranked_ids([sized("disc", 0, 90 * gb), sized("stated", 40_000, 0), sized("unknown", 0, 0), sized("tiny", 862, 87 * gb / 10)], caps) == want
+    assert ranked_ids([sized("tiny", 9_700, 87 * gb / 10), sized("unknown", 0, 0), sized("stated", 40_000, 0), sized("disc", 0, 90 * gb)], caps) == want
+    assert ranked_ids([sized("disc", 0, 90 * gb), sized("stated", 40_000, 0), sized("unknown", 0, 0), sized("tiny", 9_700, 87 * gb / 10)], caps) == want
+}
+
+/// An SDR stream of `megabytes` that runs for `minutes`, with the bitrate those come to.
+priv fn weighing(id: str, height: u32, megabytes: u64, minutes: u32, quality_tag: keeno.core.models.QualityTag) -> keeno.core.models.StreamCandidate {
+    let size_bytes = megabytes * 1_000_000
+    keeno.core.models.StreamCandidate { width: height * 16 / 9, height, size_bytes, bitrate_kbps: average_kbps(size_bytes, minutes), quality_tag, ..sample(id) }
+}
+
+test "the average bitrate comes from size and length, and is unknown without either" {
+    assert average_kbps(700_000_000, 44) == 2_121 && average_kbps(60_000_000_000, 120) == 66_666
+    assert average_kbps(700_000_000, 0) == 0 && average_kbps(0, 44) == 0 && average_kbps(7_499, 1) == 0
+    assert average_kbps(std.u64.MAX, 1) == std.u32.MAX && average_kbps(std.u64.MAX, std.u32.MAX) > 0
+}
+
+test "each resolution needs its bitrate: short of it a stream falls one step, and short of half of it to SD" {
+    let tier: fn(u32, u32) -> i64 = { height, bitrate_kbps => effective_tier(keeno.core.models.StreamCandidate { width: 0, height, bitrate_kbps, ..sample("a") }) }
+    for (height, bitrate_kbps, want) in [
+        (4320u32, 20_000u32, 6i64), (4320, 19_999, 5), (4320, 10_000, 5), (4320, 9_999, 1), (4320, 1, 1)
+        (2160, 6_000, 5), (2160, 5_999, 3), (2160, 3_000, 3), (2160, 2_999, 1), (2160, 1, 1)
+        (1440, 3_500, 4), (1440, 3_499, 3), (1440, 1_750, 3), (1440, 1_749, 1)
+        (1080, 1_500, 3), (1080, 1_499, 2), (1080, 750, 2), (1080, 749, 1)
+        (720, 700, 2), (720, 699, 1), (720, 349, 1), (480, 1, 1), (0, 1, 0)
+        (4320, 0, 6), (2160, 0, 5), (1440, 0, 4), (1080, 0, 3), (720, 0, 2)
+    ] {
+        assert tier(height, bitrate_kbps) == want
+    }
+}
+
+test "a starved upscale loses to an honest 1080p, for an episode and for a film" {
+    for caps in [keeno.core.models.ClientCaps.macbook_xdr(), keeno.core.models.ClientCaps.dell_sdr()] {
+        // 44 minutes of *Voyager*. Even with nothing else to tell them apart, the pixels don't count.
+        let upscale = weighing("a-upscale", 2160, 700, 44, .Unknown)
+        assert is_starved(upscale) && best_id([upscale.clone(), weighing("z-1080p", 1080, 2_200, 44, .Unknown)], caps) == "z-1080p"
+        assert best_id([upscale, weighing("z-web", 1080, 1_800, 44, .WebDl)], caps) == "z-web"
+        assert best_id([weighing("a-4k", 2160, 2_000, 120, .Unknown), weighing("z-remux", 1080, 20_000, 120, .Remux)], caps) == "z-remux"
+    }
+}
+
+test "4K spread thinner than half its bitrate loses to a clean DVD, and to anything healthy above it" {
+    let upscale = weighing("a-upscale", 2160, 700, 44, .WebDl)
+    let dvd = weighing("z-dvd", 480, 1_800, 44, .Remux)
+    assert upscale.bitrate_kbps == 2_121 && dvd.bitrate_kbps == 5_454
+    for caps in [keeno.core.models.ClientCaps.macbook_xdr(), keeno.core.models.ClientCaps.dell_sdr()] {
+        assert best_id([upscale.clone(), dvd.clone()], caps) == "z-dvd"
+        // With the same tag, the size decides.
+        assert best_id([upscale.clone(), weighing("z-sd", 480, 1_800, 44, .WebDl)], caps) == "z-sd"
+        assert best_id([upscale.clone(), weighing("z-720p", 720, 400, 44, .Unknown)], caps) == "z-720p"
+    }
+}
+
+test "4K a little short of its bitrate loses to a 1080p disc but not to a tiny DVD" {
+    let thin = weighing("m-4k", 2160, 4_000, 120, .WebDl)
+    assert thin.bitrate_kbps == 4_444
+    for caps in [keeno.core.models.ClientCaps.macbook_xdr(), keeno.core.models.ClientCaps.dell_sdr()] {
+        assert ranked_ids([weighing("a-dvd", 480, 300, 120, .Remux), thin.clone(), weighing("z-remux", 1080, 12_000, 120, .Remux)], caps) == ["z-remux", "m-4k", "a-dvd"]
+    }
+}
+
+test "HDR is worth nothing to a starved stream, and as much as ever to a healthy one" {
+    let xdr = keeno.core.models.ClientCaps.macbook_xdr()
+    let graded: fn(str, u64, keeno.core.models.HdrFormat, keeno.core.models.QualityTag) -> keeno.core.models.StreamCandidate = { id, megabytes, hdr_format, tag =>
+        keeno.core.models.StreamCandidate { hdr_format, ..weighing(id, 2160, megabytes, 120, tag) }
+    }
+    let disc = weighing("z-remux", 1080, 20_000, 120, .Remux)
+    assert disc.bitrate_kbps == 22_222 && graded("a", 2_000, .Hdr10, .WebDl).bitrate_kbps == 2_222
+    for hdr_format in [keeno.core.models.HdrFormat.Hdr10, .DvProfile8] {
+        // The 4 GB one counts as 1080p too, so only the HDR could put it ahead.
+        for megabytes in [2_000u64, 4_000] {
+            for tag in [keeno.core.models.QualityTag.WebDl, .Remux] { assert best_id([graded("a-thin", megabytes, hdr_format, tag), disc.clone()], xdr) == "z-remux" }
+        }
+        // 6_000 kb/s is just enough.
+        assert best_id([disc.clone(), graded("z-4k", 5_400, hdr_format, .WebDl), graded("a-sdr", 5_400, .Sdr, .WebDl)], xdr) == "z-4k"
+        assert detail_score(graded("a", 5_400, hdr_format, .WebDl), xdr) == detail_score(graded("a", 5_400, .Sdr, .WebDl), xdr) + hdr_score(hdr_format, xdr)
+    }
+}
+
+test "real 4K beats every 1080p, and so does 4K of an unknown bitrate" {
+    let disc = weighing("a-1080p", 1080, 35_000, 120, .Remux)
+    for caps in [keeno.core.models.ClientCaps.macbook_xdr(), keeno.core.models.ClientCaps.dell_sdr()] {
+        for real in [weighing("z-4k", 2160, 15_000, 120, .WebDl), weighing("z-4k", 2160, 60_000, 120, .Remux)] {
+            assert !is_starved(real) && best_id([disc.clone(), real.clone()], caps) == "z-4k"
+        }
+        let unknown = weighing("z-4k", 2160, 0, 0, .Unknown)
+        assert unknown.bitrate_kbps == 0 && best_id([weighing("a-1080p", 1080, 0, 0, .Unknown), unknown], caps) == "z-4k"
+    }
+}
+
+test "being starved never helps a stream that is too sharp for the client" {
+    let caps = keeno.core.models.ClientCaps.iphone_safari()
+    assert best_id([weighing("a-upscale", 2160, 700, 44, .WebDl), weighing("z-720p", 720, 700, 44, .WebDl)], caps) == "z-720p"
 }
 
 test "an HDR screen gets the disc before a smaller encode with a richer format, and an SDR one a real SDR grade" {

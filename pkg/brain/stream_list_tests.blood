@@ -186,6 +186,36 @@ test "episodes have lists of their own, and lose them together when their torren
     }
 }
 
+test "sizes become bitrates by the length of the episode, or else of the series, and starved 4K doesn't lead" {
+    // What the 1080p one states is the bitrate of its audio.
+    let voyager: fn(u64) -> keeno.net.Canned = { n => page("https://addon.test/s3cret-config/stream/series/tt0112178%3A1%3A$n.json", offers_of([
+        offer_of("upscale", "Star.Trek.Voyager.S01E0$n.2160p.mkv", "💾 0.7 GB"), offer_of("hd", "Star.Trek.Voyager.S01E0$n.1080p.mkv", "💾 2.2 GB 192 kb/s")
+    ])) }
+    provide { Bench, keeno.net.FakeHttps([voyager(1), voyager(2)]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-rate")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        {
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            store.upsert_media(keeno.store.MediaItem { kind: .Series, imdb_id: .Some("tt0112178"), runtime_min: .Some(46), ..film("voy", "Voyager") })?
+            store.upsert_episode(keeno.store.Episode { series_id: "voy", season: 1, runtime_min: .Some(44), ..episode("voy-1", 1) })?
+            store.upsert_episode(keeno.store.Episode { series_id: "voy", season: 1, runtime_min: .None, ..episode("voy-2", 2) })?
+        }
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let _ = add_addon(server)?
+                for (n, hd, upscale) in [(1u64, 7_158u32, 2_277u32), (2, 6_847, 2_178)] {
+                    for fast in [true, false] {
+                        let streams = resolved(server, "{\"media_id\":\"voy\",\"episode_id\":\"voy-$n\",\"fast\":$fast}")?
+                        assert [s.height for s in streams] == [1080, 2160] && [s.bitrate_kbps for s in streams] == [hd, upscale]
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Lets `ns` pass for every list. Takes it off how long they last, because a Mac that has only just
 /// started has no time that long ago.
 priv fn age(state: State, ns: u64) { state.warmer.shelf.with { mut shelf => for l in mut shelf.lists { l.lasts_ns -= std.num.min(ns, l.lasts_ns) } } }

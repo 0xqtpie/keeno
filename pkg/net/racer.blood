@@ -61,6 +61,8 @@ priv struct Query {
     season: Option<u32>
     episode: Option<u32>
     caps: keeno.core.models.ClientCaps
+    /// How long the film or episode runs, or 0 if unknown.
+    runtime_min: u32 = 0
 }
 
 /// What the tasks tell the race. `slot` is the addon's position in the request.
@@ -87,6 +89,8 @@ priv struct Slot {
 /// addons that ask others in turn need, and 2.5 s once something can play at once.
 ///
 /// With `torbox`, streams that name only a torrent are checked against its cache.
+///
+/// With `runtime_min`, streams that state a size but no believable bitrate get their average one, before they are ranked.
 pub fn race_sources(
     addons: Vec<keeno.net.stremio.AddonConfig>,
     torbox: Option<keeno.net.torbox.TorBoxConfig>,
@@ -96,16 +100,18 @@ pub fn race_sources(
     season: Option<u32>,
     episode: Option<u32>,
     caps: keeno.core.models.ClientCaps,
+    runtime_min: u32 = 0,
 ) -> RaceResult needs { keeno.net.HttpsClient, std.tasks.Tasks } {
     let query = Query {
         addons: addons.clone()
         torbox: torbox.clone()
-        local_candidates: local_candidates.clone()
+        local_candidates: with_bitrates(local_candidates, runtime_min)
         kind
         imdb_id: imdb_id.clone()
         season
         episode
         caps
+        runtime_min
     }
     race(query, .Everything, DEADLINES)
 }
@@ -122,16 +128,18 @@ pub fn race_to_play(
     season: Option<u32>,
     episode: Option<u32>,
     caps: keeno.core.models.ClientCaps,
+    runtime_min: u32 = 0,
 ) -> RaceResult needs { keeno.net.HttpsClient, std.tasks.Tasks } {
     let query = Query {
         addons: addons.clone()
         torbox: torbox.clone()
-        local_candidates: local_candidates.clone()
+        local_candidates: with_bitrates(local_candidates, runtime_min)
         kind
         imdb_id: imdb_id.clone()
         season
         episode
         caps
+        runtime_min
     }
     race(query, .FirstPick, DEADLINES)
 }
@@ -167,16 +175,18 @@ pub fn SharedRaces.race_sources(
     episode: Option<u32>,
     caps: keeno.core.models.ClientCaps,
     era: u64 = 0,
+    runtime_min: u32 = 0,
 ) -> RaceResult needs { keeno.net.HttpsClient, std.tasks.Tasks } {
     let query = Query {
         addons: addons.clone()
         torbox: torbox.clone()
-        local_candidates: local_candidates.clone()
+        local_candidates: with_bitrates(local_candidates, runtime_min)
         kind
         imdb_id: imdb_id.clone()
         season
         episode
         caps
+        runtime_min
     }
     race_shared(races, query, .Everything, DEADLINES, era)
 }
@@ -194,16 +204,18 @@ pub fn SharedRaces.race_to_play(
     season: Option<u32>,
     episode: Option<u32>,
     caps: keeno.core.models.ClientCaps,
+    runtime_min: u32 = 0,
 ) -> RaceResult needs { keeno.net.HttpsClient, std.tasks.Tasks } {
     let query = Query {
         addons: addons.clone()
         torbox: torbox.clone()
-        local_candidates: local_candidates.clone()
+        local_candidates: with_bitrates(local_candidates, runtime_min)
         kind
         imdb_id: imdb_id.clone()
         season
         episode
         caps
+        runtime_min
     }
     race_shared(races, query, .FirstPick, DEADLINES)
 }
@@ -223,7 +235,7 @@ priv fn race_shared(races: SharedRaces, query: Query, goal: Goal, deadlines: Dea
 
 /// Equal for equal queries. A digest, because the query holds credentials.
 priv fn query_key(query: Query) -> str {
-    let parts: Vec<str> = ["${query.kind} ${query.imdb_id} ${query.season} ${query.episode} ${query.caps}"]
+    let parts: Vec<str> = ["${query.kind} ${query.imdb_id} ${query.season} ${query.episode} ${query.caps} ${query.runtime_min}"]
     for addon in query.addons { parts.push("$addon ${addon.manifest_url.expose()}") }
     if query.torbox is .Some(config) { parts.push("$config ${config.api_key.expose()}") }
     for stream in query.local_candidates { parts.push("$stream ${stream.url.expose()}") }
@@ -296,7 +308,7 @@ priv fn ask(events: std.sync.Channel<Event>, query: Query, slot: u64)
         if !stream.has_url() && stream.info_hash is .Some(hash) { hashes.push(hash.clone()) }
     }
     let checking = query.torbox.is_some() && !hashes.is_empty()
-    let _ = events.try_send(.Streams { slot, streams, checking })
+    let _ = events.try_send(.Streams { slot, streams: with_bitrates(streams, query.runtime_min), checking })
     if !checking { return }
     let .Some(torbox) = query.torbox else { return }
     let known = keeno.net.torbox.check_cached(torbox, hashes) catch {
@@ -307,6 +319,18 @@ priv fn ask(events: std.sync.Channel<Event>, query: Query, slot: u64)
     }
     let cached = [hash.clone() for hash in hashes if known.get_cloned_str(hash) == .Some(true)]
     let _ = events.try_send(.Cached { slot, hashes: cached })
+}
+
+/// `streams`, with the average bitrate of those that state their size and either no bitrate or less than
+/// half of that average. Some addons state the bitrate of the audio alone.
+priv fn with_bitrates(streams: Vec<keeno.net.stremio.ResolvedStream>, runtime_min: u32) -> Vec<keeno.net.stremio.ResolvedStream> {
+    let known = streams.clone()
+    for stream in mut known {
+        let average = keeno.core.ranker.average_kbps(stream.candidate.size_bytes, runtime_min)
+        // Also true if none is stated. Never true if the average is unknown.
+        if stream.candidate.bitrate_kbps.to_u64() * 2 < average.to_u64() { stream.candidate.bitrate_kbps = average }
+    }
+    known
 }
 
 priv fn record(mut slots: Vec<Slot>, move event: Event) {
@@ -339,7 +363,7 @@ priv enum Best {
     /// Nothing the client can start right now.
     Nothing
     Instant
-    /// Instant, as sharp as the client's screen, and neither filmed in a cinema nor without the language the client wants.
+    /// Instant, really as sharp as the client's screen, and neither filmed in a cinema nor without the language the client wants.
     FullQuality
 }
 
@@ -352,7 +376,7 @@ priv fn best_so_far(query: Query, slots: Vec<Slot>) -> Best {
     if !best.candidate.is_instant() { return .Nothing }
     // Either side may fill the screen: widescreen films lose height and 4:3 ones lose width.
     let fills = best.candidate.width >= query.caps.max_width || best.candidate.height >= query.caps.max_height
-    if fills && best.candidate.quality_tag != .Cam && best.candidate.audio_match(query.caps.preferred_audio_lang) != .Wrong { .FullQuality } else { .Instant }
+    if fills && !keeno.core.ranker.is_starved(best.candidate) && best.candidate.quality_tag != .Cam && best.candidate.audio_match(query.caps.preferred_audio_lang) != .Wrong { .FullQuality } else { .Instant }
 }
 
 /// `unanswered` is what to report for addons that were still working.
