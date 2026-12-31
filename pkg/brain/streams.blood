@@ -196,6 +196,7 @@ priv fn find_streams(config: Config, state: State, mut store: keeno.store.Store,
     let sources = stream_sources(mut store)?
     if wanted.imdb_id.is_empty() { sources.addons.clear() }
     let caps = client_caps(body.client_caps, wanted.language)
+    let runtime_min = runtime_of(mut store, body.media_id, title.episode_id)?
     let local = cached_streams(config, mut store, title)?
     let has_copy = local.any({ s => is_wanted_copy(s, caps) })
     for f in files { local.push(local_stream(f)) }
@@ -206,22 +207,22 @@ priv fn find_streams(config: Config, state: State, mut store: keeno.store.Store,
     if warm is .Some(_) || (body.fast && has_copy) {
         if warm is .Some(w) { local.append_cloned(w.streams) }
         // Only ranks them, since nobody is asked.
-        let ranked = state.races.race_to_play([], .None, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps)
+        let ranked = state.races.race_to_play([], .None, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps, runtime_min)
         if warm is .Some(w) { ranked.source_errors = w.source_errors.clone() }
         put_in_order(mut ranked.streams, body, caps)
         return Found { result: ranked, title, files, problems: sources.problems.clone(), since_ns: if warm is .Some(w) { w.since_ns } else { now } }
     }
     let result = if body.fast {
-        state.races.race_to_play(sources.addons, sources.torbox, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps)
+        state.races.race_to_play(sources.addons, sources.torbox, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps, runtime_min, era)
     } else {
-        state.races.race_sources(sources.addons, sources.torbox, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps, era, body.patient)
+        state.races.race_sources(sources.addons, sources.torbox, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps, era, runtime_min, body.patient)
     }
     // What a source said a moment ago still stands if it doesn't answer now.
     if !body.fast && !result.source_errors.is_empty() && find_warm(state.warmer, quick_key, now) is .Some(w) {
         let missed = [s.clone() for s in w.streams if result.source_errors.any({ e => e.addon_id == s.addon_id }) && !result.streams.any({ r => r.addon_id == s.addon_id })]
         if !missed.is_empty() {
             missed.append_cloned(result.streams)
-            result.streams = state.races.race_to_play([], .None, missed, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps).streams
+            result.streams = state.races.race_to_play([], .None, missed, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps, runtime_min).streams
         }
     }
     if !body.fast { keep_list(state.warmer, era, key, result, caps, now) }
@@ -307,6 +308,13 @@ priv fn title_wanted(mut store: keeno.store.Store, body: ResolveRequest, wanted:
     }
     if store.get_media(body.media_id)? is .Some(_) { title.media_id = .Some(body.media_id.clone()) }
     title
+}
+
+/// How many minutes the film or episode runs, or 0 if unknown. An episode that doesn't say is taken to run
+/// as long as its series says they do.
+priv fn runtime_of(mut store: keeno.store.Store, media_id: str, episode_id: Option<str>) -> u32 needs { std.sys.Fs } fails { keeno.store.Error } {
+    if episode_id is .Some(id) && store.get_episode(id)? is .Some(e) && small(e.runtime_min ?? 0) > 0 { return small(e.runtime_min ?? 0) }
+    if store.get_media(media_id)? is .Some(m) { small(m.runtime_min ?? 0) } else { 0 }
 }
 
 /// The library knows best. The request only fills its gaps, or stands alone for a title that isn't
