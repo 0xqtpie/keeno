@@ -45,6 +45,11 @@ keeno_https_request *keeno_https_start(int32_t method, const uint8_t *url, size_
 // Waits up to `slice_ms` and returns a `keeno_https_outcome`. Once it isn't PENDING it is final.
 int32_t keeno_https_wait(keeno_https_request *request, uint32_t slice_ms);
 
+// A descriptor to wait on without blocking in here: `kqueue` and `poll` report it as readable once the
+// request has settled. -1 if there is none, as for a request that settled at once. Closed some time
+// after the request is freed. Ask `keeno_https_wait` for the outcome.
+int32_t keeno_https_bell(const keeno_https_request *request);
+
 // The response. Zero unless the outcome is OK.
 uint16_t keeno_https_response_status(const keeno_https_request *request);
 uint64_t keeno_https_response_body_len(const keeno_https_request *request);
@@ -83,6 +88,10 @@ uint16_t keeno_https_stream_status(uint64_t id);
 // Waits up to `slice_ms` for bytes and moves up to `out_len` of them to `out`. Returns how many, 0 if
 // none came, or a negated outcome once all are read and no more will come.
 int64_t keeno_https_stream_read(uint64_t id, uint8_t *out, size_t out_len, uint32_t slice_ms);
+
+// Like `keeno_https_bell`: readable from the moment there is something new until one of the two
+// functions above finds nothing.
+int32_t keeno_https_stream_bell(uint64_t id);
 
 // Ends the stream and wakes its reader. What already arrived is dropped.
 void keeno_https_stream_stop(uint64_t id);

@@ -3,13 +3,40 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/event.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "keeno_https.h"
 
 #if !__has_feature(objc_arc)
 #error "compile with -fobjc-arc"
 #endif
+
+// A descriptor that `kqueue` and `poll` report as readable from `ring` until `silence`, so that a
+// caller can wait for it in its own way. -1 if there is none left.
+static int make_bell(void) {
+    int bell = kqueue();
+    struct kevent add;
+    EV_SET(&add, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    if (bell >= 0 && kevent(bell, &add, 1, NULL, 0, NULL) != 0) {
+        close(bell);
+        bell = -1;
+    }
+    return bell;
+}
+
+static void ring(int bell) {
+    struct kevent trigger;
+    EV_SET(&trigger, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+    if (bell >= 0) (void)kevent(bell, &trigger, 1, NULL, 0, NULL);
+}
+
+static void silence(int bell) {
+    struct kevent rung;
+    struct timespec now = {0, 0};
+    if (bell >= 0) (void)kevent(bell, NULL, 0, &rung, 1, &now);
+}
 
 // The delegate queue writes the response fields. The owning thread reads them only after `settled`
 // is signalled, and never after a timeout, so they need no lock.
@@ -24,6 +51,7 @@
     NSURLSessionDataTask *_task;
 
     // Set before the task starts.
+    int _bell; // rings when the request has settled, or a stream has news
     dispatch_semaphore_t _settled;
     uint64_t _max_bytes;
     BOOL _follow_redirects;
@@ -35,6 +63,16 @@
     NSMutableData *_body;
     NSData *_location;
     BOOL _left_origin;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) _bell = -1;
+    return self;
+}
+
+// Not before the task has completed, because it holds its delegate until then.
+- (void)dealloc {
+    if (_bell >= 0) close(_bell);
 }
 
 static BOOL is_http(NSURL *url) {
@@ -128,6 +166,7 @@ static BOOL is_public_header(NSString *name) {
         else _result = KEENO_HTTPS_OK;
     }
     dispatch_semaphore_signal(_settled);
+    ring(_bell);
 }
 
 @end
@@ -160,11 +199,17 @@ static BOOL is_public_header(NSString *name) {
     pthread_mutex_destroy(&_mu);
 }
 
+// Tells whoever waits. Call with `_mu` held.
+- (void)tellNews {
+    pthread_cond_broadcast(&_news);
+    ring(_bell);
+}
+
 // The first reason stays.
 - (void)endWith:(keeno_https_outcome)reason {
     pthread_mutex_lock(&_mu);
     if (_end == KEENO_HTTPS_PENDING) _end = reason;
-    pthread_cond_broadcast(&_news);
+    [self tellNews];
     pthread_mutex_unlock(&_mu);
 }
 
@@ -178,7 +223,7 @@ static BOOL is_public_header(NSString *name) {
         _status = (uint16_t)((NSHTTPURLResponse *)response).statusCode;
         _has_head = YES;
     }
-    pthread_cond_broadcast(&_news);
+    [self tellNews];
     pthread_mutex_unlock(&_mu);
     completionHandler(is_answer ? NSURLSessionResponseAllow : NSURLSessionResponseCancel);
 }
@@ -190,7 +235,7 @@ static BOOL is_public_header(NSString *name) {
     BOOL too_much = _end == KEENO_HTTPS_PENDING && data.length > _max_waiting - _waiting.length;
     if (too_much) _end = KEENO_HTTPS_BODY_TOO_LARGE;
     if (_end == KEENO_HTTPS_PENDING) [_waiting appendData:data];
-    pthread_cond_broadcast(&_news);
+    [self tellNews];
     pthread_mutex_unlock(&_mu);
     if (too_much) [task cancel];
 }
@@ -340,6 +385,7 @@ keeno_https_request *keeno_https_start(int32_t method, const uint8_t *url, size_
             request->_follow_redirects = follow_redirects != 0;
             request->_body = [NSMutableData data];
             request->_settled = dispatch_semaphore_create(0);
+            request->_bell = make_bell();
             request->_deadline_ns = now_ns() + (uint64_t)timeout_ms * NSEC_PER_MSEC;
             request->_task = [shared_session(is_slow ? SESSION_SLOW : SESSION_QUICK) dataTaskWithRequest:message];
             request->_task.delegate = request;
@@ -367,6 +413,8 @@ int32_t keeno_https_wait(keeno_https_request *handle, uint32_t slice_ms) {
         return request->_outcome;
     }
 }
+
+int32_t keeno_https_bell(const keeno_https_request *handle) { return borrow(handle)->_bell; }
 
 uint16_t keeno_https_response_status(const keeno_https_request *handle) {
     KeenoHttpsRequest *request = borrow(handle);
@@ -438,6 +486,7 @@ uint64_t keeno_https_stream_open(const uint8_t *url, size_t url_len, const uint8
             stream->_headers = fields;
             stream->_follow_redirects = YES;
             stream->_max_waiting = max_waiting;
+            stream->_bell = make_bell();
             stream->_task = [shared_session(SESSION_STREAMS) dataTaskWithRequest:message];
             stream->_task.delegate = stream;
         }
@@ -461,6 +510,13 @@ static BOOL wait_for_news(KeenoHttpsStream *stream, uint64_t deadline_ns) {
     return YES;
 }
 
+int32_t keeno_https_stream_bell(uint64_t id) {
+    @autoreleasepool {
+        KeenoHttpsStream *stream = find_stream(id, NO);
+        return stream ? stream->_bell : -1;
+    }
+}
+
 int32_t keeno_https_stream_wait_head(uint64_t id, uint32_t slice_ms) {
     @autoreleasepool {
         KeenoHttpsStream *stream = find_stream(id, NO);
@@ -470,6 +526,7 @@ int32_t keeno_https_stream_wait_head(uint64_t id, uint32_t slice_ms) {
         while (!stream->_has_head && stream->_end == KEENO_HTTPS_PENDING && wait_for_news(stream, deadline)) {}
         // An answer that is already over is still an answer, unless we stopped it.
         int32_t outcome = stream->_has_head ? KEENO_HTTPS_OK : (int32_t)stream->_end;
+        if (outcome == KEENO_HTTPS_PENDING) silence(stream->_bell);
         pthread_mutex_unlock(&stream->_mu);
         return outcome;
     }
@@ -500,6 +557,7 @@ int64_t keeno_https_stream_read(uint64_t id, uint8_t *out, size_t out_len, uint3
             [stream->_waiting replaceBytesInRange:NSMakeRange(0, len) withBytes:NULL length:0];
         } else if (stream->_waiting.length == 0) {
             result = -(int64_t)stream->_end;
+            if (result == 0) silence(stream->_bell);
         }
         pthread_mutex_unlock(&stream->_mu);
         return result;
@@ -512,7 +570,7 @@ static void stop_stream(KeenoHttpsStream *stream) {
     stream->_end = KEENO_HTTPS_ENDED;
     stream->_has_head = NO;
     stream->_waiting.length = 0;
-    pthread_cond_broadcast(&stream->_news);
+    [stream tellNews];
     pthread_mutex_unlock(&stream->_mu);
     [stream->_task cancel];
 }
