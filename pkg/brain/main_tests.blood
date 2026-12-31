@@ -14,11 +14,12 @@ test "arguments pick a command" {
     assert parse_args(["serve", "--host", "0.0.0.0", "--port", "9000", "--data-dir", "/tmp/k"])
         == .Serve(ServeOptions { host: "0.0.0.0", port: 9000, data_dir: .Some("/tmp/k") })
     assert parse_args(["serve", "--cache-gb", "0"]) == .Serve(ServeOptions { data_dir: .None, cache_gb: 0 })
-    assert parse_args(["--help"]) is .Help(text) && text.contains("--data-dir")
+    assert parse_args(["serve", "--cache-dir", "/Volumes/Films//Keeno/"]) == .Serve(ServeOptions { data_dir: .None, cache_dir: .Some("/Volumes/Films/Keeno") })
+    assert parse_args(["--help"]) is .Help(text) && text.contains("--data-dir") && text.contains("--cache-dir")
 }
 
 test "a command line that makes no sense is refused" {
-    let cases: Vec<Vec<str>> = [["--verison"], ["--version", "extra"], ["serve", "extra"], ["--port", "70000"], ["--port"], ["--host", "example.com"], ["--cache-gb", "-1"], ["--cache-gb", "18446744073709551615"]]
+    let cases: Vec<Vec<str>> = [["--verison"], ["--version", "extra"], ["serve", "extra"], ["--port", "70000"], ["--port"], ["--host", "example.com"], ["--cache-gb", "-1"], ["--cache-gb", "18446744073709551615"], ["--cache-dir", "films"], ["--cache-dir", "/a/../b"], ["--cache-dir", ""], ["--cache-dir"]]
     for args in cases { assert parse_args(args) is .Invalid(_) }
 }
 
@@ -54,6 +55,42 @@ test "serve prepares its folder, says where it listens, and stops on SIGTERM" {
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         assert std.sys.Fs.exists(std.path.join(dir, "art"))?
         assert std.sys.Fs.exists(keeno.store.db_path(dir))?
+    }
+}
+
+/// The folder for films that a daemon started with `cache_dir` uses, and what it complained about.
+priv fn started_with(dir: str, cache_dir: Option<str>) -> (str, str) needs { Offline, keeno.net.HttpsClient, std.tasks.Tasks } fails { StartError, std.sys.IoError, keeno.store.Error, std.Malformed } {
+    let signals = std.sys.Signals.open([.Term])?
+    defer { signals.close() ?? () }
+    std.sys.Signals.Test.inject(.Term)
+    serve(ServeOptions { port: 0, data_dir: .Some(dir.clone()), cache_dir: cache_dir.clone() }, signals)?
+    let store = keeno.store.Store.open(keeno.store.db_path(dir))?
+    defer keeno.store.Store.close(move store)
+    (keeno.brain.ssd_cache.folder_in_use(mut store, dir)?, std.sys.Stdio.Capture.stderr_text()?)
+}
+
+test "--cache-dir holds for as long as the daemon is started with it" {
+    provide { std.tasks.PoolTasks, keeno.net.FakeHttps([]), Offline } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-serve")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let films = temp.join("films")?
+        assert started_with(temp.path(), .Some(films.clone()))? == (films.clone(), "") && std.sys.Fs.exists(films)?
+        assert started_with(temp.path(), .None)? == (temp.join("cache")?, "")
+        // A drive that isn't plugged in is no reason not to start.
+        let (dir, said) = started_with(temp.path(), .Some("/Volumes/keeno-no-such-drive/films"))?
+        assert dir == "/Volumes/keeno-no-such-drive/films" && said.contains("can't write to /Volumes/keeno-no-such-drive/films")
+    }
+}
+
+test "the build is known only by a short word" {
+    provide { Offline } {
+        assert build_commit() == "unknown"
+        for (given, build) in [("7605985", "7605985"), ("v1.0-3_dirty", "v1.0-3_dirty"), ("a b", "unknown"), ("x\"y", "unknown")] {
+            std.sys.Env.Test.set("KEENO_BUILD_COMMIT", given)
+            assert build_commit() == build
+        }
+        std.sys.Env.Test.set("KEENO_BUILD_COMMIT", "a".repeat(65))
+        assert build_commit() == "unknown"
     }
 }
 

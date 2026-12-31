@@ -29,6 +29,8 @@ pub struct Config {
     pub lan_pairing_enabled: bool = false
     /// Whether requests from this machine never need one. Off only in tests, whose requests all come from here.
     pub trusts_this_machine: bool = true
+    /// The commit this was built from, for telling two builds apart.
+    pub build_commit: str = "unknown"
 }
 
 /// What requests running at the same time share. Make one for the whole daemon. Not marked `linear`,
@@ -118,17 +120,17 @@ priv fn missing(what: str) -> Refusal { Refusal { status: 404, message: "no such
 @derive(Copy, std.Eq, std.Show)
 pub enum Route {
     Health, ListProfiles, CreateProfile, UpdateProfile, AddMember, Home, Media, ResolveStreams, WatchProgress
-    ListChannels, CreateChannel, NextEpisode, ListSources, SaveSource, SyncSources, Art, Events
+    ListChannels, CreateChannel, NextEpisode, ListSources, SaveSource, DeleteSource, ImportSources, SyncSources, Art, Events
     ListLiveChannels, Throw, CreateRoom, GetRoom, Swipe, MatchSocket, StartHls, HlsFile, StopHls, Pwa
     PlayStream, PrewarmStreams, ListCache, AddToCache, DeleteCached, DeleteChannel, Library, Search, Discover, Skips
-    AskToPair, PairStatus, ApproveDevice, DenyDevice, ListDevices, RevokeDevice
+    AskToPair, PairStatus, ApproveDevice, DenyDevice, ListDevices, RevokeDevice, GetSettings, SaveSettings, MeasureAspect
 }
 
 /// Whether a route only looks things up, so that it can do without the slower open that writing needs.
 /// SQLite refuses a write from any of these. `Media`, `Throw` and `Skips` write through a store of their own.
 priv fn Route.only_reads(route: Route) -> bool {
     route is .Health | .ListProfiles | .Home | .Search | .Discover | .Media | .Library | .ListChannels | .ListSources | .ListCache
-        | .ListLiveChannels | .PrewarmStreams | .Throw | .CreateRoom | .Skips | .ListDevices
+        | .ListLiveChannels | .PrewarmStreams | .Throw | .CreateRoom | .Skips | .ListDevices | .GetSettings
 }
 
 /// Every route with its method and path. A route's id is its position here.
@@ -143,6 +145,7 @@ pub fn routes() -> Vec<(http.Method, str, Route)> {
         (.Get, "/api/v1/search", .Search)
         (.Get, "/api/v1/discover", .Discover)
         (.Get, "/api/v1/media/{id}", .Media)
+        (.Post, "/api/v1/media/{id}/aspect", .MeasureAspect)
         (.Get, "/api/v1/skip/{media_id}", .Skips)
         (.Post, "/api/v1/streams/resolve", .ResolveStreams)
         (.Get, "/api/v1/streams/play/{token}", .PlayStream)
@@ -161,6 +164,12 @@ pub fn routes() -> Vec<(http.Method, str, Route)> {
         (.Get, "/api/v1/sources", .ListSources)
         (.Post, "/api/v1/sources", .SaveSource)
         (.Post, "/api/v1/sources/sync", .SyncSources)
+        (.Post, "/api/v1/sources/import", .ImportSources)
+        (.Delete, "/api/v1/sources/{id}", .DeleteSource)
+        (.Post, "/api/v1/sources/{id}/delete", .DeleteSource)
+        (.Get, "/api/v1/settings", .GetSettings)
+        (.Put, "/api/v1/settings", .SaveSettings)
+        (.Post, "/api/v1/settings", .SaveSettings)
         (.Get, "/api/v1/art/{media_id}/{variant}", .Art)
         (.Get, "/api/v1/events", .Events)
         (.Get, "/api/v1/live/channels", .ListLiveChannels)
@@ -244,11 +253,16 @@ priv fn answer(config: Config, state: State, route: Route, req: http.Request) ->
             .DeleteChannel => delete_channel(mut store, req)?
             .WatchProgress => save_progress(mut store, req)?
             .ListChannels => list_channels(mut store, req)?
-            .CreateChannel => save_channel(mut store, req)?
+            .CreateChannel => save_channel(config, state, mut store, req)?
             .NextEpisode => next_episode(state, mut store, req)?
             .ListSources => list_sources(mut store)?
             .SaveSource => save_source(state, mut store, req)?
+            .DeleteSource => delete_source(state, mut store, req)?
+            .ImportSources => import_sources(state, mut store, req)?
             .SyncSources => sync_sources(config, state, mut store, req)?
+            .GetSettings => get_settings(config, mut store)?
+            .SaveSettings => save_settings(config, state, mut store, req)?
+            .MeasureAspect => measure_aspect(mut store, req)?
             .ListLiveChannels => list_live_channels(config, state, mut store)?
             .Throw => throw_to_player(config, state, mut store, req)?
             .CreateRoom => create_room(state, mut store, req)?
@@ -354,7 +368,14 @@ priv fn find_profile(mut store: keeno.store.Store, id: str) -> keeno.store.Profi
 // ---------------------------------------------------------------- health
 
 @derive(std.Json)
-priv struct Health { status: str, version: str, uptime_sec: u64, ssd_cache_bytes: i64 }
+priv struct Health {
+    status: str
+    version: str
+    uptime_sec: u64
+    ssd_cache_bytes: i64
+    /// A commit, or `unknown`.
+    build_commit: str = "unknown"
+}
 
 priv fn get_health(config: Config, mut store: keeno.store.Store) -> http.Response needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
     let now = std.sys.Clock.now()
@@ -364,6 +385,7 @@ priv fn get_health(config: Config, mut store: keeno.store.Store) -> http.Respons
         version: keeno.core.version()
         uptime_sec: up_ns / 1_000_000_000
         ssd_cache_bytes: store.total_cache_bytes()?
+        build_commit: config.build_commit.clone()
     })
 }
 
@@ -598,6 +620,27 @@ priv fn save_progress(mut store: keeno.store.Store, req: http.Request) -> http.R
         }))
     }
     http.Response.json(200, ProgressReply { applied: recorded.applied, progress: progress_view(now_stored) })
+}
+
+// ---------------------------------------------------------------- the shape of the picture
+
+/// Width over height of the picture itself, without black bars, as a player saw it.
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MeasuredAspect { aspect: f64 }
+
+@derive(std.Json)
+priv struct AspectReply { media_id: str, aspect_ratio: f64, aspect_measured: bool }
+
+/// Notes the shape a player measured. From then on it counts for more than what TMDb says.
+priv fn measure_aspect(mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let aspect = read_json<MeasuredAspect>(req)?.aspect
+    if !std.f64.is_finite(aspect) || aspect <= 0.0 { fail bad("`aspect` is width over height, such as 2.39") }
+    let media = known_title(mut store, path_param(req, 0)?)? ?? fail missing("title")
+    // Between a phone held upright and wider than any film.
+    let thousandths = std.f64.round(std.f64.clamp(aspect, 0.5, 4.0) * 1_000.0).to_i64()
+    if !store.set_measured_aspect(media.id, thousandths)? { fail missing("title") }
+    http.Response.json(200, AspectReply { media_id: media.id.clone(), aspect_ratio: thousandths.to_f64() / 1_000.0, aspect_measured: true })
 }
 
 // ---------------------------------------------------------------- artwork
