@@ -512,6 +512,37 @@ test "a channel mixes films with shows, and no film comes twice before the rest 
     }
 }
 
+/// Somebody for a channel to belong to.
+priv fn new_owner(mut store: keeno.store.Store) -> str needs { std.sys.Fs } fails { keeno.store.Error } {
+    store.upsert_profile(keeno.store.Profile { id: "ada", name: "Ada", kind: .Solo, letterboxd_handle: .None, avatar_color: "#c8a45c", created_at: 1 })?
+    "ada"
+}
+
+test "the shuffle knows a film from a special, though neither is in a season" {
+    provide { Bench } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m10")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+        defer keeno.store.Store.close(move store)
+        store.upsert_episode(keeno.store.Episode { season: 0, ..episode("sf-special", 1) })?
+        let shows: Vec<ShowView> = [ShowView { series_id: "seinfeld" }, ShowView { series_id: "heat", kind: .Some("movie") }, ShowView { series_id: "mood", kind: .Some("movie") }]
+        let choice = playables(mut store, shows)?
+        let films = [p.entry.episode_id.clone() for p in choice if p.entry.is_movie]
+        assert films == ["heat", "mood"]
+        for p in choice { assert p.entry.is_movie == p.episode.is_none() && (!p.entry.is_movie || (p.entry.season == 0 && p.entry.episode == 0 && p.entry.series_id == p.entry.episode_id)) }
+        assert choice.any({ p => p.entry.episode_id == "sf-special" && p.entry.season == 0 && !p.entry.is_movie })
+
+        let weights = [keeno.core.shuffle.ShowWeight { series_id: s.series_id.clone(), weight: s.weight, allowed_seasons: [], blocked_seasons: [] } for s in shows]
+        store.upsert_channel(keeno.store.Channel {
+            id: "c", profile_id: new_owner(mut store)?, name: "Evening", shows_json: "[]", season_filters_json: "[]", audio_preset: .Flat, sleep_min: .None, created_at: 1
+        })?
+        let seen: Set<str> = []
+        for pick in advance(mut store, "c", weights, choice, 40)? { seen.insert(pick.episode_id.clone() ?? pick.media_id.clone()) }
+        assert seen.len() == 5 && !seen.contains("sf-special") && seen.contains("heat") && seen.contains("mood")
+    }
+}
+
 test "a channel from before films were taken reads as one of series" {
     let old = keeno.store.Channel {
         id: "c", profile_id: "p", name: "Old", shows_json: "[{\"series_id\":\"seinfeld\",\"weight\":3}]", season_filters_json: "[]", audio_preset: .Flat, sleep_min: .None, created_at: 1

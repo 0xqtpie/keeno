@@ -44,7 +44,7 @@ cleanup() {
   rm -rf -- "$tmp"
 }
 trap cleanup EXIT
-unset KEENO_BRAIN_URL KEENO_DATA_DIR VK_DRIVER_FILES TMDB_BEARER_TOKEN
+unset KEENO_BRAIN_URL KEENO_BUILD_COMMIT KEENO_DATA_DIR VK_DRIVER_FILES TMDB_BEARER_TOKEN
 
 # Each group of checks runs in the background and writes a report of its own.
 ok() { printf 'ok   - %s\n' "$1"; }
@@ -60,6 +60,14 @@ same() { [ "$1" = "$2" ] || { printf 'expected: %s\n     got: %s\n' "$2" "$1"; r
 # ------------------------------------------------------------------ the app
 
 plist_says() { same "$(plutil -extract "$2" raw -o - "$1/Contents/Info.plist")" "$3"; }
+
+# The same commit in both places, and one that git knows. A given app may be from an earlier one.
+knows_its_commit() { # knows_its_commit APP
+  local commit
+  commit=$(plutil -extract KeenoBuildCommit raw -o - "$1/Contents/Info.plist") || return 1
+  grep -qx "KEENO_BUILD_COMMIT='$commit'" "$1/Contents/MacOS/Keeno" || { echo "the launcher doesn't say $commit"; return 1; }
+  [ "$commit" != unknown ] && git rev-parse --verify --quiet "$commit^{commit}"
+}
 
 icon_is_whole() {
   local set="$tmp/$2.iconset"
@@ -126,6 +134,7 @@ inspect() { # inspect MODE
     NSRequiresAquaSystemAppearance=false; do
     check "$1: $pair" plist_says "$app" "${pair%%=*}" "${pair#*=}"
   done
+  check "$1: knows its commit" knows_its_commit "$app"
   check "$1: signature holds" codesign --verify --deep --strict "$app"
   check "$1: icon has every size" icon_is_whole "$app" "$1"
   check "$1: no broken links" links_hold "$app" "$1"
@@ -152,6 +161,7 @@ EOF
   cat >"$s/Keeno.app/Contents/Helpers/keeno-brain" <<EOF
 #!/bin/sh
 echo "\$*" >>"$s/brain"
+printf '%s' "\$KEENO_BUILD_COMMIT" >"$s/brain-commit"
 echo listening
 [ ! -e "$s/broken" ] || exit 1
 touch "$s/healthy"
@@ -159,6 +169,7 @@ EOF
   cat >"$s/Keeno.app/Contents/MacOS/keeno-mac-bin" <<EOF
 #!/bin/sh
 printf '%s' "\$VK_DRIVER_FILES" >"$s/driver"
+printf '%s' "\$KEENO_BUILD_COMMIT" >"$s/app-commit"
 printf '[%s]' "\$@" >"$s/app"
 EOF
   chmod +x "$s"/bin/* "$s"/Keeno.app/Contents/*/*
@@ -171,6 +182,13 @@ starts_a_brain() {
   launch --art-dir "a b" || return 1
   opened_with '[--art-dir][a b]' && same "$(cat "$s/brain")" "serve --host 127.0.0.1 --port 7878" &&
     same "$(cat "$s/home/Library/Logs/Keeno/brain.log")" listening
+}
+tells_both_the_commit() {
+  local commit
+  commit=$(plutil -extract KeenoBuildCommit raw -o - "$tmp/linked/Keeno.app/Contents/Info.plist") || return 1
+  stage commit
+  # As when an older Keeno opens the one that replaced it.
+  KEENO_BUILD_COMMIT=0ld0ld0 launch && same "$(cat "$s/brain-commit")" "$commit" && same "$(cat "$s/app-commit")" "$commit"
 }
 leaves_a_running_brain() { stage running; touch "$s/healthy"; launch && opened_with '[]' && [ ! -e "$s/brain" ]; }
 leaves_it_to_launchd() { stage agent; touch "$s/agent"; launch && opened_with '[]' && [ ! -e "$s/brain" ]; }
@@ -214,7 +232,8 @@ runs_the_real_brain() {
   # Two launches, one brain, which outlives both and belongs to launchd.
   pid=$found
   same "$(printf '%s\n' "$found" | wc -l | tr -d ' ')" 1 && same "$(ps -o ppid= -p "$pid" | tr -d ' ')" 1 || return 1
-  curl -fs -m 5 "http://127.0.0.1:$port/api/v1/health" | grep '"status":"ok"' || return 1
+  curl -fs -m 5 "http://127.0.0.1:$port/api/v1/health" >"$s/health" && grep '"status":"ok"' "$s/health" || return 1
+  grep "\"build_commit\":\"$(plutil -extract KeenoBuildCommit raw -o - "$tmp/linked/Keeno.app/Contents/Info.plist")\"" "$s/health" || { cat "$s/health"; return 1; }
   [ -f "$s/home/Library/Application Support/Keeno/keeno.db" ] || return 1
   kill "$pid"
   for try in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.2; done
@@ -224,6 +243,7 @@ runs_the_real_brain() {
 
 try_launcher() {
   check "launcher: starts a brain if none answers" starts_a_brain
+  check "launcher: tells the brain and the app their commit" tells_both_the_commit
   check "launcher: leaves a running brain alone" leaves_a_running_brain
   check "launcher: leaves the brain to launchd" leaves_it_to_launchd
   check "launcher: opens even if the brain can't start" opens_without_a_brain
@@ -245,7 +265,7 @@ refuses_a_stranger() {
   ! "$build" --link-homebrew --use-existing-out --bin-dir "$bins" --out "$tmp/stranger" &&
     same "$(cat "$tmp/stranger/Keeno.app/file")" mine && same "$(ls -A "$tmp/stranger")" Keeno.app
 }
-refuses_nonsense() { ! "$build" --nonsense && ! "$build" --out && ! "$build" --use-existing-out --bin-dir "$tmp/none" --out "$tmp/none"; }
+refuses_nonsense() { ! KEENO_BUILD_COMMIT="a'b" "$build" --link-homebrew --use-existing-out --bin-dir "$bins" --out "$tmp/none" && ! "$build" --nonsense && ! "$build" --out && ! "$build" --use-existing-out --bin-dir "$tmp/none" --out "$tmp/none"; }
 
 # --------------------------------------------------------------------- main
 
@@ -282,7 +302,7 @@ cat "$tmp"/report.[1-5]
 
 passed=$(cat "$tmp"/report.[1-5] | grep -c '^ok ' || true)
 failed=$(cat "$tmp"/report.[1-5] | grep -c '^FAIL ' || true)
-if [ "$render" = 1 ]; then expected=38; else expected=36; echo "skip - the 2 checks that draw"; fi
+if [ "$render" = 1 ]; then expected=41; else expected=39; echo "skip - the 2 checks that draw"; fi
 echo "$passed passed, $failed failed"
 # The count catches a group that died before its last check.
 [ "$failed" = 0 ] && [ "$passed" = "$expected" ]
