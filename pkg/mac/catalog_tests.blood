@@ -258,7 +258,7 @@ test "a series lists its seasons, and opens at the one under way" {
 /// The episodes whose versions the brain was asked for, slowly or to play at once.
 priv fn sought(mut s: AppState, at_once: bool) -> Vec<str> {
     let out: Vec<str> = []
-    for a in questions(mut s) { if a is .Streams { episode_id, quick, .. } && quick == at_once { out.push((episode_id ?? "").clone()) } }
+    for a in questions(mut s) { if a is .Streams { episode_id, quick, first: false, .. } && quick == at_once { out.push((episode_id ?? "").clone()) } }
     out
 }
 
@@ -335,7 +335,7 @@ test "the brain hears what this screen can show, the same for warming up and for
             _ => {}
         }
     }
-    assert warmed == 1 && asked == 2
+    assert warmed == 1 && asked == 3
 
     let sent = std.sync.Channel.unbounded<str>()
     defer std.sync.Channel.release(move sent)
@@ -355,7 +355,9 @@ test "the chosen episode is the one that plays" {
     let first = s.dossier_gen
     let _ = act(mut s, [.PickEpisode { id: "s1:s1e2" }, .PickEpisode { id: "s1:s1e2" }, .PickEpisode { id: "nothing" }])
     let asks = questions(mut s)
-    assert asks.len() == 2 && asks[1] is .Streams { media_id, episode_id, quick, .. } && media_id == "s1" && episode_id == .Some("s1:s1e2") && !quick
+    // Each is looked up twice at the same time: for the first row, and for the list.
+    assert asks.len() == 4 && asks[2] is .Streams { first: true, quick: true, episode_id: want, .. } && want == .Some("s1:s1e2")
+    assert asks[3] is .Streams { media_id, episode_id, quick, .. } && media_id == "s1" && episode_id == .Some("s1:s1e2") && !quick
     // The first one's answers are late.
     let _ = act(mut s, [versions("s1:s1e1", ["old"], false, first), .Brain { reply: .Failed { topic: .Streams, reason: "Slow.", gen: first } }])
     assert sheet(s)?.streams.is_empty() && sheet(s)?.seeking_streams && sheet(s)?.problem.is_empty()
@@ -644,13 +646,17 @@ priv const NEVER: i64 = 60_000
 priv struct Due { at: i64, msg: AppMsg }
 
 /// What the brain makes of the answers of `sources`, and when, as `keeno.net.racer` does: with `quick` it
-/// ends at the first stream that nothing could beat but for the finer points.
+/// ends at the first stream that nothing could beat but for the finer points, or 350 ms after the first good
+/// one. Without, slow sources get 8 s.
 priv fn raced(sources: Vec<Source>, caps: keeno.core.models.ClientCaps, quick: bool) -> (i64, Vec<keeno.core.models.RankedStream>) {
     let heard: Vec<keeno.core.models.StreamCandidate> = []
     let times = [x.at for x in sources if x.at < NEVER]
-    times.push(2_500)
+    let soft = if quick { 2_500i64 } else { 8_000 }
+    times.push(soft)
     times.push(12_000)
+    if quick { times.append_cloned([x.at + 350 for x in sources if x.at < NEVER]) }
     times.sort()
+    let good_since = NEVER
     for t in times {
         heard = []
         for x in sources { if x.at <= t { heard.append_cloned(x.has) } }
@@ -658,8 +664,10 @@ priv fn raced(sources: Vec<Source>, caps: keeno.core.models.ClientCaps, quick: b
         let all = !sources.any({ x => x.at > t })
         let best = keeno.core.ranker.pick_best(heard, caps)
         let instant = best is .Some(b) && b.candidate.is_instant()
-        let full = best is .Some(b) && instant && b.candidate.width >= 3840 && b.candidate.quality_tag != .Cam && b.candidate.audio_match(caps.preferred_audio_lang) != .Wrong
-        if all || t >= 12_000 || (t >= 2_500 && instant) || (quick && full) { return (t, ranked) }
+        let good = best is .Some(b) && instant && b.candidate.quality_tag != .Cam && b.candidate.audio_match(caps.preferred_audio_lang) != .Wrong
+        let full = good && best is .Some(b) && b.candidate.width >= 3840
+        if good && good_since == NEVER { good_since = t }
+        if all || t >= 12_000 || (t >= soft && instant) || (quick && (full || t >= good_since + 350)) { return (t, ranked) }
     }
     (12_000, [])
 }
@@ -694,6 +702,9 @@ priv fn draw_version(mut t: std.Tape, id: str, kind: keeno.core.models.SourceKin
     }
 }
 
+/// The version Play would start in the open dossier.
+priv fn row_of(s: AppState) -> Option<StreamOption> { if s.dossier is .Some(d) { d.streams.get_cloned(d.selected) } else { .None } }
+
 priv fn voiced(o: StreamOption, wanted: str) -> bool { o.multi_audio || o.languages.is_empty() || o.languages.contains(wanted) }
 
 /// Runs one input at `now`, and puts the timers it sets with what is `due`.
@@ -704,8 +715,8 @@ priv fn step(mut s: AppState, mut due: Vec<Due>, now: i64, msg: AppMsg) {
 }
 
 /// One evening by chance: a film's dossier, Play pressed at any moment, and sources that answer at any
-/// other, with anything, or never. Returns what went wrong compared with main, where Play had to wait
-/// for the list and took its best.
+/// other, with anything, or never. The first row may be there before the list is, and Play then means that
+/// version. Returns what went wrong compared with main, where Play had to wait for the list and took its best.
 priv fn evening(mut t: std.Tape) -> str {
     let japanese = t.pick(3) == 0
     // The card may lack the language, and the brain as well: then it takes the film for English.
@@ -745,6 +756,11 @@ priv fn evening(mut t: std.Tape) -> str {
     let quick_at = press_at + if warm || (!copy.is_empty() && quick.len() > 0 && quick[0].source == SSD_SOURCE && quick[0].playable) { 5 } else { took }
     let quick_fails = t.pick(10) == 0
 
+    // The first row: another race of the kind, as soon as the dossier is open.
+    let (first_at, row) = raced([x.clone() for x in whole if !warm || t.bool()], caps, true)
+    let first_row = answered(row, "")
+    let row_fails = t.pick(10) == 0
+
     let left_at = if t.pick(5) == 0 { press_at + t.pick(3_000).to_i64() } else { NEVER * 2 }
     let due: Vec<Due> = []
     step(mut s, mut due, 0, .OpenFilm { id: "m1" })
@@ -753,6 +769,7 @@ priv fn evening(mut t: std.Tape) -> str {
     let details_fail = t.pick(8) == 0
     if details_at < NEVER { due.push(Due { at: details_at, msg: if details_fail { .Brain { reply: .Failed { topic: .Media, reason: "The brain is busy.", gen: s.dossier_gen } } } else { details(s, own) } }) }
     due.push(Due { at: list_at, msg: if list_fails { .Brain { reply: .Failed { topic: .Streams, reason: "The brain is busy.", gen: s.dossier_gen } } } else { film_versions(s, false, listed) } })
+    due.push(Due { at: if warm { 5 } else { first_at }, msg: .Brain { reply: if row_fails { BrainReply.Failed { topic: .FirstStreams, reason: "The brain is busy.", gen: s.dossier_gen } } else { BrainReply.Streams { media_id: "m1", episode_id: .None, streams: first_row.clone(), quick: true, gen: s.dossier_gen, first: true } } } })
     due.push(Due { at: press_at, msg: .PlaySelected })
     for _ in 0..t.pick(3) { due.push(Due { at: press_at + t.pick(2_000).to_i64(), msg: .PlaySelected }) }
     due.push(Due { at: left_at, msg: if t.bool() { .Back } else { .OpenFilm { id: "m2" } } })
@@ -760,6 +777,8 @@ priv fn evening(mut t: std.Tape) -> str {
 
     let asked: u64 = 0
     let played: Vec<(i64, StreamOption)> = []
+    // What the row said when the film started, and whether Play was pressed while it did.
+    let under: (Option<StreamOption>, bool) = (.None, false)
     let said = ""
     while !due.is_empty() {
         let next: u64 = 0
@@ -769,18 +788,23 @@ priv fn evening(mut t: std.Tape) -> str {
         let _ = try due.remove(next)
         // Once the film is on, or the dossier left, Play isn't pressed here any more.
         if msg is .PlaySelected && (!played.is_empty() || now > left_at) { continue }
+        let before = row_of(s)
+        let gen = s.dossier_gen
         step(mut s, mut due, now, msg)
+        if before is .Some(b) && s.dossier is .Some(_) && gen == s.dossier_gen && row_of(s) != .Some(b.clone()) { return "the first row changed" }
         if !s.notice.is_empty() { said = s.notice.clone() }
         for e in std.mem.take(mut s.outbox) {
             match e {
                 .Play { film: f } => {
                     let all = quick.clone()
                     all.append_cloned(listed)
+                    all.append_cloned(first_row)
+                    under = if msg is .PlaySelected && before.is_some() { (before.clone(), true) } else { (row_of(s), false) }
                     let .Some(o) = all.find({ o => f.path.ends_with("/${o.token}") }) else { return "played what nobody offered: ${f.path}" }
                     played.push((now, o))
                 }
                 .Ask { ask } => {
-                    if ask is .Streams { quick: true, gen, .. } {
+                    if ask is .Streams { quick: true, first: false, gen, .. } {
                         asked += 1
                         let reply: AppMsg = if quick_fails { .Brain { reply: .Failed { topic: .Resolve, reason: "The brain is busy.", gen } } } else { film_versions(s, true, quick) }
                         due.push(Due { at: now + quick_at - press_at, msg: reply })
@@ -796,6 +820,8 @@ priv fn evening(mut t: std.Tape) -> str {
     t.show("pressed at", press_at)
     t.show("quick at", quick_at)
     t.show("quick", quick)
+    t.show("first row at", first_at)
+    t.show("first row", first_row)
     t.show("left at", left_at)
     t.show("played", played)
 
@@ -808,6 +834,10 @@ priv fn evening(mut t: std.Tape) -> str {
         return if said.is_empty() || said.starts_with("Still looking") { "ended without a word" } else { "" }
     }
     if at > left_at { return "played after its dossier was left" }
+    // Whoever sees a version and presses Play gets that one, at once.
+    if under.1 && under.0 is .Some(b) { return if b == o { "" } else { "not what the row said" } }
+    // Pressed before there was one, Play takes it once the list has had its time.
+    if under.0 == .Some(o.clone()) && at >= 1_000 && list_at > at { return if o.instant && !o.cam { "" } else { "a lesser first row" } }
     let done = list_at <= at
     let best = if quick_fails { Option<StreamOption>.None } else { quick.find({ x => x.can_start() }) }
     let good: Option<StreamOption> = .None
@@ -823,7 +853,7 @@ priv fn evening(mut t: std.Tape) -> str {
         if at < 1_000 { return "too soon for sources that are fast" }
         return ""
     }
-    let .Some(m) = main else { return if best is .Some(b) && b != o { "not the quick answer, though the list had none" } else { "" } }
+    let .Some(m) = main else { return if best is .Some(b) && b != o && under.0 != .Some(o.clone()) { "not the quick answer, though the list had none" } else { "" } }
     if o.release != m.release { return "not main's choice, though the list was there" }
     // Never later than on main, for somebody there who pressed Play the moment the list arrived.
     if at > t_list { return "later than main" }
@@ -843,10 +873,10 @@ test "property: Play in a dossier ends in a film or a word, once, and never in l
     }
 }
 
-/// The episodes the brain is asked to have ready, and a clean outbox.
+/// The episodes the brain is asked to have ready, those in full with a `+`, and a clean outbox.
 priv fn ahead(mut s: AppState) -> Vec<str> {
     let out: Vec<str> = []
-    for e in std.mem.take(mut s.outbox) { if e is .Prewarm { want } { assert want.series && want.media_id == "s1"; out.push((want.episode_id ?? "").clone()) } }
+    for e in std.mem.take(mut s.outbox) { if e is .Prewarm { want } { assert want.series && want.media_id == "s1"; out.push("${want.episode_id ?? ""}${if want.full { "+" } else { "" }}") } }
     out
 }
 
@@ -855,24 +885,24 @@ test "an episode is had ready once its choice has stood, while its versions are 
     let _ = act(mut s, [.OpenFilm { id: "s1" }])
     assert ahead(mut s).is_empty()
     // The one the page opens at.
-    let opened = act(mut s, [.Brain { reply: .Media { film: FilmCard { series: true, ..title("s1", "Show") }, seasons: [1, 2], ratings: [], gen: s.dossier_gen, episodes: [part(1, 1), part(1, 2), part(1, 3), part(2, 1)] } }])
-    assert opened.len() == 1 && opened[0] is .RestOnEpisode { .. } && ahead(mut s).is_empty()
+    let opened = act(mut s, [.Brain { reply: .Media { film: FilmCard { series: true, ..title("s1", "Show") }, seasons: [1, 2], ratings: [], gen: s.dossier_gen, episodes: [part(1, 1), part(1, 2), part(1, 3), part(1, 4), part(1, 5), part(1, 6), part(2, 1)] } }])
+    assert opened.len() == 1 && opened[0] is .RestOnEpisode { .. } && ahead(mut s) == ["s1:s1e1+", "s1:s1e2+", "s1:s1e3+"]
     let _ = act(mut s, opened)
-    assert ahead(mut s) == ["s1:s1e1"]
+    assert ahead(mut s).is_empty()
     // Of those clicked past only the last is asked for, and once.
-    let passed = act(mut s, [.PickEpisode { id: "s1:s1e2" }, .PickEpisode { id: "s1:s1e3" }, .PickSeason { season: 2 }])
+    let passed = act(mut s, [.PickEpisode { id: "s1:s1e5" }, .PickEpisode { id: "s1:s1e6" }, .PickEpisode { id: "s1:s1e4" }])
     let last: Vec<AppMsg> = [passed.try_remove(2) ?? fail std.NotFound {}]
     let _ = act(mut s, passed)
     assert passed.len() == 2 && ahead(mut s).is_empty()
     let _ = act(mut s, last)
     let _ = act(mut s, last)
-    assert ahead(mut s) == ["s1:s2e1"]
+    assert ahead(mut s) == ["s1:s1e4"]
     // With its versions listed Play needs nothing, and a page that was left asks for nothing.
-    let listed = act(mut s, [.PickEpisode { id: "s1:s1e2" }])
-    let _ = act(mut s, [versions("s1:s1e2", ["a"], false, s.dossier_gen)])
+    let listed = act(mut s, [.PickEpisode { id: "s1:s1e5" }])
+    let _ = act(mut s, [versions("s1:s1e5", ["a"], false, s.dossier_gen)])
     let _ = act(mut s, listed)
     assert ahead(mut s).is_empty()
-    let left = act(mut s, [.PickEpisode { id: "s1:s1e3" }, .Back])
+    let left = act(mut s, [.PickEpisode { id: "s1:s1e6" }, .Back])
     let _ = act(mut s, left)
     assert ahead(mut s).is_empty()
 }

@@ -1,0 +1,326 @@
+namespace keeno.mac
+
+// How fast an episode shows something to play: its first row, the list that follows without moving it, and what
+// is had ready before anybody clicks.
+
+/// The answers about the dossier that is open: its first row, or its whole list.
+priv fn versions_for(s: AppState, first: bool, streams: Vec<StreamOption>) -> AppMsg {
+    let d = s.dossier.clone() ?? DossierState { film: title("none", "None") }
+    let episode: Option<str> = if d.film.series { .Some(d.episode.clone()) } else { Option.None }
+    .Brain { reply: .Streams { media_id: d.film.id.clone(), episode_id: episode, streams: streams.clone(), quick: first, gen: s.dossier_gen, first } }
+}
+
+priv fn no_list(s: AppState) -> AppMsg { .Brain { reply: .Failed { topic: .Streams, reason: "The brain is busy.", gen: s.dossier_gen } } }
+
+/// `n` versions called `name`0 and so on.
+priv fn some(n: u64, name: str, resolution: str) -> Vec<StreamOption> { [version("$name$i", resolution) for i in 0..n] }
+
+priv fn tokens(s: AppState) -> Vec<str> { if s.dossier is .Some(d) { [o.token.clone() for o in d.streams] } else { [] } }
+
+/// The version on screen while the list is folded.
+priv fn first_row(s: AppState) -> str { if s.dossier is .Some(d) && d.streams.get_cloned(d.selected) is .Some(o) { o.token.clone() } else { "" } }
+
+/// Five episodes, one that hasn't aired, and another season.
+priv fn a_season() -> Vec<EpisodeItem> {
+    let all = [part(1, n) for n in 1..6u32]
+    all.push(EpisodeItem { aired: false, ..part(1, 6) })
+    all.append_cloned([part(2, 1), part(2, 2), part(2, 3), part(2, 4)])
+    all
+}
+
+/// A film's page and an episode's, just opened.
+priv fn both_pages() -> Vec<AppState> {
+    let film = household([title("m1", "Heat")])
+    let _ = act(mut film, [.OpenFilm { id: "m1" }])
+    [film, series_sheet(a_season())]
+}
+
+/// What the line above the versions says to somebody who can't see it.
+priv fn fold_says(s: AppState) -> str {
+    let below = dossier_id().child("below")
+    let picker = if s.dossier is .Some(d) && d.film.series { below.child("series").child("episodes").child(d.episode).child("open").child("versions") } else { below.child("film").child("versions") }
+    let scene = laid(s, 1280.0, 2000.0)
+    let fold = picker.child("top").child("fold")
+    if scene.rect_of(fold).is_some() { scene.a11y.speak(fold) } else { "" }
+}
+
+test "a page asks for its first row and its whole list at the same time" {
+    for s in both_pages() {
+        let page = s.clone()
+        if page.dossier is .Some(d) && d.film.series { let _ = act(mut page, [.PickEpisode { id: "s1:s1e2" }]) }
+        let gens: Vec<u64> = []
+        let kinds: Vec<(bool, bool)> = []
+        for a in questions(mut page) { if a is .Streams { quick, first, gen, .. } { gens.push(gen); kinds.push((quick, first)) } }
+        assert kinds == [(true, true), (false, false)] && gens == [page.dossier_gen, page.dossier_gen]
+    }
+}
+
+test "the first row stays where it is while the list grows below it" {
+    for s in both_pages() {
+        let page = s.clone()
+        let quick = some(6, "q", "1080P")
+        let _ = act(mut page, [versions_for(page, true, quick)])
+        let d = sheet(page)?
+        assert first_row(page) == "q0" && d.seeking_streams && d.streams.len() == 6 && fold_says(page).contains("5 more")
+
+        // Every source was heard: 13 more, some of them sharper and ranked above it.
+        let all = some(3, "k", "4K")
+        all.append_cloned(quick)
+        all.append_cloned(some(10, "l", "720P"))
+        let _ = act(mut page, [versions_for(page, false, all)])
+        d = sheet(page)?
+        assert first_row(page) == "q0" && d.selected == 0 && !d.seeking_streams && d.streams.len() == 19
+        // The others in the order of their ranks, each once.
+        assert tokens(page)[1..5] == ["k0", "k1", "k2", "q1"] && fold_says(page).contains("18 more") && fold_says(page).contains("4K")
+        // It is what plays.
+        let _ = act(mut page, [.PlaySelected])
+        assert started(mut page) == ["q0"]
+    }
+}
+
+test "only a sharper version that could start right now is worth a hint" {
+    let hint: fn(StreamOption) -> str = { other => DossierState { film: title("m1", "Heat"), streams: [version("a", "1080P"), other.clone()] }.sharper(0, 24) }
+    assert hint(version("b", "4K")) == "4K" && hint(version("b", "1080P")).is_empty() && hint(version("b", "720P")).is_empty()
+    for no in [StreamOption { cam: true, ..version("b", "4K") }, StreamOption { waits: true, ..version("b", "4K") }, StreamOption { instant: false, ..version("b", "4K") }, StreamOption { playable: false, ..version("b", "4K") }] { assert hint(no).is_empty() }
+    // Nor is one that the page doesn't list, or the one on screen.
+    let d = DossierState { film: title("m1", "Heat"), streams: [version("a", "1080P"), version("b", "4K")] }
+    assert d.sharper(0, 1).is_empty() && d.sharper(1, 24).is_empty() && DossierState { streams: [], ..d.clone() }.sharper(0, 24).is_empty()
+}
+
+test "a list that is there first shows its best, and nothing takes its place" {
+    for s in both_pages() {
+        let page = s.clone()
+        let _ = act(mut page, [versions_for(page, false, [version("best", "4K"), version("q0", "1080P")])])
+        let before = sheet(page)?
+        let _ = act(mut page, [versions_for(page, true, some(6, "q", "1080P"))])
+        assert sheet(page)? == before && first_row(page) == "best"
+    }
+}
+
+test "without a first row worth keeping the list decides" {
+    let dub = StreamOption { languages: ["it"], ..version("no", "4K") }
+    let useless: Vec<Vec<StreamOption>> = [
+        [], [StreamOption { cam: true, ..version("no", "4K") }], [StreamOption { waits: true, ..version("no", "4K") }]
+        [StreamOption { instant: false, ..version("no", "4K") }], [StreamOption { playable: false, ..version("no", "4K") }], [dub.clone()]
+    ]
+    for quick in useless {
+        let s = household([FilmCard { language: "en", ..title("m1", "Heat") }])
+        let _ = act(mut s, [.OpenFilm { id: "m1" }, versions_for(s, true, []) ])
+        let _ = act(mut s, [versions_for(s, true, quick)])
+        assert tokens(s).is_empty() && sheet(s)?.seeking_streams && sheet(s)?.problem.is_empty()
+        let _ = act(mut s, [versions_for(s, false, [version("list", "1080P")])])
+        assert first_row(s) == "list" && !sheet(s)?.seeking_streams
+    }
+    // While nobody knows the film's language, the brain's word has to do.
+    let s = household([title("m1", "Heat")])
+    let _ = act(mut s, [.OpenFilm { id: "m1" }])
+    let _ = act(mut s, [versions_for(s, true, [dub])])
+    assert first_row(s) == "no"
+    // A failure says nothing: the list is still to come.
+    s = household([title("m1", "Heat")])
+    let _ = act(mut s, [.OpenFilm { id: "m1" }])
+    let before = sheet(s)?
+    let _ = act(mut s, [.Brain { reply: .Failed { topic: .FirstStreams, reason: "Busy.", gen: s.dossier_gen } }])
+    assert sheet(s)? == before && s.notice.is_empty()
+}
+
+test "somebody who has the list open sees it as it is, and keeps what they picked" {
+    let all = [version("k", "4K"), version("q1", "1080P"), version("q0", "1080P"), version("l", "720P")].to_vec()
+    for s in both_pages() {
+        let page = s.clone()
+        let _ = act(mut page, [versions_for(page, true, some(2, "q", "1080P")), .FoldVersions])
+        let picked = page.clone()
+        let _ = act(mut page, [versions_for(page, false, all)])
+        assert tokens(page) == ["k", "q1", "q0", "l"] && first_row(page) == "k"
+
+        let _ = act(mut picked, [.PickStream { ix: 0 }])
+        let _ = act(mut picked, [versions_for(picked, false, all)])
+        assert tokens(picked) == ["k", "q1", "q0", "l"] && first_row(picked) == "q0" && sheet(picked)?.picked
+    }
+    // Folded again, the picked one is what the page shows. It stays, wherever it was.
+    let s = both_pages()[1].clone()
+    let _ = act(mut s, [versions_for(s, true, some(4, "q", "1080P")), .FoldVersions, .PickStream { ix: 2 }, .FoldVersions])
+    let _ = act(mut s, [versions_for(s, false, all)])
+    assert first_row(s) == "q2" && sheet(s)?.picked && tokens(s) == ["q0", "q2", "k", "q1", "l", "q3"]
+}
+
+test "the same version signed anew isn't listed twice" {
+    let s = both_pages()[0].clone()
+    let file = StreamOption { release: "Heat.1995.1080p.mkv", size_bytes: 9_000, ..version("old", "1080P") }
+    let _ = act(mut s, [versions_for(s, true, [file.clone()])])
+    let _ = act(mut s, [versions_for(s, false, [version("k", "4K"), StreamOption { token: "new", ..file.clone() }, StreamOption { token: "other", size_bytes: 8_000, ..file }])])
+    assert tokens(s) == ["old", "k", "other"]
+}
+
+test "a list that fails or has nothing leaves the first row, and says nothing" {
+    for s in both_pages() {
+        for fails in [true, false] {
+            let page = s.clone()
+            let _ = act(mut page, [versions_for(page, true, some(2, "q", "1080P"))])
+            let _ = act(mut page, [if fails { no_list(page) } else { versions_for(page, false, []) }])
+            assert tokens(page) == ["q0", "q1"] && sheet(page)?.problem.is_empty() && !sheet(page)?.seeking_streams
+            // The other way round, the first versions are all there is.
+            let page = s.clone()
+            let _ = act(mut page, [if fails { no_list(page) } else { versions_for(page, false, []) }])
+            assert !sheet(page)?.problem.is_empty()
+            let _ = act(mut page, [versions_for(page, true, some(2, "q", "1080P"))])
+            assert tokens(page) == ["q0", "q1"] && sheet(page)?.problem.is_empty()
+        }
+    }
+}
+
+test "answers about an episode that was left change nothing" {
+    let s = series_sheet(a_season())
+    let (row, list) = (versions_for(s, true, some(2, "q", "4K")), versions_for(s, false, some(2, "l", "4K")))
+    let _ = act(mut s, [.PickEpisode { id: "s1:s1e2" }])
+    let before = sheet(s)?
+    let _ = act(mut s, [row, list])
+    assert sheet(s)? == before && before.streams.is_empty()
+}
+
+test "Play starts the version on screen at once, however much of the list is missing" {
+    for s in both_pages() {
+        let page = s.clone()
+        let _ = act(mut page, [versions_for(page, true, some(2, "q", "1080P"))])
+        page.outbox = []
+        let _ = act(mut page, [.PlaySelected])
+        assert page.pending_play.is_none()
+        let asked_more = page.outbox.any({ e => e is .Ask { .. } })
+        assert started(mut page) == ["q0"] && !asked_more
+    }
+    // Pressed before there was one, it waits a second for something better, and no longer.
+    let (s, _) = pressed(1)
+    let _ = act(mut s, [versions_for(s, true, some(2, "q", "1080P"))])
+    assert started(mut s) == ["q0"] && s.pending_play.is_none()
+    s = household([title("m1", "Heat")])
+    let late = act(mut s, [.OpenFilm { id: "m1" }])
+    let _ = act(mut s, [.PlaySelected])
+    let _ = act(mut s, [versions_for(s, true, some(2, "q", "1080P"))])
+    assert started(mut s).is_empty() && s.pending_play.is_some()
+    let _ = act(mut s, late)
+    assert started(mut s) == ["q0"] && s.pending_play.is_none()
+}
+
+// ---------------------------------------------------------------- ahead of the click
+
+test "a season on show has the chosen episode and the next two ready, those that have aired" {
+    let s = opened_sheet(a_season())
+    assert ahead(mut s) == ["s1:s1e1+", "s1:s1e2+", "s1:s1e3+"]
+    let _ = act(mut s, [.PickSeason { season: 2 }])
+    assert ahead(mut s) == ["s1:s2e1+", "s1:s2e2+", "s1:s2e3+"]
+    // They are ready still.
+    let _ = act(mut s, [.PickSeason { season: 1 }, .PickSeason { season: 2 }])
+    assert ahead(mut s).is_empty()
+    // Where the brain says to go on, over what hasn't aired and into the next season.
+    let s = household([FilmCard { series: true, ..title("s1", "Show") }])
+    let _ = act(mut s, [.OpenFilm { id: "s1" }])
+    let _ = act(mut s, [.Brain { reply: .Media { film: FilmCard { series: true, ..title("s1", "Show") }, seasons: [1, 2], ratings: [], gen: s.dossier_gen, episodes: a_season(), next_up: "s1:s1e5" } }])
+    assert ahead(mut s) == ["s1:s1e5+", "s1:s2e1+", "s1:s2e2+"]
+    // An episode nobody can have yet isn't looked for, and a lone one has none after it.
+    assert ahead(mut opened_sheet([EpisodeItem { aired: false, ..part(1, 1) }])).is_empty()
+    assert ahead(mut opened_sheet([part(1, 1)])) == ["s1:s1e1+"]
+    // The sample library has nobody to ask.
+    s = AppState.sample()
+    let show = s.home().library.find({ f => f.series }) ?? fail std.NotFound {}
+    let _ = act(mut s, [.OpenFilm { id: show.id }])
+    assert !s.outbox.any({ e => e is .Prewarm { .. } })
+}
+
+/// Runs the messages, and returns how long each timer they set waits, with what it says then.
+priv fn timers_of(mut s: AppState, msgs: Vec<AppMsg>) -> Vec<(u64, AppMsg)> {
+    let c = ui.Cmds.new<AppMsg>()
+    for m in msgs { update(mut s, m.clone(), mut c) }
+    let out: Vec<(u64, AppMsg)> = []
+    c.drain { move e => if e is .After { delay_ns, msg } { out.push((delay_ns / 1_000_000, msg.clone())) } }
+    out
+}
+
+test "an episode the pointer rests on for 150 ms is had ready, once" {
+    let s = series_sheet(a_season())
+    let rest = timers_of(mut s, [.HoverEpisode { id: "s1:s1e4" }])
+    assert rest.len() == 1 && rest[0].0 == 150 && ahead(mut s).is_empty()
+    // Moving about on it sets no other timer.
+    assert timers_of(mut s, [.HoverEpisode { id: "s1:s1e4" }]).is_empty()
+    let _ = act(mut s, [rest[0].1.clone(), rest[0].1.clone()])
+    assert ahead(mut s) == ["s1:s1e4+"]
+    // Coming back to it asks for nothing, not even for a timer.
+    assert timers_of(mut s, [.LeaveEpisode { id: "s1:s1e4" }, .HoverEpisode { id: "s1:s1e4" }]).is_empty()
+
+    // On the way across the list only the last one counts, and none once the pointer is gone.
+    let passed = timers_of(mut s, [.LeaveEpisode { id: "s1:s1e4" }, .HoverEpisode { id: "s1:s1e5" }, .LeaveEpisode { id: "s1:s1e5" }])
+    assert passed.len() == 1
+    let _ = act(mut s, [passed[0].1.clone()])
+    assert ahead(mut s).is_empty()
+    // The next row may be entered before the last one is left.
+    let crossed = timers_of(mut s, [.PickSeason { season: 2 }, .HoverEpisode { id: "s1:s2e4" }, .HoverEpisode { id: "s1:s1e5" }, .LeaveEpisode { id: "s1:s2e4" }])
+    s.outbox = []
+    assert sheet(s)?.hover == "s1:s1e5"
+    for (_, msg) in crossed { if msg is .RestOnHover { .. } { let _ = act(mut s, [msg.clone()]) } }
+    assert ahead(mut s) == ["s1:s1e5+"]
+    // After a quarter of an hour the brain has let go of it.
+    s.now_sec += FULL_WARM_S
+    let again = timers_of(mut s, [.LeaveEpisode { id: "s1:s1e5" }, .HoverEpisode { id: "s1:s1e5" }])
+    assert again.len() == 1
+    let _ = act(mut s, [again[0].1.clone()])
+    assert ahead(mut s) == ["s1:s1e5+"]
+}
+
+test "the pointer sets no timer where there is nothing to have ready" {
+    // Not aired, ready already, no such episode.
+    for id in ["s1:s1e6", "s1:s1e2", "nothing"] { assert timers_of(mut series_sheet(a_season()), [.HoverEpisode { id: id.clone() }]).is_empty() }
+    // No page, a film's page, and no brain.
+    let film = both_pages()[0].clone()
+    let away = series_sheet(a_season())
+    away.brain = .Offline
+    for s in [household([title("m1", "Heat")]), film, away] { assert timers_of(mut s.clone(), [.HoverEpisode { id: "s1:s1e4" }]).is_empty() }
+    // What was set runs out for nothing once the page is closed, or a film is on.
+    for leave in [AppMsg.Back, .OpenFilm { id: "s1" }, .Go { tab: .Library }] {
+        let s = series_sheet(a_season())
+        let rest = timers_of(mut s, [.HoverEpisode { id: "s1:s1e4" }])
+        let _ = act(mut s, [leave.clone()])
+        s.outbox = []
+        assert timers_of(mut s, [rest[0].1.clone()]).is_empty() && ahead(mut s).is_empty()
+    }
+}
+
+/// A window with the browsing screens, and what they said.
+priv struct Pointed { s: AppState, said: Vec<AppMsg> }
+priv fn draw_pointed(p: Pointed, mut v: ui.View<AppMsg>) { draw_browse(p.s, mut v) }
+
+test "a pointer in the list says so once for each row, and a click still picks" {
+    let p = Pointed { s: series_sheet(a_season()), said: [] }
+    let list = dossier_id().child("below").child("series").child("episodes")
+    let w = ui.Scene.open<AppMsg>(4096, 1280.0, 2000.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(p, mut sh, ui.OutlineText {}, draw_pointed)
+    let four = w.rect_of(list.child("s1:s1e4").child("row")) ?? fail std.NotFound {}
+    let five = w.rect_of(list.child("s1:s1e5").child("row")) ?? fail std.NotFound {}
+    let points: Vec<ui.Input> = [.Move { x: four.x + 40.0, y: four.y + 10.0 }, .Move { x: four.x + 60.0, y: four.y + 12.0 }, .Move { x: four.x + 90.0, y: four.y + 20.0 }, .Move { x: five.x + 90.0, y: five.y + 20.0 }, .Move { x: 4.0, y: 4.0 }]
+    let at: Vec<str> = []
+    for input in points {
+        w.input_with(mut p, input, draw_pointed, { mut p, move m, move c => p.said.push(m.clone()); update(mut p.s, move m, mut c); c })
+        at.push(sheet(p.s)?.hover.clone())
+    }
+    assert at == ["s1:s1e4", "s1:s1e4", "s1:s1e4", "s1:s1e5", ""]
+    let entered: Vec<str> = []
+    for m in p.said { if m is .HoverEpisode { id } { entered.push(id.clone()) } }
+    assert entered == ["s1:s1e4", "s1:s1e5"] && p.said.len() <= 4
+    for input in [ui.Input.Move { x: four.x + 40.0, y: four.y + 10.0 }, .Down { x: four.x + 40.0, y: four.y + 10.0 }, .Up { x: four.x + 40.0, y: four.y + 10.0 }] {
+        w.input_with(mut p, input, draw_pointed, { mut p, move m, move c => p.said.push(m.clone()); update(mut p.s, move m, mut c); c })
+    }
+    assert sheet(p.s)?.episode == "s1:s1e4"
+}
+
+test "the brain hears which list may take its time, and which title to get ready in full" {
+    let (_, list) = trade(.Streams { media_id: "m", episode_id: .None, quick: false, gen: 1 }, [])
+    let (_, row) = trade(.Streams { media_id: "m", episode_id: .None, quick: true, first: true, gen: 1 }, [])
+    assert list[0].contains("\"fast\":false") && list[0].contains("\"patient\":true") && row[0].contains("\"fast\":true") && !row[0].contains("patient")
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    provide { std.sys.Host, Recorder(log, []) } {
+        for full in [true, false] { prewarm(BRAIN, Prewarm { media_id: "s1", episode_id: .Some("e1"), series: true, imdb_id: "", full }) }
+        let sent = wire(log)
+        // An older brain knows no `full`, and is asked as before for everything else.
+        assert sent[0].contains("\"full\":true") && !sent[1].contains("full")
+    }
+}

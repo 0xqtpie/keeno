@@ -220,7 +220,7 @@ test "a list that a source is missing from is soon asked for again, and one of n
             assert find_streams(config, state, mut store, body, wanted)?.result.streams.len() == 2
         }
         provide { keeno.net.FakeHttps([]) } {
-            // Now that nothing is missing it lasts two minutes, however often it is looked at.
+            // Now that nothing is missing it lasts 15 minutes, however often it is looked at.
             age(state, LIST_NS - 60 * SECOND_NS)
             for _ in 0..3 { assert find_streams(config, state, mut store, body, wanted)?.result.streams.len() == 2 }
             age(state, 60 * SECOND_NS)
@@ -259,7 +259,7 @@ test "lists keep to their time and their memory" {
     assert find_list(warmer, "waiting", 100 + PARTIAL_LIST_NS - 1) is .Some(_) && find_list(warmer, "waiting", 100 + PARTIAL_LIST_NS) is .None
     keep_new(warmer, "nothing", all_of([]), a_screen(), 100)
     assert find_list(warmer, "nothing", 100) is .None
-    // Play never takes a list for its own quick answer.
+    // Lists have a shelf of their own.
     assert find_warm(warmer, "whole", 100) is .None
 
     // The sources changed while they were asked.
@@ -340,6 +340,63 @@ test "somebody who asks again gets a fresh answer, and that one is kept" {
         // What was no use doesn't come back when nobody answers.
         assert links_of(temp.path(), state, [], AFRESH)?.is_empty()
         assert links_of(temp.path(), state, [], LIST)?.is_empty()
+    }
+}
+
+priv const PLAY: str = ""
+
+test "a full list answers Play too, unless nothing in it starts at once" {
+    provide { Bench } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-list")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let state = State.new()
+        defer State.close(move state)
+        with_addon(temp.path())?
+        let (old, new) = ("https://cdn.test/heat?sig=old", "https://cdn.test/heat?sig=new")
+        assert links_of(temp.path(), state, says(old), LIST)? == [old.clone()]
+        // Nobody is asked, or there would be nothing.
+        assert links_of(temp.path(), state, [], PLAY)? == [old.clone()]
+        age(state, LIST_NS - SECOND_NS)
+        assert links_of(temp.path(), state, [], PLAY)? == [old.clone()]
+        age(state, SECOND_NS)
+        assert links_of(temp.path(), state, says(new), PLAY)? == [new.clone()]
+
+        // This one would have to download first, so Play looks whether there is anything better by now.
+        let waiting = page(HEAT_STREAMS, "{\"streams\":[{\"name\":\"[TB download] 1080p WEB-DL x264\",\"url\":\"$old\"}]}")
+        assert links_of(temp.path(), state, [waiting], LIST)? == [old]
+        assert links_of(temp.path(), state, says(new), PLAY)? == [new]
+    }
+}
+
+test "what was found ahead of time completes a list, answers Play while it lasts, and goes once its link was used" {
+    provide { Bench } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-list")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let state = State.new()
+        defer State.close(move state)
+        with_addon(temp.path())?
+        let config = config_for(temp.path())
+        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+        defer keeno.store.Store.close(move store)
+        store.upsert_source(addon_at("other.test"))?
+        let quick = heat()
+        let (first, second) = ("https://cdn.test/heat?sig=1", "https://cdn.test/other")
+        provide { keeno.net.FakeHttps(says(first)), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } { look_ahead(temp.path(), state, mut store, quick)? }
+        provide { keeno.net.FakeHttps([page(OTHER_STREAMS, OTHER_LINK)]) } {
+            // The first addon is silent now, and the list says so, but has what it said before.
+            let wanted = what_to_find(mut store, quick)?
+            let list = find_streams(config, state, mut store, ResolveRequest { fast: false, ..quick.clone() }, wanted)?.result
+            assert [s.url.expose().to_owned() for s in list.streams] == [first.clone(), second]
+            assert list.source_errors.len() == 1 && list.source_errors[0].addon_id == "addon.test"
+        }
+        // Playing it lets the lists go, and it with them. What another title has stays.
+        state.warmer.shelf.with { mut shelf => shelf.entries.push(Warm { key: "next", streams: [titled(true, "a")], source_errors: [], since_ns: std.sys.Clock.now() }) }
+        assert on_the_shelf(state, mut store, quick)?.len() == 1
+        assert links_of(temp.path(), state, [], PLAY, true)?.contains(first)
+        assert on_the_shelf(state, mut store, quick)?.is_empty() && find_warm(state.warmer, "next", std.sys.Clock.now()) is .Some(_)
+        assert links_of(temp.path(), state, [], PLAY)?.is_empty()
     }
 }
 
@@ -466,5 +523,14 @@ test "a list that was made while TorBox looked for the film goes when it isn't t
         })?
         assert play_torrent(config_for(temp.path()), state, an_offer())? == 409
         assert find_list(state.warmer, "meanwhile", 100) is .None
+
+        // Play isn't sent to that torrent again by what was found ahead of time.
+        let now = std.sys.Clock.now()
+        for (key, hash) in [("same", HASH.clone()), ("other", "0".repeat(40))] {
+            let entry = Warm { key: key.clone(), streams: [keeno.net.stremio.ResolvedStream { info_hash: .Some(hash.clone()), ..titled(true, "a") }], source_errors: [], since_ns: now }
+            state.warmer.shelf.with { mut shelf => shelf.entries.push(entry) }
+        }
+        assert play_torrent(config_for(temp.path()), state, an_offer())? == 409
+        assert find_warm(state.warmer, "same", now) is .None && find_warm(state.warmer, "other", now) is .Some(_)
     }
 }

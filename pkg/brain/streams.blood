@@ -33,14 +33,17 @@ priv struct ResolveRequest {
     episode: Option<u32>
     client_caps: CapsBody = CapsBody {}
     /// Answer as soon as one stream can start at once in the client's full resolution, for pressing
-    /// Play. Send false to hear from every source, for a list to choose from. That is kept for up to two
-    /// minutes, until a source changes or somebody asks for a link.
+    /// Play. Send false to hear from every source, for a list to choose from. That is kept for up to 15
+    /// minutes, until a source changes or somebody asks for a link. Meanwhile it answers Play too.
     fast: bool = true
     /// Whose taste in languages counts. Left out, titles are wanted in their original language.
     profile_id: Option<str> = .None
     /// With `fast` false, ask every source again, whatever was kept. For somebody who looks a second time
     /// because the first answer was no use.
     fresh: bool = false
+    /// With `fast` false, wait up to 8 s for slow sources although something can play at once, instead of
+    /// 2.5 s. For somebody who already sees what the quick ones have.
+    patient: bool = false
     /// The `binge_group` of the episode before. A stream of the same release then comes first, if it can
     /// start at once in the wanted language.
     binge_group: Option<str> = .None
@@ -148,7 +151,11 @@ priv fn resolve_streams(config: Config, state: State, mut store: keeno.store.Sto
     body = add_wanted_title(config, state, mut store, body)?
     let wanted = what_to_find(mut store, body)?
     let edits = state.source_changes.load(.Acquire)
-    if body.fresh { let_go(state.warmer) }
+    if body.fresh {
+        let_go(state.warmer)
+        let key = warm_key(wanted, body.client_caps)
+        drop_warm(state.warmer, { e => e.key == key })
+    }
     let Found { result, title, files, problems } = find_streams(config, state, mut store, body, wanted)?
     remember_offers(config, state, title, result.streams, edits, std.sys.Clock.now())
     for e in result.source_errors {
@@ -173,11 +180,13 @@ priv struct Found {
     /// The files on disk among the streams.
     files: Vec<keeno.store.LocalFile>
     problems: Vec<SourceProblem>
+    /// When the sources were asked.
+    since_ns: u64
 }
 
-/// Asks the disks, the SSD cache and the sources. With `fast`, a copy in the wanted language or streams found
-/// ahead of time answer without asking a source again. Without it, only a full list from the same
-/// sources a short while ago does.
+/// Asks the disks, the SSD cache and the sources. With `fast`, a copy in the wanted language, a full list in
+/// which something starts at once, or streams found ahead of time answer without asking a source again.
+/// Without it, only a full list does, from the same sources a short while ago.
 priv fn find_streams(config: Config, state: State, mut store: keeno.store.Store, body: ResolveRequest, wanted: Wanted) -> Found needs {
     keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
 } fails { keeno.store.Error } {
@@ -190,21 +199,30 @@ priv fn find_streams(config: Config, state: State, mut store: keeno.store.Store,
     let local = cached_streams(config, mut store, title)?
     let has_copy = local.any({ s => is_wanted_copy(s, caps) })
     for f in files { local.push(local_stream(f)) }
-    let key = if body.fast { warm_key(wanted, body.client_caps) } else { list_key(wanted, body.client_caps, sources) }
+    let (quick_key, key) = (warm_key(wanted, body.client_caps), list_key(wanted, body.client_caps, sources))
     let now = std.sys.Clock.now()
-    let warm = if body.fast { find_warm(state.warmer, key, now) } else { find_list(state.warmer, key, now) }
+    let warm = find_list(state.warmer, key, now)
+    if body.fast && !(warm is .Some(w) && has_start(w.streams, caps)) { warm = find_warm(state.warmer, quick_key, now) }
     if warm is .Some(_) || (body.fast && has_copy) {
         if warm is .Some(w) { local.append_cloned(w.streams) }
         // Only ranks them, since nobody is asked.
         let ranked = state.races.race_to_play([], .None, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps)
         if warm is .Some(w) { ranked.source_errors = w.source_errors.clone() }
         put_in_order(mut ranked.streams, body, caps)
-        return Found { result: ranked, title, files, problems: sources.problems.clone() }
+        return Found { result: ranked, title, files, problems: sources.problems.clone(), since_ns: if warm is .Some(w) { w.since_ns } else { now } }
     }
     let result = if body.fast {
         state.races.race_to_play(sources.addons, sources.torbox, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps)
     } else {
-        state.races.race_sources(sources.addons, sources.torbox, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps, era)
+        state.races.race_sources(sources.addons, sources.torbox, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps, era, body.patient)
+    }
+    // What a source said a moment ago still stands if it doesn't answer now.
+    if !body.fast && !result.source_errors.is_empty() && find_warm(state.warmer, quick_key, now) is .Some(w) {
+        let missed = [s.clone() for s in w.streams if result.source_errors.any({ e => e.addon_id == s.addon_id }) && !result.streams.any({ r => r.addon_id == s.addon_id })]
+        if !missed.is_empty() {
+            missed.append_cloned(result.streams)
+            result.streams = state.races.race_to_play([], .None, missed, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps).streams
+        }
     }
     if !body.fast { keep_list(state.warmer, era, key, result, caps, now) }
     // One episode in 4K says little about a whole series.
@@ -215,7 +233,7 @@ priv fn find_streams(config: Config, state: State, mut store: keeno.store.Store,
         }
     }
     put_in_order(mut result.streams, body, caps)
-    Found { result, title, files, problems: sources.problems.clone() }
+    Found { result, title, files, problems: sources.problems.clone(), since_ns: now }
 }
 
 /// What the ranker can't know: which release the last episode was, and that a copy was chosen by somebody.
@@ -406,7 +424,7 @@ priv fn check_watchlist_streams(mut store: keeno.store.Store) -> u64 needs { kee
     let caps = keeno.core.models.ClientCaps.macbook_xdr()
     let results = std.tasks.for_n_bounded(due.len(), CHECKS_AT_ONCE, { i =>
         let in_language = keeno.core.models.ClientCaps { preferred_audio_lang: due[i].3, ..caps }
-        keeno.net.racer.race_to_play(sources.addons, sources.torbox, [], .Movie, due[i].1, .None, .None, in_language)
+        keeno.net.racer.race_to_full_quality(sources.addons, sources.torbox, .Movie, due[i].1, in_language)
     })
     for i in 0..due.len() {
         let source = source_of_4k(sources, results[i])

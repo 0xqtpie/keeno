@@ -6,23 +6,35 @@
 namespace keeno.net.racer
 
 /// How long to wait for sources. From `soft_ms` on, the race ends as soon as something can play
-/// at once. At `hard_ms` it ends with whatever is there.
+/// at once. At `hard_ms` it ends with whatever is there. `grace_ms` is how long `.FirstPick` still
+/// listens after the first stream that is good enough to play, so that sources about as fast compete.
 @derive(Copy)
 priv struct Deadlines {
     soft_ms: i64
     hard_ms: i64
+    grace_ms: i64 = 350
 }
 
 const DEADLINES: Deadlines = Deadlines { soft_ms: 2_500, hard_ms: 12_000 }
+
+/// For lists that nobody waits for. Addons that ask others in turn take 5 s and more, and would never
+/// be heard next to a fast one.
+const UNHURRIED: Deadlines = Deadlines { soft_ms: 8_000, hard_ms: 12_000 }
 
 /// When a race is over before every source has answered.
 @derive(Copy, std.Eq, std.Show)
 priv enum Goal {
     /// At the deadlines only.
     Everything
-    /// Also at the first stream worth playing right away.
+    /// The same, with `UNHURRIED` deadlines.
+    Unhurried
+    /// Also at the first stream in full quality.
+    FullQuality
+    /// Also at the first stream in full quality, and `grace_ms` after the first that is good enough.
     FirstPick
 }
+
+priv fn Goal.deadlines(goal: Goal) -> Deadlines { if goal == .Unhurried { UNHURRIED } else { DEADLINES } }
 
 /// Why a source is missing from a result, wholly or in part.
 @derive(Copy, std.Eq, std.Show)
@@ -70,6 +82,7 @@ priv enum Event {
     Failed { slot: u64, failure: SourceFailure }
     SoftDeadline
     HardDeadline
+    GraceOver
 }
 
 @derive(Copy, std.Eq)
@@ -111,8 +124,10 @@ pub fn race_sources(
 }
 
 /// Like `race_sources`, but for pressing Play: returns as soon as one stream can play at once in
-/// the client's full resolution, without waiting for the other sources. A lesser stream still
-/// waits for `race_sources`' deadlines, so a fast 720p never beats a 4K that is 200 ms behind.
+/// the client's full resolution, without waiting for the other sources. After a lesser one in the
+/// right language it listens for another 350 ms, so a fast 720p never beats a 4K that is 200 ms behind,
+/// and a title that nobody has in 4K doesn't wait for the slowest source. While there is only a dub, a
+/// recording of a cinema screen or nothing, `race_sources`' deadlines count.
 pub fn race_to_play(
     addons: Vec<keeno.net.stremio.AddonConfig>,
     torbox: Option<keeno.net.torbox.TorBoxConfig>,
@@ -136,6 +151,28 @@ pub fn race_to_play(
     race(query, .FirstPick, DEADLINES)
 }
 
+/// Like `race_sources`, but returns at the first stream that can play at once in the client's full
+/// resolution. For finding out whether there is one: anything less waits for the deadlines.
+pub fn race_to_full_quality(
+    addons: Vec<keeno.net.stremio.AddonConfig>,
+    torbox: Option<keeno.net.torbox.TorBoxConfig>,
+    kind: keeno.core.MediaKind,
+    imdb_id: str,
+    caps: keeno.core.models.ClientCaps,
+) -> RaceResult needs { keeno.net.HttpsClient, std.tasks.Tasks } {
+    let query = Query {
+        addons: addons.clone()
+        torbox: torbox.clone()
+        local_candidates: []
+        kind
+        imdb_id: imdb_id.clone()
+        season: .None
+        episode: .None
+        caps
+    }
+    race(query, .FullQuality, DEADLINES)
+}
+
 /// Lets callers who ask the same thing at the same time share one race, such as the pre-warmer
 /// and a click on Play. Keeps nothing once a race is over.
 ///
@@ -156,6 +193,9 @@ pub fn SharedRaces.release(move races: SharedRaces) {
 /// `race_sources`, joining an identical race that is already running and has the same `era`: whoever
 /// mustn't get an answer to an older question gives a new one. If the caller's task is cancelled while it
 /// waits, only the local streams come back.
+///
+/// With `unhurried`, slow sources get 8 s instead of 2.5 s although something can play at once. For
+/// callers that keep nobody waiting. They only join each other.
 pub fn SharedRaces.race_sources(
     races: SharedRaces,
     addons: Vec<keeno.net.stremio.AddonConfig>,
@@ -167,6 +207,7 @@ pub fn SharedRaces.race_sources(
     episode: Option<u32>,
     caps: keeno.core.models.ClientCaps,
     era: u64 = 0,
+    unhurried: bool = false,
 ) -> RaceResult needs { keeno.net.HttpsClient, std.tasks.Tasks } {
     let query = Query {
         addons: addons.clone()
@@ -178,7 +219,8 @@ pub fn SharedRaces.race_sources(
         episode
         caps
     }
-    race_shared(races, query, .Everything, DEADLINES, era)
+    let goal: Goal = if unhurried { .Unhurried } else { .Everything }
+    race_shared(races, query, goal, goal.deadlines(), era)
 }
 
 /// `race_to_play`, joining an identical one that is already running. It never joins a
@@ -235,7 +277,9 @@ priv fn query_key(query: Query) -> str {
 priv fn race(query: Query, goal: Goal, deadlines: Deadlines) -> RaceResult
     needs { keeno.net.HttpsClient, std.tasks.Tasks } {
     let slots = [Slot {} for _ in query.addons]
-    if goal == .FirstPick && best_so_far(query, slots) == .FullQuality {
+    let stops_early = goal is .FirstPick | .FullQuality
+    // With nobody to ask, the files on disk and what was found before are only put in order.
+    if slots.is_empty() || (stops_early && best_so_far(query, slots) == .FullQuality) {
         return settle(query, slots, .NotNeeded)
     }
     let unanswered: SourceFailure = .TimedOut
@@ -247,17 +291,28 @@ priv fn race(query: Query, goal: Goal, deadlines: Deadlines) -> RaceResult
         for i in 0..query.addons.len() { tasks.push_linear(fork { ask(events, query, i) }) }
 
         let late = false
+        // A file on disk may be good enough by itself.
+        let in_grace = goal == .FirstPick && best_so_far(query, slots) == .Good
+        if in_grace { tasks.push_linear(fork { watch_grace(events, deadlines) }) }
         while slots.any({ slot => slot.phase != .Done }) {
             // Fails only when the caller's own scope was cancelled.
             let event = events.recv() catch { std.sync.ChannelClosed {} => break }
             if event is .HardDeadline { break }
             if event is .SoftDeadline { late = true }
+            if event is .GraceOver {
+                unanswered = .NotNeeded
+                break
+            }
             record(mut slots, move event)
             let best = best_so_far(query, slots)
             if late && best != .Nothing { break }
-            if goal == .FirstPick && best == .FullQuality {
+            if stops_early && best == .FullQuality {
                 unanswered = .NotNeeded
                 break
+            }
+            if goal == .FirstPick && best == .Good && !in_grace {
+                in_grace = true
+                tasks.push_linear(fork { watch_grace(events, deadlines) })
             }
         }
         std.tasks.scope_token().cancel()
@@ -279,10 +334,18 @@ priv fn watch_deadlines(events: std.sync.Channel<Event>, deadlines: Deadlines)
     let _ = events.try_send(.HardDeadline)
 }
 
+priv fn watch_grace(events: std.sync.Channel<Event>, deadlines: Deadlines)
+    needs { std.tasks.Tasks } {
+    std.tasks.sleep(std.time.millis(deadlines.grace_ms)) catch {
+        std.tasks.Cancelled {} => return
+    }
+    let _ = events.try_send(.GraceOver)
+}
+
 /// Asks one addon, then TorBox about the torrents it named without a link. The streams are
 /// reported before TorBox is asked, so a slow check can't hold them back.
 priv fn ask(events: std.sync.Channel<Event>, query: Query, slot: u64)
-    needs { keeno.net.HttpsClient } {
+    needs { keeno.net.HttpsClient, std.tasks.Tasks } {
     let .Some(addon) = query.addons.get_view(slot) else { return }
     let (kind, season, episode) = (query.kind, query.season, query.episode)
     let streams = keeno.net.stremio.fetch_streams(addon, kind, query.imdb_id, season, episode) catch {
@@ -328,7 +391,7 @@ priv fn record(mut slots: Vec<Slot>, move event: Event) {
             slots[slot].failure = .Some(failure)
             slots[slot].phase = .Done
         }
-        .SoftDeadline | .HardDeadline => {}
+        .SoftDeadline | .HardDeadline | .GraceOver => {}
     }
 }
 
@@ -339,7 +402,9 @@ priv enum Best {
     /// Nothing the client can start right now.
     Nothing
     Instant
-    /// Instant, as sharp as the client's screen, and neither filmed in a cinema nor without the language the client wants.
+    /// Instant, and neither filmed in a cinema nor without the language the client wants.
+    Good
+    /// Good, and as sharp as the client's screen.
     FullQuality
 }
 
@@ -352,7 +417,9 @@ priv fn best_so_far(query: Query, slots: Vec<Slot>) -> Best {
     if !best.candidate.is_instant() { return .Nothing }
     // Either side may fill the screen: widescreen films lose height and 4:3 ones lose width.
     let fills = best.candidate.width >= query.caps.max_width || best.candidate.height >= query.caps.max_height
-    if fills && best.candidate.quality_tag != .Cam && best.candidate.audio_match(query.caps.preferred_audio_lang) != .Wrong { .FullQuality } else { .Instant }
+    // The ranker puts these behind every good stream that the client's connection can carry.
+    if best.candidate.quality_tag == .Cam || best.candidate.audio_match(query.caps.preferred_audio_lang) == .Wrong { return .Instant }
+    if fills { .FullQuality } else { .Good }
 }
 
 /// `unanswered` is what to report for addons that were still working.

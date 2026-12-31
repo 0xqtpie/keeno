@@ -173,6 +173,85 @@ test "race_to_play returns at the first stream in full quality" {
     }
 }
 
+test "race_to_play gives sources about as fast a moment, and doesn't wait for the slowest" {
+    let slow = film("slow", linked("[TB+] 2160p", "https://cdn.test/uhd"), 5_000)
+    let sharp: fn(i64) -> Reply = { at => film("sharp", linked("[TB+] 2160p WEB-DL", "https://cdn.test/sharp"), at) }
+    // When the 1080p of the first one is there, when a 4K is, how long it takes, and what comes first.
+    for (first, second, took, best) in [
+        (400i64, 5_000i64, 750i64, "https://cdn.test/hd")
+        (400, 500, 500, "https://cdn.test/sharp")
+        (400, 749, 749, "https://cdn.test/sharp")
+        (400, 800, 750, "https://cdn.test/hd")
+        // The soft deadline still counts.
+        (2_400, 5_000, 2_500, "https://cdn.test/hd")
+    ] {
+        let replies: Vec<Reply> = [film("fast", linked("[TB+] 1080p WEB-DL x264", "https://cdn.test/hd"), first), sharp(second), slow.clone()]
+        provide { std.tasks.Tasks.Deterministic, SlowHttps(move replies, counter()) } {
+            let started = std.tasks.fiber_now()
+            let result = race(film_query([addon("fast", 0), addon("sharp", 0), addon("slow", 0)]), .FirstPick, DEADLINES)
+            assert std.tasks.fiber_now() - started == took.to_u64() * 1_000_000
+            assert urls(result)[0] == best && result.source_errors.any({ e => e.addon_id == "slow" })
+            if took < 2_500 { assert result.source_errors.all({ e => e.failure == .NotNeeded }) }
+        }
+    }
+    // As fast as the first, and better: it competes. The moment is as long as the deadlines say, and only one.
+    let replies: Vec<Reply> = [
+        film("fast", linked("[TB+] 720p", "https://cdn.test/sd"), 100), film("peer", linked("[TB+] 1080p", "https://cdn.test/hd"), 140), slow.clone()
+    ]
+    provide { std.tasks.Tasks.Deterministic, SlowHttps(move replies, counter()) } {
+        let started = std.tasks.fiber_now()
+        let result = race(film_query([addon("fast", 0), addon("peer", 0), addon("slow", 0)]), .FirstPick, Deadlines { grace_ms: 50, ..DEADLINES })
+        assert std.tasks.fiber_now() - started == 150_000_000
+        assert urls(result) == ["https://cdn.test/hd", "https://cdn.test/sd"]
+    }
+}
+
+test "race_to_play still waits for slow sources while the fast ones have nothing good" {
+    let poor: Vec<str> = [
+        "{\"streams\":[]}", linked("[TB download] 2160p", "https://cdn.test/wait"), torrent("1080p", HASH_A)
+        linked("[TB+] 1080p HDCAM", "https://cdn.test/cam"), linked("[TB+] 1080p ITA", "https://cdn.test/dub")
+    ]
+    for i in 0..poor.len() {
+        for (at, took) in [(2_000i64, 2_000i64), (4_000, 4_000)] {
+            let replies: Vec<Reply> = [film("fast", poor[i], 200), film("late", linked("[TB+] 2160p", "https://cdn.test/uhd"), at)]
+            provide { std.tasks.Tasks.Deterministic, SlowHttps(move replies, counter()) } {
+                let started = std.tasks.fiber_now()
+                let result = race(film_query([addon("fast", 0), addon("late", 0)]), .FirstPick, DEADLINES)
+                // From the soft deadline on, a dub or a recording is better than nothing.
+                let ends = if i >= 3 { std.num.min(took, 2_500) } else { took }
+                assert std.tasks.fiber_now() - started == ends.to_u64() * 1_000_000
+                assert (urls(result)[0] == "https://cdn.test/uhd") == (ends == took)
+            }
+        }
+    }
+    // Nor past the hard deadline.
+    let replies: Vec<Reply> = [film("fast", poor[0], 200), film("late", poor[0], 60_000)]
+    provide { std.tasks.Tasks.Deterministic, SlowHttps(move replies, counter()) } {
+        let started = std.tasks.fiber_now()
+        assert race(film_query([addon("fast", 0), addon("late", 0)]), .FirstPick, DEADLINES).streams.is_empty()
+        assert std.tasks.fiber_now() - started == 12_000_000_000
+    }
+}
+
+test "looking for a film in full quality doesn't settle for less, and a list nobody waits for hears slow sources" {
+    let caps = keeno.core.models.ClientCaps.macbook_xdr()
+    for (is_list, late, took, best) in [(false, 2_000i64, 2_000u64, "uhd"), (false, 4_000, 2_500, "hd"), (true, 4_800, 4_800, "uhd"), (true, 60_000, 8_000, "hd")] {
+        let replies: Vec<Reply> = [film("fast", linked("[TB+] 1080p", "https://cdn.test/hd"), 200), film("late", linked("[TB+] 2160p", "https://cdn.test/uhd"), late)]
+        provide { std.tasks.Tasks.Deterministic, SlowHttps(move replies, counter()) } {
+            let addons = [addon("fast", 0), addon("late", 0)].to_vec()
+            let started = std.tasks.fiber_now()
+            let result = if is_list {
+                let races = SharedRaces.new()
+                let found = races.race_sources(addons, .None, [], .Movie, "tt1", .None, .None, caps, 0, true)
+                races.release()
+                found
+            } else { race_to_full_quality(addons, .None, .Movie, "tt1", caps) }
+            assert std.tasks.fiber_now() - started == took * 1_000_000
+            assert urls(result)[0] == "https://cdn.test/$best"
+        }
+    }
+}
+
 test "race_to_play asks nobody when the film is already on disk" {
     let sent = counter()
     let local = keeno.net.stremio.ResolvedStream {

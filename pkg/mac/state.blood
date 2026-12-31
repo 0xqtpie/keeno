@@ -268,7 +268,12 @@ pub struct StreamOption {
     pub binge_group: str = ""
 }
 
-/// Whether both are the same version.
+/// Whether both are the same version, though its source may have signed the address anew in between.
+fn StreamOption.is_twin(a: StreamOption, b: StreamOption) -> bool {
+    a.is_same(b) || (!a.release.is_empty() && a.release == b.release && a.size_bytes == b.size_bytes && a.resolution == b.resolution && a.source == b.source && a.summary == b.summary)
+}
+
+/// Whether both have the same address.
 fn StreamOption.is_same(a: StreamOption, b: StreamOption) -> bool { a.token == b.token && a.path == b.path }
 
 /// `ENG`, `ITA+ENG` or `MULTI`, or nothing if the source names no language.
@@ -356,7 +361,8 @@ pub struct DossierState {
     pub rows: u64 = EPISODE_PAGE
     /// The id of the episode Play starts, always one of the season on show. Empty until any is listed.
     pub episode: str = ""
-    /// Versions of the film, or of the chosen episode. Best first.
+    /// Versions of the film, or of the chosen episode. Best first, except that the first row stays what it
+    /// was when a better one comes in later. While `seeking_streams`, those the quick sources have.
     pub streams: Vec<StreamOption> = []
     pub selected: u64 = 0
     /// Somebody picked that version, which may then be one that has to download.
@@ -378,6 +384,49 @@ pub struct DossierState {
     pub adding: bool = false
     /// The episode the arrow keys are at, by its place in the season on show.
     pub cursor: Option<u64> = .None
+    /// The id of the episode under the pointer, or empty.
+    pub hover: str = ""
+}
+
+/// The dossier once every source was heard. Until somebody has seen a version, or once they have all of them
+/// open, the list is as the brain ranks it. But a first row that is on screen keeps its place, and so does the
+/// version that was picked: the others join below.
+fn DossierState.with_list(d: DossierState, streams: Vec<StreamOption>) -> DossierState {
+    let next = d.clone()
+    next.seeking_streams = false
+    let picked: Option<StreamOption> = if d.picked { d.streams.get_cloned(d.selected) } else { Option.None }
+    if d.streams.is_empty() || (d.unfolded && !streams.is_empty()) {
+        next.streams = streams.clone()
+        next.picked = false
+        if picked is .Some(o) {
+            if !next.streams.any({ x => x.is_twin(o) }) { next.streams.push(o.clone()) }
+            next.selected = next.streams.find_index({ x => x.is_twin(o) }) ?? 0
+            next.picked = true
+            return next
+        }
+        // Best first, except that a version that can't play is no default, nor one that has to download.
+        next.selected = next.streams.find_index({ o => o.starts_itself() }) ?? next.streams.find_index({ o => o.can_start() }) ?? 0
+        return next
+    }
+    next.streams.truncate(1)
+    if picked is .Some(o) && d.selected > 0 { next.streams.push(o.clone()) }
+    next.selected = next.streams.len() - 1
+    let kept = next.streams.clone()
+    next.streams.append_cloned([x.clone() for x in streams if !kept.any({ k => k.is_twin(x) })])
+    // A source that was heard at first may have failed since. What it had still plays.
+    next.streams.append_cloned([o.clone() for o in d.streams if !next.streams.any({ x => x.is_twin(o) })])
+    next
+}
+
+/// `4K`, if one of the first `n` versions could start right now and is sharper than the one at `shown`.
+fn DossierState.sharper(d: DossierState, shown: u64, n: u64) -> str {
+    let .Some(o) = d.streams.get_cloned(shown) else { return "" }
+    let best = o.resolution.clone()
+    for i in 0..std.num.min(n, d.streams.len()) {
+        let x = d.streams[i].clone()
+        if x.starts_itself() && x.instant && !x.cam && sharpness(x.resolution) > sharpness(best) { best = x.resolution }
+    }
+    if best == o.resolution { "" } else { best }
 }
 
 /// The seasons that have episodes, in order, with specials last.
@@ -734,10 +783,20 @@ pub struct UnsavedChannel { pub profile_id: str, pub channel: ChannelItem, pub d
 /// When a title was last warmed, in Unix seconds, and for whom: another profile may want it in
 /// another language.
 @derive(std.Eq, std.Show)
-pub struct Warmed { pub id: str, pub at: i64, pub who: str = "" }
+pub struct Warmed { pub id: str, pub at: i64, pub who: str = "", pub full: bool = false }
 
 /// How long a title counts as warm.
 const WARM_S: i64 = 180
+
+/// The same if the brain was asked for its whole list, which it keeps for 15 minutes.
+const FULL_WARM_S: i64 = 900
+
+/// How long the pointer has to rest on an episode before the brain gets it ready. Moving across the list so
+/// asks for nothing.
+const HOVER_REST_MS: i64 = 150
+
+/// How many episodes after the chosen one are had ready as soon as a season is on show.
+const EPISODES_AHEAD: u64 = 2
 
 /// How long an episode has to stay chosen before the brain gets it ready. Clicking through a season so
 /// asks for nothing more, nor does an episode whose versions are all listed by then.
@@ -790,6 +849,8 @@ pub struct AppState {
     /// Counts opened dossiers and episodes chosen in them, so that an answer for an earlier one is
     /// told from the current one's.
     pub dossier_gen: u64 = 0
+    /// Goes up whenever the pointer comes to an episode or leaves it.
+    pub hover_gen: u64 = 0
     /// Counts requests for a channel's next episode.
     pub tune_gen: u64 = 0
     /// Titles whose dossier listed files on this Mac. Home only knows the newest of them.
@@ -876,6 +937,11 @@ pub enum AppMsg {
     /// The choice has stood for a while: has the episode ready, unless `gen` is no longer the dossier's.
     RestOnEpisode { gen: u64 }
     PlayEpisode { id: str }
+    /// The pointer came to an episode in the list, or left it.
+    HoverEpisode { id: str }
+    LeaveEpisode { id: str }
+    /// It has stayed for a while, unless `gen` is no longer the latest.
+    RestOnHover { gen: u64 }
 
     /// One tap: opens the channel and plays it.
     TuneIn { ix: u64 }
@@ -1235,7 +1301,7 @@ pub fn update(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
     s.drop_left_sheet()
     // A question about a channel is about the one on screen.
     if s.confirming is .Some(id) && !(s.tab is .Channels && s.channel < s.channels.len() && s.channels[s.channel].id == id) { s.confirming = .None }
-    if s.pending_play.clone() is .Some(p) && p.held is .Some(o) && s.starts_now(p, o) { s.start(p, o) }
+    s.start_waiting()
     if s.dossier_gen != sheet && s.dossier is .Some(d) && d.seeking_streams && !d.film.series { c.after(std.time.millis(WHOLE_LIST_MS), .ListLate { gen: s.dossier_gen }) }
 }
 
@@ -1281,12 +1347,21 @@ priv fn apply(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
         .ShuffleSeries { id } => s.shuffle_series(id, mut c)
         .PickSeason { season } => {
             // Play goes along to the new season, and never starts an episode that is out of sight.
-            if s.dossier is .Some(d) && season != d.season && d.first_of(season) is .Some(e) { s.pick_episode(e.id); s.rest_on_episode(mut c) }
+            if s.dossier is .Some(d) && season != d.season && d.first_of(season) is .Some(e) { s.pick_episode(e.id); s.look_ahead(); s.rest_on_episode(mut c) }
         }
         .MoreEpisodes => { if s.dossier is .Some(d) { s.dossier = .Some(DossierState { rows: d.rows + EPISODE_PAGE, ..d.clone() }) } }
         .PickEpisode { id } => { s.pick_episode(id); s.rest_on_episode(mut c) }
         .RestOnEpisode { gen } => { if gen == s.dossier_gen { s.warm_chosen() } }
         .PlayEpisode { id } => s.play_episode(id, mut c)
+        .HoverEpisode { id } => s.hover_episode(id, mut c)
+        .LeaveEpisode { id } => {
+            if s.dossier is .Some(d) && d.hover == id { s.hover_gen += 1; s.dossier = .Some(DossierState { hover: "", ..d.clone() }) }
+        }
+        .RestOnHover { gen } => {
+            if gen != s.hover_gen { return }
+            let .Some(d) = s.dossier.clone() else { return }
+            if d.warmable(d.hover) { s.warm(d.film, .Some(d.hover.clone()), true) }
+        }
 
         .TuneIn { ix } => {
             if ix >= s.channels.len() { return }
@@ -1556,6 +1631,8 @@ fn AppState.ask(mut s: AppState, move ask: BrainAsk) {
 /// always count: asking for them is what adds it to the library.
 fn AppState.is_past(s: AppState, ask: BrainAsk) -> bool {
     match ask {
+        // Once there is a first row, nothing takes its place.
+        .Streams { first: true, gen, .. } => !(s.dossier is .Some(d) && gen == s.dossier_gen && d.streams.is_empty())
         .Streams { quick: true, gen, .. } | .Series { gen, .. } => !(s.pending_play is .Some(p) && p.gen == gen)
         .Streams { gen, .. } => s.dossier.is_none() || gen != s.dossier_gen
         .Search { gen, .. } => s.search.is_none() || gen != s.search_gen
@@ -1570,6 +1647,7 @@ fn AppState.is_past(s: AppState, ask: BrainAsk) -> bool {
 /// without, and lists. Last are details that no open page waits for.
 fn AppState.turn_of(s: AppState, ask: BrainAsk) -> u64 {
     match ask {
+        .Streams { first: true, .. } => 1
         .Streams { quick: true, .. } | .Series { .. } => 0
         .Media { gen, .. } => if s.dossier.is_some() && gen == s.dossier_gen { 1 } else { 3 }
         .Search { .. } | .SearchAll { .. } | .Discover { .. } | .MixSearch { .. } => 1
@@ -1584,18 +1662,43 @@ fn AppState.next_hero(mut s: AppState) {
     if s.featured() is .Some(f) { s.warm(f) }
 }
 
-/// Has the brain get a film ready, or this episode of a series, unless it did so lately.
-fn AppState.warm(mut s: AppState, f: FilmCard, episode_id: Option<str> = .None) {
+/// Has the brain get a film ready, or this episode of a series, unless it did so lately. With `full` it
+/// gets the whole list ready, too.
+fn AppState.warm(mut s: AppState, f: FilmCard, episode_id: Option<str> = .None, full: bool = false) {
     if !(s.brain is .Online) || f.place is .Live { return }
     // The brain can't look for a series, only for its episodes.
     if f.series && episode_id is .None { return }
     let id = episode_id ?? f.id
     // A clock set back would otherwise keep a title warm for ever.
-    s.warmed = [w.clone() for w in s.warmed if w.at <= s.now_sec && s.now_sec - w.at < WARM_S]
+    s.warmed = [w.clone() for w in s.warmed if w.at <= s.now_sec && s.now_sec - w.at < if w.full { FULL_WARM_S } else { WARM_S }]
     let who = s.who()
-    if s.warmed.any({ w => w.id == id && w.who == who }) { return }
-    s.warmed.push(Warmed { id: id.clone(), at: s.now_sec, who: who.clone() })
-    s.outbox.push(.Prewarm { want: Prewarm { media_id: f.id.clone(), episode_id: episode_id.clone(), series: f.series, imdb_id: f.imdb_id.clone(), caps: s.caps, profile_id: who } })
+    if s.warmed.any({ w => w.id == id && w.who == who && (w.full || !full) }) { return }
+    s.warmed.push(Warmed { id: id.clone(), at: s.now_sec, who: who.clone(), full })
+    s.outbox.push(.Prewarm { want: Prewarm { media_id: f.id.clone(), episode_id: episode_id.clone(), series: f.series, imdb_id: f.imdb_id.clone(), caps: s.caps, profile_id: who, full } })
+}
+
+/// Has the chosen episode and those after it ready, so that a click on one shows its versions at once.
+fn AppState.look_ahead(mut s: AppState) {
+    let .Some(d) = s.dossier.clone() else { return }
+    let .Some(e) = d.chosen() else { return }
+    if d.warmable(e.id) { s.warm(d.film, .Some(e.id.clone()), true) }
+    let next = d.following(e)
+    next.truncate(EPISODES_AHEAD)
+    for x in next { s.warm(d.film, .Some(x.id.clone()), true) }
+}
+
+/// Whether there can be versions of the episode with this id: it is one of the series', and has aired.
+fn DossierState.warmable(d: DossierState, id: str) -> bool { d.film.series && d.episodes.any({ e => e.id == id && e.aired }) }
+
+/// The pointer is at an episode. Sets one timer for each that it comes to, and only while a series is open.
+fn AppState.hover_episode(mut s: AppState, id: str, mut c: ui.Cmds<AppMsg>) {
+    let .Some(d) = s.dossier.clone() else { return }
+    if d.hover == id { return }
+    s.hover_gen += 1
+    s.dossier = .Some(DossierState { hover: id.clone(), ..d.clone() })
+    let who = s.who()
+    if !(s.brain is .Online) || !d.warmable(id) || s.warmed.any({ w => w.id == id && w.who == who && w.full && s.now_sec - w.at < FULL_WARM_S }) { return }
+    c.after(std.time.millis(HOVER_REST_MS), .RestOnHover { gen: s.hover_gen })
 }
 
 /// Has the dossier's episode ready while its versions are still being listed, which takes as long as
@@ -1720,18 +1823,25 @@ fn AppState.open_dossier(mut s: AppState, id: str) {
 
 /// Opens a title's dossier, whether or not it is in the library.
 fn AppState.open_film(mut s: AppState, f: FilmCard) {
-    let id = f.id.clone()
     s.search = .None
     let live = s.brain is .Online
     s.dossier_gen += 1
     s.dossier = .Some(DossierState { film: f.clone(), streams: if s.brain is .Sample { sample_streams(f) } else { [] }, seeking_streams: live, problem: if live || s.brain is .Sample { "" } else { NO_BRAIN }, cache: if f.kept { .Saved } else { .No } })
     if live {
         s.warm(f)
-        s.ask(.Media { media_id: id.clone(), profile_id: s.who(), gen: s.dossier_gen, kind: f.kind(), is_far: f.is_far() })
+        s.ask(.Media { media_id: f.id.clone(), profile_id: s.who(), gen: s.dossier_gen, kind: f.kind(), is_far: f.is_far() })
         // Those of a series are asked for once its episodes are known, and one is chosen.
-        if !f.series { s.ask(.Streams { media_id: id, episode_id: .None, quick: false, gen: s.dossier_gen, kind: f.kind(), caps: s.caps, profile_id: s.who() }) }
+        if !f.series { s.seek_versions(f, .None) }
     } else if f.series && s.brain is .Sample {
         s.list_episodes(sample_run(f))
+    }
+}
+
+/// Has the open dossier's versions looked up, twice at the same time: what the quick sources have for the first
+/// row, and what every source has for the list.
+fn AppState.seek_versions(mut s: AppState, f: FilmCard, episode_id: Option<str>) {
+    for quick in [true, false] {
+        s.ask(.Streams { media_id: f.id.clone(), episode_id: episode_id.clone(), quick, first: quick, gen: s.dossier_gen, kind: f.kind(), caps: s.caps, profile_id: s.who() })
     }
 }
 
@@ -1756,7 +1866,7 @@ fn AppState.pick_episode(mut s: AppState, id: str) {
     if !live && !(s.brain is .Sample) { next.problem = NO_BRAIN }
     if s.brain is .Sample { next.streams = sample_streams(FilmCard { series: false, runtime_min: e.runtime_min, ..d.film.clone() }) }
     s.dossier = .Some(next)
-    s.ask(.Streams { media_id: d.film.id.clone(), episode_id: .Some(id.clone()), quick: false, gen: s.dossier_gen, kind: d.film.kind(), caps: s.caps, profile_id: s.who() })
+    s.seek_versions(d.film, .Some(id.clone()))
 }
 
 /// Plays an episode's best version, or the one picked if the episode is the chosen one.
@@ -2014,7 +2124,9 @@ fn AppState.play_selected(mut s: AppState, mut c: ui.Cmds<AppMsg>) {
     if !(s.brain is .Online) { s.play_title(d.film, d.audio, mut c); return }
     // Nor a film.
     let waits = s.pending_play is .Some(p) && p.sheet == s.dossier_gen
-    if waits || (d.streams.is_empty() && d.seeking_streams) { s.play_early(d, mut c); return }
+    // What is on screen plays at once, though the list is still growing.
+    let has_first = d.seeking_streams && !d.streams.is_empty()
+    if (waits && !has_first) || (d.streams.is_empty() && d.seeking_streams) { s.play_early(d, mut c); return }
     s.supersede_play()
     let .Some(o) = d.streams.get_cloned(d.selected) else {
         s.tell(if d.problem.is_empty() { "No versions of ${d.film.title} were found." } else { d.problem }, mut c)
@@ -2053,6 +2165,14 @@ fn AppState.play_early(mut s: AppState, d: DossierState, mut c: ui.Cmds<AppMsg>)
 /// Whether `p` waits in a dossier whose list is still to come.
 fn AppState.awaits_list(s: AppState, p: Playable) -> bool { p.sheet > 0 && s.dossier is .Some(d) && d.seeking_streams }
 
+/// Starts what Play waits for, if that may start by now: with the version on screen once the list has had its
+/// time, or else with what the brain can start right now.
+fn AppState.start_waiting(mut s: AppState) {
+    let .Some(p) = s.pending_play.clone() else { return }
+    if s.awaits_list(p) && s.dossier is .Some(d) && d.list_late && d.streams.get_cloned(d.selected) is .Some(o) && o.can_start() { s.start(p, o, d.streams); return }
+    if p.held is .Some(o) && s.starts_now(p, o) { s.start(p, o) }
+}
+
 /// Whether `p` starts from this version without waiting for the list: the list has had its time, and
 /// nothing in it could be better but for the finer points. Anything less waits for the list to end.
 fn AppState.starts_now(s: AppState, p: Playable, o: StreamOption) -> bool {
@@ -2064,10 +2184,21 @@ fn AppState.starts_now(s: AppState, p: Playable, o: StreamOption) -> bool {
     d.list_late && o.instant && !o.cam && sharpness(o.resolution) >= sharpness(resolution_label(s.caps.max_width, s.caps.max_height))
 }
 
+/// The language the film of `d` is wanted in, or nothing while that isn't known.
+fn AppState.asked_language(s: AppState, d: DossierState) -> str {
+    let pref = s.people[s.profile.index()].audio_pref.clone()
+    if pref == ORIGINAL_AUDIO || pref.is_empty() { d.film.language.clone() } else { pref }
+}
+
+/// Whether a version is known to lack the language the film of `d` is wanted in.
+fn AppState.is_dub(s: AppState, d: DossierState, o: StreamOption) -> bool {
+    let wanted = s.asked_language(d)
+    !wanted.is_empty() && !o.multi_audio && !o.languages.is_empty() && !o.languages.contains(wanted)
+}
+
 /// Whether a version may have the language the film of `d` is wanted in.
 fn AppState.is_spoken(s: AppState, d: DossierState, o: StreamOption) -> bool {
-    let pref = s.people[s.profile.index()].audio_pref.clone()
-    let asked = if pref == ORIGINAL_AUDIO || pref.is_empty() { d.film.language.clone() } else { pref }
+    let asked = s.asked_language(d)
     // To the brain a film is English unless it knows better, and only the details say whether it does.
     let wanted = if asked.is_empty() && d.detailed { "en" } else { asked }
     o.multi_audio || o.languages.is_empty() || o.languages.contains(wanted)

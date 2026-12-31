@@ -245,8 +245,8 @@ keeno/
 - `GET/POST/PATCH /profiles` — manage `You / Partner / Together` profiles.
 - `GET /home?profile_id=...` — Hero picks (with `palette_json` & `aspect_ratio`) + ordered personalized shelves.
 - `GET /media/{id}` — full Archival Dossier + seasons/episodes + local/Letterboxd status.
-- `POST /streams/resolve` — parallel race across Local / Cache / TorBox / Stremio addons; accepts client capability profile; returns ranked `StreamCandidate[]`.
-- `POST /streams/prewarm` — fire-and-forget speculative resolver & range pre-warmer.
+- `POST /streams/resolve` — parallel race across Local / Cache / TorBox / Stremio addons; accepts client capability profile; returns ranked `StreamCandidate[]`. `fast: true` answers 350 ms after the first good stream (4K at once); `fast: false` lists every source, and `patient: true` gives slow ones 8 s. A full list is kept for 15 minutes and answers both.
+- `POST /streams/prewarm` — fire-and-forget speculative resolver & range pre-warmer. `full: true` also gets the whole list ready.
 - `POST /watch/progress` — heartbeat watch position & completion (syncs live over SSE to all connected clients).
 - `GET/POST /channels` & `POST /channels/{id}/next` — Comfort Channels CRUD + anti-repeat next episode + speculative prefetch trigger.
 - `POST /sources` & `POST /sources/sync` — manage AIOStreams/Torrentio/TorBox/Local/M3U + trigger Letterboxd/Local scans.

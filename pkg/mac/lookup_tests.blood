@@ -31,7 +31,7 @@ priv fn sent(jobs: std.sync.Channel<Job>) -> Vec<str> {
     let all: Vec<Job> = []
     let _ = jobs.drain(mut all)
     let out: Vec<str> = []
-    for j in all { if j is .Ask { ask, .. } { out.push(match ask { .Media { media_id, .. } => "Media $media_id", .Streams { media_id, quick, .. } => if quick { "Play $media_id" } else { "Streams $media_id" }, .Search { .. } => "Search", .Discover { .. } => "Discover", .Sync => "Sync", _ => "other" }) } }
+    for j in all { if j is .Ask { ask, .. } { out.push(match ask { .Media { media_id, .. } => "Media $media_id", .Streams { media_id, quick, first, .. } => if first { "First $media_id" } else if quick { "Play $media_id" } else { "Streams $media_id" }, .Search { .. } => "Search", .Discover { .. } => "Discover", .Sync => "Sync", _ => "other" }) } }
     out
 }
 
@@ -58,30 +58,32 @@ test "whatever may wait for another server is slow" {
     let a = browsing()
     send(mut a.state, [.OpenFilm { id: "imdb:tt1" }])
     send_asked(mut a, jobs, late)
-    assert sent(jobs) == ["Media imdb:tt1"] && sent(late) == ["Streams imdb:tt1"]
+    assert sent(jobs) == ["Media imdb:tt1"] && sent(late) == ["First imdb:tt1", "Streams imdb:tt1"]
+    a.under_way = 0
+    a.lists = 0
     send(mut a.state, [.OpenFilm { id: "imdb:tt11" }])
     send_asked(mut a, jobs, late)
     // Its details first: they are what the page shows first.
-    assert sent(jobs).is_empty() && sent(late) == ["Media imdb:tt11", "Streams imdb:tt11"] && a.due == 4
+    assert sent(jobs).is_empty() && sent(late) == ["Media imdb:tt11", "First imdb:tt11", "Streams imdb:tt11"] && a.due == 6
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move late)
 }
 
-test "three slow requests at a time: Play first, then the catalog, then the newest page's list" {
+test "three slow requests at a time: Play first, then the catalog and the page's first row, then its list" {
     let jobs = std.sync.Channel.unbounded<Job>()
     let slow = std.sync.Channel.unbounded<Job>()
     let a = browsing()
     for n in 0..6u64 { send(mut a.state, [.OpenFilm { id: "imdb:tt$n" }]); send_asked(mut a, jobs, slow) }
-    assert sent(slow) == ["Streams imdb:tt0", "Streams imdb:tt1", "Streams imdb:tt2"]
-    // Every page got its details. Of the lists that wait, only the open page's is left.
-    assert sent(jobs).len() == 6 && a.waiting.len() == 1 && a.due == 9
+    assert sent(slow) == ["First imdb:tt0", "Streams imdb:tt0", "First imdb:tt1"]
+    // Every page got its details. Of the lookups that wait, only the open page's are left.
+    assert sent(jobs).len() == 6 && a.waiting.len() == 2 && a.due == 9
     // Whatever else is asked for meanwhile waits as well, and a Play that was replaced isn't sent.
     a.send(jobs, slow, [.Media { media_id: "show", profile_id: "p", gen: 0 }])
     send(mut a.state, [.OpenSearch, .SearchType { text: "zzz" }, .SearchEnter])
     send_asked(mut a, jobs, slow)
     for n in 3..5u64 { send(mut a.state, [.PlayFilm { id: "imdb:tt$n" }]); send_asked(mut a, jobs, slow) }
-    assert sent(slow).is_empty() && sent(jobs).is_empty() && a.waiting.len() == 4 && a.due == 9
-    for want in ["Play imdb:tt4", "Search", "Streams imdb:tt5", "Media show"] {
+    assert sent(slow).is_empty() && sent(jobs).is_empty() && a.waiting.len() == 5 && a.due == 9
+    for want in ["Play imdb:tt4", "Search", "First imdb:tt5", "Streams imdb:tt5", "Media show"] {
         a.under_way -= 1
         a.send(jobs, slow, [])
         assert sent(slow) == [want.clone()]
@@ -97,7 +99,7 @@ test "three slow requests at a time: Play first, then the catalog, then the newe
     send(mut a.state, [.OpenFilm { id: "imdb:tt7" }])
     send_asked(mut a, jobs, slow)
     let due = a.due
-    assert a.waiting.len() == 1
+    assert a.waiting.len() == 2
     a.state.dossier = .None
     a.send(jobs, slow, [])
     assert a.waiting.is_empty() && a.due == due
@@ -105,7 +107,35 @@ test "three slow requests at a time: Play first, then the catalog, then the newe
     std.sync.Channel.release(move slow)
 }
 
-test "the catalog goes before a page opened later, and that before an earlier sync" {
+test "lists of pages that were left never keep a first row or Play waiting" {
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let slow = std.sync.Channel.unbounded<Job>()
+    let a = browsing()
+    for n in 0..3u64 {
+        send(mut a.state, [.OpenFilm { id: "imdb:tt$n" }])
+        send_asked(mut a, jobs, slow)
+        // The quick answer comes. The list takes its time.
+        if n < 2 {
+            assert sent(slow) == ["First imdb:tt$n", "Streams imdb:tt$n"]
+            a.free_place(.Streams { media_id: "imdb:tt$n", episode_id: .None, streams: [], quick: true, gen: a.state.dossier_gen, first: true })
+        }
+    }
+    // Two lists hang. The third waits, but not what its page is empty without.
+    assert sent(slow) == ["First imdb:tt2"] && a.lists == LISTS_AT_ONCE && a.waiting.len() == 1
+    a.free_place(.Failed { topic: .FirstStreams, reason: "no", gen: a.state.dossier_gen })
+    a.send(jobs, slow, [])
+    assert sent(slow).is_empty() && a.under_way == 2
+    send(mut a.state, [.PlayFilm { id: "imdb:tt4" }])
+    send_asked(mut a, jobs, slow)
+    assert sent(slow) == ["Play imdb:tt4"]
+    a.free_place(.Failed { topic: .Streams, reason: "no", gen: 1 })
+    a.send(jobs, slow, [])
+    assert sent(slow) == ["Streams imdb:tt2"] && a.waiting.is_empty() && a.lists == LISTS_AT_ONCE && a.under_way == 3
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move slow)
+}
+
+test "a page's first row goes before the catalog below it, and that before its list and an earlier sync" {
     let jobs = std.sync.Channel.unbounded<Job>()
     let slow = std.sync.Channel.unbounded<Job>()
     let a = browsing()
@@ -113,7 +143,7 @@ test "the catalog goes before a page opened later, and that before an earlier sy
     a.send(jobs, slow, [.Sync])
     for m in [AppMsg.DiscoverKindTo { to: .Series }, .OpenFilm { id: "imdb:tt1" }] { send(mut a.state, [m.clone()]); send_asked(mut a, jobs, slow) }
     // A sync can take half an hour.
-    for want in ["Discover", "Streams imdb:tt1", "Sync"] {
+    for want in ["First imdb:tt1", "Discover", "Streams imdb:tt1", "Sync"] {
         assert sent(slow).is_empty()
         a.under_way -= 1
         a.send(jobs, slow, [])
@@ -131,7 +161,7 @@ test "opening a new title adds it to the library even if its page is left at onc
     let details = sent(slow)
     // The page that is open now goes before those that were left.
     send(mut a.state, [.OpenFilm { id: "imdb:tt18" }])
-    for want in ["Media imdb:tt18", "Streams imdb:tt18"] {
+    for want in ["Media imdb:tt18", "First imdb:tt18", "Streams imdb:tt18"] {
         send_asked(mut a, jobs, slow)
         a.under_way -= 1
         a.send(jobs, slow, [])
@@ -155,8 +185,10 @@ test "a lookup is dropped only if its answer would change nothing" {
         [.OpenFilm { id: "imdb:tt1" }], [.OpenSearch, .SearchType { text: "zzz" }, .SearchEnter], [.OpenSearch, .SearchType { text: "zzz" }, .SearchExpand]
         [.Go { tab: .Discover }, .DiscoverKindTo { to: .Series }], [.PlayFilm { id: "imdb:tt1" }],
     ]
+    // The whole list can be there before the first row is asked for.
+    let listed: AppMsg = .Brain { reply: .Streams { media_id: "imdb:tt1", episode_id: .None, streams: [StreamOption { token: "l", source: "Addon", instant: true }], quick: false, gen: a.state.dossier_gen + 1 } }
     let leaving: Vec<Vec<AppMsg>> = [
-        [], [.Back], [.OpenFilm { id: "imdb:tt2" }], [.OpenSearch], [.OpenSearch, .SearchType { text: "yyy" }], [.OpenSetup], [.Go { tab: .Discover }], [.DiscoverGenre { to: "Drama" }], [.GridClear]
+        [], [listed], [.Back], [.OpenFilm { id: "imdb:tt2" }], [.OpenSearch], [.OpenSearch, .SearchType { text: "yyy" }], [.OpenSetup], [.Go { tab: .Discover }], [.DiscoverGenre { to: "Drama" }], [.GridClear]
         [.SwitchProfile { to: .You }], [.SearchExpand], [.PlayFilm { id: "imdb:tt2" }], [.OpenDiscover { kind: .Movies, list: .TopRated }],
     ]
     let dropped: u64 = 0
@@ -176,7 +208,7 @@ test "a lookup is dropped only if its answer would change nothing" {
                 let gen = ask.gen_of()
                 let replies = [BrainReply.Failed { topic: ask.topic(), reason: "no", gen }].to_vec()
                 match ask {
-                    .Streams { media_id, episode_id, quick, .. } => replies.push(.Streams { media_id: media_id.clone(), episode_id: episode_id.clone(), streams: [StreamOption { token: "t", source: "Addon", playable: true }], quick, gen })
+                    .Streams { media_id, episode_id, quick, first, .. } => replies.push(.Streams { media_id: media_id.clone(), episode_id: episode_id.clone(), streams: [StreamOption { token: "t", source: "Addon", playable: true, instant: true }], quick, gen, first })
                     .Search { .. } => replies.push(.Found { films: [owned(1)], note: "", gen })
                     .SearchAll { .. } => replies.push(.FoundAll { films: [owned(1)], note: "", gen })
                     .Discover { skip, .. } => replies.push(.Page { films: [owned(1)], more: true, note: "", skip, gen })
@@ -234,7 +266,7 @@ priv fn hear(mut a: App, done: std.sync.Channel<Done>) {
         let .Ok(result) = done.try_recv() else { return }
         a.due -= 1
         if move result is .Reply { reply, slow } {
-            if slow { a.under_way -= 1 }
+            if slow { a.free_place(reply) }
             if reply is .Synced || (reply is .Failed { topic, .. } && topic is .Sync) { a.syncs -= 1 }
             send(mut a.state, [.Brain { reply }])
         }
@@ -336,7 +368,7 @@ test "whatever is slow, hangs or fails: quick requests are answered, nothing is 
         spared += w.spared
         let a = w.app
         if !closes_early {
-            assert a.due == 0 && a.syncs == 0 && a.waiting.is_empty() && a.under_way == 0 && !spinning(a.state)
+            assert a.due == 0 && a.syncs == 0 && a.waiting.is_empty() && a.under_way == 0 && a.lists == 0 && !spinning(a.state)
             assert repeating(a) == repeating(browsing())
         }
         for x in w.asked {

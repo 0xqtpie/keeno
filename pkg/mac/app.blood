@@ -34,6 +34,8 @@ pub struct App {
     waiting: Vec<Slow> = []
     /// How many slow requests are under way.
     under_way: u64 = 0
+    /// How many of those are whole lists of versions.
+    lists: u64 = 0
     /// When a connection for slow requests was last opened ahead.
     apart_at: Option<u64> = .None
     /// How loud the last film was, for the next one.
@@ -717,7 +719,7 @@ priv fn browse(
             a.due -= 1
             match move result {
                 .Reply { reply, slow: was_slow } => {
-                    if was_slow { a.under_way -= 1 }
+                    if was_slow { a.free_place(reply) }
                     if reply is .Synced || (reply is .Failed { topic, .. } && topic is .Sync) { a.syncs -= 1 }
                     let _ = r.send(mut a, ui.app.MAIN, AppMsg.Brain { reply }, { mut a, move m, mut c => a.update(move m, mut c) })
                 }
@@ -808,6 +810,18 @@ fn App.queue(mut a: App, jobs: std.sync.Channel<Job>, move job: Job) {
     if jobs.send(move job).is_ok() { a.due += 1; if sync { a.syncs += 1 } }
 }
 
+/// Whole lists of versions at a time. Each takes as long as the slowest source, though its page may have been
+/// left long ago, and one place always stays free for Play and for the first row of the page that is open.
+const LISTS_AT_ONCE: u64 = SLOW_AT_ONCE - 1
+
+fn BrainAsk.is_list(ask: BrainAsk) -> bool { ask is .Streams { quick: false, .. } }
+
+/// A slow request was answered.
+fn App.free_place(mut a: App, reply: BrainReply) {
+    a.under_way -= 1
+    if reply is .Streams { quick: false, .. } || (reply is .Failed { topic, .. } && topic is .Streams) { a.lists -= 1 }
+}
+
 /// Sends requests: the quick ones at once, and slow ones as far as there are places for them. Those of a
 /// page that was left meanwhile aren't sent at all.
 fn App.send(mut a: App, jobs: std.sync.Channel<Job>, slow: std.sync.Channel<Job>, asks: Vec<BrainAsk>) {
@@ -819,10 +833,15 @@ fn App.send(mut a: App, jobs: std.sync.Channel<Job>, slow: std.sync.Channel<Job>
     lookups.append_move(std.mem.take(mut a.waiting))
     a.waiting = [x.clone() for x in lookups if !a.state.is_past(x.ask)]
     while a.under_way < SLOW_AT_ONCE {
-        let first: u64 = 0
-        for i in 0..a.waiting.len() { if a.state.turn_of(a.waiting[i].ask) < a.state.turn_of(a.waiting[first].ask) { first = i } }
-        let .Some(next) = a.waiting.try_remove(first) else { return }
+        let first: Option<u64> = .None
+        for i in 0..a.waiting.len() {
+            if a.lists >= LISTS_AT_ONCE && a.waiting[i].ask.is_list() { continue }
+            if first is .None || (first is .Some(j) && a.state.turn_of(a.waiting[i].ask) < a.state.turn_of(a.waiting[j].ask)) { first = .Some(i) }
+        }
+        let .Some(at) = first else { return }
+        let .Some(next) = a.waiting.try_remove(at) else { return }
         a.under_way += 1
+        if next.ask.is_list() { a.lists += 1 }
         a.queue(slow, .Ask { base: next.base.clone(), ask: next.ask.clone() })
     }
 }
