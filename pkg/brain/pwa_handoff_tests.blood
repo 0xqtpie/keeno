@@ -10,6 +10,7 @@ let made = 0, versions = asks => [200, { streams: [version('for ' + (asks.episod
 let parts = [episode(0, 1), episode(2, 1), episode(1, 2), episode(1, 1), episode(2, 2, { aired: false })];
 const usual = net;
 net = (path, options, times) => {
+  if (path.endsWith('/profiles')) return [200, { profiles: [{ id: 'ana', name: 'Ana', kind: 'solo', created_at: 1 }, { id: 'bob', name: 'Bob', kind: 'solo', created_at: 2 }] }];
   if (path.endsWith('/streams/resolve')) return versions(JSON.parse(options.body), times);
   if (path.includes('/media/show')) return [200, { media: show2, episodes: parts, local_files: [], next_up_episode_id: 's1e2' }];
   if (path.includes('/home') && saved) return [200, { hero: [], shelves: [{ items: [{ ...film, progress: saved }, show2] }] }];
@@ -23,6 +24,11 @@ const order = command => { line().say('remote_command', { command }); pass(0); }
 const reaches = (second, length = 3000) => { video.currentTime = second; video.duration = length; video.on.timeupdate(); pass(0); };
 const ends = (second = 3000) => { reaches(second, second); video.on.pause(); video.on.ended(); pass(0); };
 const card = () => at('coming').hidden ? null : [text('coming-code'), text('coming-title'), text('coming-in')];
+const noted = () => sent('/watch/progress').at(-1), closed = () => asked.filter(a => a.method === 'DELETE').map(a => a.path.split('/').pop());
+/** Whoever holds the phone says who they are. */
+const become = nth => { at('profiles').children[nth].click(); pass(0); };
+/** What was started or noted for `who`. */
+const madeFor = who => [...starts(), ...sent('/watch/progress')].filter(b => b.profile_id === who).length;
 /** Episode `id` plays here, taken from the Mac. */
 const watching = (id = 's1e2', more = {}) => { open(); mac({ episode_id: id, ...more }); go('here'); pass(100); };
 "#
@@ -237,7 +243,7 @@ test "nothing follows a film, the last episode, a special, or a source that brok
         // Forty seconds into fifty minutes.
         assert relay(r#"
             watching('s1e1', { position_sec: 0 }); ends(40); pass(30000); const told = sent('/watch/progress').at(-1);
-            check('broke off', [card(), starts().length, told.position_sec, told.completed === undefined], [null, 1, 40, true]);
+            check('broke off', [card(), starts().length, told.position_sec, told.interrupted, told.completed === undefined], [null, 1, 40, true, true]);
             check('says so', text('watch-note'), 'It stopped. Pick a sound setting to go on from here.');
         "#)? == "ok"
     }
@@ -272,6 +278,160 @@ test "a browser that wants a tap before it plays gets a button for that" {
             video.play = refuse('NotAllowedError'); go('restart'); pass(100); check('again', asks(), true); video.on.playing(); check('went away', asks(), false);
             video.play = refuse('AbortError'); go('restart'); pass(100); check('only for that', asks(), false);
             video.play = refuse('NotAllowedError'); go('restart'); pass(100); go('stop'); check('stopped', asks(), false);
+        "#)? == "ok"
+    }
+}
+
+test "a source that breaks off counts as neither watched nor over, however far in it was" {
+    provide { std.sys.Host } {
+        // Fifty minutes, gone on with at 30:00, and forty seconds later the source is gone.
+        assert relay(r#"
+            watching('s1e1', { position_sec: 1800 }); ends(40);
+            check('noted', [noted().position_sec, noted().duration_sec, noted().interrupted, noted().completed === undefined], [1840, 3000, true, true]);
+            check('says so', [card(), text('watch-note')], [null, 'It stopped. Pick a sound setting to go on from here.']);
+            pass(30000); go('stop'); check('nothing follows, nor is it taken back', [starts().length, sent('/watch/progress').length], [1, 1]);
+        "#)? == "ok"
+        // The place was told a moment before the browser noticed that there is no more.
+        assert relay(r#"
+            watching('s1e1', { position_sec: 1800 }); video.currentTime = 40; pass(15000); check('goes on', [noted().position_sec, noted().interrupted === undefined], [1840, true]);
+            ends(40); check('broke off after all', [noted().position_sec, noted().interrupted], [1840, true]);
+        "#)? == "ok"
+        // Nobody knows how long it is. The pause that comes before the end must not say that it was all there is.
+        for from in ["0", "1800"] {
+            assert relay(r#"
+                parts = parts.map(e => ({ ...e, runtime_min: null })); watching('s1e1', { position_sec: FROM, duration_sec: 0 });
+                reaches(40, 40); video.on.pause(); pass(0); const first = noted();
+                check('at the pause', [first.position_sec, first.duration_sec, first.interrupted], [FROM + 40, 0, true]);
+                video.on.ended(); pass(30000);
+                check('and after it', [card(), starts().length, sent('/watch/progress').some(b => b.completed || b.duration_sec)], [null, 1, false]);
+            "#.replace("FROM", from))? == "ok"
+        }
+        // What the phone said of an earlier break isn't the length of the episode, but what the Mac measured is.
+        for (reporter, length) in [("phone-1", "3000"), ("mac-1", "1840")] {
+            assert relay(r#"
+                parts = parts.map(e => ({ ...e, progress: { position_sec: 1800, duration_sec: 1840, completed: false, reporter: 'WHO' } }));
+                watching('s1e1', { position_sec: 1800 }); ends(40); check('length', noted().interrupted ? noted().duration_sec : 1840, LENGTH);
+            "#.replace("WHO", reporter).replace("LENGTH", length))? == "ok"
+        }
+    }
+}
+
+test "an episode that got to its last tenth is over, and so is a long one whose length nobody knows" {
+    provide { std.sys.Host } {
+        assert relay(r#"
+            watching('s1e1', { position_sec: 1800 }); ends(1050);
+            check('watched', [noted().position_sec, noted().completed, noted().interrupted === undefined], [2850, true, true]);
+            check('offered', card(), ['Up next · S01E02', 'Part 2', 'In 10 s']); pass(10100); check('follows', starts()[1].episode_id, 's1e2');
+        "#)? == "ok"
+        assert relay(r#"
+            watching('s1e1', { position_sec: 1800 }); ends(890); check('a little short of it', [card(), noted().interrupted], [null, true]);
+        "#)? == "ok"
+        assert relay(r#"
+            parts = parts.map(e => ({ ...e, runtime_min: null })); watching('s1e1', { position_sec: 0, duration_sec: 0 }); ends(2520);
+            check('nobody knew', [noted().position_sec, noted().duration_sec, noted().completed, card()[0]], [2520, 2520, true, 'Up next · S01E02']);
+        "#)? == "ok"
+    }
+}
+
+test "a place that came with the order counts at once, whoever gave it" {
+    provide { std.sys.Host } {
+        // Ben sends it to the Mac from 20:00, and Ana takes it over before the Mac has said anything.
+        assert relay(r#"
+            const throws = (who, more) => { line().say('remote_command', { command: 'throw', profile_id: who, media_id: 'show', episode_id: 's1e2', title: 'Show', ...more }); pass(0); };
+            open(); throws('ben', { position_ms: 1200000 }); pass(5000); go('here'); pass(100);
+            check('from there', [starts()[0].start_sec, starts()[0].profile_id], [1205, 'ana']);
+            go('stop'); throws('ana', { position_ms: 1200000 }); order('pause'); go('here'); pass(100); check('her own, before the daemon has it', starts()[1].start_sec, 1200);
+            go('stop'); throws('ben', { position_ms: 0 }); pass(5000); go('here'); pass(100); check('from the beginning', starts()[2].start_sec, 5);
+            go('stop'); throws('ben'); pass(5000); go('here'); pass(100); check('nobody said where', Object.keys(starts()[3]).includes('start_sec'), false);
+        "#)? == "ok"
+        // What Ana watched here since doesn't say that Bob has a place of his own.
+        assert relay(r#"
+            open(); mac({ profile_id: 'ben' }); order('pause'); go('here'); pass(1000); video.currentTime = 500; go('stop');
+            become(1); go('here'); pass(100);
+            check('where Ben is', [starts()[1].profile_id, starts()[1].start_sec], ['bob', 1000]);
+        "#)? == "ok"
+    }
+}
+
+test "whoever is chosen while something is on its way here gets nothing of it" {
+    provide { std.sys.Host } {
+        // While a stream is looked for, while the daemon starts it, and while it gets ready.
+        for (slow, deletes) in [
+            ("versions = () => [200, { streams: [version('late')] }, 2000]", "[]"),
+            ("const quick = net; net = (path, options, times) => { const answer = quick(path, options, times); if (path.endsWith('/hls/start')) answer[2] = 2000; return answer; }", "['h1']"),
+            ("playlist = () => [503, {}]", "['h1']"),
+        ] {
+            assert relay(r#"
+                SLOW; open(); mac(); go('here'); pass(1000); become(1); const before = starts().length;
+                check('given up', at('player').hidden, true);
+                playlist = () => [200, {}]; pass(30000);
+                check('Bob has nothing', [madeFor('bob'), starts().length, video.src || '', closed()], [0, before, '', DELETES]);
+                go('here'); pass(2100); check('until he asks', starts().at(-1).profile_id, 'bob');
+            "#.replace("SLOW", slow).replace("DELETES", deletes))? == "ok"
+        }
+        // While the next episode is counted down to, and while it is looked for.
+        for ms in ["4000", "10500"] {
+            assert relay(r#"
+                watching('s1e1'); versions = () => [200, { streams: [version('late')] }, 2000]; ends(); pass(MS); become(1);
+                check('gone', card(), null); pass(30000); check('nothing starts', [starts().length, madeFor('bob')], [1, 0]);
+            "#.replace("MS", ms))? == "ok"
+        }
+    }
+}
+
+test "what plays here goes on for whoever started it, also into the next episode" {
+    provide { std.sys.Host } {
+        assert relay(r#"
+            watching('s1e1', { position_sec: 0 }); become(1); video.currentTime = 600; pass(15000);
+            check('hers', [video.src, noted().profile_id, noted().position_sec], ['/api/v1/hls/h1/index.m3u8', 'ana', 600]);
+            go('restart'); pass(100); check('from the beginning', starts()[1].profile_id, 'ana');
+            ends(); pass(10100); check('and the next one', [starts()[2].episode_id, starts()[2].profile_id, searches().at(-1).profile_id], ['s1e2', 'ana', 'ana']);
+            check('Bob has nothing', madeFor('bob'), 0);
+        "#)? == "ok"
+    }
+}
+
+test "nothing starts to play on a screen that somebody left before it did" {
+    provide { std.sys.Host } {
+        let left = r#"
+            const gone = () => [video.src || '', at('player').hidden, closed()];
+            go('open-live'); check('given up at once', gone(), ['', true, ['h1']]);
+        "#
+        // Safari takes its time to begin.
+        assert relay(r#"
+            let begin, plays = 0, pauses = 0; video.play = () => { plays++; return new Promise(done => { begin = done; }); }; video.pause = () => { pauses++; };
+            watching('s1e1'); check('waits', [plays, video.src], [1, '/api/v1/hls/h1/index.m3u8']); const before = pauses;
+            LEFT
+            begin(); pass(60000); check('for good', [plays, pauses > before, gone(), starts().length, sent('/watch/progress').length], [1, true, ['', true, ['h1']], 1, 0]);
+        "#.replace("LEFT", left))? == "ok"
+        // The first try failed, and the second one is a second away.
+        assert relay(r#"
+            let plays = 0; video.play = () => { plays++; return PLAYED; }; watching('s1e1', { position_sec: 0 }); video.setAttribute('src', video.src); video.currentTime = 0;
+            video.on.error(); pass(500);
+            LEFT
+            pass(60000); check('for good', [plays, gone(), starts().length], [1, ['', true, ['h1']], 1]);
+        "#.replace("PLAYED", "Promise.reject(Object.assign(new Error('no'), { name: 'NotSupportedError' }))").replace("LEFT", left))? == "ok"
+        // Also if it had begun for a moment before that.
+        assert relay(r#"
+            let plays = 0; video.play = () => { plays++; return Promise.resolve(); }; watching('s1e1', { position_sec: 0 }); video.setAttribute('src', video.src); video.currentTime = 0;
+            video.on.error(); pass(500);
+            LEFT
+            pass(60000); check('for good', [plays, gone()], [1, ['', true, ['h1']]]);
+        "#.replace("LEFT", left))? == "ok"
+        // Nor if somebody chose the version, and an error comes only after they have left.
+        assert relay(r#"
+            open(); press('found', 1); press('episode-list', 0); press('ways', 0); pass(100); playlist = () => [503, {}]; press('ways', 0); pass(1000);
+            LEFT
+            playlist = () => [200, {}]; pass(30000); check('for good', gone(), ['', true, ['h1']]);
+        "#.replace("LEFT", left))? == "ok"
+        assert relay(r#"
+            watching('s1e1', { position_sec: 0 }); video.setAttribute('src', video.src); video.currentTime = 0; go('open-live'); check('plays on', video.src, '/api/v1/hls/h1/index.m3u8');
+            video.on.error(); pass(5000); check('but does not start again', [video.src || '', closed()], ['', ['h1']]);
+        "#)? == "ok"
+        // One who stays gets the second try.
+        assert relay(r#"
+            let plays = 0; video.play = () => { plays++; return Promise.resolve(); }; watching('s1e1', { position_sec: 0 }); video.setAttribute('src', video.src); video.currentTime = 0;
+            video.on.error(); pass(1000); check('again', [plays, video.src, closed()], [2, '/api/v1/hls/h1/index.m3u8', []]);
         "#)? == "ok"
     }
 }
