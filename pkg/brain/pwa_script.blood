@@ -190,6 +190,7 @@ function posterRow(film, mark, action) {
 const tabs = { live: 'remote', film: 'search' };
 function show(view) {
   screen = view;
+  if (view !== 'watch') leaveWatch();
   for (const section of document.querySelectorAll('.view')) section.hidden = section.id !== 'view-' + view;
   for (const button of document.querySelectorAll('.rail button')) {
     if (button.dataset.view === (tabs[view] || view)) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current');
@@ -217,6 +218,7 @@ async function loadProfiles(signal) {
     const button = el('button', p.name, { type: 'button' });
     button.setAttribute('aria-pressed', String(p.id === profile));
     button.addEventListener('click', attempt(async () => {
+      if (p.id !== profile) leaveProfile();
       profile = p.id;
       prefer(p);
       memory.set('profile', p.id);
@@ -250,7 +252,14 @@ async function loadHome(signal) {
   }
   // The next episode of a series has no length yet, as nobody has started it.
   const line = item => !item.progress ? about(item) : item.progress.duration_sec ? clock(item.progress.duration_sec - item.progress.position_sec) + ' left' : item.progress.episode_id ? 'Next episode' : about(item);
-  fill($('shelf'), items.slice(0, 12).map(item => row(item.title, line(item), 'Play', () => playOnMac(item))), 'Your library is empty. Add a folder or an addon in Keeno on the Mac.');
+  fill($('shelf'), items.slice(0, 12).map(item => {
+    const both = row(item.title, line(item), 'Play', () => playOnMac(item)), here = el('button', 'Here', { type: 'button' });
+    here.setAttribute('aria-label', 'Watch ' + item.title + ' here');
+    here.addEventListener('click', attempt(() => watchRow(item)));
+    both.className = 'both';
+    both.append(here);
+    return both;
+  }), 'Your library is empty. Add a folder or an addon in Keeno on the Mac.');
   fill($('library'), items.map(item => row(item.title, about(item), '', () => pick(item))), 'Your library is empty. Add a folder or an addon in Keeno on the Mac.');
   shelves = items;
   if (!$('query').value.trim()) showShelves();
@@ -265,7 +274,7 @@ async function loadHome(signal) {
   if (p.last_watched_at > known) {
     // The same film further on has been playing meanwhile, and most likely still is. If it isn't, no report follows.
     const goesOn = now.playing && last.id === now.media_id && p.episode_id === now.episode_id;
-    setNow({ media_id: last.id, episode_id: p.episode_id, position_sec: p.position_sec, duration_sec: p.duration_sec, playing: goesOn, reports: true, told: Math.max(now.told, p.last_watched_at), dated: true }, false);
+    setNow({ media_id: last.id, episode_id: p.episode_id, position_sec: p.position_sec, duration_sec: p.duration_sec, who, playing: goesOn, reports: true, told: Math.max(now.told, p.last_watched_at), dated: true }, false);
   }
   return true;
 }
@@ -279,17 +288,24 @@ async function filmOf(id) {
 
 /** What the Mac is doing, as far as it has said. `live` is false until the first event, `told` is the daemon's time
  * of the latest position, and `dated` is false once the Mac was given something to play after that. `stream` is the
- * name of something that isn't in the library. `reports` is whether the Mac says how far this one is, which it does
+ * name of something that isn't in the library. `given` is whether whoever gave it to the Mac said where to begin, so that
+ * the place is known before the Mac has reported any. `reports` is whether the Mac says how far this one is, which it does
  * every 20 s while it plays: not for a stream, or a film whose length it doesn't know. `nobody` counts the beats in a
- * row that said no player is there, and `left` is where the film was by then. */
-const now = { media_id: null, episode_id: null, stream: null, position_sec: 0, duration_sec: 0, playing: false, live: false, heard: 0, told: 0, dated: false, reports: false, nobody: 0, left: 0 };
+ * row that said no player is there, and `left` is where the film was by then. `who` is the profile that watches. */
+const now = { media_id: null, episode_id: null, stream: null, who: null, position_sec: 0, duration_sec: 0, playing: false, live: false, heard: 0, told: 0, dated: false, given: false, reports: false, nobody: 0, left: 0 };
 
 /** Whether a report came from a phone that plays by itself. */
 const isPhone = reporter => (reporter || '').startsWith('phone-');
 
+/** How long the Mac found each title or episode to be, in seconds, whoever watched it there. `now` can't say that, as it
+ * makes do with the catalog where the Mac has said nothing. */
+const measured = new Map();
+const keyOf = (id, episode) => JSON.stringify([id, episode || null]);
+
 async function setNow(change, live) {
   if (change.media_id) change = { stream: null, ...change };
   Object.assign(now, change, { heard: Date.now() });
+  if (now.media_id && change.duration_sec > 0) measured.set(keyOf(now.media_id, now.episode_id), change.duration_sec);
   if (live) { now.live = true; now.nobody = 0; }
   const id = now.media_id, episode = now.episode_id;
   if (!id) {
@@ -346,6 +362,7 @@ function drawNow() {
   const playing = isPlaying(), at = held ?? placeNow(), bar = $('scrub'), length = now.duration_sec;
   $('toggle').classList.toggle('playing', playing);
   $('toggle').setAttribute('aria-label', playing ? 'Pause' : 'Play');
+  $('here').hidden = !now.media_id;
   if (!now.media_id && !now.stream) return;
   $('now-label').textContent = playing ? 'Now playing' : !now.live ? 'Last watched' : now.nobody > 1 ? 'Mac is away' : 'Paused';
   $('now-at').textContent = clock(at);
@@ -517,9 +534,9 @@ function connect() {
     // In the credits a film counts as seen, and still plays.
     const isOver = e.completed && e.position_sec >= e.duration_sec - 1;
     const isMoving = !isSame || e.position_sec !== now.position_sec;
-    setNow({ media_id: e.media_id, episode_id: e.episode_id, position_sec: e.position_sec, duration_sec: e.duration_sec, playing: isMoving && !isEarly && !isPausing && !isOver, reports: true, told: Math.max(now.told, e.watched_at), dated: true }, true);
+    setNow({ media_id: e.media_id, episode_id: e.episode_id, position_sec: e.position_sec, duration_sec: e.duration_sec, who: e.profile_id || null, playing: isMoving && !isEarly && !isPausing && !isOver, reports: true, told: Math.max(now.told, e.watched_at), dated: true }, true);
   });
-  on('now_playing', e => setNow({ media_id: e.media_id, episode_id: e.episode_id, position_sec: 0, duration_sec: 0, playing: true, reports: false, dated: false }, true));
+  on('now_playing', e => setNow({ media_id: e.media_id, episode_id: e.episode_id, who: e.profile_id || null, position_sec: 0, duration_sec: 0, playing: true, reports: false, dated: false, given: false }, true));
   on('remote_command', e => {
     const at = placeNow();
     if (e.command === 'pause') setNow({ position_sec: at, playing: false }, true);
@@ -527,9 +544,10 @@ function connect() {
     if (e.command === 'toggle_pause') setNow({ position_sec: at, playing: !isPlaying() }, true);
     if (e.command === 'throw' && e.media_id) {
       const isSame = e.media_id === now.media_id && (e.episode_id || null) === (now.episode_id || null);
-      setNow({ media_id: e.media_id, episode_id: e.episode_id, ...(isSame ? {} : { duration_sec: 0 }), position_sec: e.position_ms ? e.position_ms / 1000 : isSame ? at : 0, playing: true, reports: false, dated: false }, true);
-    } else if (e.command === 'throw') setNow({ media_id: null, episode_id: null, stream: e.title || 'A stream', position_sec: 0, duration_sec: 0, playing: true, reports: false, dated: false }, true);
-    if (e.command === 'seek') setNow({ position_sec: Math.max(0, e.seek_to_sec ?? at + e.seek_by_sec) }, now.live);
+      const given = Number.isFinite(e.position_ms);
+      setNow({ media_id: e.media_id, episode_id: e.episode_id, who: e.profile_id || null, ...(isSame ? {} : { duration_sec: 0 }), position_sec: given ? e.position_ms / 1000 : isSame ? at : 0, playing: true, reports: false, dated: false, given }, true);
+    } else if (e.command === 'throw') setNow({ media_id: null, episode_id: null, stream: e.title || 'A stream', position_sec: 0, duration_sec: 0, playing: true, reports: false, dated: false, given: false }, true);
+    if (e.command === 'seek') setNow({ position_sec: Math.max(0, e.seek_to_sec ?? at + e.seek_by_sec), ...(Number.isFinite(e.seek_to_sec) ? { given: true } : {}) }, now.live);
     if (e.command === 'audio_preset') choose($('clarity'), $('clarity').querySelector('[data-preset=' + e.audio_preset + ']'));
   });
   on('sync_complete', () => loadHome().catch(() => {}));
@@ -870,8 +888,10 @@ function drawChannels(all) {
 
 const video = $('video');
 let session = null, watching = null, keepalive = 0, telling = 0;
-/** What was asked for last, whether or not it has started yet. */
+/** What was asked for last, whether or not it has started yet, and `who` it is for, whichever profile is chosen since. */
 let wanted = null;
+/** The page of whatever the player's screen names, also while a version of it is still being looked for. */
+let staged = null;
 /** Counts every start and stop. A start that finds it moved has been overtaken, and undoes itself. */
 let hlsGen = 0;
 
@@ -880,15 +900,15 @@ const canPlay = () => video.canPlayType('application/vnd.apple.mpegurl') !== '';
 const caps = { max_width: 1920, max_height: 1080, supports_hevc: true, supports_av1: false };
 
 /** Everything about a title. Only for a series does it matter who asks: that says which episode is next. */
-const dossierOf = film => {
-  const asks = [...(film.in_library === false && film.kind ? ['kind=' + film.kind] : []), ...(film.kind === 'series' && profile ? ['profile_id=' + encodeURIComponent(profile)] : [])];
+const dossierOf = (film, who = profile) => {
+  const asks = [...(film.in_library === false && film.kind ? ['kind=' + film.kind] : []), ...(film.kind === 'series' && who ? ['profile_id=' + encodeURIComponent(who)] : [])];
   return api('/media/' + encodeURIComponent(film.id || film.media_id) + (asks.length ? '?' + asks.join('&') : ''));
 };
 /** The episode to go on with, or the first one if everything was watched. */
 const nextEpisode = dossier => dossier.next_up_episode_id || ((dossier.episodes || []).find(e => e.season > 0 && e.aired !== false) || (dossier.episodes || [])[0] || {}).id || null;
 
-/** Opens a title's own page, from `tab`. */
-async function pick(film, tab = 'watch') {
+/** Opens a title's own page, from `tab`, at an episode or else at the one that is next. */
+async function pick(film, tab = 'watch', episodeId = null) {
   // The same film opened again is another page: answers for the first one aren't for it.
   const here = watching = { film, episode: null, dossier: null };
   tabs.film = tab;
@@ -908,7 +928,7 @@ async function pick(film, tab = 'watch') {
     drawFilm(here);
   }
   if (film.kind !== 'series') return drawWays(here);
-  const id = (film.progress && film.progress.episode_id) || nextEpisode(dossier);
+  const id = episodeId || (film.progress && film.progress.episode_id) || nextEpisode(dossier);
   pickEpisode(here, dossier.episodes.find(e => e.id === id) || dossier.episodes[0] || null);
 }
 function drawFilm({ film }) {
@@ -959,7 +979,9 @@ const ofEpisode = page => page.episode ? { episode_id: page.episode.id } : {};
 const canWatch = s => s.playable && s.instant && s.watch_here_ready;
 /** Whether nothing a slow source adds could be better but for the finer points. A copy on the SSD always comes first. */
 const isTop = (s, tongue) => s.source === 'ssd_cache' || ((s.width >= 1920 || s.height >= 1080) && s.quality !== 'cam' && (s.multi_audio || !s.languages.length || s.languages.includes(tongue)));
-const offer = s => row(s.summary || s.title, s.title, 'Watch', () => watch({ stream_token: s.token }));
+/** What `watch` takes for a stream. The release stays on this page, for the episode after this one. */
+const sourceOf = s => ({ stream_token: s.token, binge_group: s.binge_group });
+const offer = s => row(s.summary || s.title, s.title, 'Watch', () => watch(sourceOf(s)));
 
 /**
  * Shows every stream once all sources have answered. If that takes a while, shows those that are there as soon
@@ -1021,30 +1043,47 @@ async function search(here) {
 }
 const endSession = id => fetch('/api/v1/hls/' + id, { method: 'DELETE', headers: withKey({}), keepalive: true }).catch(() => {});
 
-/** Plays a version of the title on `page`, from second `from`, or from where this profile stopped. */
-async function watch(source, from, page = watching) {
-  if (!canPlay()) throw new Error('This browser can not play HLS. Open the page in Safari');
-  const ended = stop(), gen = ++hlsGen, who = profile, { film, episode } = page;
-  const isOvertaken = () => gen !== hlsGen;
-  wanted = { source, from, page };
-  const preset = $('here-clarity').querySelector('[aria-pressed=true]').dataset.preset;
+/** How long the title on `page` should be, in seconds, or 0 if nobody knows. What the Mac has measured counts most, also
+ * while another profile watched. A phone only knows where its stream ended, so what one has said counts only if the
+ * catalog says nothing. */
+function lengthOf({ film, episode }) {
+  const known = measured.get(keyOf(film.id || film.media_id, episode && episode.id));
+  if (known) return known;
+  const last = (episode || film).progress, minutes = (episode && episode.runtime_min) || film.runtime_min || 0;
+  return (last && last.duration_sec > 0 && !(minutes && isPhone(last.reporter)) && last.duration_sec) || minutes * 60;
+}
+
+function mustPlay() { if (!canPlay()) throw new Error('This browser can not play HLS. Open the page in Safari'); }
+/** Opens the player's screen for `page`, with nothing in it yet but what is being done about that. */
+function stage(page, doing) {
+  const { film, episode } = staged = page;
   $('watch-title').textContent = film.title;
-  $('watch-lead').textContent = episode ? episodeName(episode) : about(film);
+  $('watch-lead').textContent = episode && episode.season !== undefined ? episodeName(episode) : about(film);
   world('watch', film.palette);
   $('player').hidden = false;
   $('restart').hidden = true;
-  $('watch-note').textContent = 'Getting the film ready';
+  $('watch-note').textContent = doing;
   show('watch');
   $('view-watch').scrollTop = 0;
+}
+/** Plays a version of the title on `page` for the profile `who`, from second `from`, or from where that one stopped.
+ * `isAuto` says that nobody chose the version. */
+async function watch(source, from, page = watching, isAuto = false, who = profile) {
+  mustPlay();
+  const ended = stop(), gen = ++hlsGen, { film, episode } = page, { binge_group, ...what } = source;
+  const isOvertaken = () => gen !== hlsGen;
+  wanted = { source, from, page, isAuto, who };
+  const preset = $('here-clarity').querySelector('[aria-pressed=true]').dataset.preset;
+  stage(page, 'Getting the film ready');
   await ended;
   if (isOvertaken()) return;
   try {
-    const made = await api('/hls/start', { ...source, audio_preset: preset, ...(from === undefined ? {} : { start_sec: Math.floor(from) }), ...ofEpisode(page), ...(who ? { profile_id: who } : {}) });
+    const made = await api('/hls/start', { ...what, audio_preset: preset, ...(from === undefined ? {} : { start_sec: Math.floor(from) }), ...ofEpisode(page), ...(who ? { profile_id: who } : {}) });
     if (isOvertaken()) return void await endSession(made.session_id);
-    const begins = made.start_sec ?? from ?? 0, origin = made.origin_sec ?? begins, last = (episode || film).progress, minutes = (episode || film).runtime_min;
+    const begins = made.start_sec ?? from ?? 0, origin = made.origin_sec ?? begins;
     session = {
       id: made.session_id, playlist: made.playlist, from: begins, origin, lead: Math.max(0, begins - origin), placed: false, told: Math.floor(begins), seq: 0, retries: 0, reporter: me + '.' + Date.now(),
-      of: { profile_id: who, media_id: film.id || film.media_id, ...ofEpisode(page) }, length: (last && last.duration_sec) || (minutes || 0) * 60,
+      of: { profile_id: who, media_id: film.id || film.media_id, ...ofEpisode(page) }, length: lengthOf(page),
     };
     // The first seconds are usually ready within one or two, so it asks more often at first. 40 s in all.
     for (let tries = 0; tries < 120; tries++) {
@@ -1076,8 +1115,14 @@ function play(playlist) {
   // Keeps a paused film from being cleared away.
   keepalive = setInterval(() => { fetch(playlist, { headers: withKey({}) }).catch(() => {}); }, 60000);
   telling = setInterval(() => { if (!video.paused) tell(); }, 15000);
-  // Safari may insist on a tap on the video itself.
-  video.play().catch(() => {});
+  startVideo();
+}
+/** Safari may insist on a tap of its own, most of all for an episode that starts by itself. Then the page asks for one. */
+function startVideo() {
+  const mine = session;
+  $('tap').hidden = true;
+  video.play().then(() => { if (mine && session === mine) mine.begun = true; },
+    error => { if (error && error.name === 'NotAllowedError' && mine && session === mine) $('tap').hidden = false; });
 }
 /** Shows the subtitles once there are some, and again, with more lines, for as long as they are still being read. Stops
  * when there are none, or when the daemon has given up on them. */
@@ -1102,25 +1147,37 @@ const placeHere = () => !session ? wanted.from : session.lead && !session.placed
 /** What this phone said last, to know it again when it comes back as an event or from Home. */
 const own = [];
 const isOwn = (id, episode, place) => own.some(o => o.media_id === id && (o.episode_id || null) === (episode || null) && o.position_sec === place);
-/** Tells the daemon how far this screen is, so that the Mac goes on from there. The first half minute says nothing yet. */
-function tell() {
+/** Tells the daemon how far this screen is, so that the Mac goes on from there. The first half minute says nothing yet.
+ * With `isOver` somebody is through with it here, and it counts as watched, however long it was said to be. Where the
+ * source broke off it says that, as the daemon would otherwise go by the place alone. A browser pauses just before it
+ * says that a film has ended, so this doesn't wait for the end to be announced. */
+function tell(isOver = false) {
   const s = session, at = s && Math.floor(placeHere());
-  if (!s || !s.of.profile_id || at < 30 || at === s.told) return;
+  if (!s || !s.of.profile_id) return;
+  const isBroken = !isOver && video.currentTime >= video.duration - 1 && !isRealEnd();
+  if (isOver ? at === s.over : at < 30 || (at === s.told && (s.broken || !isBroken))) return;
   s.told = at;
-  // A playlist that is still growing has no length.
-  const length = Math.round(s.length || (Number.isFinite(video.duration) && s.origin + video.duration) || 0);
+  s.broken = isBroken;
+  if (isOver) s.over = at;
+  const isWatched = at >= s.over;
+  // A playlist that is still growing has no length. One that has ended knows it better than the catalog, but only if
+  // the film was over: one that broke off looks the same. Until then a length that nobody knows is 0.
+  const real = Number.isFinite(video.duration) ? s.origin + video.duration : 0;
+  const length = Math.round((isWatched && real) || s.length);
   const place = { ...s.of, position_sec: length ? Math.min(at, length) : at, duration_sec: length };
-  own.push(place);
+  own.push({ ...place, said: Date.now() });
   if (own.length > 4) own.shift();
-  fetch('/api/v1/watch/progress', { method: 'POST', headers: withKey({ 'Content-Type': 'application/json' }), body: JSON.stringify({ ...place, reporter: s.reporter, seq: ++s.seq }), keepalive: true }).catch(() => {});
+  fetch('/api/v1/watch/progress', { method: 'POST', headers: withKey({ 'Content-Type': 'application/json' }), body: JSON.stringify({ ...place, ...(isWatched ? { completed: true } : isBroken ? { interrupted: true } : {}), reporter: s.reporter, seq: ++s.seq }), keepalive: true }).catch(() => {});
 }
 async function stop() {
   hlsGen++;
+  dropNext();
   clearInterval(keepalive);
   clearInterval(telling);
   tell();
   const old = session;
-  session = wanted = null;
+  session = wanted = staged = null;
+  $('tap').hidden = true;
   video.pause();
   video.removeAttribute('src');
   video.replaceChildren();
@@ -1136,23 +1193,217 @@ video.addEventListener('loadedmetadata', () => {
   session.placed = true;
   if (session.lead) video.currentTime = session.lead;
 });
-video.addEventListener('pause', tell);
-video.addEventListener('ended', tell);
+video.addEventListener('pause', () => tell());
+video.addEventListener('playing', () => { $('tap').hidden = true; if (session) session.begun = true; });
+video.addEventListener('timeupdate', () => {
+  const left = session ? video.duration - video.currentTime : NaN;
+  // Somebody went back, or plays the end again.
+  if (left > NEAR_END) { if (coming && !errand) dropNext(); } else if (left >= 0 && isRealEnd()) offerNext();
+});
+video.addEventListener('ended', () => {
+  if (!session) return;
+  if (!isRealEnd()) { tell(); $('watch-note').textContent = STOPPED; return; }
+  tell(true);
+  offerNext();
+  countDown();
+});
 video.addEventListener('error', async () => {
   const mine = session;
   if (!mine || !video.getAttribute('src')) return;
   // Chrome gives up on a playlist that has only its first segment yet. A second later there are more.
   if ((video.currentTime || 0) <= mine.lead && mine.retries < 3) {
     mine.retries++;
-    mine.placed = false;
+    mine.placed = mine.begun = false;
+    // Nobody is there to see it start again.
+    if (screen !== 'watch') return void stop();
     await wait(1000);
     if (session !== mine) return;
     video.src = signed(mine.playlist);
-    return void video.play().catch(() => {});
+    return void startVideo();
   }
-  $('watch-note').textContent = 'It stopped. Pick a sound setting to go on from here.';
+  $('watch-note').textContent = STOPPED;
 });
 addEventListener('pagehide', event => { if (event.persisted) tell(); else stop(); });
+
+// ---- watch here without choosing a version
+
+const STOPPED = 'It stopped. Pick a sound setting to go on from here.', NOTHING = 'No stream that a phone can play is ready';
+/** The search for a version to play here by itself, while it lasts. There is one at a time, and whoever finds that it
+ * isn't this one any more does nothing with what was found. */
+let errand = null;
+function giveUp() {
+  const old = errand;
+  errand = null;
+  if (old) old.abort();
+}
+/** The best version of what is on `page` that can start on this screen for `who` right now, or null. All sources are asked only if
+ * the quick answer has none that may start by itself. */
+async function bestHere(page, group, signal, who) {
+  const asks = { media_id: page.film.id || page.film.media_id, client_caps: caps, ...ofEpisode(page), ...(who ? { profile_id: who } : {}), ...(group ? { binge_group: group } : {}) };
+  const some = [];
+  for (const fast of [true, false]) {
+    const answer = await api('/streams/resolve', { ...asks, fast }, signal).catch(error => {
+      if (signal.aborted || !(fast || some.length)) throw error;
+      return { streams: [] };
+    });
+    some.push(...answer.streams.filter(canWatch));
+    const best = some.find(s => s.auto_start);
+    if (best || signal.aborted) return best || null;
+  }
+  return some[0] || null;
+}
+/** Goes on here with a title, from second `from` or from where this profile stopped. If it can't, the remote is back, and
+ * `orElse` says what to do about it. */
+async function takeOver(film, episodeId, from, orElse = '') {
+  // Before anything is waited for: Safari lets a player start by itself later only if a tap has loaded it once.
+  stop();
+  const mine = errand = new AbortController(), isOff = () => errand !== mine, id = film.id, who = profile;
+  const known = seasons.get(id) || [], isSeries = film.kind === 'series' || Boolean(episodeId);
+  const at = (episodes, which) => which ? episodes.find(e => e.id === which) || { id: which } : null;
+  let page = { film, dossier: null, episode: at(known, episodeId) }, best = null;
+  stage(page, 'Looking for a stream');
+  try {
+    // Which episodes there are is good to know, but no reason not to play this one.
+    const asked = isSeries ? dossierOf({ ...film, kind: 'series' }, who).catch(error => { if (episodeId) return null; throw error; }) : null;
+    const which = episodeId || (isSeries ? nextEpisode(await asked) : null);
+    if (isOff()) return;
+    const [dossier, found] = await Promise.all([asked, bestHere({ film, episode: which && { id: which } }, null, mine.signal, who)]);
+    page = { film: { ...film, ...(dossier && dossier.media) }, dossier: dossier || { episodes: known }, episode: at(dossier ? dossier.episodes : known, which) };
+    best = found;
+    if (!best) throw new Error(NOTHING + orElse);
+  } catch (error) {
+    if (isOff()) return;
+    stop();
+    show('remote');
+    throw error;
+  }
+  if (isOff()) return;
+  errand = null;
+  await watch(sourceOf(best), from, page, true, who);
+}
+/** Whether the Mac may be making a sound. A page that was just opened hasn't heard from it, but knows when it last said something. */
+const mayPlay = () => isPlaying() || (!now.live && Date.now() - now.told < 30000);
+/**
+ * Where to go on with what the Mac has. Undefined stands for the place that the daemon keeps, which is as good once the
+ * Mac has stopped, and better if a phone went on since. It is no use if somebody else watches on the Mac.
+ */
+function placeToTake() {
+  // Said when it was given to the Mac, and no report has come since: the daemon keeps an older place, or somebody else's.
+  const at = placeNow(), isGiven = now.given && !now.dated;
+  const wentOn = own.some(o => o.profile_id === profile && o.media_id === now.media_id && (o.episode_id || null) === (now.episode_id || null) && o.said > now.heard);
+  const isSaved = wentOn || (!isGiven && (!now.who || now.who === profile));
+  if (!now.live || (!isPlaying() && isSaved)) return undefined;
+  // It has yet to say where it is. If it hasn't after half a minute, it never will, and the clock here is all there is.
+  if (!now.dated && !isGiven && Date.now() - now.heard < 30000) return undefined;
+  return now.duration_sec && at > now.duration_sec - 5 ? undefined : at;
+}
+/** Takes what the Mac shows to this screen. The Mac stops for that, if there is one. */
+async function watchNow() {
+  mustPlay();
+  const { media_id: id, episode_id: episode } = now, from = placeToTake(), isLoud = mayPlay();
+  if (!id) return;
+  if (isLoud) send({ target: 'mac', action: 'pause' }).catch(() => {});
+  await takeOver(films.get(id) || { id, title: $('now-title').textContent }, episode, from, isLoud ? '. The Mac is paused, press play to go on there' : '');
+}
+/** The same for a title below. The Mac may be playing it, or have finished the episode before the one to go on with. */
+async function watchRow(item) {
+  mustPlay();
+  const which = (item.progress && item.progress.episode_id) || null;
+  if (item.id === now.media_id && (mayPlay() || which === (now.episode_id || null))) return watchNow();
+  await takeOver(item, which);
+}
+/** Whether something is on its way to the player's screen that hasn't started to play. */
+const isPending = () => Boolean(errand || (wanted && !(session && session.begun)));
+/** What hasn't started on the player's screen doesn't any more, now that somebody has left it. What plays goes on. */
+function leaveWatch() {
+  if (coming) declineNext();
+  if (isPending()) stop();
+}
+/** Another profile is about to be chosen. What plays goes on for whoever started it, and nothing else starts for them. */
+function leaveProfile() {
+  if (coming) declineNext();
+  if (isPending()) show('remote');
+}
+
+// ---- up next
+
+/** Seconds before the end from which the next episode is offered, and those until it starts by itself after that. */
+const NEAR_END = 15, COUNT = 10;
+/** The episode that is offered while its card is up: which, on what page, of which release, for whom, and its countdown. */
+let coming = null;
+/** Whether the end of the playlist is that of the film. A source that breaks off ends as well, only too soon: before the
+ * last tenth, or the last two minutes of something short, as the catalog rounds. If nobody knows how long the film is,
+ * all there is to go by is that a source which breaks off mostly does so within minutes. */
+function isRealEnd() {
+  const { length, lead } = session;
+  if (!length) return Number.isFinite(video.duration) && video.duration - lead >= 300;
+  return placeHere() >= Math.min(length * 0.9, Math.max(length - 120, length * 0.75));
+}
+/** The next episode that is out, also of a later season, as on the Mac. Specials lead nowhere, and nothing leads to them. */
+function episodeAfter({ dossier, episode }) {
+  if (!dossier || !episode || !(episode.season > 0)) return null;
+  const order = (a, b) => a.season - b.season || a.episode - b.episode;
+  return (dossier.episodes || []).filter(e => e.season > 0 && e.aired !== false && order(e, episode) > 0).sort(order)[0] || null;
+}
+function offerNext() {
+  if (coming || !session || session.declined || screen !== 'watch') return;
+  const { page, source, who } = wanted, episode = episodeAfter(page);
+  if (!episode) return;
+  coming = { page: { ...page, episode }, group: source.binge_group, who, timer: 0 };
+  const pad = n => String(n).padStart(2, '0');
+  $('coming-code').textContent = 'Up next · S' + pad(episode.season) + 'E' + pad(episode.episode);
+  $('coming-title').textContent = episode.title || 'Episode ' + episode.episode;
+  $('coming-in').textContent = $('coming-note').textContent = '';
+  $('coming-play').disabled = false;
+  $('coming').hidden = false;
+  $('coming').scrollIntoView({ block: 'nearest' });
+}
+function countDown() {
+  const mine = coming;
+  if (!mine || mine.timer || errand) return;
+  // The iPhone's own full screen would hide the card.
+  if (video.webkitDisplayingFullscreen) video.webkitExitFullscreen();
+  const due = Date.now() + COUNT * 1000;
+  const tick = () => {
+    const left = Math.ceil((due - Date.now()) / 1000);
+    $('coming-in').textContent = left > 0 ? 'In ' + left + ' s' : '';
+    if (left > 0) return;
+    clearInterval(mine.timer);
+    // A phone that slept through it doesn't make a sound when somebody wakes it. The card is still there.
+    if (left > -5) attempt(playNext)();
+  };
+  mine.timer = setInterval(tick, 1000);
+  tick();
+}
+function dropNext() {
+  if (coming) clearInterval(coming.timer);
+  coming = null;
+  $('coming').hidden = true;
+  giveUp();
+}
+function declineNext() {
+  dropNext();
+  if (session) session.declined = true;
+}
+/** Looks for the next episode, best of the same release, and only then ends this one. */
+async function playNext() {
+  const next = coming;
+  if (!next || errand) return;
+  const mine = errand = new AbortController();
+  clearInterval(next.timer);
+  tell(true);
+  $('coming-play').disabled = true;
+  $('coming-in').textContent = 'Looking';
+  $('coming-note').textContent = '';
+  let best = null, why = NOTHING;
+  try { best = await bestHere(next.page, next.group, mine.signal, next.who); } catch (error) { why = error.message; }
+  if (errand !== mine) return;
+  errand = null;
+  if (best) return watch(sourceOf(best), 0, next.page, true, next.who);
+  $('coming-play').disabled = false;
+  $('coming-in').textContent = '';
+  $('coming-note').textContent = sentence(why);
+}
 
 // ---- search
 
@@ -1211,7 +1462,7 @@ for (const button of $('clarity').children) button.addEventListener('click', att
 }));
 for (const button of $('here-clarity').children) button.addEventListener('click', attempt(async () => {
   choose($('here-clarity'), button);
-  if (wanted) await watch(wanted.source, placeHere(), wanted.page);
+  if (wanted) await watch(wanted.source, placeHere(), wanted.page, false, wanted.who);
 }));
 for (const button of $('filters').children) button.addEventListener('click', () => button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true')));
 for (const button of $('deal-kind').children) button.addEventListener('click', () => {
@@ -1234,12 +1485,17 @@ $('reveal-play').addEventListener('click', attempt(async () => { const film = fo
 $('reveal-close').addEventListener('click', () => closeReveal('match'));
 $('pair-again').addEventListener('click', newCode);
 $('stop').addEventListener('click', attempt(stop));
-$('restart').addEventListener('click', attempt(() => watch(wanted.source, 0, wanted.page)));
+$('restart').addEventListener('click', attempt(() => watch(wanted.source, 0, wanted.page, false, wanted.who)));
 $('others').addEventListener('click', () => {
-  const { page } = wanted;
+  const page = staged, tab = wanted && !wanted.isAuto ? tabs.film : 'watch';
+  if (!page) return;
   video.pause();
-  if (watching === page) show('film'); else pick(page.film, tabs.film).catch(error => say(error.message));
+  if (watching === page) show('film'); else pick(page.film, tab, page.episode && page.episode.id).catch(error => say(error.message));
 });
+$('tap').addEventListener('click', startVideo);
+$('coming-play').addEventListener('click', attempt(playNext));
+$('coming-cancel').addEventListener('click', declineNext);
+$('here').addEventListener('click', attempt(watchNow));
 addEventListener('resize', () => { if (screen === 'match' && room) fitOverview(); });
 $('throw').addEventListener('submit', attempt(async () => {
   const url = $('address').value.trim(), title = $('name').value.trim();
