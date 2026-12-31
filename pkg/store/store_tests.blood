@@ -105,7 +105,7 @@ test "a fresh open creates every table, and opening again keeps the data" {
             let s = Store.open(path)?
             defer Store.close(move s)
             assert s.schema_version()? == SCHEMA_VERSION
-            assert number(mut s, "SELECT count(*) FROM sqlite_schema WHERE type = 'table'")? == 18
+            assert number(mut s, "SELECT count(*) FROM sqlite_schema WHERE type = 'table'")? == 21
             s.upsert_profile(a_profile("you", .Solo, 1))?
             applied_at = number(mut s, "SELECT max(applied_at) FROM schema_migrations")?
             assert applied_at > 1_700_000_000_000
@@ -1560,5 +1560,148 @@ test "a library from an older build that is put in place is upgraded before it i
         defer Store.close(move s)
         assert s.schema_version()? == SCHEMA_VERSION && s.list_profiles()?.is_empty()
         assert (try s.upsert_profile(a_profile("you", .Solo, 1))) is .Err(.Engine { error: .Transaction })
+    }
+}
+
+test "a library from before settings keeps what it has, and no shape in it counts as measured" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.path())
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            run_script(mut db, "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)")?
+            for i in 0..6u64 {
+                run_script(mut db, migrations()[i])?
+                run_script(mut db, "INSERT INTO schema_migrations (version, applied_at) VALUES (${i + 1}, 1)")?
+            }
+            run_script(mut db, "INSERT INTO profiles (id, name, kind, avatar_color, created_at) VALUES ('you', 'Name of you', 'solo', '#c8a45c', 1)")?
+            run_script(mut db, "INSERT INTO sources VALUES ('addon', 'stremio_addon', 'Addon', '{}', 1, 0, 1)")?
+            run_script(mut db, "INSERT INTO media_items (id, kind, tmdb_id, title, aspect_ratio, genres_json, updated_at) VALUES ('heat', 'movie', 949, 'Heat', 2.39, '[]', 1), ('tng', 'series', 655, 'TNG', NULL, '[]', 1)")?
+            run_script(mut db, "INSERT INTO episodes (id, series_id, season, episode, title) VALUES ('tng-1-1', 'tng', 1, 1, 'Pilot')")?
+            run_script(mut db, "INSERT INTO channels VALUES ('trek', 'you', 'Trek', '[]', '[]', 'flat', NULL, 1)")?
+            run_script(mut db, "INSERT INTO channel_history VALUES ('trek', 'tng-1-1', 7)")?
+        }
+        // The second open finds nothing left to do.
+        for _ in 0..2 {
+            let s = Store.open(path)?
+            defer Store.close(move s)
+            assert s.schema_version()? == SCHEMA_VERSION && number(mut s, "SELECT count(*) FROM schema_migrations")? == SCHEMA_VERSION.to_i64()
+            let heat = s.get_media("heat")? ?? fail Error.File
+            assert heat.aspect_ratio == .Some(2.39) && !heat.aspect_measured
+            assert s.list_sources()?.len() == 1 && s.get_setting("cache_gb")? is .None
+            assert s.list_channel_history("trek", 9)? == [ChannelPlay { channel_id: "trek", episode_id: "tng-1-1", played_at: 7 }]
+        }
+    }
+}
+
+test "settings are kept, changed and forgotten, and never print" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        assert s.get_setting("tmdb_token")? is .None && !s.delete_setting("tmdb_token")?
+        for value in ["hunter2-first", "hunter2-second"] {
+            s.set_setting("tmdb_token", std.Redacted.new(value.clone()), 5)?
+            let kept = s.get_setting("tmdb_token")? ?? fail Error.File
+            assert std.Redacted.eq_str(kept, value) && !"$kept".contains("hunter2")
+        }
+        assert number(mut s, "SELECT count(*) FROM app_settings WHERE updated_at = 5")? == 1
+        assert s.delete_setting("tmdb_token")? && s.get_setting("tmdb_token")? is .None
+    }
+}
+
+test "a measured shape outlasts what is said about the title later" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        // Read before the player measured it, and stored after, as a lookup does.
+        let stale = MediaItem { aspect_ratio: .Some(1.78), ..s.get_media("heat")? ?? fail Error.File }
+        assert s.set_measured_aspect("heat", 2390)? && !s.set_measured_aspect("nothing", 2390)?
+        s.upsert_media(stale)?
+        let heat = s.get_media("heat")? ?? fail Error.File
+        assert heat.aspect_ratio == .Some(2.39) && heat.aspect_measured
+        // Measured again, as with another cut.
+        assert s.set_measured_aspect("heat", 1850)?
+        assert (s.get_media("heat")? ?? fail Error.File).aspect_ratio == .Some(1.85)
+        // Merged into a title that only TMDb has described.
+        s.upsert_media(MediaItem { aspect_ratio: .Some(2.35), tmdb_id: .None, ..a_film("imdb:tt0113277", "Heat", 0) })?
+        assert s.merge_media("heat", "imdb:tt0113277")?
+        let merged = s.get_media("heat")? ?? fail Error.File
+        assert merged.id == "imdb:tt0113277" && merged.aspect_ratio == .Some(1.85) && merged.aspect_measured
+    }
+}
+
+test "deleting a source takes only what nothing else speaks for" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        for id in ["disk", "other", "addon"] {
+            s.upsert_source(Source { id: id.clone(), kind: if id == "addon" { .StremioAddon } else { .Local }, name: id.clone(), config_json: std.Redacted.new("{}"), enabled: true, priority: 0, created_at: 1 })?
+        }
+        s.upsert_channel(Channel { id: "c", profile_id: "you", name: "C", shows_json: "[{\"series_id\":\"mixed\",\"weight\":1}]", season_filters_json: "[]", audio_preset: .Flat, sleep_min: .None, created_at: 1 })?
+        let ids = ["only", "shared", "seen", "wished", "copied", "mixed", "imdb:tt1", "tng"]
+        for i in 0..ids.len() {
+            let id = ids[i]
+            if id != "tng" { s.upsert_media(MediaItem { tmdb_id: .None, ..a_film(id, id, 0) })? }
+            s.upsert_local_file(LocalFile { id: "f-$id", source_id: "disk", path: "/$id.mkv", size_bytes: 1, mtime: 1, media_id: .Some(id.clone()), episode_id: .None, video_codec: .None, hdr_format: .None, audio_codec: .None, width: .None, height: .None })?
+        }
+        s.upsert_local_file(LocalFile { id: "f2", source_id: "other", path: "/again.mkv", size_bytes: 1, mtime: 1, media_id: .Some("shared"), episode_id: .None, video_codec: .None, hdr_format: .None, audio_codec: .None, width: .None, height: .None })?
+        s.upsert_watch_state(a_watch("seen", 60, false, 5))?
+        s.upsert_letterboxd_entry(a_wish("you", "wished"))?
+        s.upsert_cache_entry(CacheEntry { media_id: .Some("copied"), ..a_cached("k", 1, false, 1) })?
+        s.record_stream_check("heat", .Some("addon"), 1)?
+        s.record_stream_check("rome", .None, 1)?
+
+        assert !s.delete_source("nothing")? && s.list_stream_checks()?.len() == 2
+        assert s.delete_source("disk")? && !s.delete_source("disk")?
+        assert [x.id.clone() for x in s.list_sources()?] == ["addon", "other"]
+        assert [f.id.clone() for f in s.list_matched_files()?] == ["f2"]
+        assert [m.id.clone() for m in s.list_media()?] == ["heat", "rome", "copied", "imdb:tt1", "mixed", "seen", "shared", "wished"]
+        assert s.list_episodes("tng")?.is_empty()
+        assert s.delete_source("addon")? && s.list_stream_checks()?.is_empty()
+    }
+}
+
+test "the palette of a poster waits for its title, and never replaces one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let dune = MediaItem { tmdb_id: .None, ..a_film("imdb:tt15239678", "Dune", 0) }
+        s.keep_art_palette(dune.id, "{\"a\":1}", 1)?
+        s.keep_art_palette(dune.id, "{\"a\":2}", 2)?
+        assert s.get_art_palette(dune.id)? == .Some("{\"a\":2}") && s.get_art_palette("nothing")? is .None
+        s.add_title(dune, [])?
+        assert (s.get_media(dune.id)? ?? fail Error.File).palette_json == .Some("{\"a\":2}") && s.get_art_palette(dune.id)? is .None
+        s.keep_art_palette(dune.id, "{\"a\":3}", 3)?
+        assert (s.get_media(dune.id)? ?? fail Error.File).palette_json == .Some("{\"a\":2}") && s.get_art_palette(dune.id)? is .None
+        // One that is here without a palette gets it, and only those are listed as lacking one.
+        s.upsert_media(MediaItem { tmdb_id: .None, ..a_film("imdb:tt2", "Two", 0) })?
+        s.upsert_media(MediaItem { poster_path: .Some("/p.jpg"), ..a_film("disk", "Disk", 3) })?
+        s.upsert_media(a_film("bare", "Bare", 4))?
+        assert [m.id.clone() for m in s.list_uncolored_media(9)?] == ["disk", "imdb:tt2"]
+        s.keep_art_palette("imdb:tt2", "{}", 4)?
+        assert [m.id.clone() for m in s.list_uncolored_media(9)?] == ["disk"]
+    }
+}
+
+test "a channel's log holds films and episodes in one order" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        s.upsert_channel(Channel { id: "c", profile_id: "you", name: "C", shows_json: "[]", season_filters_json: "[]", audio_preset: .Flat, sleep_min: .None, created_at: 1 })?
+        let film: fn(i64) -> ChannelPlay = { at => ChannelPlay { channel_id: "c", episode_id: "", played_at: at, film_id: .Some("heat") } }
+        let show: fn(i64) -> ChannelPlay = { at => ChannelPlay { channel_id: "c", episode_id: "tng-1-1", played_at: at } }
+        for play in [film(1), show(2), film(3), show(4)] { s.record_channel_play(play)? }
+        assert s.list_channel_history("c", 9)? == [show(4), film(3), show(2), film(1)]
+        assert s.list_channel_history("c", 3)? == [show(4), film(3), show(2)] && s.count_channel_plays("c")? == 4
+        assert (try s.record_channel_play(ChannelPlay { film_id: .Some("nothing"), ..film(5) })) == breaks(.ForeignKey)
+        // The log follows a film into the title it turns out to be.
+        s.upsert_media(MediaItem { tmdb_id: .None, ..a_film("imdb:tt0113277", "Heat", 0) })?
+        assert s.merge_media("heat", "imdb:tt0113277")? && s.list_channel_history("c", 2)?[1].film_id == .Some("imdb:tt0113277")
+        assert s.delete_channel("c")? && s.count_channel_plays("c")? == 0
     }
 }

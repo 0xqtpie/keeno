@@ -48,6 +48,9 @@ priv struct SourceDraft {
     enabled: Option<bool>
     priority: Option<i64>
     config: Option<SourceConfig>
+    /// Ask an addon for its manifest first, and refuse one that doesn't answer or has no streams. Other kinds
+    /// are taken as they are.
+    validate: bool = false
 }
 
 priv fn source_kind_name(kind: keeno.core.models.SourceKind) -> str {
@@ -88,7 +91,9 @@ priv fn list_sources(mut store: keeno.store.Store) -> http.Response needs { std.
     http.Response.json(200, SourceList { sources: [source_view(s) for s in store.list_sources()?] })
 }
 
-priv fn save_source(state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Refusal, keeno.store.Error } {
+priv fn save_source(state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
+    keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Random
+} fails { Refusal, keeno.store.Error } {
     let draft = read_json<SourceDraft>(req)?
     let source: keeno.store.Source = match draft.id {
         .Some(id) => find_source(mut store, id)?
@@ -108,21 +113,44 @@ priv fn save_source(state: State, mut store: keeno.store.Store, req: http.Reques
     if draft.enabled is .Some(enabled) { source.enabled = enabled }
     if draft.priority is .Some(priority) { source.priority = priority }
     match draft.config {
-        .Some(config) => { source.config_json = checked_config(source.kind, config)? }
+        .Some(config) => {
+            if source.kind == .StremioAddon && config.manifest_url is .Some(address) && !address.trim().is_empty() {
+                if (try checked_address(address)) is .Err(problem) { return problem_reply(400, problem) }
+            }
+            source.config_json = checked_config(source.kind, config)?
+        }
         .None => if draft.id is .None { fail bad("a new source needs its `config`") }
     }
+    if draft.validate && source.kind == .StremioAddon {
+        if (try { ask_addon(stored_setting(source) ?? "")? }) is .Err(problem) { return problem_reply(422, problem) }
+    }
     store.upsert_source(source)?
-    if source.kind == .Live { forget_playlist(state, source.id) }
-    forget_warm(state.warmer)
-    // In this order, a search under way either sees the new count or has its streams dropped here.
-    let _ = state.source_changes.fetch_add(1, .AcqRel)
     // A new name or place in the list stops nobody's film.
-    if source.enabled != before.enabled || source.config_json.expose() != before.config_json.expose() { forget_offers(state, source) }
+    let is_other = source.enabled != before.enabled || source.config_json.expose() != before.config_json.expose()
+    note_change(state, [source.clone()], is_other)
     if source.kind is .StremioAddon | .TorBox && (draft.id is .None || draft.enabled is .Some(_) || draft.config is .Some(_)) {
         // What it offers may have changed, and it may have what nobody else did.
         store.forget_stream_checks(source.id)?
     }
     http.Response.json(if draft.id is .None { 201 } else { 200 }, source_view(source))
+}
+
+/// Has everything that was learned from the `changed` sources forgotten. Streams they gave stop only if one
+/// `is_other` than it was, or gone.
+priv fn note_change(state: State, changed: Vec<keeno.store.Source>, is_other: bool) {
+    for source in changed { if source.kind == .Live { forget_playlist(state, source.id) } }
+    forget_warm(state.warmer)
+    // In this order, a search under way either sees the new count or has its streams dropped here.
+    let _ = state.source_changes.fetch_add(1, .AcqRel)
+    if is_other { for source in changed { forget_offers(state, source) } }
+}
+
+/// Removes a source, its files from the library, and every stream it gave. Nothing on a disk is deleted.
+priv fn delete_source(state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let source = find_source(mut store, path_param(req, 0)?)?
+    if !store.delete_source(source.id)? { fail missing("source") }
+    note_change(state, [source.clone()], true)
+    http.Response.json(200, DeletedReply { deleted: true })
 }
 
 priv fn find_source(mut store: keeno.store.Store, id: str) -> keeno.store.Source needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
@@ -154,10 +182,7 @@ priv fn checked_config(kind: keeno.core.models.SourceKind, config: SourceConfig)
     if has_control(value) { fail bad("the setting contains control characters") }
     let kept = SourceConfig { manifest_url: .None, api_key: .None, path: .None, url: .None }
     match kind {
-        .StremioAddon => {
-            if !value.starts_with("https://") && !value.starts_with("stremio://") { fail bad("an addon's address starts with https:// or stremio://") }
-            kept.manifest_url = .Some(value)
-        }
+        .StremioAddon => { kept.manifest_url = .Some(checked_address(value) catch { problem => fail bad(problem.message()) }) }
         .TorBox => { kept.api_key = .Some(value) }
         .Local => {
             if !value.starts_with("/") { fail bad("a folder needs its full path, starting with /") }
@@ -169,6 +194,456 @@ priv fn checked_config(kind: keeno.core.models.SourceKind, config: SourceConfig)
         }
     }
     std.Redacted.new(std.json.encode(kept))
+}
+
+// ---------------------------------------------------------------- checking addons
+
+/// What is wrong with an addon's address, or with the addon.
+@derive(Copy, std.Eq, std.Show)
+priv enum AddonProblem {
+    BadAddress
+    /// It starts with `http://`, over which anybody on the way could read the debrid token in it.
+    Insecure
+    Unreachable
+    TimedOut
+    /// It answers with this status.
+    Refused(u16)
+    /// What it answers isn't a manifest.
+    NotAnAddon
+    /// It has catalogs, details or subtitles only.
+    NoStreams
+}
+
+/// A stable name for clients.
+priv fn AddonProblem.code(problem: AddonProblem) -> str {
+    match problem {
+        .BadAddress => "bad_address"
+        .Insecure => "insecure_address"
+        .Unreachable => "unreachable"
+        .TimedOut => "timed_out"
+        .Refused(_) => "refused"
+        .NotAnAddon => "not_an_addon"
+        .NoStreams => "no_streams"
+    }
+}
+
+/// Ready to show. Never repeats the address.
+priv fn AddonProblem.message(problem: AddonProblem) -> str {
+    match problem {
+        .BadAddress => "that is not an addon's address: one starts with https:// or stremio:// and usually ends in /manifest.json"
+        .Insecure => "an addon's address starts with https:// or stremio://, because http:// would show your account to the network"
+        .Unreachable => "the addon can't be reached"
+        .TimedOut => "the addon didn't answer in time"
+        .Refused(status) => "the addon refused with status $status, so its address may be out of date"
+        .NotAnAddon => "there is no Stremio addon at that address"
+        .NoStreams => "that addon has no streams, so Keeno has no use for it"
+    }
+}
+
+@derive(std.Json)
+priv struct ProblemView { code: str, message: str }
+
+/// `error` is the message once more, for clients that know only that.
+@derive(std.Json)
+priv struct ProblemBody { error: str, validation_error: ProblemView }
+
+priv fn problem_reply(status: u16, problem: AddonProblem) -> http.Response {
+    http.Response.json(status, ProblemBody { error: problem.message(), validation_error: ProblemView { code: problem.code(), message: problem.message() } })
+}
+
+/// Longest address accepted. AIOStreams puts all its settings into one, which come to a few kilobytes.
+priv const MAX_ADDRESS: u64 = 16_384
+
+/// `given` without the spaces around it, if it could be an addon's address.
+priv fn checked_address(given: str) -> str fails { AddonProblem } {
+    let address = given.trim()
+    if address.len() > MAX_ADDRESS || std.bytes.of_str(address).any({ b => b <= 32 || b == 127 }) { fail .BadAddress }
+    let (scheme, rest) = split_scheme(address)
+    if scheme == "http" { fail .Insecure }
+    if !(scheme is "https" | "stremio") || !is_host(host_of(rest)) { fail .BadAddress }
+    "$scheme://$rest"
+}
+
+/// The scheme in lower case, and what follows `://`. Both are empty for text without one.
+priv fn split_scheme(address: str) -> (str, str) {
+    let parts = address.split_once("://") ?? return ("", "")
+    (std.text.ascii_lower_str(parts.before), parts.after.clone())
+}
+
+/// The host in what follows `://`, in lower case and without a port.
+priv fn host_of(rest: str) -> str {
+    let end = rest.len()
+    for mark in ["/", "?", "#"] { end = std.num.min(end, rest.find(mark) ?? rest.len()) }
+    let host = std.text.ascii_lower_str(rest[..end].clone())
+    // A name and a password may come first.
+    if host.contains("@") { host = host[(host.rfind("@") ?? 0) + 1..].clone() }
+    if host.starts_with("[") { return host[..(host.find("]") ?? host.len() - 1) + 1].clone() }
+    host[..host.find(":") ?? host.len()].clone()
+}
+
+priv fn is_host(host: str) -> bool {
+    if host.starts_with("[") { return host.len() > 2 && host.ends_with("]") }
+    !host.is_empty() && !host.starts_with(".") && !host.contains("..") && std.bytes.of_str(host).all({ b => std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_' || b >= 128 })
+}
+
+/// Equal for addresses of the same addon, set up the same way: neither the scheme nor `/manifest.json` tells
+/// two apart.
+priv fn addon_key(address: str) -> str {
+    let (_, rest) = split_scheme(address.trim())
+    let cut = rest.split_once("?") ?? std.text.Pair { before: rest.clone(), after: "" }
+    let base = (cut.before.strip_suffix("/manifest.json") ?? cut.before.clone()).trim_matches("/")
+    let end = base.find("/") ?? base.len()
+    let host = std.text.ascii_lower_str(base[..end].clone())
+    "${host.strip_suffix(":443") ?? host}${base[end..]}?${cut.after}"
+}
+
+/// The manifest of the addon at `address`, which has to offer streams.
+priv fn ask_addon(address: str) -> keeno.net.stremio.AddonManifest needs { keeno.net.HttpsClient } fails { AddonProblem } {
+    let addon = keeno.net.stremio.AddonConfig { id: "", name: "", manifest_url: std.Redacted.new(checked_address(address)?), priority: 0 }
+    let manifest = keeno.net.stremio.fetch_manifest(addon) catch {
+        keeno.net.stremio.Error.Unreachable => fail .Unreachable
+        keeno.net.stremio.Error.TimedOut => fail .TimedOut
+        keeno.net.stremio.Error.Status { code } => fail .Refused(code)
+        keeno.net.stremio.Error.BadJson => fail .NotAnAddon
+        keeno.net.stremio.Error.BadAddonUrl | keeno.net.stremio.Error.MissingEpisode => fail .BadAddress
+    }
+    if !manifest.has_streams { fail .NoStreams }
+    manifest
+}
+
+// ---------------------------------------------------------------- importing addons
+
+/// Most addresses one import takes. A manifest may take 12 seconds to arrive.
+priv const MAX_IMPORT: u64 = 40
+
+/// Manifests asked for at the same time.
+priv const IMPORT_AT_ONCE: u64 = 10
+
+/// Exactly one of `urls` and `raw_text`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ImportRequest {
+    urls: Option<Vec<str>>
+    /// What somebody pasted: addresses line by line, or a collection of addons as Stremio exports it.
+    raw_text: Option<str>
+    /// Pass over what has no streams for Keeno, such as Cinemeta and the addon for files that Stremio runs on the
+    /// same machine. Otherwise it is listed under `errors`.
+    skip_utility: bool = false
+    /// Ask every addon for its manifest. Without it, only the addresses are checked.
+    validate: bool = true
+}
+
+/// One address that wasn't added, by its place in what was sent. Of the address itself only the host is
+/// repeated, since the rest may hold a token.
+@derive(std.Json)
+priv struct SkippedAddon {
+    index: u64
+    host: str
+    name: Option<str>
+    /// `duplicate`, `utility` or `no_streams`.
+    reason: str
+}
+
+@derive(std.Json)
+priv struct FailedAddon { index: u64, host: str, name: Option<str>, code: str, message: str }
+
+@derive(std.Json)
+priv struct ImportReply { added: Vec<SourceView>, skipped: Vec<SkippedAddon>, errors: Vec<FailedAddon> }
+
+/// An address somebody wants to add, with what a collection said about it.
+priv struct Pasted {
+    address: std.Redacted<str>
+    name: Option<str> = .None
+    /// The id in its manifest, or "".
+    addon_id: str = ""
+    /// `.None` if nothing said so.
+    has_streams: Option<bool> = .None
+}
+
+/// Adds many addons at once. One that can't be added doesn't keep the others out.
+priv fn import_sources(state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
+    keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks
+} fails { Refusal, keeno.store.Error } {
+    let body = read_json<ImportRequest>(req)?
+    let pasted = match (body.urls, body.raw_text) {
+        (.Some(urls), .None) => [Pasted { address: std.Redacted.new(url.clone()) } for url in urls]
+        (.None, .Some(text)) => read_pasted(text)?
+        _ => fail bad("send either `urls` or `raw_text`")
+    }
+    if pasted.is_empty() { fail bad("there is no address in that") }
+    if pasted.len() > MAX_IMPORT { fail bad("at most $MAX_IMPORT addons can be added at once") }
+
+    let reply = ImportReply { added: [], skipped: [], errors: [] }
+    let known: Set<str> = []
+    for s in store.list_sources()? { if s.kind == .StremioAddon && stored_setting(s) is .Some(address) { let _ = known.insert(addon_key(address)) } }
+    // Places in `pasted` of what is worth asking for.
+    let wanted: Vec<u64> = []
+    for i in 0..pasted.len() {
+        let p = pasted.get_view(i) ?? continue
+        // Before the address is checked: Stremio's own addons are at http:// addresses.
+        if body.skip_utility && is_utility(p) { reply.skip(i, p, "utility"); continue }
+        if (try { checked_address(p.address.expose())? }) is .Err(problem) { reply.refuse(i, p, problem); continue }
+        if !known.insert(addon_key(p.address.expose())) { reply.skip(i, p, "duplicate"); continue }
+        if p.has_streams == Option.Some(false) { reply.leave_out(i, p, .NoStreams, body.skip_utility); continue }
+        wanted.push(i)
+    }
+
+    let addresses = [if pasted.get_view(i) is .Some(p) { p.address.clone() } else { std.Redacted.new("") } for i in wanted]
+    let answers: Vec<Result<Option<str>, AddonProblem>> = if body.validate {
+        std.tasks.for_n_bounded(addresses.len(), IMPORT_AT_ONCE, { n => try {
+            let address = addresses.get_view(n) ?? fail AddonProblem.BadAddress
+            Option.Some(ask_addon(address.expose())?.name)
+        } })
+    } else { [.Ok(.None) for _ in addresses] }
+
+    // Read again, since that took a while and somebody else may have added one of them.
+    let (last, taken): (i64, Set<str>) = (0, [])
+    for s in store.list_sources()? {
+        last = std.num.max(last, s.priority)
+        if s.kind == .StremioAddon && stored_setting(s) is .Some(address) { let _ = taken.insert(addon_key(address)) }
+    }
+    let added: Vec<keeno.store.Source> = []
+    for n in 0..wanted.len() {
+        let i = wanted.get_cloned(n) ?? continue
+        let p = pasted.get_view(i) ?? continue
+        let told = match answers.get_cloned(n) ?? continue {
+            .Ok(name) => name
+            .Err(problem) => { reply.leave_out(i, p, problem, body.skip_utility); continue }
+        }
+        if !taken.insert(addon_key(p.address.expose())) { reply.skip(i, p, "duplicate"); continue }
+        let config = SourceConfig { manifest_url: .Some(p.address.expose().to_owned()), api_key: .None, path: .None, url: .None }
+        added.push(keeno.store.Source {
+            id: new_id("source")?, kind: .StremioAddon, name: name_of(told ?? p.name.clone() ?? "", p), config_json: checked_config(.StremioAddon, config)?
+            enabled: true, priority: last.saturating_add(added.len().to_i64() + 1), created_at: now_ms()
+        })
+    }
+    if !added.is_empty() {
+        store.transaction({ mut s => for source in added { s.upsert_source(source)? } })?
+        note_change(state, added, true)
+    }
+    reply.added = [source_view(s) for s in added]
+    http.Response.json(200, reply)
+}
+
+fn ImportReply.skip(mut reply: ImportReply, index: u64, p: Pasted, reason: str) {
+    reply.skipped.push(SkippedAddon { index, host: p.host(), name: p.shown_name(), reason: reason.clone() })
+}
+
+fn ImportReply.refuse(mut reply: ImportReply, index: u64, p: Pasted, problem: AddonProblem) {
+    reply.errors.push(FailedAddon { index, host: p.host(), name: p.shown_name(), code: problem.code(), message: problem.message() })
+}
+
+/// An addon without streams is no mistake if such addons are to be skipped.
+fn ImportReply.leave_out(mut reply: ImportReply, index: u64, p: Pasted, problem: AddonProblem, skips: bool) {
+    if skips && problem == .NoStreams { reply.skip(index, p, "no_streams") } else { reply.refuse(index, p, problem) }
+}
+
+/// Only if it looks like one: without `://`, any part of what was pasted could be a secret.
+fn Pasted.host(p: Pasted) -> str {
+    let host = host_of(split_scheme(p.address.expose().trim()).1)
+    if is_host(host) { host } else { "" }
+}
+
+fn Pasted.shown_name(p: Pasted) -> Option<str> { if p.name is .Some(name) { .Some(short_name(name)) } else { .None } }
+
+/// What to call a new source: `told` by the addon, or else its host.
+priv fn name_of(told: str, p: Pasted) -> str {
+    let name = short_name(told)
+    if !name.is_empty() { return name }
+    let host = short_name(p.host())
+    if host.is_empty() { "Addon" } else { host }
+}
+
+/// `name` in one line of at most 100 bytes. One that holds an address could hold a token.
+priv fn short_name(name: str) -> str {
+    if name.contains("://") { return "" }
+    let plain = std.text.join(std.text.split_whitespace(name), " ")
+    let out = ""
+    for c in plain.chars() {
+        let letter = std.text.from_scalar(c)
+        if out.len() + letter.len() > 100 { break }
+        if c >= 32 && !(c >= 127 && c < 160) { out.push(letter) }
+    }
+    out.trim()
+}
+
+/// Whether it is one of the addons that come with Stremio and give Keeno nothing to play.
+priv fn is_utility(p: Pasted) -> bool {
+    let host = p.host()
+    // Stremio's own server on the same machine, such as `http://127.0.0.1:11470/local-addon/manifest.json`.
+    if host is "localhost" | "[::1]" || host.starts_with("127.") { return true }
+    if host.ends_with(".strem.io") {
+        for name in ["cinemeta", "watchhub", "opensubtitles", "channels"] { if host.contains(name) { return true } }
+    }
+    p.addon_id is "com.linvo.cinemeta" | "org.stremio.local" | "org.stremio.watchhub" || p.addon_id.starts_with("org.stremio.opensubtitles")
+}
+
+/// The addresses in what somebody pasted.
+priv fn read_pasted(text: str) -> Vec<Pasted> fails { Refusal } {
+    let trimmed = text.trim()
+    if trimmed.starts_with("{") || trimmed.starts_with("[") { return read_collection(trimmed)? }
+    let found: Vec<Pasted> = []
+    for line in std.text.lines(trimmed) {
+        let plain = line.trim()
+        if plain.is_empty() || plain.starts_with("#") { continue }
+        // A name may stand before the address. An address has no spaces, and may well have commas.
+        let addresses = [word.clone() for word in std.text.split_whitespace(plain) if word.contains("://")]
+        if addresses.is_empty() { addresses.push(plain) }
+        for address in addresses { found.push(Pasted { address: std.Redacted.new(address.clone()) }) }
+    }
+    found
+}
+
+/// Reads `{"addons": [..]}` as Stremio exports it, `{"result": {"addons": [..]}}` as its API answers, or just
+/// the list. An entry is an address, or an object with a `transportUrl` and the addon's `manifest`.
+priv fn read_collection(text: str) -> Vec<Pasted> fails { Refusal } {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => fail bad("the pasted text looks like JSON but can't be read") }
+    let root = doc.root()
+    let inner = root.get("result") ?? root
+    let list = inner.get("addons") ?? inner
+    if !list.is_array() { fail bad("the pasted text has no list of addons in it") }
+    let found: Vec<Pasted> = []
+    let it = list.elems()
+    while it.next(list) is .Some(entry) {
+        // One too many is enough to refuse it all.
+        if found.len() > MAX_IMPORT { break }
+        if entry.as_str() is .Some(address) { found.push(Pasted { address: std.Redacted.new(address.clone()) }); continue }
+        let address = json_text(entry, "transportUrl") ?? json_text(entry, "manifest_url") ?? json_text(entry, "url") ?? ""
+        let p = Pasted { address: std.Redacted.new(address) }
+        if entry.get("manifest") is .Some(manifest) {
+            p.name = json_text(manifest, "name")
+            p.addon_id = json_text(manifest, "id") ?? ""
+            p.has_streams = names_streams(manifest)
+        }
+        found.push(p)
+    }
+    found
+}
+
+priv fn json_text(node: std.json.DocNode, key: str) -> Option<str> {
+    let value = node.get(key) ?? return .None
+    value.as_str()
+}
+
+/// Whether a manifest lists `stream` among its resources, by name or as an object with that name. `.None` if
+/// it has no list.
+priv fn names_streams(manifest: std.json.DocNode) -> Option<bool> {
+    let resources = manifest.get("resources") ?? return .None
+    if !resources.is_array() { return .None }
+    let it = resources.elems()
+    while it.next(resources) is .Some(entry) {
+        if (entry.as_str() ?? json_text(entry, "name") ?? "") == "stream" { return .Some(true) }
+    }
+    .Some(false)
+}
+
+// ---------------------------------------------------------------- settings
+
+/// What the store calls the TMDb token that was entered in Setup.
+priv const TMDB_KEY: str = "tmdb_token"
+
+/// The source that holds the playlist entered in Setup. It is one like any other, so that it also shows, and
+/// goes, among the sources.
+priv const IPTV_SOURCE: str = "source-iptv"
+
+/// Says whether a secret is there, and never what it is.
+@derive(std.Json)
+priv struct SettingsView {
+    /// Also true with a token from the daemon's environment, which counts first.
+    tmdb_configured: bool
+    iptv_configured: bool
+    /// Where films are kept.
+    cache_dir: str
+    cache_dir_is_default: bool
+    /// 0 when nothing is kept.
+    cache_gb: u64
+}
+
+/// Fields left out stay as they are, and an empty text goes back to the default.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SettingsChanges {
+    tmdb_token: Option<str>
+    iptv_m3u_url: Option<str>
+    cache_dir: Option<str>
+    cache_gb: Option<u64>
+}
+
+/// TMDb with the token from the environment, or else the one entered in Setup. Read each time, so that a
+/// new one counts at once.
+priv fn tmdb_of(config: Config, mut store: keeno.store.Store) -> Option<keeno.net.tmdb.TmdbConfig> needs { std.sys.Fs } fails { keeno.store.Error } {
+    if config.tmdb is .Some(given) { return .Some(given.clone()) }
+    let token = store.get_setting(TMDB_KEY)? ?? return .None
+    .Some(keeno.net.tmdb.TmdbConfig { bearer_token: token })
+}
+
+priv fn settings_view(config: Config, mut store: keeno.store.Store) -> SettingsView needs { std.sys.Fs } fails { keeno.store.Error } {
+    let dir = keeno.brain.ssd_cache.folder_in_use(mut store, config.data_dir)?
+    SettingsView {
+        tmdb_configured: tmdb_of(config, mut store)? is .Some(_)
+        iptv_configured: store.list_sources()?.any({ s => s.id == IPTV_SOURCE && stored_setting(s) is .Some(_) })
+        cache_dir: dir.clone(), cache_dir_is_default: dir == keeno.brain.ssd_cache.folder(config.data_dir)
+        cache_gb: keeno.brain.ssd_cache.quota_in_use(mut store, config.cache_bytes)? / 1_000_000_000
+    }
+}
+
+priv fn get_settings(config: Config, mut store: keeno.store.Store) -> http.Response needs { std.sys.Fs } fails { keeno.store.Error } {
+    http.Response.json(200, settings_view(config, mut store)?)
+}
+
+/// Checks everything before it stores anything, so that a mistake in one field changes nothing.
+priv fn save_settings(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let changes = read_json<SettingsChanges>(req)?
+    // An empty text takes the setting away.
+    let kept: Vec<(str, Option<std.Redacted<str>>)> = []
+    if changes.tmdb_token is .Some(token) { kept.push((TMDB_KEY.clone(), checked_token(token)?)) }
+    if changes.cache_dir is .Some(dir) { kept.push((keeno.brain.ssd_cache.FOLDER_KEY.clone(), checked_cache_dir(dir)?)) }
+    if changes.cache_gb is .Some(gb) {
+        if gb > keeno.brain.ssd_cache.MAX_GB { fail bad("`cache_gb` runs from 0 to ${keeno.brain.ssd_cache.MAX_GB}") }
+        kept.push((keeno.brain.ssd_cache.GB_KEY.clone(), .Some(std.Redacted.new("$gb"))))
+    }
+    let before = store.list_sources()?.find({ s => s.id == IPTV_SOURCE })
+    let playlist: Option<keeno.store.Source> = .None
+    if changes.iptv_m3u_url is .Some(address) && !address.trim().is_empty() {
+        let checked = checked_config(.Live, SourceConfig { manifest_url: .None, api_key: .None, path: .None, url: .Some(address.clone()) })?
+        playlist = .Some(match before {
+            .Some(source) => keeno.store.Source { config_json: checked, enabled: true, ..source.clone() }
+            .None => keeno.store.Source { id: IPTV_SOURCE.clone(), kind: .Live, name: "Live TV", config_json: checked, enabled: true, priority: 0, created_at: now_ms() }
+        })
+    }
+
+    store.transaction({ mut s =>
+        for (key, value) in kept { if value is .Some(v) { s.set_setting(key, v, now_ms())? } else { let _ = s.delete_setting(key)? } }
+        if playlist is .Some(source) { s.upsert_source(source)? } else if changes.iptv_m3u_url is .Some(_) { let _ = s.delete_source(IPTV_SOURCE)? }
+    })?
+    if changes.iptv_m3u_url is .Some(_) && (if playlist is .Some(_) { playlist.clone() } else { before.clone() }) is .Some(source) { note_change(state, [source.clone()], true) }
+    if changes.cache_gb is .Some(_) {
+        let quota = keeno.brain.ssd_cache.quota_in_use(mut store, config.cache_bytes)?
+        let now = std.sys.Clock.now()
+        // Switched off, it leaves the copies there are.
+        if quota > 0 { let _ = keeno.brain.ssd_cache.make_room(mut store, config.data_dir, quota, 0, { path => state.readers.is_playing(path, now) })? }
+    }
+    http.Response.json(200, settings_view(config, mut store)?)
+}
+
+/// A TMDb read access token, or `.None` for an empty text. People also paste it as it stands in a header.
+priv fn checked_token(given: str) -> Option<std.Redacted<str>> fails { Refusal } {
+    let trimmed = given.trim()
+    let token = (trimmed.strip_prefix("Bearer ") ?? trimmed.clone()).trim()
+    if token.is_empty() { return .None }
+    if token.len() > 2_048 || std.bytes.of_str(token).any({ b => b <= 32 || b >= 127 }) { fail bad("that is not a TMDb token") }
+    if token.len() == 32 && std.bytes.of_str(token).all({ b => std.text.is_ascii_hexdigit(b) }) {
+        fail bad("that is TMDb's short API key: use the long API Read Access Token from the same page")
+    }
+    .Some(std.Redacted.new(token))
+}
+
+/// A folder that films can go to, or `.None` for the usual one.
+priv fn checked_cache_dir(given: str) -> Option<std.Redacted<str>> needs { std.sys.Fs } fails { Refusal } {
+    if given.trim().is_empty() { return .None }
+    let dir = keeno.brain.ssd_cache.checked_folder(given) ?? fail bad("`cache_dir` should be a full path without `..`, such as /Volumes/Films/Keeno")
+    if !keeno.brain.ssd_cache.can_write_to(dir) { fail bad("Keeno can't write to that folder: check that it exists and its drive is plugged in") }
+    .Some(std.Redacted.new(dir))
 }
 
 // ---------------------------------------------------------------- sync
@@ -258,7 +733,7 @@ priv fn sync_sources(config: Config, state: State, mut store: keeno.store.Store,
     }
     // Titles that got two rows before Keeno knew better.
     let _ = store.unite_split_titles()?
-    if config.tmdb is .Some(tmdb) {
+    if tmdb_of(config, mut store)? is .Some(tmdb) {
         let told: u64 = 0
         reply.metadata = keeno.brain.enrich.enrich_library(mut store, config.data_dir, tmdb, now_ms(), { enriched =>
             // Pictures of films that clients show already.

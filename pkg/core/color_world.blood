@@ -4,6 +4,9 @@
 /// `ground`, `surface`, and `hairline` share one shadow hue on an OKLCH lightness ladder;
 /// `ink_accent` carries the film's signature hue. Every input is accepted: unusable weights are
 /// ignored, and artwork without color gets neutral charcoal with a warm ivory accent.
+///
+/// The signature is the hue that sets a film apart, not the most common one: shades of one hue count
+/// together, and the orange of faces and lamps, which nearly every film has, counts for less.
 namespace keeno.core.color_world
 
 /// An opaque, gamma-encoded sRGB color.
@@ -67,29 +70,99 @@ pub fn derive_color_world(swatches: Vec<WeightedSwatch>) -> ColorWorld {
 
     let total = 0.0
     let shadow = Lab { l: 0.0, a: 0.0, b: 0.0 }
-    let accent = IVORY
-    let best_score = 0.0
+    let hues: Vec<Hue> = []
     for s in swatches {
         let share = usable_weight(s.weight) / heaviest
         let lab = oklab(s.rgb)
+        if share > 0.0 { hues.push(Hue { lab, share, chroma: chroma_of(lab), angle: hue_of(lab) }) }
 
         // Darker swatches dominate the shadow hue; opposing hues cancel towards neutral.
         let darkness = 1.0 - std.f64.clamp(lab.l, 0.0, 1.0)
         let pull = share * darkness * darkness
         total += pull
         shadow = Lab { l: shadow.l + pull * lab.l, a: shadow.a + pull * lab.a, b: shadow.b + pull * lab.b }
-
-        // The square root lets a small vivid detail (HAL's eye) beat a large dull field. Dark
-        // swatches count for less, because lifting them to a legible lightness alters them most.
-        let score = chroma_of(lab) * std.f64.sqrt(share) * std.f64.min(lab.l / MIN_ACCENT_LIGHTNESS, 1.0)
-        if chroma_of(lab) >= MIN_ACCENT_CHROMA && score > best_score {
-            best_score = score
-            accent = lab
-        }
     }
+    let accent = signature(hues) ?? cast_of(hues) ?? IVORY
     // Only pure white has no darkness at all. It carries no shadow hue.
     if total <= 1e-9 { return compose(Lab { l: 0.5, a: 0.0, b: 0.0 }, accent) }
     compose(Lab { l: shadow.l / total, a: shadow.a / total, b: shadow.b / total }, accent)
+}
+
+// ---- The signature hue ----
+
+/// A swatch that counts. `share` is relative to the heaviest one, and `angle` in degrees.
+@derive(Copy)
+priv struct Hue { priv lab: Lab, priv share: f64, priv chroma: f64, priv angle: f64 }
+
+/// Hues this far apart, in degrees, have nothing to do with each other.
+priv const FAMILY_SPAN: f64 = 45.0
+/// Below this chroma a swatch doesn't count towards a family of hues either.
+priv const FAINT_CHROMA: f64 = 0.012
+/// The least average chroma that is a grade rather than the paper of a black-and-white film.
+priv const MIN_CAST: f64 = 0.010
+/// How much less faces, wood and lamplight count: nearly every film has them, so they say little about one.
+priv const ORDINARY_DISCOUNT: f64 = 0.55
+
+/// The swatch that stands for the film: vivid itself, and of a hue that much of the picture shares.
+/// `.None` for artwork that is close to gray throughout.
+priv fn signature(hues: Vec<Hue>) -> Option<Lab> {
+    let best: Option<Lab> = .None
+    let best_score = 0.0
+    for h in hues {
+        if h.chroma < MIN_ACCENT_CHROMA { continue }
+        // Clustering splits one hue into its shades, so they have to be counted together.
+        let family = 0.0
+        for other in hues {
+            if other.chroma < FAINT_CHROMA { continue }
+            let kinship = std.f64.max(1.0 - hue_distance(h.angle, other.angle) / FAMILY_SPAN, 0.0)
+            family += kinship * other.presence()
+        }
+        // The square root lets a small vivid detail (HAL's eye) beat a large dull field. Dark
+        // swatches count for less, because lifting them to a legible lightness alters them most.
+        let vividness = std.f64.min(h.chroma, 0.20) * std.f64.min(h.lab.l / MIN_ACCENT_LIGHTNESS, 1.0)
+        let score = vividness * std.f64.sqrt(family) * h.distinctness()
+        if score > best_score {
+            best_score = score
+            best = .Some(h.lab)
+        }
+    }
+    best
+}
+
+/// How much of the picture visibly has this hue.
+priv fn Hue.presence(h: Hue) -> f64 {
+    h.share * std.f64.min(h.chroma / 0.10, 1.0) * std.f64.min(h.lab.l / 0.50, 1.0) * h.distinctness()
+}
+
+/// `1.0`, or less for the muted oranges of skin, wood and tungsten. A vivid amber is a choice again.
+priv fn Hue.distinctness(h: Hue) -> f64 {
+    let is_orange = ramp(h.angle, 20.0, 38.0) * (1.0 - ramp(h.angle, 82.0, 100.0))
+    1.0 - ORDINARY_DISCOUNT * is_orange * (1.0 - ramp(h.chroma, 0.08, 0.125))
+}
+
+/// The grade of a film that has no vivid color, such as the green-blue of The Matrix: the average of
+/// all but its blackest and whitest swatches. `.None` if that is gray, or if too little is left.
+priv fn cast_of(hues: Vec<Hue>) -> Option<Lab> {
+    let all = 0.0
+    let seen = 0.0
+    let a = 0.0
+    let b = 0.0
+    for h in hues {
+        all += h.share
+        if h.lab.l <= 0.15 || h.lab.l >= 0.95 { continue }
+        seen += h.share
+        a += h.share * h.lab.a
+        b += h.share * h.lab.b
+    }
+    if seen <= 0.25 * all { return .None }
+    let cast = Lab { l: 0.76, a: a / seen, b: b / seen }
+    if chroma_of(cast) < MIN_CAST { .None } else { .Some(cast) }
+}
+
+/// From 0 at `lo` to 1 at `hi`, smoothly.
+priv fn ramp(x: f64, lo: f64, hi: f64) -> f64 {
+    let t = std.f64.clamp((x - lo) / (hi - lo), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
 }
 
 // ---- Palette construction ----
@@ -141,8 +214,10 @@ priv fn legible_accent(accent: Lab, ground: Rgb8, surface: Rgb8) -> Rgb8 {
     let start = std.f64.clamp(accent.l, MIN_ACCENT_LIGHTNESS, 0.88)
     for step in 0..40 {
         let l = start + 0.01 * step.to_f64()
-        // Chroma scales with lightness, so a dark oxblood stays as saturated once lifted.
-        let chroma = std.f64.clamp(chroma_of(accent) * l / std.f64.max(accent.l, 0.01), 0.045, 0.20)
+        // Chroma grows with lightness, so a dark oxblood stays rich once lifted, but by less: in full
+        // proportion every dark red would become the same vermilion.
+        let lift = std.f64.sqrt(l / std.f64.max(accent.l, 0.01))
+        let chroma = std.f64.clamp(chroma_of(accent) * lift, 0.045, 0.20)
         let ink = quantize(accent.with_chroma(chroma).with_lightness(l))
         if wcag_contrast(ink, ground) >= ACCENT_CONTRAST && wcag_contrast(ink, surface) >= ACCENT_CONTRAST {
             return ink
@@ -206,6 +281,15 @@ priv fn oklab(c: Rgb8) -> Lab {
 }
 
 priv fn chroma_of(c: Lab) -> f64 { std.f64.hypot(c.a, c.b) }
+
+/// OKLCH hue in degrees, `[0, 360)`.
+priv fn hue_of(c: Lab) -> f64 { std.f64.rem_euclid(std.f64.atan2(c.b, c.a) * 360.0 / std.f64.TAU, 360.0) }
+
+/// The shorter way round between two hues, in degrees.
+priv fn hue_distance(a: f64, b: f64) -> f64 {
+    let d = std.f64.abs(a - b)
+    std.f64.min(d, 360.0 - d)
+}
 
 priv fn Lab.with_lightness(c: Lab, l: f64) -> Lab { Lab { l, a: c.a, b: c.b } }
 

@@ -286,14 +286,111 @@ priv fn refresh_list(config: Config, state: State, kind: keeno.core.MediaKind) -
     }
 }
 
-/// Keeps the popular titles fresh until `stop` is set, so that Home never has to wait for them. After
-/// setting `stop`, call [[Catalog.wake]].
-pub fn run_catalog(config: Config, state: State, stop: std.sync.WaitFlag) needs { http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.tasks.Tasks } {
+/// Keeps the popular titles fresh until `stop` is set, and their color worlds with them, so that Home never has to
+/// wait for either. After setting `stop`, call [[Catalog.wake]].
+pub fn run_catalog(config: Config, state: State, stop: std.sync.WaitFlag) needs {
+    http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+} {
     if !config.enable_cinemeta { return }
+    let color_at: u64 = 0
     while !stop.is_set() {
-        if is_popular_due(state, std.sys.Clock.now()) { refresh_popular(config, state) }
+        if is_popular_due(state, std.sys.Clock.now()) {
+            refresh_popular(config, state)
+            color_at = 0
+        }
+        if std.sys.Clock.now() >= color_at {
+            let is_done = color_home(config, state, stop)
+            color_at = std.sys.Clock.now() + (if is_done { POPULAR_NS } else { RECOLOR_NS })
+        }
         let _ = state.catalog.wanted.acquire_timeout(1, std.time.nanos(LOOK_NS))
     }
+}
+
+/// How long to wait before pictures that couldn't be had are tried again: 5 minutes.
+priv const RECOLOR_NS: u64 = 300_000_000_000
+
+/// Posters fetched at a time for their colors: half of [[MAX_DOWNLOADS]], so that those a client waits for still come.
+priv const COLORS_AT_ONCE: u64 = 4
+
+/// Titles in the library that get their colors in one go.
+priv const MAX_COLORS: u64 = 40
+
+/// Works out the color worlds of what Home shows and has none yet, the films at its top first, and tells every
+/// client when there are new ones. False if some posters couldn't be had.
+priv fn color_home(config: Config, state: State, stop: std.sync.WaitFlag) -> bool needs {
+    http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+} {
+    let popular = popular_titles(config, state)
+    let is_done = true
+    for part in 0..3u64 {
+        if stop.is_set() { return true }
+        let due = try {
+            let store = keeno.store.Store.open_to_read(keeno.store.db_path(config.data_dir))?
+            defer keeno.store.Store.close(move store)
+            match part {
+                0 => uncolored(mut store, popular.films)?
+                1 => uncolored(mut store, popular.series)?
+                _ => [m.id.clone() for m in store.list_uncolored_media(MAX_COLORS)?]
+            }
+        }
+        // A busy library is there again later.
+        let ids = match due { .Ok(found) => found, .Err(_) => { is_done = false; continue } }
+        if ids.is_empty() { continue }
+        let made = std.tasks.for_n_bounded(ids.len(), COLORS_AT_ONCE, { i =>
+            !stop.is_set() && (if ids.get_view(i) is .Some(id) { color_title(config, state, id) } else { false })
+        })
+        if made.any({ m => !m }) { is_done = false }
+        if made.any({ m => m }) {
+            let _ = keeno.brain.sse.publish(.SyncComplete(keeno.brain.sse.SyncComplete { files_added: 0, files_updated: 0, letterboxd_stored: 0, failures: 0 }))
+        }
+    }
+    is_done
+}
+
+/// Ids of the titles that Home shows out of `titles` and that have no color world yet.
+priv fn uncolored(mut store: keeno.store.Store, titles: Vec<keeno.net.cinemeta.CinemetaMeta>) -> Vec<str> needs { std.sys.Fs } fails { keeno.store.Error } {
+    let ids: Vec<str> = []
+    for i in 0..std.num.min(titles.len(), SHELF_LEN) {
+        let t = titles.get_view(i) ?? break
+        // One in the library is shown as that knows it, and has its turn with the others there.
+        if store.get_media_by_imdb(t.imdb_id)? is .Some(_) { continue }
+        let id = "imdb:${t.imdb_id}"
+        if store.get_art_palette(id)? is .None { ids.push(id) }
+    }
+    ids
+}
+
+/// Keeps the color world of a title's poster, from the disk if it is there. False if there is none to be had now.
+priv fn color_title(config: Config, state: State, id: str) -> bool needs { keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    for variant in [keeno.brain.artwork.ArtVariant.PosterMd, .PosterSm, .BackdropHd] {
+        let world: Option<keeno.core.color_world.ColorWorld> = try {
+            let bytes = std.sys.Fs.read(keeno.brain.artwork.art_path(config.data_dir, id, variant)?)?
+            keeno.brain.artwork.extract_color_world_from_image(bytes)?
+        }
+        if world is .Some(w) { return keep_world(config, id, w) }
+    }
+    // Clients ask for that size next.
+    fetch_art(config, state, id, .PosterMd) && has_world(config, id)
+}
+
+priv fn has_world(config: Config, id: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let is_there = try {
+        let store = keeno.store.Store.open_to_read(keeno.store.db_path(config.data_dir))?
+        defer keeno.store.Store.close(move store)
+        store.get_art_palette(id)? is .Some(_) || (store.get_media(id)? is .Some(m) && m.palette_json is .Some(_))
+    }
+    is_there is .Ok(true)
+}
+
+/// Stores a title's color world unless it has one. False if the library couldn't be written to.
+priv fn keep_world(config: Config, id: str, world: keeno.core.color_world.ColorWorld) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    if has_world(config, id) { return true }
+    let stored = try {
+        let store = keeno.store.Store.open(keeno.store.db_path(config.data_dir))?
+        defer keeno.store.Store.close(move store)
+        store.keep_art_palette(id, std.json.encode(world), now_ms())?
+    }
+    stored is .Ok(_)
 }
 
 /// Cinemeta's titles as cards. One that the library has is shown as the library knows it.
@@ -466,12 +563,15 @@ priv fn complete_title(config: Config, state: State, mut store: keeno.store.Stor
     let pictures = "pictures ${media.id}"
     // A title from disk waits for TMDb, unless Cinemeta has said already where its pictures are.
     let is_told = imdb_id_in(media.id) is .Some(_) || state.catalog.glimpse(imdb_id) is .Some(_)
-    if is_told && media.palette_json is .None && !state.catalog.is_missed(pictures, now) {
+    if is_told && lacks_pictures(media) && !state.catalog.is_missed(pictures, now) {
         run_once(state, pictures, { => add_pictures(config, state, media, imdb_id, pictures) })?
         return store.get_media(media.id)? ?? media
     }
     media
 }
+
+/// A title can have its colors before anybody opened it, and still lack its pictures and what TMDb knows.
+priv fn lacks_pictures(m: keeno.store.MediaItem) -> bool { m.palette_json is .None || (m.poster_path is .None && m.backdrop_path is .None) }
 
 priv fn add_episodes(config: Config, state: State, series: keeno.store.MediaItem, what: str, timeout_ms: u32) -> Result<(), AddFailure> needs { keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs } {
     let found = match try keeno.net.cinemeta.fetch_meta(keeno.net.cinemeta.CinemetaConfig { timeout_ms, ..config.cinemeta.clone() }, .Series, series.imdb_id ?? "") {
@@ -500,12 +600,13 @@ priv fn add_pictures(config: Config, state: State, media: keeno.store.MediaItem,
     let stored = try {
         let store = keeno.store.Store.open(keeno.store.db_path(config.data_dir))?
         defer keeno.store.Store.close(move store)
-        keeno.brain.enrich.enrich_title(mut store, config.data_dir, config.tmdb, media.id, poster_url, backdrop_url, now_ms())?
+        let tmdb = tmdb_of(config, mut store)?
+        keeno.brain.enrich.enrich_title(mut store, config.data_dir, tmdb, media.id, poster_url, backdrop_url, now_ms())?
         store.get_media(media.id)?
     }
     match stored {
         .Ok(row) => {
-            if row is .Some(m) && m.palette_json is .None { state.catalog.miss(what, std.sys.Clock.now() + RETRY_NS) }
+            if row is .Some(m) && lacks_pictures(m) { state.catalog.miss(what, std.sys.Clock.now() + RETRY_NS) }
             .Ok(())
         }
         .Err(error) => .Err(.Library(error))
@@ -527,7 +628,7 @@ priv fn can_fetch_art(config: Config, state: State, id: str, variant: keeno.brai
     config.enable_cinemeta && variant != .StillMd && imdb_id_in(id) is .Some(_) && !state.catalog.is_missed("art $id $variant", std.sys.Clock.now())
 }
 
-/// Caches one picture of a title from Cinemeta. False if there is none, or none now.
+/// Caches one picture of a title from Cinemeta, and keeps the color world that it gives. False if there is none, or none now.
 priv fn fetch_art(config: Config, state: State, id: str, variant: keeno.brain.artwork.ArtVariant) -> bool needs {
     keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
 } {
@@ -539,7 +640,9 @@ priv fn fetch_art(config: Config, state: State, id: str, variant: keeno.brain.ar
         let made = try {
             let seen = pictures_of(config, state, imdb_id, .None) ?? fail std.NotFound {}
             let bytes = keeno.brain.enrich.fetch_image(if variant == .BackdropHd { seen.backdrop_url } else { seen.poster_url }) ?? fail std.NotFound {}
-            let _ = keeno.brain.artwork.resize_and_cache_art(config.data_dir, id, variant, bytes) catch { _ => fail std.NotFound {} }
+            let art = keeno.brain.artwork.resize_and_cache_art(config.data_dir, id, variant, bytes) catch { _ => fail std.NotFound {} }
+            // The poster's, if there is one, as for titles in the library.
+            if art.color_world is .Some(world) && (variant != .BackdropHd || seen.poster_url is .None) { let _ = keep_world(config, id, world) }
         }
         if made is .Ok(_) { return .Ok(()) }
         state.catalog.miss(what, std.sys.Clock.now() + RETRY_NS)

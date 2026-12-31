@@ -1,0 +1,347 @@
+namespace keeno.net
+
+const STREAM_HEAD: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+
+priv fn lines_of(pieces: Vec<str>) -> Vec<str> {
+    let splitter = LineSplitter {}
+    let out: Vec<str> = []
+    for piece in pieces {
+        splitter.push(std.bytes.of_str(piece))
+        while splitter.next() is .Some(line) { out.push(line) }
+    }
+    out
+}
+
+test "lines end in any of three ways, wherever the bytes were cut" {
+    let want: Vec<str> = ["a", "", "b", "c", "", "d"]
+    assert lines_of(["a\n\nb\r\nc\r\rd\n"]) == want
+    let text = "a\n\nb\r\nc\r\rd\n"
+    for cut in 0..=text.len() { assert lines_of([text[..cut].clone(), text[cut..text.len()].clone()]) == want }
+    assert lines_of([text[i..i + 1].clone() for i in 0..text.len()]) == want
+    // What has no end yet is no line, and a byte order mark isn't part of the first.
+    assert lines_of(["data: x"]).is_empty() && lines_of(["\u{feff}data: x\n\u{feff}y\n"]) == ["data: x", "\u{feff}y"]
+}
+
+test "bytes that aren't text never trap" {
+    let splitter = LineSplitter {}
+    splitter.push([255u8, 254, '\r'])
+    splitter.push(['\n', 0xc3, '\n', 0xe2, 0x82])
+    assert splitter.next().is_some() && splitter.next().is_some() && splitter.next().is_none()
+    assert splitter.waiting() == 2 && splitter.take_rest().len() == 2 && splitter.waiting() == 0
+}
+
+priv fn listen_to(url: str, options: SseOptions) -> SseStream needs { UrlSession } fails { HttpsError } {
+    open_sse(std.Redacted.new(url.clone()), [Header { name: "Authorization", value: std.Redacted.new("Bearer t0ken") }], options)?
+}
+
+/// Sends the pieces 100 ms apart, then hangs up if `hangs_up`, or waits until the client does. Returns the request.
+priv fn trickle(listener: std.os.Fd, pieces: [str], hangs_up: bool) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let conn = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let request = read_request(conn)?
+    for piece in pieces {
+        std.sys.Net.send(conn, piece) ?? ()
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    if !hangs_up {
+        let rest = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(conn, mut rest, 1) ?? 0
+    }
+    request
+}
+
+/// Nothing tells when a reader has begun to wait, so this gives it a moment. A stop that comes first
+/// ends the read as well, so a slow Mac can't fail the test.
+priv fn stop_soon(stopper: SseStopper) needs { UrlSession, std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(100))
+    stopper.stop()
+}
+
+priv fn line(text: str) -> SseLine { .Line { text: text.clone() } }
+
+@timeout(ms: 20000)
+test "a stream brings its lines while the server still talks, and then ends" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Live } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = url_of(listener, "/api/v1/events?a=b")?
+        scope {
+            let server = fork { trickle(listener, [STREAM_HEAD, "event: remote_command\nda", "ta: {\"a\":1}\n\n", ": heartbeat\n\ncut sho"], true)? }
+            let heard = try {
+                let s = listen_to(url, SseOptions {})?
+                defer s.close()
+                assert s.is_ok() && s.status() == 200
+                // Before the rest was sent: nothing here waits for the end of the answer.
+                assert s.next_line(5_000)? == line("event: remote_command")
+                assert s.next_line(5)? == .Quiet
+                for want in ["data: {\"a\":1}", "", ": heartbeat", ""] { assert s.next_line(5_000)? == line(want) }
+                assert s.next_line(5_000)? == .Ended && s.next_line(0)? == .Ended
+                assert s.next_chunk(0)? == .Bytes { data: b"cut sho" } && s.next_chunk(0)? == .Ended
+            }
+            let request = std.tasks.Task.join(move server)?
+            heard?
+            assert request.starts_with("GET /api/v1/events?a=b HTTP/1.1\r\n")
+            assert header_of(request, "authorization") == "Bearer t0ken" && header_of(request, "accept") == "text/event-stream"
+            assert header_of(request, "accept-encoding") == "identity" && header_of(request, "user-agent") == user_agent()
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "chunks come as they were sent, for a parser of the caller's own" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Live } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = url_of(listener, "/api/v1/events?a=b")?
+        scope {
+            let server = fork { trickle(listener, [STREAM_HEAD, "data: 1\n\n", "data: 2\n\n"], true)? }
+            let heard = try {
+                let s = listen_to(url, SseOptions {})?
+                defer s.close()
+                assert s.next_chunk(5_000)? == .Bytes { data: b"data: 1\n\n" }
+                assert s.next_chunk(5_000)? == .Bytes { data: b"data: 2\n\n" }
+                assert s.next_chunk(5_000)? == .Ended
+            }
+            let _ = std.tasks.Task.join(move server)?
+            heard?
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a refusal is an answer with its status" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Live } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = url_of(listener, "/api/v1/events?a=b")?
+        scope {
+            let server = fork { trickle(listener, ["HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"], true)? }
+            let heard = try {
+                let s = listen_to(url, SseOptions {})?
+                defer s.close()
+                assert s.status() == 401 && !s.is_ok() && s.next_line(5_000)? == .Ended
+            }
+            let _ = std.tasks.Task.join(move server)?
+            heard?
+        }
+    }
+}
+
+priv fn why_not(url: str, options: SseOptions) -> Option<HttpsError> needs { UrlSession } {
+    match move (try listen_to(url, options)) {
+        .Ok(s) => { s.close(); .None }
+        .Err(e) => .Some(e)
+    }
+}
+
+test "only absolute http and https addresses are listened to, and no header can forge another" {
+    provide { Live } {
+        for url in ["", "file:///etc/passwd", "ftp://a.test/x", "/events", "a.test/x", "http://", "http://a.test/\r\nX: y"] {
+            assert why_not(url, SseOptions {}) == .Some(.InvalidUrl)
+        }
+        let forged: Vec<Header> = [Header { name: "X-A", value: std.Redacted.new("b\r\nX-C: d") }]
+        match move (try open_sse(std.Redacted.new("http://127.0.0.1:1/"), forged, SseOptions {})) {
+            .Ok(s) => { s.close(); assert false }
+            .Err(e) => assert e == HttpsError.InvalidHeader
+        }
+        assert why_not("http://127.0.0.1:1/", SseOptions {}) == .Some(.Unreachable)
+    }
+}
+
+@timeout(ms: 20000)
+test "https is never spoken to a server that has no certificate" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Live } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            // It answers the greeting in plain text, whatever that says.
+            let server = fork {
+                let conn = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let got = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv_upto(conn, mut got, 4_096)?
+                std.sys.Net.send(conn, STREAM_HEAD) ?? ()
+                got
+            }
+            let why = why_not("https://127.0.0.1:$port/events", SseOptions { head_timeout_ms: 1_500 })
+            let greeting = std.tasks.Task.join(move server)?
+            // macOS may knock once more, and then nobody opens.
+            assert why == .Some(.Unreachable) || why == .Some(.TimedOut)
+            // A TLS handshake, and nothing that was meant for the brain.
+            assert greeting.view_of()[0] == 22 && !std.text.from_utf8_lossy(greeting).contains("t0ken")
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a server that never answers, or falls silent, times out" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Live } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = url_of(listener, "/api/v1/events?a=b")?
+        // Both servers finish only because the client hung up.
+        scope {
+            let server = fork { trickle(listener, [], false)? }
+            let why = why_not(url, SseOptions { head_timeout_ms: 200 })
+            let _ = std.tasks.Task.join(move server)?
+            assert why == .Some(.TimedOut)
+        }
+        scope {
+            let server = fork { trickle(listener, [STREAM_HEAD, "a\n"], false)? }
+            let heard = try {
+                let s = listen_to(url, SseOptions { idle_ms: 700 })?
+                defer s.close()
+                assert s.next_line(5_000)? == line("a")
+                assert (try s.next_line(10_000)) == .Err(HttpsError.TimedOut)
+            }
+            let _ = std.tasks.Task.join(move server)?
+            heard?
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a stopper wakes the reader at once and hangs up, and does nothing after that" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Live } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = url_of(listener, "/api/v1/events?a=b")?
+        let began = std.sys.Clock.now()
+        scope {
+            let server = fork { trickle(listener, [STREAM_HEAD, "a\n"], false)? }
+            let heard = try {
+                let s = listen_to(url, SseOptions {})?
+                defer s.close()
+                let stopper = s.stopper()
+                assert s.next_line(5_000)? == line("a")
+                scope {
+                    let other = fork { stop_soon(stopper) }
+                    let last = try s.next_line(15_000)
+                    std.tasks.Task.join_ok(move other)
+                    assert last == .Ok(.Ended)
+                }
+                stopper.stop()
+                assert s.next_line(15_000)? == .Ended
+            }
+            let _ = std.tasks.Task.join(move server)?
+            heard?
+        }
+        assert std.sys.Clock.now() - began < 5_000_000_000
+    }
+}
+
+@timeout(ms: 20000)
+test "cancelling a task scope ends its wait for a line" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Live } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = url_of(listener, "/")?
+        let began = std.sys.Clock.now()
+        scope {
+            let server = fork { trickle(listener, [STREAM_HEAD, "a\n"], false)? }
+            let gave_up = try {
+                with_timeout(std.time.millis(500)) {
+                    if move (try listen_to(url, SseOptions {})) is .Ok(s) {
+                        for _ in 0..2 { let _ = try s.next_line(15_000) }
+                        s.close()
+                    }
+                }
+                false
+            } catch { std.tasks.Timeout { .. } => true }
+            let _ = std.tasks.Task.join(move server)?
+            assert gave_up
+        }
+        assert std.sys.Clock.now() - began < 8_000_000_000
+    }
+}
+
+@timeout(ms: 20000)
+test "a server that floods a reader or never ends its line is hung up on" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Live } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = url_of(listener, "/api/v1/events?a=b")?
+        let half = std.text.repeat("x", 600)
+        let floods: Vec<Vec<str>> = [[half.clone(), half.clone()], ["$half\n$half\n"], [half.clone(), "$half\n"]]
+        for flood in floods {
+            scope {
+                // The server finishes only because the client hung up.
+                let server = fork { trickle(listener, [STREAM_HEAD, flood[0].clone(), if flood.len() > 1 { flood[1].clone() } else { "" }], false)? }
+                let heard = try {
+                    let s = listen_to(url, SseOptions { max_waiting: 1_000 })?
+                    defer s.close()
+                    assert (try s.next_line(5_000)) == .Err(HttpsError.BodyTooLarge)
+                }
+                let _ = std.tasks.Task.join(move server)?
+                heard?
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a stream that moved to another origin is followed without the token" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Live } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let first = listen()?
+        defer std.sys.Net.close_quiet(move first)
+        let (from, to) = (url_of(first, "/events")?, url_of(listener, "/events")?)
+        scope {
+            let at_first = fork { serve(first, [redirect_to("307 Temporary Redirect", to)])? }
+            let at_second = fork { trickle(listener, [STREAM_HEAD, "a\n"], true)? }
+            let got = try {
+                let s = listen_to(from, SseOptions {})?
+                defer s.close()
+                s.next_line(5_000)?
+            }
+            let (asked_first, asked_second) = (std.tasks.Task.join(move at_first), std.tasks.Task.join(move at_second))
+            assert got == .Ok(line("a"))
+            assert header_of(asked_first?[0], "authorization") == "Bearer t0ken"
+            assert header_of(asked_second?, "authorization") == ""
+        }
+    }
+}
+
+/// Holds a stream open while it answers another request, then waits until the stream is closed.
+priv fn stream_and_serve(listener: std.os.Fd) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let conn = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let _ = read_request(conn)?
+    std.sys.Net.send(conn, "$STREAM_HEAD:\n")?
+    let _ = serve(listener, [OK_REPLY])?
+    let rest = std.bytes.Bytes.new()
+    std.sys.Net.recv_upto(conn, mut rest, 1) ?? 0
+}
+
+@timeout(ms: 30000)
+test "open streams take no connection from ordinary requests, and closed ones leave nothing behind" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Live } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = url_of(listener, "/")?
+        // More than the six connections that macOS opens to one host, so each has to be given back.
+        for _ in 0..12 {
+            scope {
+                let server = fork { stream_and_serve(listener)? }
+                let body = try {
+                    let s = listen_to(url, SseOptions {})?
+                    defer s.close()
+                    HttpsClient.send(Request.get(url))?.body
+                }
+                assert std.tasks.Task.join(move server)? == 0
+                assert body == .Ok(b"hello")
+            }
+        }
+    }
+}
+
+@target(os: "macos")
+test "the native code compiles without a warning" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("/usr/bin/clang")
+        cmd.args = ["-fsyntax-only", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "pkg/net/c/keeno_https.m", "pkg/net/c/keeno_verify.c"]
+        let _ = std.sys.Process.run(cmd)?
+    }
+}

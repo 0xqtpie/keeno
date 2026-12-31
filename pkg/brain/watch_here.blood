@@ -101,21 +101,27 @@ priv fn forget_offers(state: State, source: keeno.store.Source) {
     }
 }
 
-/// Exactly one of `media_id`, `local_file_id` and `stream_token`. A path or an address is an unknown
-/// field, and refused.
+/// Exactly one of `media_id`, `local_file_id` and `stream_token`, or for an episode its `episode_id`, with or
+/// without the `media_id` of its series. A path or an address is an unknown field, and refused.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct HlsRequest {
-    /// A film on the host's disks.
+    /// A film on the host's disks, or the series of `episode_id`.
     media_id: Option<str>
     /// An `id` from a title's `local_files`.
     local_file_id: Option<str>
     /// A `token` from `/api/v1/streams/resolve`.
     stream_token: Option<str>
+    /// An episode on the host's disks. With a file or a stream, the episode that is.
+    episode_id: Option<str> = .None
     /// `flat`, `dialogue_boost` or `night_mode`.
     audio_preset: str = "flat"
-    /// Where to begin, in seconds. The session's own clock starts at 0 there.
-    start_sec: i64 = 0
+    /// Where to begin, in seconds. The session's own clock starts at the key frame there or just before, which the
+    /// answer gives as `origin_sec`.
+    /// Left out, it goes on where `profile_id` stopped watching.
+    start_sec: Option<f64> = .None
+    /// Whose place in the film counts, and whose language for subtitles.
+    profile_id: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -124,6 +130,24 @@ priv struct HlsReply {
     /// Answers 503 until the first seconds are ready.
     playlist: str
     audio_preset: str
+    /// Where in the film to begin watching: the second that was asked for, or where the profile stopped.
+    start_sec: f64
+    /// Which second of the film is 0 on the session's clock. A picture can only begin at a key frame, so this is up
+    /// to some seconds before `start_sec`, and a player that is to begin there skips the difference. `null` while a slow
+    /// source hasn't told: the playlist, once there is one, says it in `X-Keeno-Origin-Sec`.
+    origin_sec: Option<f64>
+    /// The film's own subtitles as WebVTT, on the session's clock. `null` only if it is certain that it has none that
+    /// are text. Until a slow source has told, this answers 503, and then 404 if there are none. If they can't be read,
+    /// it goes on answering 503, with `X-Keeno-Subtitles: unavailable`.
+    subtitle_url: Option<str>
+}
+
+/// What a phone asked for, once it is certain that it may have it.
+priv struct Chosen {
+    input: keeno.brain.hls.Input
+    /// Both `.None` for a title that isn't in the library.
+    media_id: Option<str>
+    episode_id: Option<str>
 }
 
 priv fn start_hls(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
@@ -131,18 +155,55 @@ priv fn start_hls(config: Config, state: State, mut store: keeno.store.Store, re
 } fails { Refusal, keeno.store.Error } {
     let body = read_json<HlsRequest>(req)?
     let preset = checked_preset(body.audio_preset)?
-    if body.start_sec < 0 || body.start_sec > MAX_SECONDS { fail bad("`start_sec` runs from 0 to $MAX_SECONDS") }
-    let input = match (body.media_id, body.local_file_id, body.stream_token) {
-        (.Some(id), .None, .None) => keeno.brain.hls.Input.File(file_of_film(mut store, id)?)
-        (.None, .Some(id), .None) => keeno.brain.hls.Input.File(checked_file(mut store, id)?)
-        (.None, .None, .Some(token)) => offered_input(config, state, mut store, token)?
-        _ => fail bad("say what to watch with one of `media_id`, `local_file_id` and `stream_token`")
-    }
-    let id = state.hls.start(config.data_dir, config.ffmpeg, input, preset, body.start_sec.to_u64()) catch {
+    // Written so that it also refuses what isn't a number.
+    if body.start_sec is .Some(sec) && !(sec >= 0.0 && sec <= MAX_SECONDS.to_f64()) { fail bad("`start_sec` runs from 0 to $MAX_SECONDS") }
+    let profile: Option<keeno.store.Profile> = if body.profile_id is .Some(id) { .Some(find_profile(mut store, id)?) } else { .None }
+    let chosen = what_to_watch(config, state, mut store, body)?
+    let start_sec = body.start_sec ?? saved_place(mut store, profile, chosen)?
+    // `auto_en` and `off` name no language.
+    let tongue = if profile is .Some(p) && keeno.core.models.is_known_language(p.sub_pref) { p.sub_pref.clone() } else { "en" }
+    let id = state.hls.start(config.data_dir, config.ffmpeg, chosen.input, preset, start_sec, tongue, config.hls_waits) catch {
         keeno.brain.hls.Error.Full => fail Refusal { status: 503, message: "too many screens are watching, stop one first" }
         keeno.brain.hls.Error.Unavailable => fail Refusal { status: 503, message: "ffmpeg couldn't be started on the host" }
     }
-    http.Response.json(201, HlsReply { session_id: id, playlist: "/api/v1/hls/$id/index.m3u8", audio_preset: preset_name(preset) })
+    let origin_sec = state.hls.origin_sec(id)
+    let subtitle_url: Option<str> = if state.hls.may_have_subtitles(id) { .Some("/api/v1/hls/$id/${keeno.brain.hls.SUBTITLES}") } else { .None }
+    http.Response.json(201, HlsReply { session_id: id, playlist: "/api/v1/hls/$id/index.m3u8", audio_preset: preset_name(preset), start_sec, origin_sec, subtitle_url })
+}
+
+/// Where the profile stopped watching, or the beginning.
+priv fn saved_place(mut store: keeno.store.Store, profile: Option<keeno.store.Profile>, chosen: Chosen) -> f64 needs { std.sys.Fs } fails { keeno.store.Error } {
+    let .Some(who) = profile else { return 0.0 }
+    let .Some(media_id) = chosen.media_id else { return 0.0 }
+    (store.resume_position_sec(who.id, media_id, chosen.episode_id)? ?? 0).to_f64()
+}
+
+priv fn what_to_watch(config: Config, state: State, mut store: keeno.store.Store, body: HlsRequest) -> Chosen needs { std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let wanted = known_episode(mut store, body.episode_id)?
+    match (body.media_id, body.local_file_id, body.stream_token) {
+        (.None, .None, .None) if wanted is .Some(_) => file_to_watch(mut store, .None, wanted)?
+        (.Some(id), .None, .None) => file_to_watch(mut store, .Some(id.clone()), wanted)?
+        (.None, .Some(id), .None) => {
+            let file = store.get_matched_file(id)? ?? fail missing("file")
+            check_episode(file.episode_id, wanted)?
+            Chosen { input: .File(checked_file(mut store, id)?), media_id: file.media_id.clone(), episode_id: file.episode_id.clone() }
+        }
+        (.None, .None, .Some(token)) => {
+            let title = find_offer(state, token, std.sys.Clock.now())?.title
+            let episode_id = known_episode(mut store, title.episode_id)?
+            check_episode(episode_id, wanted)?
+            // It may have been given another id since the stream was offered.
+            let media = store.get_media(title.media_id ?? "")?
+            let media_id: Option<str> = if media is .Some(m) { .Some(m.id.clone()) } else { .None }
+            Chosen { input: offered_input(config, state, mut store, token)?, media_id, episode_id }
+        }
+        _ => fail bad("say what to watch with one of `media_id`, `local_file_id` and `stream_token`")
+    }
+}
+
+/// Refuses a file or stream that is another episode than the `wanted` one, whose place would then be mixed up.
+priv fn check_episode(actual: Option<str>, wanted: Option<str>) fails { Refusal } {
+    if wanted is .Some(_) && actual != wanted { fail bad("that isn't the episode `episode_id` names") }
 }
 
 priv fn offered_input(config: Config, state: State, mut store: keeno.store.Store, token: str) -> keeno.brain.hls.Input needs { std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
@@ -174,40 +235,63 @@ priv fn real_path(folders: Vec<keeno.brain.scanner.MediaFolder>, file: keeno.sto
     path
 }
 
-/// A film's file. H.264 comes first, because Safari doesn't play HEVC from the segments Keeno makes.
-priv fn file_of_film(mut store: keeno.store.Store, id: str) -> str needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
-    let media = store.get_media(id)? ?? fail missing("title")
-    if media.kind == .Series { fail bad("for a series, say which file with `local_file_id`") }
+/// The file of a film, or of an episode of a series. H.264 comes first, because every browser plays that.
+priv fn file_to_watch(mut store: keeno.store.Store, media_id: Option<str>, episode_id: Option<str>) -> Chosen needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let series_id: Option<str> = .None
+    if episode_id is .Some(id) { series_id = .Some((store.get_episode(id)? ?? fail missing("episode")).series_id.clone()) }
+    let media = store.get_media(media_id ?? series_id ?? "")? ?? fail missing("title")
+    if media.kind == .Series && episode_id is .None { fail bad("for a series, say which episode with `episode_id`, or which file with `local_file_id`") }
+    if series_id is .Some(of) && of != media.id { fail bad("that episode doesn't belong to that title") }
     let folders = keeno.brain.scanner.active_folders(mut store)?
     let refused: Option<Refusal> = .None
     let fallback: Option<str> = .None
     for file in store.list_local_files_for_media(media.id)? {
+        if episode_id is .Some(_) && file.episode_id != episode_id { continue }
         match try real_path(folders, file) {
             .Err(why) => { if refused is .None { refused = .Some(why) } }
             .Ok(path) => {
-                if (file.video_codec ?? "") == "h264" { return path }
+                if (file.video_codec ?? "") == "h264" { return Chosen { input: .File(path), media_id: .Some(media.id.clone()), episode_id: episode_id.clone() } }
                 if fallback is .None { fallback = .Some(path) }
             }
         }
     }
-    fallback ?? fail refused ?? Refusal { status: 404, message: "that title isn't on the host's disks" }
+    let path = fallback ?? fail refused ?? Refusal { status: 404, message: "that title isn't on the host's disks" }
+    Chosen { input: .File(path), media_id: .Some(media.id.clone()), episode_id: episode_id.clone() }
 }
 
 /// One file of a session. Needs no database, and a phone asks every few seconds.
-priv fn get_hls_file(state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs } fails { Refusal } {
+priv fn get_hls_file(state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Refusal } {
     let id = checked_session(req)?
     let name = path_param(req, 1)?
-    if !keeno.brain.hls.is_file_name(name) { fail bad("a session holds index.m3u8 and seg_00000.ts") }
+    if !keeno.brain.hls.is_file_name(name) { fail bad("a session holds index.m3u8, init.mp4, seg_00000.m4s and subs.vtt") }
     let is_index = name == "index.m3u8"
+    let is_subtitles = name == keeno.brain.hls.SUBTITLES
     match move state.hls.read(id, name) {
-        .Ready(bytes) => http.Response.bytes(200, if is_index { from_the_start(bytes, query_param(req, "token") ?? "") } else { move bytes })
-            .with_content_type(if is_index { "application/vnd.apple.mpegurl" } else { "video/mp2t" })
-            .with_header("Cache-Control", if is_index { "no-store" } else { "private, max-age=3600" })
-            .with_header("X-Content-Type-Options", "nosniff")
-        .NotYet => error_reply(503, "the film isn't ready yet").with_header("Retry-After", "1")
+        .Ready(bytes) => {
+            if is_subtitles { return subtitles_reply(move bytes, true) }
+            let reply = http.Response.bytes(200, if is_index { from_the_start(bytes, query_param(req, "token") ?? "") } else { move bytes })
+                .with_content_type(if is_index { "application/vnd.apple.mpegurl" } else if name == keeno.brain.hls.INIT { "video/mp4" } else { "video/iso.segment" })
+                .with_header("Cache-Control", if is_index { "no-store" } else { "private, max-age=3600" })
+                .with_header("X-Content-Type-Options", "nosniff")
+            // It may not have been known yet when the session was started.
+            if is_index && state.hls.origin_now(id) is .Some(sec) { reply.with_header("X-Keeno-Origin-Sec", "$sec") } else { reply }
+        }
+        .Growing(bytes) => subtitles_reply(move bytes, false)
+        .Unreadable => error_reply(503, "the subtitles can't be read").with_header("X-Keeno-Subtitles", "unavailable").with_header("Cache-Control", "no-store")
+        .NotYet => error_reply(503, if is_subtitles { "the subtitles aren't ready yet" } else { "the film isn't ready yet" }).with_header("Retry-After", "1")
         .Failed => fail Refusal { status: 422, message: "ffmpeg can't repackage that film" }
-        .Missing => fail missing(if is_index { "session" } else { "segment" })
+        .Damaged => error_reply(507, "the host couldn't store that part of the film, its disk may be full").with_header("Cache-Control", "no-store")
+        .Missing => fail missing(if is_index { "session" } else if is_subtitles { "subtitles" } else { "segment" })
     }
+}
+
+/// `X-Keeno-Subtitles` is `complete`, or `partial` while more lines are to come.
+priv fn subtitles_reply(move vtt: Vec<u8>, is_whole: bool) -> http.Response {
+    http.Response.bytes(200, move vtt)
+        .with_content_type("text/vtt; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Keeno-Subtitles", if is_whole { "complete" } else { "partial" })
+        .with_header("X-Content-Type-Options", "nosniff")
 }
 
 /// A playlist that is still growing looks live, and players join live streams at the end. If it was asked for
@@ -216,9 +300,14 @@ priv fn from_the_start(playlist: Vec<u8>, token: str) -> Vec<u8> {
     let text = std.bytes.to_str(playlist) ?? return playlist.clone()
     let rest = text.strip_prefix("#EXTM3U\n") ?? return playlist.clone()
     let lines = if keeno.brain.pairing.is_token(token) {
-        std.text.join([if line.is_empty() || line.starts_with("#") { "$line" } else { "$line?token=$token" } for line in rest.split("\n")], "\n")
+        std.text.join([signed_line("$line", token) for line in rest.split("\n")], "\n")
     } else { "$rest" }
     std.bytes.of_str("#EXTM3U\n#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n$lines")
+}
+
+priv fn signed_line(line: str, token: str) -> str {
+    if line.starts_with("#EXT-X-MAP:") { return std.text.replace(line, "\"${keeno.brain.hls.INIT}\"", "\"${keeno.brain.hls.INIT}?token=$token\"") }
+    if line.is_empty() || line.starts_with("#") { line.clone() } else { "$line?token=$token" }
 }
 
 priv fn stop_hls(state: State, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process } fails { Refusal } {

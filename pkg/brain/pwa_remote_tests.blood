@@ -5,7 +5,7 @@ namespace keeno.brain.pwa
 /// A daemon with one film, and the page open and connected to it for ten seconds. `place` is how far the film was watched, at
 /// `at` by the daemon's clock. `throws` answers orders.
 priv const REMOTE: str = r#"
-let place = 1000, at = 5, throws = () => [200, { command: '', listeners: 2 }], home = () => null, up = true;
+let place = 1000, at = 5, throws = () => [200, { command: '', listeners: 2, player_listeners: 1 }], home = () => null, up = true;
 net = (path, options, times) => {
   if (!up) return 'fail';
   if (path.endsWith('/profiles')) return [200, { profiles: [{ id: 'ana', name: 'Ana', kind: 'solo', created_at: 1 }] }];
@@ -165,7 +165,7 @@ test "an order without an answer is never sent again by itself, and the page say
     provide { std.sys.Host } {
         assert remote(r#"
             arrive(); line().say('beat');
-            throws = (order, times) => times === 1 ? 'hang' : [200, { command: 'next', listeners: 2 }];
+            throws = (order, times) => times === 1 ? 'hang' : [200, { command: 'next', listeners: 2, player_listeners: 1 }];
             go('next'); pass(3999);
             check('not yet', [orders().length, sources.length, orders()[0].signal.aborted], [1, 1, false]);
             pass(1); check('says so, and dials again', [orders()[0].signal.aborted, text('toast'), sources.length], [true, 'The Mac may not have got that. If nothing happened, press again.', 2]);
@@ -339,6 +339,356 @@ test "what another profile watched while the phone was away is news, also when s
             arrive(); choose(1); pass(0); check('ben', mac()[0], 'Film of ben');
             line().say('remote_command', { command: 'pause' }); choose(0); pass(0);
             check('still', mac()[0], 'Film of ben');
+        "#)? == "ok"
+    }
+}
+
+test "what another phone watches by itself never takes the place of what the Mac plays" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive(); line().say('watch_progress', { media_id: 'film', episode_id: null, position_sec: 2000, duration_sec: 8000, completed: false, watched_at: clockMs, reporter: 'mac-1' });
+            const mac = () => [text('now-title'), text('now-label'), text('now-at')]; check('the Mac', mac(), ['Film', 'Now playing', '33:20']);
+            // The phone in the bedroom is on another film, and said so last.
+            const entry = (id, reporter, position_sec, last_watched_at) => ({ id, title: id, progress: { position_sec, duration_sec: 8000, episode_id: null, last_watched_at, reporter } });
+            let items = [entry('Bedroom', 'phone-b2.1', 600, clockMs + 5000), entry('film', 'mac-1', 2000, clockMs)];
+            home = () => [200, { hero: [], shelves: [{ items }] }];
+            line().say('sync_complete', {}); pass(0);
+            check('asked again', asksFor('/home').length, 2);
+            check('still the Mac', mac(), ['Film', 'Now playing', '33:20']);
+            pass(10000); line().say('sync_complete', {}); pass(0); check('and its clock goes on', mac(), ['Film', 'Now playing', '33:30']);
+            // What the Mac said meanwhile is news, though the phone comes first.
+            items = [items[0], entry('Later', 'mac-1', 3000, clockMs + 1000)]; line().say('sync_complete', {}); pass(0);
+            check('its next film', [text('now-title'), text('now-at')], ['Later', '50:00']);
+        "#)? == "ok"
+        // With nothing but phones about, no Mac is made up.
+        assert remote(r#"
+            home = () => [200, { hero: [], shelves: [{ items: [{ id: 'x', title: 'X', progress: { position_sec: 600, duration_sec: 8000, episode_id: null, last_watched_at: 5, reporter: 'phone-b2.1' } }] }] }];
+            arrive(); check('nothing plays', text('now-title') === 'X', false);
+        "#)? == "ok"
+    }
+}
+
+/// The Mac as it plays `film`, which is 8000 s long. `report` is one of its reports, and `play` lets seconds go by
+/// with a beat every 15 s and, if it `reports`, a report every 20.
+priv const MAC: str = r#"
+place = 900;
+const state = () => [text('now-label'), text('now-at')];
+const report = (place, more = {}) => line().say('watch_progress', { media_id: 'film', episode_id: null, position_sec: place, duration_sec: 8000, completed: place >= 7200, watched_at: clockMs, ...more });
+function play(from, seconds, reports = true, players = 1) {
+  for (let s = 1; s <= seconds; s++) {
+    pass(1000);
+    if (reports && s % 20 === 0) report(from + s);
+    if (s % 15 === 0) line().say('beat', { players });
+  }
+}
+"#
+
+test "a film that plays on says so for as long as it plays, and its clock goes on" {
+    provide { std.sys.Host } {
+        // The Mac reports, also in the credits, where a film counts as seen.
+        assert browse("$REMOTE\n$MAC", r#"
+            arrive(); report(1000); check('starts', state(), ['Now playing', '16:40']);
+            play(1000, 135); check('135 s', state(), ['Now playing', '18:55']);
+            play(7080, 20); for (let s = 0; s < 40; s++) { play(7100 + s * 20, 20); check('at ' + s * 20, text('now-label'), 'Now playing'); }
+            check('in the credits', state(), ['Now playing', '2:11:40']);
+            line().say('beat'); pass(20000); report(8000, { completed: true }); check('over', state(), ['Paused', '2:13:20']);
+        "#)? == "ok"
+        // It never reports on a stream, or a film without a profile, and nothing else comes for two hours.
+        assert browse("$REMOTE\n$MAC", r#"
+            arrive(); line().say('remote_command', { command: 'throw', url: 'x', title: 'Cup final' });
+            for (let s = 0; s < 24; s++) { play(0, 300, false); check('after ' + (s + 1) * 300, state(), ['Now playing', (s < 11 ? (s + 1) * 5 + ':00' : Math.floor((s + 1) / 12) + ':' + String((s + 1) * 5 % 60).padStart(2, '0') + ':00')]); }
+            check('its name', text('now-title'), 'Cup final');
+            line().say('now_playing', { media_id: 'film', episode_id: null }); play(0, 200, false);
+            check('no profile', state(), ['Now playing', '3:20']);
+            line().say('remote_command', { command: 'toggle_pause' }); play(0, 200, false);
+            check('paused from a phone', state(), ['Paused', '3:20']);
+            line().say('remote_command', { command: 'toggle_pause' }); play(0, 200, false);
+            check('and on', state(), ['Now playing', '6:40']);
+        "#)? == "ok"
+    }
+}
+
+test "a film that was stopped at the Mac's own keyboard, or whose Mac went away, doesn't play on" {
+    provide { std.sys.Host } {
+        assert browse("$REMOTE\n$MAC", r#"
+            arrive(); report(1000); play(1000, 60); pass(7000); report(1067);
+            check('at once', state(), ['Paused', '17:47']); play(0, 300, false); check('stays', state(), ['Paused', '17:47']);
+            // It goes on, and tells so 20 s later.
+            pass(20000); report(1087); play(1087, 100); check('plays again', state(), ['Now playing', '19:47']);
+            // The report of the pause got lost, or was made by an older Mac.
+            play(0, 120, false); check('no reports any more', text('now-label'), 'Paused');
+        "#)? == "ok"
+        assert browse("$REMOTE\n$MAC", r#"
+            arrive(); report(1000); play(1000, 60); line().say('beat', { players: 0 });
+            check('one may be chance', text('now-label'), 'Now playing');
+            line().say('beat', { players: 1 }); line().say('beat', { players: 0 }); check('still', text('now-label'), 'Now playing');
+            line().say('beat', { players: 0 }); pass(1000); check('away', state(), ['Mac is away', '17:40']); pass(5000); check('and there it stays', text('now-at'), '17:40');
+            line().say('now_playing', { media_id: 'film', episode_id: null }); check('back', text('now-label'), 'Now playing');
+        "#)? == "ok"
+        // The Mac answers a pause from a phone with a report that comes just then.
+        assert browse("$REMOTE\n$MAC", r#"
+            arrive(); report(1000); play(1000, 39); line().say('remote_command', { command: 'toggle_pause' });
+            pass(300); report(1039); check('paused', state(), ['Paused', '17:19']);
+        "#)? == "ok"
+    }
+}
+
+test "the bar takes the film to where the finger lets go, and back if no Mac is there" {
+    provide { std.sys.Host } {
+        assert browse("$REMOTE\n$MAC", r#"
+            const bar = document.getElementById('scrub'), finger = (kind, x) => { bar.on[kind]({ clientX: x, isPrimary: true, pointerId: 1, preventDefault() {} }); drainMicrotasks(); };
+            arrive(); check('nothing plays yet', bar.getAttribute('aria-disabled'), 'true');
+            finger('pointerdown', 200); finger('pointerup', 200); check('and nothing is sent', orders().length, 0);
+            report(1000); check('now', [bar.getAttribute('aria-disabled'), bar.getAttribute('aria-valuetext')], ['false', '16:40 of 2:13:20']);
+            finger('pointerdown', 100); check('follows', [text('now-at'), orders().length], ['33:20', 0]);
+            finger('pointermove', 300); pass(3000); check('and holds', [text('now-at'), bar.classList.contains('held'), orders().length], ['1:40:00', true, 0]);
+            finger('pointerup', 300); check('sends one', orders().map(o => [o.body.action, o.body.value]), [['seek_to', 6000]]);
+            line().say('remote_command', { command: 'seek', seek_to_sec: 6000 }); pass(10000);
+            check('goes on from there', state(), ['Now playing', '1:40:10']);
+            // Beyond the end it leaves a few seconds.
+            finger('pointerdown', 390); finger('pointermove', 900); finger('pointerup', 900); check('the end', orders()[1].body.value, 7995);
+            finger('pointerdown', 40); finger('pointercancel', 40); check('taken away', orders().length, 2);
+            line().say('remote_command', { command: 'seek', seek_to_sec: 2000 });
+            throws = () => [200, { command: 'seek', listeners: 1, player_listeners: 0 }];
+            finger('pointerdown', 200); finger('pointerup', 200); check('nobody heard', [text('now-at'), text('toast')], ['33:20', 'Open Keeno on the Mac first. Nothing there is listening.']);
+            throws = () => [200, { command: 'seek', listeners: 2, player_listeners: 1 }];
+            bar.on.keydown({ key: 'ArrowRight', preventDefault() {} }); pass(0); check('by keyboard', orders()[3].body, { target: 'mac', profile_id: 'ana', action: 'seek_to', value: 2010 });
+        "#)? == "ok"
+    }
+}
+
+test "only a Mac counts as one that listens, however many phones do" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            arrive(); throws = () => [200, { command: 'next', listeners: 3, player_listeners: 0 }]; go('next'); pass(0);
+            check('says so', text('toast'), 'Open Keeno on the Mac first. Nothing there is listening.');
+            pass(3900); check('long enough to read', document.getElementById('toast').hidden, false);
+            pass(200); check('then not', document.getElementById('toast').hidden, true);
+        "#)? == "ok"
+    }
+}
+
+/// A daemon with a film and a series, a room of three titles, and Watch Here.
+priv const HOUSE: str = r#"
+const film = { id: 'film', title: 'Film', kind: 'movie', runtime_min: 100, genres: ['Drama', 'Crime'], in_library: true, progress: null };
+const show2 = { id: 'show', title: 'Show', kind: 'series', genres: ['Comedy'], in_library: true, progress: null };
+const episode = (season, n, more) => ({ id: 's' + season + 'e' + n, season, episode: n, title: 'Part ' + n, aired: true, runtime_min: 50, progress: null, ...more });
+const deals = ['one', 'two', 'three'].map(id => ({ media_id: id, title: id, kind: 'movie', runtime_min: 100 }));
+let players = 1, begins = 0, origin, subs = null, playlist = () => [200, {}], results = () => [200, { query: '', results: [show2, { id: 'imdb:tt1', title: 'Far', kind: 'movie', in_library: false }], note: null }];
+net = (path, options, times) => {
+  const body = options.body && JSON.parse(options.body);
+  if (path.endsWith('/profiles')) return [200, { profiles: [{ id: 'ana', name: 'Ana', kind: 'solo', created_at: 1, sub_pref: 'auto_en' }] }];
+  if (path.includes('/home')) return [200, { hero: [], shelves: [{ items: [film, show2] }] }];
+  if (path.includes('/search')) return results(path);
+  if (path.includes('/media/show')) return [200, { media: show2, episodes: [episode(1, 1), episode(1, 2), episode(2, 1)], local_files: [{ id: 'f12', episode_id: 's1e2' }, { id: 'f21', episode_id: 's2e1' }], watched_episode_ids: ['s1e1'], next_up_episode_id: 's1e2' }];
+  if (path.includes('/media/')) return [200, { media: film, episodes: [], local_files: [{ id: 'file', height: 1080 }] }];
+  if (path.includes('/remote/throw')) return [200, { command: 'throw', listeners: players + 1, player_listeners: players }];
+  if (path.endsWith('/match/rooms')) return [201, { room_id: 'ABCDEF', deck_source: 'catalog' }];
+  if (path.endsWith('/swipe')) return [200, { matched: false }];
+  if (path.includes('/match/')) return [200, { room_id: 'ABCDEF', candidates: deals, participants: [], matched_media_id: null }];
+  if (path.endsWith('/hls/start')) return [201, { session_id: 'one', playlist: '/api/v1/hls/one/index.m3u8', start_sec: body.start_sec ?? begins, origin_sec: origin, subtitle_url: subs && '/api/v1/hls/one/subs.vtt' }];
+  if (path.endsWith('.vtt')) return subs(times);
+  if (path.endsWith('/index.m3u8')) return playlist(times);
+  return [200, {}];
+};
+globalThis.WebSocket = class { close() {} };
+const at = id => document.getElementById(id), go = id => { at(id).click(); pass(0); };
+const button = part => part.on.click ? part : part.children.map(button).find(Boolean);
+const press = (id, nth) => { button(at(id).children[nth]).click(); pass(0); };
+const words = part => part.textContent + part.children.map(words).join('');
+const sent = part => asksFor(part).filter(a => a.method === 'POST').map(a => a.body);
+const open = () => { pass(0); line().open(); pass(0); };
+"#
+
+priv fn house(steps: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError, std.sys.Nonzero } { browse(HOUSE, steps)? }
+
+test "search asks once the typing stops, and never shows an answer to something older" {
+    provide { std.sys.Host } {
+        assert house(r#"
+            open(); const type = word => { at('query').value = word; at('query').on.input({}); };
+            check('the shelves first', [text('found-label'), at('found').children.map(words)], ['On your shelves', ['Film100 minLibrary', 'ShowSeriesLibrary']]);
+            type('f'); pass(200); type('fa'); pass(299); check('not yet', asksFor('/search').length, 0);
+            pass(1); check('once', asksFor('/search').map(a => a.path), ['/api/v1/search?q=fa&kind=all']);
+            check('found', [text('found-label'), at('found').children.map(words)], ['2 titles', ['ShowSeriesLibrary', 'Far\u00a0']]);
+            results = path => [200, { results: [{ id: 'x', title: path.includes('slow') ? 'Slow' : 'Quick', kind: 'movie' }], note: 'Half of it' }, path.includes('slow') ? 2000 : 0];
+            type('slow'); pass(300); type('q&a'); pass(300); check('escaped', asksFor('/search')[2].path, '/api/v1/search?q=q%26a&kind=all');
+            pass(5000); check('the newer', [text('found-label'), at('found').children.map(words), text('found-note')], ['1 title', ['Quick\u00a0Library'], 'Half of it']);
+            results = () => [503, { error: 'busy' }]; type('z'); pass(300); check('fails', [text('found-label'), text('found-note')], ['No answer', 'Busy.']);
+            type(''); pass(300); check('and back', [text('found-label'), text('found-note')], ['On your shelves', '']);
+        "#)? == "ok"
+    }
+}
+
+test "a series opens on the episode that is next, and its episodes go to the Mac or this screen" {
+    provide { std.sys.Host } {
+        assert house(r#"
+            open(); press('found', 1);
+            check('asks for this profile', asksFor('/media/show')[0].path, '/api/v1/media/show?profile_id=ana');
+            check('next up', [text('film-episode'), at('episode-list').children.map(words)], ['S1 E2 · Part 2', ['1. Part 150 min · Watched', '2. Part 250 min']]);
+            go('film-play'); check('to the Mac', [sent('/throw')[0].media_id, sent('/throw')[0].episode_id], ['show', 's1e2']);
+            // The second season, and its first episode.
+            press('seasons', 1); press('episode-list', 0); check('the other', text('film-episode'), 'S2 E1 · Part 1');
+            check('its own file', at('ways').children.map(words), ['On this Mac\u00a0Watch', 'Look for streamsTorBox and your addonsSearch']);
+            press('ways', 1); check('its streams', sent('/resolve').map(b => [b.media_id, b.episode_id]), [['show', 's2e1']]);
+            press('ways', 0); check('here', sent('/hls/start'), [{ local_file_id: 'f21', audio_preset: undefined, episode_id: 's2e1', profile_id: 'ana' }]);
+            check('says which', [text('watch-title'), text('watch-lead')], ['Show', 'S2 E1 · Part 1']);
+        "#)? == "ok"
+        // From a list that doesn't know the episode, its own page says.
+        assert house(r#"
+            open(); press('shelf', 1); check('looked up', [sent('/throw')[0].media_id, sent('/throw')[0].episode_id], ['show', 's1e2']);
+        "#)? == "ok"
+    }
+}
+
+test "what is watched on the phone is told every 15 s and when it stops, from the film's beginning" {
+    provide { std.sys.Host } {
+        assert house(r#"
+            open(); begins = 1200.5; press('found', 0); press('ways', 0); pass(100);
+            const video = at('video'), told = () => sent('/watch/progress').map(b => b.position_sec);
+            check('goes on where it was', [Object.keys(sent('/hls/start')[0]).includes('start_sec'), text('watch-note'), at('restart').hidden], [false, 'From 20:00', false]);
+            video.paused = false; for (let s = 1; s <= 47; s++) { video.currentTime = s; pass(1000); }
+            check('while it plays', told(), [1215, 1230, 1245]);
+            const [first, second] = sent('/watch/progress');
+            check('for whom', [first.profile_id, first.media_id, first.duration_sec, first.episode_id === undefined], ['ana', 'film', 6000, true]);
+            check('in order', [first.reporter === second.reporter, first.reporter.startsWith('phone-'), first.reporter.length <= 64, first.seq, second.seq], [true, true, true, 1, 2]);
+            video.paused = true; video.on.pause(); check('paused', told()[3], 1247); pass(60000); check('and quiet', told().length, 4);
+            video.currentTime = 60; hidden = true; heardBy.visibilitychange(); check('put away', told()[4], 1260); hidden = false;
+            // It isn't the Mac that is there now.
+            line().say('watch_progress', { media_id: 'film', episode_id: null, position_sec: 1260, duration_sec: 6000, completed: false, watched_at: 5 });
+            check('not the Mac', text('now-title'), '');
+            video.currentTime = 70; go('stop'); const last = asked.slice(-2).map(a => [a.method, a.path]);
+            check('stopped', [told()[5], last], [1270, [['POST', '/api/v1/watch/progress'], ['DELETE', '/api/v1/hls/one']]]);
+            pass(60000); check('no more', told().length, 6);
+        "#)? == "ok"
+        // The first half minute says nothing, and another sound goes on from the same place.
+        assert house(r#"
+            open(); press('found', 0); press('ways', 0); pass(100); const video = at('video');
+            video.paused = false; video.currentTime = 20; pass(15000); check('too early', sent('/watch/progress'), []);
+            video.currentTime = 95; const chip = new Element('chip'); chip.dataset.preset = 'night_mode';
+            go('restart'); check('told before it starts anew', [sent('/watch/progress')[0].position_sec, sent('/hls/start')[1].start_sec], [95, 0]);
+        "#)? == "ok"
+    }
+}
+
+test "a film that can only begin before the wanted place is sent on to it, and told from its own beginning" {
+    provide { std.sys.Host } {
+        assert house(r#"
+            open(); [begins, origin] = [41, 40]; press('found', 0); press('ways', 0); pass(100);
+            const video = at('video'), told = () => sent('/watch/progress').map(b => b.position_sec);
+            video.on.pause(); check('nothing yet', [told(), video.currentTime], [[], undefined]);
+            video.currentTime = 0; video.on.loadedmetadata(); check('sent on by a second', video.currentTime, 1);
+            video.on.loadedmetadata(); check('once', video.currentTime, 1);
+            // Five seconds into the player is second 45 of the film, not 46.
+            video.currentTime = 5; video.on.pause(); check('where it is', told(), [45]);
+            // A browser that begins anew, before it showed anything, is sent on again.
+            video.setAttribute('src', 'x'); video.currentTime = 1; video.on.error(); pass(1000); video.currentTime = 0; video.on.loadedmetadata(); check('again', video.currentTime, 1);
+            video.currentTime = 30; video.on.error(); pass(1000); check('not in the middle', video.currentTime, 30);
+        "#)? == "ok"
+        // From the beginning, exactly on a key frame, and from a daemon that doesn't tell, nobody is sent anywhere.
+        assert house(r#"
+            open(); const video = at('video');
+            for (const [start, zero, place] of [[0, 0, 50], [40, 40, 90], [40, undefined, 90], [40, 42.5, 92]]) {
+              [begins, origin] = [start, zero]; press('found', 0); press('ways', 0); pass(100);
+              video.currentTime = 0; video.on.loadedmetadata(); check('stays', video.currentTime, 0);
+              video.currentTime = 50; go('stop'); check('told', sent('/watch/progress').at(-1).position_sec, place);
+            }
+        "#)? == "ok"
+    }
+}
+
+test "a film that tells only with its playlist where it begins is sent on and told from there" {
+    provide { std.sys.Host } {
+        // Nothing was known when it was started, or something that turns out wrong.
+        for early in ["null", "41"] {
+            let steps = r#"
+                playlist = times => times < 4 ? [503, {}] : [200, {}, 0, { 'X-Keeno-Origin-Sec': '40.0' }];
+                open(); [begins, origin] = [41, EARLY]; press('found', 0); press('ways', 0); pass(200);
+                const video = at('video'), told = () => sent('/watch/progress').map(b => b.position_sec);
+                check('not ready', video.src || '', ''); pass(200); check('ready', video.src, '/api/v1/hls/one/index.m3u8');
+                video.currentTime = 0; video.on.loadedmetadata(); check('sent on by a second', video.currentTime, 1);
+                // The player's fifth second is second 45 of the film, not 46.
+                video.currentTime = 5; video.on.pause(); check('where it is', told(), [45]);
+            "#
+            assert house(steps.replace("EARLY", early))? == "ok"
+        }
+        // What isn't a number changes nothing.
+        assert house(r#"
+            playlist = () => [200, {}, 0, { 'X-Keeno-Origin-Sec': 'soon' }];
+            open(); [begins, origin] = [41, 40]; press('found', 0); press('ways', 0); pass(100); const video = at('video');
+            video.currentTime = 0; video.on.loadedmetadata(); video.currentTime = 5; video.on.pause(); check('as it was', sent('/watch/progress')[0].position_sec, 45);
+        "#)? == "ok"
+    }
+}
+
+test "a player that gives up before it has shown anything is started again, and not for ever" {
+    provide { std.sys.Host } {
+        assert house(r#"
+            open(); press('found', 0); press('ways', 0); pass(100); const video = at('video');
+            // As in a browser, where `src` is an attribute too.
+            video.setAttribute('src', 'x'); let starts = 0; video.play = () => { starts++; return Promise.resolve(); };
+            for (let i = 0; i < 5; i++) { video.on.error(); pass(1000); }
+            check('three times', [starts, text('watch-note')], [3, 'It stopped. Pick a sound setting to go on from here.']);
+            go('stop'); press('found', 0); press('ways', 0); pass(100); video.setAttribute('src', 'x'); starts = 0;
+            video.currentTime = 50; video.on.error(); pass(5000); check('not in the middle', starts, 0);
+            video.currentTime = 0; video.on.error(); go('stop'); pass(5000); check('nor once it was stopped', starts, 0);
+        "#)? == "ok"
+    }
+}
+
+test "subtitles appear as soon as there are some, and grow while they are read" {
+    provide { std.sys.Host } {
+        assert house(r#"
+            subs = times => times < 3 ? [503, {}] : [200, {}];
+            open(); press('found', 0); press('ways', 0); pass(100); const tracks = () => at('video').children.map(t => [t.kind, t.src, t.getAttribute('default')]);
+            check('not yet', tracks(), []);
+            pass(4000); check('there', tracks(), [['subtitles', '/api/v1/hls/one/subs.vtt', '']]);
+            pass(300000); check('asked no more', asksFor('.vtt').length, 3);
+            go('stop'); check('gone', tracks(), []);
+        "#)? == "ok"
+        // It was told to look before anybody knew that there are none.
+        assert house(r#"
+            subs = times => times < 3 ? [503, {}] : [404, {}];
+            open(); press('found', 0); press('ways', 0); pass(300000);
+            check('asked until it is known', [asksFor('.vtt').length, at('video').children.length], [3, 0]);
+        "#)? == "ok"
+        // The daemon has given up on them.
+        assert house(r#"
+            subs = times => times < 3 ? [503, {}] : [503, {}, 0, { 'X-Keeno-Subtitles': 'unavailable' }];
+            open(); press('found', 0); press('ways', 0); pass(300000);
+            check('asked until it gave up', [asksFor('.vtt').length, at('video').children.length, text('toast')], [3, 0, '']);
+        "#)? == "ok"
+    }
+}
+
+test "Match Night deals what was chosen, and takes the last answer back" {
+    provide { std.sys.Host } {
+        assert house(r#"
+            open(); const names = () => at('genres').children.map(words);
+            check('the genres of films', names(), ['Any', 'Crime', 'Drama']);
+            press('genres', 2); go('open-room');
+            check('a room', [sent('/match/rooms')[0].kind, sent('/match/rooms')[0].genre], ['movie', 'Drama']);
+            const top = () => [text('card-title'), text('count'), at('undo').disabled], votes = () => sent('/swipe').map(b => b.media_id + ' ' + b.vote);
+            check('dealt', [top(), text('under-title')], [['one', '1/3', true], 'two']);
+            go('pass'); pass(300); go('like'); pass(300); check('two answers', [top(), at('under').hidden], [['three', '3/3', false], true]);
+            go('undo'); check('back', [top(), text('under-title')], [['two', '2/3', false], 'three']);
+            go('undo'); check('and the first', top(), ['one', '1/3', true]);
+            go('undo'); check('no further', votes(), ['one no', 'two yes', 'two undo', 'one undo']);
+            for (let i = 0; i < 3; i++) { go('like'); pass(300); }
+            check('the end', [at('deck-end').hidden, at('undo-last').hidden], [false, false]);
+            go('undo-last'); check('from there too', [top(), at('deck-end').hidden], [['three', '3/3', false], true]);
+        "#)? == "ok"
+    }
+}
+
+test "a match that can't go to the Mac stays, and says why until it was read" {
+    provide { std.sys.Host } {
+        assert house(r#"
+            open(); go('open-room'); line().say('match_found', { room_id: 'ABCDEF', media_id: 'two' });
+            const both = () => [at('reveal').hidden, at('toast').hidden];
+            at('toast').hidden = true; check('found', [text('reveal-title'), at('reveal').hidden], ['two', false]);
+            players = 0; go('reveal-play'); check('nobody there', [both(), text('toast')], [[false, false], 'Open Keeno on the Mac first. Nothing there is listening.']);
+            players = 1; go('reveal-play'); check('sent', [both(), text('toast'), sent('/throw')[1].media_id], [[true, false], 'Sent two to the Mac.', 'two']);
+            pass(3900); check('still there to read', at('toast').hidden, false);
         "#)? == "ok"
     }
 }

@@ -1,0 +1,283 @@
+/// Keeno from across the room: the arrow keys on every page, a sideways swipe over a shelf, and how large
+/// everything is.
+namespace keeno.mac
+
+/// Where the arrow keys are. On Home row 0 is what the hero offers, and the shelves follow. Discover, the
+/// Library count along one list, in `col`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Spot { pub row: u64 = 0, pub col: u64 = 0 }
+
+/// The frames after an arrow key in which the page may still have to scroll: a shelf turns its page first.
+const REVEAL_TRIES: u8 = 3
+
+/// Turns or scrolls that arrow keys make in a dossier without episodes, in points.
+priv const NUDGE: f32 = 140.0
+
+/// Whether something lies over the page and has the keys to itself.
+fn AppState.is_covered(s: AppState) -> bool { s.search.is_some() || s.setup.is_some() || s.enrol.is_some() || s.is_cut_off() }
+
+/// What the hero has to press: PLAY, DOSSIER, and NEXT if there is another.
+priv fn AppState.hero_keys(s: AppState) -> u64 {
+    match s.home().heroes.len() { 0 => 0, 1 => 2, _ => 3 }
+}
+
+/// How many places a row of Home has.
+fn AppState.row_length(s: AppState, row: u64) -> u64 {
+    if row == 0 { return s.hero_keys() }
+    let .Some(shelf) = s.home().shelves.get_view(row - 1) else { return 0 }
+    if shelf.kind is .Comfort { std.num.min(s.channels.len(), COMFORT_SHOWN) } else { shelf.items.len() }
+}
+
+/// Whether the arrow keys are at this place.
+fn AppState.is_at(s: AppState, row: u64, col: u64) -> bool { s.dossier.is_none() && s.spot == .Some(Spot { row, col }) }
+
+/// An arrow key. The first one only shows where the keys are.
+fn AppState.move_spot(mut s: AppState, dx: i32, dy: i32, mut c: ui.Cmds<AppMsg>) {
+    if s.is_covered() { return }
+    if s.dossier is .Some(d) { s.move_in_dossier(d.clone(), dx, dy, mut c); return }
+    match s.tab {
+        .Home => s.move_on_home(dx, dy)
+        .Discover => {
+            let (n, _) = poster_columns(s.window_w - COLUMN - MARGIN)
+            s.move_in_list(s.discover.shown().len(), n, dx, dy)
+            // The next page of the catalog comes before its end does.
+            if dy > 0 && s.discover.more && !s.discover.loading && s.spot is .Some(at) && at.col + 2 * n >= s.discover.shown().len() { s.ask_page() }
+        }
+        .Library => {
+            if dx != 0 { return }
+            s.move_in_list(s.listed().len(), 1, 0, dy)
+            if dy > 0 && s.spot is .Some(at) && at.col + 1 >= s.rows && s.count(s.filter) > s.rows { s.rows += LIBRARY_PAGE }
+        }
+        .Channels => { if dy != 0 && s.channels.len() > 1 { update(mut s, .PickChannel { ix: wrapped(s.channel, dy, s.channels.len()) }, mut c) }; return }
+        .Match => return
+    }
+    s.reveal = REVEAL_TRIES
+    s.nudge = 0.0
+    s.refocus(mut c)
+}
+
+/// Rows without anything on them are skipped. A shelf turns its page along with the keys.
+priv fn AppState.move_on_home(mut s: AppState, dx: i32, dy: i32) {
+    let rows = s.home().shelves.len() + 1
+    let at: Spot = s.spot ?? {
+        for row in 0..rows { if s.row_length(row) > 0 { s.spot = .Some(Spot { row, col: s.first_col(row) }); break } }
+        return
+    }
+    let row = at.row
+    if dy != 0 {
+        let to = row.to_i64()
+        loop {
+            to += dy.to_i64()
+            if to < 0 || to >= rows.to_i64() { return }
+            if s.row_length(to.to_u64()) > 0 { break }
+        }
+        row = to.to_u64()
+        s.spot = .Some(Spot { row, col: s.first_col(row) })
+        return
+    }
+    let n = s.row_length(row)
+    if n == 0 { return }
+    let col = std.num.clamp(std.num.min(at.col, n - 1).to_i64() + dx.to_i64(), 0, n.to_i64() - 1).to_u64()
+    s.spot = .Some(Spot { row, col })
+    if row == 0 { return }
+    let who = s.profile.index()
+    let shelf = s.homes[who].shelves[row - 1].clone()
+    if shelf.kind is .Comfort { return }
+    let pages = shelf_pages(shelf.items, s.window_w - COLUMN - MARGIN)
+    for i in 0..pages.len() { if col >= pages[i].0 && col < pages[i].1 { s.homes[who].shelves[row - 1].page = i } }
+}
+
+/// Where a row of Home is entered: at the first title of the page it shows.
+priv fn AppState.first_col(s: AppState, row: u64) -> u64 {
+    if row == 0 { return 0 }
+    let .Some(shelf) = s.home().shelves.get_view(row - 1) else { return 0 }
+    if shelf.kind is .Comfort || shelf.items.is_empty() { return 0 }
+    let pages = shelf_pages(shelf.items, s.window_w - COLUMN - MARGIN)
+    if pages.get_view(std.num.min(shelf.page, pages.len() - 1)) is .Some(p) { p.0 } else { 0 }
+}
+
+/// Moves along a list of `n`, `wide` to a line.
+priv fn AppState.move_in_list(mut s: AppState, n: u64, wide: u64, dx: i32, dy: i32) {
+    if n == 0 { s.spot = .None; return }
+    let at: Spot = s.spot ?? { s.spot = .Some(Spot {}); return }
+    let from = std.num.min(at.col, n - 1).to_i64()
+    let to = from + dx.to_i64() + dy.to_i64() * wide.to_i64()
+    if to < 0 { return }
+    // From a full line down to a short last one.
+    let last = n.to_i64() - 1
+    if to > last { if dy > 0 && from / wide.to_i64() < last / wide.to_i64() { to = last } else { return } }
+    s.spot = .Some(Spot { row: 0, col: to.to_u64() })
+}
+
+/// Along a series' episodes, and with ← and → through its seasons. A film's sheet scrolls.
+priv fn AppState.move_in_dossier(mut s: AppState, d: DossierState, dx: i32, dy: i32, mut c: ui.Cmds<AppMsg>) {
+    let of_season = [e.clone() for e in d.episodes if e.season == d.season]
+    if of_season.is_empty() {
+        if dy != 0 { s.nudge = NUDGE * dy.to_f32(); s.reveal = 1 }
+        return
+    }
+    if dx != 0 {
+        let seasons = d.seasons()
+        let at = seasons.find_index({ n => n == d.season }) ?? 0
+        let to = at.to_i64() + dx.to_i64()
+        if to < 0 || to >= seasons.len().to_i64() { return }
+        update(mut s, .PickSeason { season: seasons[to.to_u64()] }, mut c)
+        if s.dossier is .Some(now) { s.dossier = .Some(DossierState { cursor: .Some(0), ..now.clone() }) }
+    } else {
+        let next = d.clone()
+        let last = of_season.len() - 1
+        next.cursor = if d.cursor is .Some(at) {
+            if dy < 0 && at == 0 { s.nudge = 0.0 - TO_TOP; .Some(0) } else { .Some(std.num.clamp(at.to_i64() + dy.to_i64(), 0, last.to_i64()).to_u64()) }
+        } else { .Some(of_season.find_index({ e => e.id == d.episode }) ?? 0) }
+        if next.cursor is .Some(at) && at >= next.rows { next.rows += EPISODE_PAGE }
+        s.dossier = .Some(next)
+    }
+    s.reveal = REVEAL_TRIES
+    s.refocus(mut c)
+}
+
+/// Further than any page is long.
+const TO_TOP: f32 = 1_000_000.0
+
+/// The episode the arrow keys are at.
+fn DossierState.at_cursor(d: DossierState) -> Option<EpisodeItem> {
+    let .Some(at) = d.cursor else { return .None }
+    [e.clone() for e in d.episodes if e.season == d.season].get_cloned(at)
+}
+
+/// The scroll view the arrow keys move through, and the thing in it they are at. That one has the keyboard's
+/// focus, so Enter and VoiceOver work on it as on anything else.
+fn AppState.spotted(s: AppState) -> (ui.Id, Option<ui.Id>) {
+    let app = ui.key("app")
+    if s.dossier is .Some(d) {
+        let page = app.child("dossier").child("sheet").child("in").child("paper").child("page")
+        let row: Option<ui.Id> = if d.at_cursor() is .Some(e) { .Some(page.child("below").child("series").child("episodes").child(e.id).child("row").child("pick")) } else { .None }
+        return (page, row)
+    }
+    let page = match s.tab {
+        .Home => app.child("page").child("home")
+        .Discover => wall_id(s.discover.gen)
+        .Library => library_id()
+        .Channels => app.child("page").child("channels")
+        .Match => app.child("page").child("match")
+    }
+    let .Some(at) = s.spot else { return (page, .None) }
+    let id: Option<ui.Id> = match s.tab {
+        .Home => {
+            if at.row == 0 {
+                let .Some(f) = s.featured() else { return (page, .None) }
+                .Some(page.child("hero").child("film-${f.id}").child("facts").child("in").child("row").child("actions").child(match at.col { 0 => "play", 1 => "dossier", _ => "next" }))
+            } else {
+                let .Some(shelf) = s.home().shelves.get_view(at.row - 1) else { return (page, .None) }
+                if shelf.kind is .Comfort { .Some(page.child("comfort").child("row").child("items").index(at.col)) }
+                else if shelf.items.get_view(at.col) is .Some(f) { .Some(page.child("shelf-${at.row - 1}").child("row").child("items").child(f.id)) } else { .None }
+            }
+        }
+        .Discover => {
+            let (n, _) = poster_columns(s.window_w - COLUMN - MARGIN)
+            if s.discover.shown().get_cloned(at.col) is .Some(f) { .Some(page.index(at.col / n).child(f.id)) } else { .None }
+        }
+        .Library => if s.listed().get_cloned(at.col) is .Some(f) { .Some(page.child(f.id).child("row")) } else { .None }
+        _ => .None
+    }
+    (page, id)
+}
+
+/// Gives the keyboard back to where the arrow keys were, as after a sheet has closed.
+fn AppState.refocus(s: AppState, mut c: ui.Cmds<AppMsg>) {
+    if s.is_covered() { return }
+    if s.spotted().1 is .Some(id) { c.focus(id) }
+}
+
+/// What Space does on Home: it plays what the arrow keys are at, and otherwise the hero.
+fn AppState.space_on_home(s: AppState) -> AppMsg {
+    let at: Spot = s.spot ?? return .PlayHero
+    if at.row == 0 { return .PlayHero }
+    let .Some(shelf) = s.home().shelves.get_view(at.row - 1) else { return .PlayHero }
+    if shelf.kind is .Comfort { return .TuneIn { ix: at.col } }
+    // A series is played from its dossier, where its episodes are.
+    if shelf.items.get_view(at.col) is .Some(f) { if f.series { .OpenFilm { id: f.id.clone() } } else { .PlayFilm { id: f.id.clone() } } } else { .PlayHero }
+}
+
+/// How far to scroll, down if positive, so that `item` is well inside `view`.
+fn scroll_to_show(item: ui.Rect, view: ui.Rect) -> f32 {
+    let air: f32 = 28.0
+    let top = view.y + air
+    let bottom = view.y + view.h - air
+    if item.y < top || item.h > bottom - top { item.y - top } else if item.y + item.h > bottom { item.y + item.h - bottom } else { 0.0 }
+}
+
+// ---------------------------------------------------------------- swiping
+
+/// A sideways swipe as it goes.
+@derive(Copy, std.Eq, std.Show)
+pub struct Swipe {
+    pub shelf: u64 = 0
+    pub moved: f32 = 0.0
+    pub at_ns: u64 = 0
+    /// It has turned its page. The rest of it, and its momentum, turn no more.
+    pub turned: bool = false
+}
+
+/// How far a swipe goes before the shelf turns, and the pause that ends one.
+const SWIPE_PT: f32 = 48.0
+const SWIPE_REST_NS: u64 = 220_000_000
+
+/// A shelf shows whole titles only, so a swipe turns to its next page instead of stopping between two.
+fn AppState.swipe_shelf(mut s: AppState, shelf: u64, dx: f32, at_ns: u64) {
+    let who = s.profile.index()
+    if shelf >= s.homes[who].shelves.len() || dx == 0.0 { return }
+    let was = s.swipe
+    let anew = was.shelf != shelf || at_ns < was.at_ns || at_ns - was.at_ns > SWIPE_REST_NS || (was.moved > 0.0) != (dx > 0.0)
+    let now = if anew { Swipe { shelf, at_ns, moved: dx } } else { Swipe { at_ns, moved: was.moved + dx, ..was } }
+    if !now.turned && std.f32.abs(now.moved) >= SWIPE_PT {
+        now.turned = true
+        let pages = shelf_pages(s.homes[who].shelves[shelf].items, s.window_w - COLUMN - MARGIN).len()
+        if pages > 0 {
+            let page = std.num.min(s.homes[who].shelves[shelf].page, pages - 1).to_i64() + if now.moved > 0.0 { 1 } else { -1 }
+            if page >= 0 && page < pages.to_i64() { s.turn_shelf(shelf, page.to_u64()) }
+        }
+    }
+    s.swipe = now
+}
+
+/// Turns a shelf to a page, by anything but the arrow keys: their place may be on another page now.
+fn AppState.turn_shelf(mut s: AppState, shelf: u64, page: u64) {
+    let who = s.profile.index()
+    if shelf >= s.homes[who].shelves.len() { return }
+    s.homes[who].shelves[shelf].page = page
+    if s.spot is .Some(at) && at.row == shelf + 1 { s.spot = .None }
+}
+
+/// Reports sideways swipes over whatever is declared next to it. One that goes up or down scrolls the page.
+fn take_swipes(mut v: ui.View<AppMsg>, shelf: u64) {
+    v.on_input_masked(ui.InputMask.of(.Wheel), { move e =>
+        if e.kind is .Wheel { dx, dy, .. } && std.f32.abs(dx) > std.f32.abs(dy) { ui.Reply.Send(AppMsg.SwipeShelf { shelf, dx, at_ns: e.time_ns }) } else { .Pass }
+    })
+}
+
+// ---------------------------------------------------------------- size
+
+/// The smallest page every screen is laid out for, which is also the smallest window.
+pub const MIN_PAGE: ui.Size = ui.Size { w: 1100.0, h: 700.0 }
+
+/// How large to draw in a window of `w` by `h` points: as designed up to 800 points tall, and from there in
+/// step with the window, since one as tall as a television is seen from a couch. `zoom` percent on top of
+/// that, as far as a whole page still fits.
+pub fn room_scale(w: f32, h: f32, zoom: u32) -> f32 {
+    let room = std.num.clamp(h / 800.0, 1.0, 1.6) * zoom.to_f32() / 100.0
+    let fits = std.num.max(std.num.min(w / MIN_PAGE.w, h / MIN_PAGE.h), 1.0)
+    // In steps too small to see, so that dragging a window's edge doesn't set all text anew at every point.
+    std.f32.round(std.num.clamp(std.num.min(room, fits), 0.75, 2.0) * 50.0) / 50.0
+}
+
+/// `⌘+`, `⌘−` and `⌘0`. It stops where a step more would change nothing.
+fn AppState.zoom_by(mut s: AppState, by: i32, mut c: ui.Cmds<AppMsg>) {
+    let (w, h) = (s.window_w * s.scale, s.window_h * s.scale)
+    let to = if by == 0 { 100u32 } else { std.num.clamp(s.zoom.to_i64() + by.to_i64() * 10, 50, 200).to_u32() }
+    if by != 0 && room_scale(w, h, to) == room_scale(w, h, s.zoom) {
+        s.tell(if by > 0 { "This is as large as a whole page fits in the window." } else { "It doesn’t get smaller than this." }, mut c)
+        return
+    }
+    s.zoom = to
+}

@@ -1,0 +1,255 @@
+/// Setup, on one page: the household on the left, and on the right what the brain gets films from and
+/// where it keeps them. Then what shows when no brain answers.
+namespace keeno.mac
+
+/// The space between Setup's two columns, and the width of a row's name.
+priv const GUTTER: f32 = 48.0
+priv const NAMES: f32 = 124.0
+/// Wider than this a form is harder to read, not easier.
+priv const WIDEST: f32 = 1320.0
+
+/// The field of a row of Setup, for the keyboard.
+fn setup_field_id(name: str) -> ui.Id {
+    let side = match name { "addon" | "import" | "torbox" | "folder" | "tmdb" | "iptv" => "right", _ => "left" }
+    ui.key("app").child("setup").child("form").child("fields").child("columns").child(side).child(name).child("field")
+}
+
+fn draw_setup(s: AppState, f: SetupState, t: Theme, mut v: ui.View<AppMsg>) {
+    let vp = v.vp()
+    let w = std.num.min(vp.w - 2.0 * MARGIN, WIDEST)
+    let half = std.f32.floor((w - GUTTER) / 2.0)
+    let dim = v.style(ui.Style { bg: .Some(t.ground), overlay: true })
+    let body = type_in(mut v, t.muted, 12.5, ui.FACE_REGULAR)
+    let bad = type_in(mut v, t.accent, 13.0, ui.FACE_MEDIUM)
+    v.col("setup", ui.Box { h: .Fill, style: dim }) { mut v =>
+        layer_keys(mut v)
+        v.col("form", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets { left: MARGIN, top: 20.0, right: 0.0, bottom: 22.0 }, style: v.style(ui.Style { fade_enter: true, group_opacity: true }) }) { mut v =>
+            v.stack("top", ui.Box { h: .Fixed { pt: 84.0 } }) { mut v => monument(mut v, "title", ["Setup"], 0.0, 62.0, 76.0, t.ink) }
+            // A low window scrolls the form, and keeps SAVE in reach.
+            v.scroll("fields", ui.Box { h: .Fill }) { mut v =>
+                v.row("columns", ui.Box { h: .Hug, gap: GUTTER }) { mut v =>
+                    v.col("left", ui.Box { w: .Fixed { pt: half }, h: .Hug, gap: 9.0 }) { mut v => home_side(s, f, t, half, mut v) }
+                    v.col("right", ui.Box { w: .Fixed { pt: half }, h: .Hug, gap: 9.0 }) { mut v => sources_side(s, f, t, half, mut v) }
+                }
+            }
+            v.col("last", ui.Box { w: .Fixed { pt: w } }) { mut v => rule(mut v, "line", t) }
+            if !f.problem.is_empty() { v.text_box("problem", f.problem, .Fixed { pt: w }, .Hug, bad) }
+            v.row("actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                command(mut v, t, "save", "", if f.saving { "SAVING" } else { "SAVE" }, "↩", .Solid, .SaveSetup)
+                command(mut v, t, "close", "", "CLOSE", "ESC", .Quiet, .Back)
+                v.text("note", "Addresses and keys go to keeno-brain only. This Mac keeps none of them.", body)
+            }
+        }
+    }
+}
+
+priv fn home_side(s: AppState, f: SetupState, t: Theme, w: f32, mut v: ui.View<AppMsg>) {
+    section(mut v, "head-brain", t, "KEENO-BRAIN", if s.brain is .Sample { "SAMPLE LIBRARY" } else if s.brain is .Online { "CONNECTED" } else if s.brain is .Connecting { "CONNECTING" } else { "NOT CONNECTED" }, s.brain is .Online)
+    setup_row(mut v, t, "brain", "ADDRESS", "http://127.0.0.1:7878", f.brain_url, .BrainUrl)
+    section(mut v, "head-home", t, "THE TWO OF YOU", "NAME · LETTERBOXD", false)
+    // Who, and their name at Letterboxd.
+    setup_row_with(mut v, t, "you", "YOU", "Your name", f.your_name, .YourName, .SaveSetup) { mut v => handle_field(mut v, t, f.your_handle, w, .YourHandle) }
+    setup_row_with(mut v, t, "partner", "PARTNER", "Your partner’s name", f.their_name, .TheirName, .SaveSetup) { mut v => handle_field(mut v, t, f.their_handle, w, .TheirHandle) }
+    section(mut v, "head-voice", t, "LANGUAGES", "", false)
+    voice_rows(f, s.people, t, w, mut v)
+    let have = s.sources.settings
+    let settings = have.clone() ?? BrainSettings {}
+    section(mut v, "head-cache", t, "LOCAL CACHE", if have.is_none() { "" } else if settings.cache_gb == 0 { "OFF" } else { "UP TO ${settings.cache_gb} GB" }, false)
+    setup_row(mut v, t, "cache-folder", "FOLDER", if settings.cache_dir_is_default && !settings.cache_dir.is_empty() { settings.cache_dir } else { "The usual place" }, f.cache_dir, .CacheDir)
+    setup_row_with(mut v, t, "cache-limit", "LIMIT", "0 turns it off", f.cache_gb, .CacheGb, .SaveSetup) { mut v => v.text("unit", "GB, 0 = OFF", mono_in(mut v, t.muted)) }
+    section(mut v, "head-app", t, "THIS APP", "", false)
+    app_version(s.update, t, w, mut v)
+}
+
+priv fn sources_side(s: AppState, f: SetupState, t: Theme, w: f32, mut v: ui.View<AppMsg>) {
+    let sources = s.sources
+    let quiet = type_in(mut v, t.muted, 12.5, ui.FACE_REGULAR)
+    let count = if !sources.loaded { "" } else if sources.items.len() == 1 { "1 SOURCE" } else { "${sources.items.len()} SOURCES" }
+    section(mut v, "head-sources", t, "WHERE FILMS COME FROM", count, false)
+    v.col("sources", ui.Box { h: .Hug }) { mut v =>
+        for x in sources.items { source_row(x, sources.confirming == x.id, t, w, mut v) }
+        if sources.items.is_empty() {
+            let say = if !(s.brain is .Online) { "Your sources show here once keeno-brain answers." } else if sources.loaded { "Nothing yet. Add an addon, TorBox or a folder below." } else { "Asking keeno-brain." }
+            v.text("none", say, quiet)
+        }
+    }
+    // One width for both, so the two fields end on one line.
+    let add = std.num.max(command_width(mut v, "", "ADD", "↩"), command_width(mut v, "", "IMPORT", ""))
+    setup_row_with(mut v, t, "addon", "ADD ADDON", "https://…/manifest.json", masked(f.addon.expose()), .Addon, .AddAddons { many: false }) { mut v => command(mut v, t, "add", "", "ADD", "↩", .Outline, .AddAddons { many: false }, false, add) }
+    // Never what was pasted: most of those addresses hold an account.
+    setup_row_with(mut v, t, "import", "BULK IMPORT", pasted_label(f.pasted.expose()), "", .Pasted, .AddAddons { many: true }) { mut v =>
+        if !f.pasted.expose().is_empty() { command(mut v, t, "clear", "", "CLEAR", "", .Quiet, .ClearPasted) }
+        command(mut v, t, "add", "", "IMPORT", "", .Outline, .AddAddons { many: true }, false, add)
+    }
+    let news = if !sources.busy.is_empty() { "${sources.busy}…" } else if !sources.problem.is_empty() { sources.problem.clone() } else { "" }
+    if !news.is_empty() || !sources.told.note.is_empty() {
+        v.col("told", ui.Box { h: .Hug, gap: 4.0, pad: ui.Insets { left: NAMES, top: 0.0, right: 0.0, bottom: 2.0 } }) { mut v =>
+            v.describe_live_polite()
+            if !news.is_empty() { v.text_box("news", news, .Fixed { pt: w - NAMES }, .Hug, type_in(mut v, t.accent, 12.5, ui.FACE_MEDIUM)) }
+            if !sources.told.note.is_empty() { v.text("note", sources.told.note, type_in(mut v, t.ink, 11.0, ui.FACE_MONO)) }
+            let lines = sources.told.lines
+            for i in 0..std.num.min(lines.len(), MOST_TOLD) { line_of(mut v, "line-$i", lines[i], t.muted, 12.0, ui.FACE_REGULAR, w - NAMES) }
+            if lines.len() > MOST_TOLD { v.text("rest", "And ${lines.len() - MOST_TOLD} more.", quiet) }
+        }
+    }
+    setup_row(mut v, t, "torbox", "TORBOX", "Paste the API key", masked(f.torbox.expose()), .TorBox)
+    setup_row(mut v, t, "folder", "FOLDER", "/Volumes/…", f.ssd_path, .SsdPath)
+    let have = sources.settings
+    let settings = have.clone() ?? BrainSettings {}
+    section(mut v, "head-keys", t, "CATALOG AND LIVE TV", "", false)
+    setup_row_with(mut v, t, "tmdb", "TMDB TOKEN", if settings.tmdb { "Paste another to replace it" } else { "Read access token" }, masked(f.tmdb.expose()), .Tmdb, .SaveSetup) { mut v => if have.is_some() { key_badge(mut v, t, settings.tmdb, .ForgetTmdb) } }
+    setup_row_with(mut v, t, "iptv", "M3U PLAYLIST", if settings.iptv { "Paste another to replace it" } else { "https://…/playlist.m3u" }, masked(f.iptv.expose()), .Iptv, .SaveSetup) { mut v => if have.is_some() { key_badge(mut v, t, settings.iptv, .ForgetIptv) } }
+}
+
+/// A hairline with a name under it, and how things stand on its right.
+priv fn section(mut v: ui.View<AppMsg>, key: str, t: Theme, title: str, note: str, good: bool) {
+    v.col(key, ui.Box { h: .Hug, gap: 9.0, pad: ui.Insets { left: 0.0, top: 5.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        rule(mut v, "line", t)
+        v.row("row", ui.Box { justify: .SpaceBetween }) { mut v =>
+            v.text("title", title, type_in(mut v, t.ink, 10.5, ui.FACE_MONO))
+            if !note.is_empty() { v.text("note", note, mono_in(mut v, if good { t.accent } else { t.muted })) }
+        }
+    }
+}
+
+/// One place films come from: its name and kind, whether it is asked, and the way out.
+priv fn source_row(x: SourceItem, confirming: bool, t: Theme, w: f32, mut v: ui.View<AppMsg>) {
+    v.col(x.id, ui.Box { h: .Hug }) { mut v =>
+        v.row("row", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0 }) { mut v =>
+            // What the kind, the two buttons and the gaps leave.
+            let room = w - 236.0
+            v.row("name", ui.Box { w: .Fixed { pt: room } }) { mut v => line_of(mut v, "text", x.name, if x.enabled { t.ink } else { t.muted }, 13.5, ui.FACE_MEDIUM, room - 8.0) }
+            v.row("kind", ui.Box { w: .Fixed { pt: 70.0 } }) { mut v => v.text("text", if x.configured { x.kind_label() } else { "NOT SET UP" }, mono_in(mut v, t.muted)) }
+            v.space()
+            if confirming {
+                chip(mut v, t, "yes", "DELETE IT", true, .DropSource { id: x.id.clone() })
+                chip(mut v, t, "no", "KEEP", false, .AskDropSource { id: "" })
+            } else {
+                source_switch(x, t, mut v)
+                chip(mut v, t, "delete", "DELETE", false, .AskDropSource { id: x.id.clone() })
+            }
+        }
+        rule(mut v, "line", t)
+    }
+}
+
+/// `ON` or `OFF`, with a lamp, as on an instrument.
+priv fn source_switch(x: SourceItem, t: Theme, mut v: ui.View<AppMsg>) {
+    let box = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.surface), pressed_bg: .Some(t.surface), border: .Some(t.hairline), border_w: 1.0, radius: 2.0 })
+    let lamp = v.style(ui.Style { bg: .Some(if x.enabled { t.accent } else { t.hairline }), corners: .Circle })
+    v.row("switch", ui.Box { w: .Fixed { pt: 50.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, gap: 6.0, style: box }) { mut v =>
+        v.on_click(.EnableSource { id: x.id.clone(), on: !x.enabled })
+        v.describe_switch(x.enabled)
+        v.describe_label(x.name)
+        v.rect("lamp", ui.Box.fixed(5.0, 5.0).with_style(lamp))
+        v.text("label", if x.enabled { "ON" } else { "OFF" }, type_in(mut v, if x.enabled { t.ink } else { t.muted }, 10.5, ui.FACE_MONO))
+    }
+}
+
+/// Whether the brain has a key. The key itself never comes back from there.
+priv fn key_badge(mut v: ui.View<AppMsg>, t: Theme, has: bool, move forget: AppMsg) {
+    v.text("badge", if has { "CONFIGURED" } else { "NOT SET" }, mono_in(mut v, if has { t.accent } else { t.muted }))
+    if has { chip(mut v, t, "forget", "REMOVE", false, move forget) }
+}
+
+/// Which Keeno this is, and the way to a newer one.
+priv fn app_version(u: UpdateState, t: Theme, w: f32, mut v: ui.View<AppMsg>) {
+    v.row("version", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 10.0 }) { mut v =>
+        let text = u.headline()
+        line_of(mut v, "text", if u.step is .Checking | .Installing { "$text…" } else { text }, if u.step is .Found | .Ready { t.accent } else { t.ink }, 13.5, ui.FACE_MEDIUM, w - 190.0)
+        v.space()
+        match u.step {
+            .Found => command(mut v, t, "install", "", "INSTALL & RELAUNCH", "", .Solid, .InstallUpdate)
+            .Ready => command(mut v, t, "relaunch", "", "RELAUNCH", "", .Solid, .Relaunch)
+            .Checking | .Installing => {}
+            _ => command(mut v, t, "check", "", "CHECK FOR UPDATES", "", .Outline, .CheckUpdates {})
+        }
+    }
+    let quiet = type_in(mut v, t.muted, 12.5, ui.FACE_REGULAR)
+    if !u.note.is_empty() { v.text_box("update-note", u.note, .Fixed { pt: w }, .Hug, type_in(mut v, t.accent, 12.5, ui.FACE_REGULAR)) }
+    if !u.mismatch().is_empty() { v.text_box("mismatch", u.mismatch(), .Fixed { pt: w }, .Hug, quiet) }
+}
+
+/// The languages of one profile at a time: whose, and a step at a time through what there is.
+priv fn voice_rows(f: SetupState, people: Vec<Person>, t: Theme, w: f32, mut v: ui.View<AppMsg>) {
+    let voice: Voice = f.voices.get_cloned(f.voice_of.index()) ?? Voice {}
+    v.row("voice", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center }) { mut v =>
+        v.row("label", ui.Box { w: .Fixed { pt: NAMES } }) { mut v => heading(mut v, "text", t, "FOR") }
+        v.row("who", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+            for who in [ProfileTab.You, .Partner, .Together] {
+                // The names as they are being typed.
+                let typed = match who { .You => std.text.trim(f.your_name), .Partner => std.text.trim(f.their_name), .Together => "" }
+                let name = if !typed.is_empty() { typed } else if people.get_view(who.index()) is .Some(p) { p.name.clone() } else { "" }
+                // In capitals, as every other chip is.
+                chip(mut v, t, "who-${who.index()}", fitted(mut v, std.text.upper(name), ui.Font.sized(10.5, ui.FACE_MONO), 90.0), f.voice_of == who, .SetupVoice { of: who })
+            }
+        }
+    }
+    stepper(mut v, t, "audio-language", "AUDIO", "Audio language", audio_choice_label(voice.audio), w, .StepAudio { by: -1 }, .StepAudio { by: 1 })
+    stepper(mut v, t, "subtitles", "SUBTITLES", "Subtitles", subtitle_choice_label(voice.subs), w, .StepSubtitles { by: -1 }, .StepSubtitles { by: 1 })
+}
+
+/// A value among a few, in a frame like a field's: a click on it goes on, and the arrows go both ways.
+priv fn stepper(mut v: ui.View<AppMsg>, t: Theme, key: str, label: str, name: str, value: str, w: f32, move back: AppMsg, move on: AppMsg) {
+    let box = v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.hairline), hover_border: .Some(t.muted), pressed_border: .Some(t.accent), border_w: 1.0, radius: 2.0 })
+    v.row(key, ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 6.0 }) { mut v =>
+        v.row("label", ui.Box { w: .Fixed { pt: NAMES - 6.0 } }) { mut v => heading(mut v, "text", t, label) }
+        v.row("value", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: box }) { mut v =>
+            v.on_click(on.clone())
+            v.describe_label("$name: $value")
+            line_of(mut v, "text", value, t.ink, 13.5, ui.FACE_REGULAR, w - NAMES - 90.0)
+        }
+        arrow(mut v, t, "back", "chevron.left", "$name, previous", move back)
+        arrow(mut v, t, "on", "chevron.right", "$name, next", move on)
+    }
+}
+
+/// Somebody's Letterboxd name, beside their own.
+priv fn handle_field(mut v: ui.View<AppMsg>, t: Theme, value: str, w: f32, field: SetupField) {
+    v.field("handle", "Letterboxd name", value, ui.FieldSpec { w: .Fixed { pt: std.f32.round((w - NAMES) * 0.46) }, h: .Fixed { pt: 34.0 }, style: field_style(mut v, t, value.is_empty()) }) { move text => AppMsg.SetupType { field, text } }
+    v.on_key(.Enter, ui.Mods {}, .SaveSetup)
+}
+
+/// A named field whose Enter saves the form.
+priv fn setup_row(mut v: ui.View<AppMsg>, t: Theme, key: str, label: str, hint: str, value: str, field: SetupField) {
+    setup_row_with(mut v, t, key, label, hint, value, field, .SaveSetup, { mut _v => })
+}
+
+/// A named field, with what belongs to it on its right.
+priv fn setup_row_with(mut v: ui.View<AppMsg>, t: Theme, key: str, label: str, hint: str, value: str, field: SetupField, move enter: AppMsg, tail: |mut ui.View<AppMsg>| -> ()) {
+    let box = field_style(mut v, t, value.is_empty())
+    v.row(key, ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0 }) { mut v =>
+        v.row("label", ui.Box { w: .Fixed { pt: NAMES - 8.0 } }) { mut v => heading(mut v, "text", t, label) }
+        v.field("field", hint, value, ui.FieldSpec { h: .Fixed { pt: 34.0 }, style: box }) { move text => AppMsg.SetupType { field, text } }
+        v.on_key(.Enter, ui.Mods {}, move enter)
+        tail(mut v)
+    }
+}
+
+// ---------------------------------------------------------------- no brain
+
+/// The whole window while there is no brain, and nothing of the household's to show in the meantime.
+fn draw_offline(s: AppState, t: Theme, mut v: ui.View<AppMsg>) {
+    let vp = v.vp()
+    let floor = std.f32.round(vp.h * 0.56)
+    let room = v.style(ui.Style { bg: .Some(t.ground), overlay: true })
+    let body = type_in(mut v, t.muted, 14.0, ui.FACE_REGULAR)
+    v.stack("offline", ui.Box.fill().with_style(room)) { mut v =>
+        layer_keys(mut v)
+        v.key(.Char { ch: 'r' }, ui.Mods {}, .Retry)
+        at(mut v, "mark", ui.Rect.new(92.0, 14.0, 200.0, 22.0)) { mut v => v.text("name", keeno.core.brand(), type_in(mut v, t.ink, 18.0, ui.FACE_SEMIBOLD)) }
+        at(mut v, "line", ui.Rect.new(0.0, RAIL_HEIGHT - 1.0, vp.w, 1.0)) { mut v => rule(mut v, "edge", t) }
+        monument(mut v, "title", ["Can’t reach", "keeno-brain"], MARGIN, floor, std.num.clamp(vp.w * 0.0845, 64.0, 148.0), t.ink)
+        at(mut v, "what", ui.Rect.new(MARGIN, floor + 32.0, 640.0, 190.0)) { mut v =>
+            v.col("lines", ui.Box { h: .Hug, gap: 14.0 }) { mut v =>
+                v.describe_live_polite()
+                line_of(mut v, "where", "at ${s.brain_url}", t.accent, 15.0, ui.FACE_MONO, 640.0)
+                v.text_box("why", "${if s.away.is_empty() { "" } else { "${s.away} " }}Keeno keeps looking, and opens as soon as it answers.", .Fixed { pt: 560.0 }, .Hug, body)
+                v.row("actions", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                    command(mut v, t, "retry", "", "RETRY", "R", .Solid, .Retry)
+                    command(mut v, t, "setup", "", "OPEN SETUP", "⌘,", .Outline, .OpenSetup)
+                }
+            }
+        }
+    }
+}

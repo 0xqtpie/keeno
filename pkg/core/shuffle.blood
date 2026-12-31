@@ -7,8 +7,9 @@ const SECONDS_PER_DAY: i64 = 86_400
 /// 9999-12-31, in days after 1970-01-01.
 const LAST_DAY: i64 = 2_932_896
 
-/// One show in a channel. A zero `weight` switches the show off. An empty `allowed_seasons`
-/// allows every season; `blocked_seasons` always wins over it.
+/// One show in a channel, or one film. A zero `weight` switches it off. An empty `allowed_seasons`
+/// allows every season; `blocked_seasons` always wins over it. A film has no seasons, so neither list
+/// affects it.
 pub struct ShowWeight {
     pub series_id: str
     pub weight: u32
@@ -16,6 +17,8 @@ pub struct ShowWeight {
     pub blocked_seasons: Vec<u32>
 }
 
+/// Something a channel can play: an episode, or a film. A film is the only entry of a [[ShowWeight]] of
+/// its own, with the film's id as both `episode_id` and `series_id`; see [[EpisodeEntry.movie]].
 pub struct EpisodeEntry {
     pub episode_id: str
     pub series_id: str
@@ -25,6 +28,13 @@ pub struct EpisodeEntry {
     /// ISO 8601 date, such as `2005-03-24`. Anything else counts as unknown, and an episode whose
     /// date is unknown as aired.
     pub air_date: Option<str> = .None
+    /// A film. Its `season` and `episode` are 0, but that doesn't make it a special.
+    pub is_movie: bool = false
+}
+
+/// The entry for a film that came out on `release_date`, if that is known.
+pub fn EpisodeEntry.movie(media_id: str, release_date: Option<str>) -> EpisodeEntry {
+    EpisodeEntry { episode_id: media_id.clone(), series_id: media_id.clone(), season: 0, episode: 0, air_date: release_date.clone(), is_movie: true }
 }
 
 pub struct PlayRecord {
@@ -69,11 +79,11 @@ priv struct LastPlay {
     at_sec: i64
 }
 
-/// Whether `show` is on and its season lists admit `season`.
-priv fn admits(show: ShowWeight, season: u32) -> bool {
-    show.weight > 0
-        && (show.allowed_seasons.is_empty() || show.allowed_seasons.contains(season))
-        && !show.blocked_seasons.contains(season)
+/// Whether `show` is on and its season lists admit `entry`. They say nothing about films.
+priv fn admits(show: ShowWeight, entry: EpisodeEntry) -> bool {
+    show.weight > 0 && (entry.is_movie
+        || ((show.allowed_seasons.is_empty() || show.allowed_seasons.contains(entry.season))
+            && !show.blocked_seasons.contains(entry.season)))
 }
 
 /// The UTC date at `now_sec`, as `2005-03-24`. A clock outside the years 1970 to 9999 gives the
@@ -111,11 +121,11 @@ priv fn eligible_slots(shows: Vec<ShowWeight>, episodes: Vec<EpisodeEntry>, conf
     let slots: Vec<Slot> = []
     for i in 0..episodes.len() {
         let .Some(entry) = episodes.get_view(i) else { continue }
-        if entry.season == 0 && !config.include_specials { continue }
+        if entry.season == 0 && !entry.is_movie && !config.include_specials { continue }
         if is_unaired(entry, today) { continue }
         let .Some(at) = show_at.get_cloned(entry.series_id) else { continue }
         let .Some(show) = shows.get_view(at) else { continue }
-        if admits(show, entry.season) && seen.insert(entry.episode_id.clone()) {
+        if admits(show, entry) && seen.insert(entry.episode_id.clone()) {
             slots.push(Slot { episode: i, show: at, last_play: .None })
         }
     }
@@ -204,8 +214,9 @@ priv fn stalest(pool: Vec<Slot>) -> Option<Slot> {
     best
 }
 
-/// Picks the channel's next episode, or `.None` when no episode is eligible. Specials aren't, unless
-/// `config` includes them, nor are episodes that air after today's UTC date.
+/// Picks the channel's next episode or film, or `.None` when none is eligible. Specials aren't, unless
+/// `config` includes them, nor is what airs or comes out after today's UTC date. Whatever is said of
+/// episodes below holds for films, each of which is a show of its own.
 ///
 /// An episode is held back if it is among the most recent `repeat_window_pct` percent of eligible
 /// episodes played, or was played in the last `repeat_window_days`. History for other shows or

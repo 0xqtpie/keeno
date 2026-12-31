@@ -1,0 +1,127 @@
+/// What a channel plays: finding a film or series to add under `THE MIX`, and adding a title from its dossier.
+namespace keeno.mac
+
+/// The search under `THE MIX`.
+@derive(std.Eq, std.Show)
+pub struct MixSearch {
+    pub query: str = ""
+    /// What the brain last found, in the library and the online catalog.
+    pub found: Vec<FilmCard> = []
+    /// The query it was asked for, empty if it hasn't been asked since the last change.
+    pub asked: str = ""
+    pub searching: bool = false
+    /// Why something may be missing.
+    pub note: str = ""
+    pub selected: u64 = 0
+    /// Counts changes, so that late answers and pauses are told apart.
+    pub gen: u64 = 0
+}
+
+/// How many titles are offered at once.
+const MIX_HITS: u64 = 6
+
+fn mix_field_id() -> ui.Id { ui.key("app").child("page").child("channels").child("board").child("channel").child("below").child("mix").child("add").child("query") }
+
+fn FilmCard.is_same(a: FilmCard, b: FilmCard) -> bool { a.id == b.id || (!a.imdb_id.is_empty() && a.imdb_id == b.imdb_id) }
+
+fn ChannelItem.has(ch: ChannelItem, f: FilmCard) -> bool {
+    ch.shows.any({ m => m.series_id == f.id || (!f.imdb_id.is_empty() && m.series_id == "imdb:${f.imdb_id}") })
+}
+
+/// The titles that fit what is typed: the household's own first, and nothing the channel has.
+pub fn AppState.mix_hits(s: AppState) -> Vec<FilmCard> {
+    let words = words_of(s.mix.query)
+    let out: Vec<FilmCard> = []
+    if words.is_empty() { return out }
+    let .Some(ch) = s.channels.get_view(s.channel) else { return out }
+    for from in [s.home().library.view_of(), s.mix.found.view_of()] {
+        for f in from {
+            if out.len() >= MIX_HITS { break }
+            // A live channel has no length to shuffle.
+            if f.place is .Live || ch.has(f) || out.any({ x => x.is_same(f) }) || !f.has_words(words) { continue }
+            out.push(f.clone())
+        }
+    }
+    out
+}
+
+fn AppState.type_mix(mut s: AppState, text: str, mut c: ui.Cmds<AppMsg>) {
+    let words = words_of(text)
+    // A space at the end asks for nothing new.
+    if words == words_of(s.mix.query) { s.mix.query = text.clone(); return }
+    let live = s.brain is .Online && !words.is_empty()
+    let still_fits = if live { [f.clone() for f in s.mix.found if f.has_words(words)] } else { [] }
+    s.mix = MixSearch { query: text.clone(), found: still_fits, searching: live, gen: s.mix.gen + 1 }
+    if live { c.after(std.time.millis(SEARCH_PAUSE_MS), .MixAsk { gen: s.mix.gen }) }
+}
+
+/// Asks the brain for what is typed, once.
+fn AppState.ask_mix(mut s: AppState) {
+    let query = std.text.trim(s.mix.query)
+    if !(s.brain is .Online) || query.is_empty() || s.mix.asked == query { return }
+    s.mix.asked = query.clone()
+    s.mix.searching = true
+    s.mix.note = ""
+    s.ask(.MixSearch { query, gen: s.mix.gen })
+}
+
+/// A title as a part of a channel.
+fn AppState.mixed(s: AppState, f: FilmCard) -> ShowMix {
+    ShowMix { series_id: f.id.clone(), title: f.title.clone(), film: !f.series, seasons: if f.series { s.seasons_of(f.id) } else { [] } }
+}
+
+/// Puts a title that was found here or in the catalog into the open channel's mix.
+fn AppState.add_show(mut s: AppState, id: str, mut c: ui.Cmds<AppMsg>) {
+    let found = s.mix.found.find({ f => f.id == id })
+    let here = s.find(id)
+    let .Some(f) = if here.is_some() { here } else { found } else { return }
+    s.add_to(s.channel, f)
+    s.mix = MixSearch { gen: s.mix.gen + 1 }
+    // For the next one.
+    c.focus(mix_field_id())
+}
+
+priv fn AppState.add_to(mut s: AppState, ix: u64, f: FilmCard) -> bool {
+    let .Some(ch) = s.channels.get_view(ix) else { return false }
+    if ch.has(f) { return false }
+    let m = s.mixed(f)
+    s.edit_mix_of(ix, { mut ch => ch.shows.push(m.clone()) })
+    if ix == s.channel { s.know_shows() }
+    true
+}
+
+/// `ADD TO CHANNEL` in a dossier, and which one.
+fn AppState.add_to_channel(mut s: AppState, ix: u64, mut c: ui.Cmds<AppMsg>) {
+    let .Some(d) = s.dossier.clone() else { return }
+    let .Some(ch) = s.channels.get_cloned(ix) else { return }
+    s.dossier = .Some(DossierState { adding: false, ..d.clone() })
+    s.tell(if s.add_to(ix, d.film) { "${d.film.title} is in ${ch.name}." } else { "${d.film.title} is in ${ch.name} already." }, mut c)
+}
+
+/// A new channel that starts with the dossier's title.
+fn AppState.add_to_new_channel(mut s: AppState, mut c: ui.Cmds<AppMsg>) {
+    let .Some(d) = s.dossier.clone() else { return }
+    s.dossier = .Some(DossierState { adding: false, ..d.clone() })
+    s.begin_channel(d.film.title, d.film)
+    s.tell("${d.film.title} has a channel of its own now.", mut c)
+}
+
+/// The brain knows a title from the catalog by its own id once it has stored the channel. Taking that one
+/// keeps the title from being added twice, and lets the still of what is on air be found.
+fn AppState.take_ids(mut s: AppState, saved: ChannelItem) {
+    for i in 0..s.channels.len() {
+        if s.channels[i].id != saved.id { continue }
+        let mine = s.channels[i].shows.clone()
+        // Edited since. The answer to that is the one to go by.
+        if s.unsaved.any({ u => u.channel.id == saved.id }) { return }
+        if mine.len() < saved.shows.len() || !mine.any({ m => m.series_id.starts_with("imdb:") }) { return }
+        // In the same order, without those that turned out to be there already.
+        let kept: Vec<ShowMix> = []
+        for m in mine {
+            let to = saved.shows.get_cloned(kept.len())
+            if saved.shows.any({ x => x.series_id == m.series_id }) || !m.series_id.starts_with("imdb:") { kept.push(m.clone()); continue }
+            if to is .Some(x) && !mine.any({ o => o.series_id == x.series_id }) { kept.push(ShowMix { series_id: x.series_id.clone(), ..m.clone() }) }
+        }
+        s.channels[i].shows = kept
+    }
+}

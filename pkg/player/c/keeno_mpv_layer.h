@@ -39,6 +39,7 @@ enum {
 // Doubles are NaN while mpv has no value for them; tracks are 0 when off.
 typedef struct {
     double time_pos, duration, fps, volume, sub_delay, sub_scale, speed;
+    double video_aspect; // width over height as shown, 0 while unknown
     int64_t width, height, cache_percent, audio_track, sub_track;
     uint64_t tracks_rev, chapters_rev;
     uint32_t flags, events_dropped;

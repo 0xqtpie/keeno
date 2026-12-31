@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -81,10 +82,10 @@ static BOOL is_public_header(NSString *name) {
         return;
     }
     NSMutableURLRequest *next = [request mutableCopy];
-    [_headers enumerateKeysAndObjectsUsingBlock:^(NSString *name, NSString *value, BOOL *stop) {
-      BOOL keep = !self->_left_origin || is_public_header(name);
-      [next setValue:(keep ? value : nil) forHTTPHeaderField:name];
-    }];
+    for (NSString *name in _headers) {
+        BOOL keep = !_left_origin || is_public_header(name);
+        [next setValue:(keep ? _headers[name] : nil) forHTTPHeaderField:name];
+    }
     completionHandler(next);
 }
 
@@ -131,10 +132,85 @@ static BOOL is_public_header(NSString *name) {
 
 @end
 
-// One session for the whole process, and one for slow requests, so connections and TLS sessions are
-// reused. They keep no cookies, cache or credentials.
-static NSURLSession *shared_session(BOOL is_slow) {
-    static NSURLSession *session, *slow_session;
+// Redirects are followed as for any other request.
+@interface KeenoHttpsStream : KeenoHttpsRequest
+@end
+
+@implementation KeenoHttpsStream {
+  @package
+    pthread_mutex_t _mu; // guards everything below, and `_status`
+    pthread_cond_t _news;
+    NSMutableData *_waiting;
+    uint64_t _max_waiting;
+    BOOL _has_head;
+    keeno_https_outcome _end; // PENDING while more may come
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        pthread_mutex_init(&_mu, NULL);
+        pthread_cond_init(&_news, NULL);
+        _waiting = [NSMutableData data];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    pthread_cond_destroy(&_news);
+    pthread_mutex_destroy(&_mu);
+}
+
+// The first reason stays.
+- (void)endWith:(keeno_https_outcome)reason {
+    pthread_mutex_lock(&_mu);
+    if (_end == KEENO_HTTPS_PENDING) _end = reason;
+    pthread_cond_broadcast(&_news);
+    pthread_mutex_unlock(&_mu);
+}
+
+- (void)URLSession:(NSURLSession *)session
+              dataTask:(NSURLSessionDataTask *)task
+    didReceiveResponse:(NSURLResponse *)response
+     completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    BOOL is_answer = [response isKindOfClass:NSHTTPURLResponse.class];
+    pthread_mutex_lock(&_mu);
+    if (is_answer && _end == KEENO_HTTPS_PENDING) {
+        _status = (uint16_t)((NSHTTPURLResponse *)response).statusCode;
+        _has_head = YES;
+    }
+    pthread_cond_broadcast(&_news);
+    pthread_mutex_unlock(&_mu);
+    completionHandler(is_answer ? NSURLSessionResponseAllow : NSURLSessionResponseCancel);
+}
+
+- (void)URLSession:(NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)task
+    didReceiveData:(NSData *)data {
+    pthread_mutex_lock(&_mu);
+    BOOL too_much = _end == KEENO_HTTPS_PENDING && data.length > _max_waiting - _waiting.length;
+    if (too_much) _end = KEENO_HTTPS_BODY_TOO_LARGE;
+    if (_end == KEENO_HTTPS_PENDING) [_waiting appendData:data];
+    pthread_cond_broadcast(&_news);
+    pthread_mutex_unlock(&_mu);
+    if (too_much) [task cancel];
+}
+
+- (void)URLSession:(NSURLSession *)session
+                    task:(NSURLSessionTask *)task
+    didCompleteWithError:(NSError *)error {
+    BOOL timed_out = [error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorTimedOut;
+    [self endWith:timed_out ? KEENO_HTTPS_TIMED_OUT : error ? KEENO_HTTPS_UNREACHABLE : KEENO_HTTPS_ENDED];
+}
+
+@end
+
+// Sessions for the whole process, so connections and TLS sessions are reused. They keep no cookies,
+// cache or credentials. macOS opens six connections to a host in each, so requests that take long have
+// one of their own, and so do streams, which keep theirs for hours.
+typedef enum { SESSION_QUICK, SESSION_SLOW, SESSION_STREAMS } session_kind;
+
+static NSURLSession *shared_session(session_kind kind) {
+    static NSURLSession *session, *slow_session, *stream_session;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
       NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
@@ -149,8 +225,9 @@ static NSURLSession *shared_session(BOOL is_slow) {
       config.timeoutIntervalForResource = UINT32_MAX / 1000.0;
       session = [NSURLSession sessionWithConfiguration:config];
       slow_session = [NSURLSession sessionWithConfiguration:config];
+      stream_session = [NSURLSession sessionWithConfiguration:config];
     });
-    return is_slow ? slow_session : session;
+    return kind == SESSION_STREAMS ? stream_session : kind == SESSION_SLOW ? slow_session : session;
 }
 
 static BOOL is_hex(uint8_t c) {
@@ -255,9 +332,7 @@ keeno_https_request *keeno_https_start(int32_t method, const uint8_t *url, size_
                                                                : @"GET";
             message.timeoutInterval = timeout_ms / 1000.0;
             if (body_len > 0) message.HTTPBody = [NSData dataWithBytes:body length:body_len];
-            [fields enumerateKeysAndObjectsUsingBlock:^(NSString *name, NSString *value, BOOL *stop) {
-              [message setValue:value forHTTPHeaderField:name];
-            }];
+            for (NSString *name in fields) [message setValue:fields[name] forHTTPHeaderField:name];
 
             request->_headers = fields;
             request->_max_bytes = max_bytes;
@@ -265,7 +340,7 @@ keeno_https_request *keeno_https_start(int32_t method, const uint8_t *url, size_
             request->_body = [NSMutableData data];
             request->_settled = dispatch_semaphore_create(0);
             request->_deadline_ns = now_ns() + (uint64_t)timeout_ms * NSEC_PER_MSEC;
-            request->_task = [shared_session(is_slow != 0) dataTaskWithRequest:message];
+            request->_task = [shared_session(is_slow ? SESSION_SLOW : SESSION_QUICK) dataTaskWithRequest:message];
             request->_task.delegate = request;
             [request->_task resume];
         }
@@ -330,4 +405,123 @@ void keeno_https_response_free(keeno_https_request *handle) {
         // The task retains its delegate until it completes; don't also hold the task.
         request->_task = nil;
     }
+}
+
+// -------------------------------------------------------------------- streams
+
+static pthread_mutex_t g_streams_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary<NSNumber *, KeenoHttpsStream *> *g_streams;
+static uint64_t g_last_stream;
+
+// The reference keeps the stream alive for the caller, also if another thread closes it meanwhile.
+static KeenoHttpsStream *find_stream(uint64_t id, BOOL take) {
+    pthread_mutex_lock(&g_streams_mu);
+    KeenoHttpsStream *stream = g_streams[@(id)];
+    if (take) [g_streams removeObjectForKey:@(id)];
+    pthread_mutex_unlock(&g_streams_mu);
+    return stream;
+}
+
+uint64_t keeno_https_stream_open(const uint8_t *url, size_t url_len, const uint8_t *headers,
+                                 size_t headers_len, uint32_t idle_ms, uint64_t max_waiting) {
+    @autoreleasepool {
+        KeenoHttpsStream *stream = [KeenoHttpsStream new];
+        NSURL *target = parse_url(url, url_len);
+        NSDictionary<NSString *, NSString *> *fields = parse_headers(headers, headers_len);
+        if (!target || !fields) {
+            stream->_end = target ? KEENO_HTTPS_INVALID_HEADER : KEENO_HTTPS_INVALID_URL;
+        } else {
+            NSMutableURLRequest *message = [NSMutableURLRequest requestWithURL:target];
+            message.timeoutInterval = idle_ms / 1000.0; // starts again with everything that arrives
+            for (NSString *name in fields) [message setValue:fields[name] forHTTPHeaderField:name];
+            stream->_headers = fields;
+            stream->_follow_redirects = YES;
+            stream->_max_waiting = max_waiting;
+            stream->_task = [shared_session(SESSION_STREAMS) dataTaskWithRequest:message];
+            stream->_task.delegate = stream;
+        }
+        pthread_mutex_lock(&g_streams_mu);
+        if (!g_streams) g_streams = [NSMutableDictionary dictionary];
+        uint64_t id = ++g_last_stream;
+        g_streams[@(id)] = stream;
+        pthread_mutex_unlock(&g_streams_mu);
+        [stream->_task resume];
+        return id;
+    }
+}
+
+// Waits for news until `deadline_ns`. Returns NO once that has passed. Call with `_mu` held.
+static BOOL wait_for_news(KeenoHttpsStream *stream, uint64_t deadline_ns) {
+    uint64_t now = now_ns();
+    if (now >= deadline_ns) return NO;
+    uint64_t left = deadline_ns - now;
+    struct timespec span = {(time_t)(left / NSEC_PER_SEC), (long)(left % NSEC_PER_SEC)};
+    (void)pthread_cond_timedwait_relative_np(&stream->_news, &stream->_mu, &span);
+    return YES;
+}
+
+int32_t keeno_https_stream_wait_head(uint64_t id, uint32_t slice_ms) {
+    @autoreleasepool {
+        KeenoHttpsStream *stream = find_stream(id, NO);
+        if (!stream) return KEENO_HTTPS_ENDED;
+        uint64_t deadline = now_ns() + (uint64_t)slice_ms * NSEC_PER_MSEC;
+        pthread_mutex_lock(&stream->_mu);
+        while (!stream->_has_head && stream->_end == KEENO_HTTPS_PENDING && wait_for_news(stream, deadline)) {}
+        // An answer that is already over is still an answer, unless we stopped it.
+        int32_t outcome = stream->_has_head ? KEENO_HTTPS_OK : (int32_t)stream->_end;
+        pthread_mutex_unlock(&stream->_mu);
+        return outcome;
+    }
+}
+
+uint16_t keeno_https_stream_status(uint64_t id) {
+    @autoreleasepool {
+        KeenoHttpsStream *stream = find_stream(id, NO);
+        if (!stream) return 0;
+        pthread_mutex_lock(&stream->_mu);
+        uint16_t status = stream->_status;
+        pthread_mutex_unlock(&stream->_mu);
+        return status;
+    }
+}
+
+int64_t keeno_https_stream_read(uint64_t id, uint8_t *out, size_t out_len, uint32_t slice_ms) {
+    @autoreleasepool {
+        KeenoHttpsStream *stream = find_stream(id, NO);
+        if (!stream) return -KEENO_HTTPS_ENDED;
+        uint64_t deadline = now_ns() + (uint64_t)slice_ms * NSEC_PER_MSEC;
+        pthread_mutex_lock(&stream->_mu);
+        while (stream->_waiting.length == 0 && stream->_end == KEENO_HTTPS_PENDING && wait_for_news(stream, deadline)) {}
+        size_t len = MIN(out_len, stream->_waiting.length);
+        int64_t result = (int64_t)len;
+        if (len > 0) {
+            memcpy(out, stream->_waiting.bytes, len);
+            [stream->_waiting replaceBytesInRange:NSMakeRange(0, len) withBytes:NULL length:0];
+        } else if (stream->_waiting.length == 0) {
+            result = -(int64_t)stream->_end;
+        }
+        pthread_mutex_unlock(&stream->_mu);
+        return result;
+    }
+}
+
+static void stop_stream(KeenoHttpsStream *stream) {
+    if (!stream) return;
+    pthread_mutex_lock(&stream->_mu);
+    stream->_end = KEENO_HTTPS_ENDED;
+    stream->_has_head = NO;
+    stream->_waiting.length = 0;
+    pthread_cond_broadcast(&stream->_news);
+    pthread_mutex_unlock(&stream->_mu);
+    [stream->_task cancel];
+}
+
+void keeno_https_stream_stop(uint64_t id) {
+    @autoreleasepool { stop_stream(find_stream(id, NO)); }
+}
+
+// The task holds its delegate until it completes, which cancelling makes it do. The stream still holds
+// the task then, but not the other way round any more.
+void keeno_https_stream_close(uint64_t id) {
+    @autoreleasepool { stop_stream(find_stream(id, YES)); }
 }

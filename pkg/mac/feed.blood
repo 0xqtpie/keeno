@@ -186,65 +186,213 @@ priv const SILENCE_MS: u64 = 45_000
 /// The longest wait before another try, in seconds.
 priv const LONGEST_WAIT_S: u64 = 30
 
-priv enum Ended { Quit, Lost, Moved { to: str } }
+/// A brain whose feed to read, empty for none. Each one the app names gets the next `generation`, also if it is the
+/// same brain again.
+struct FeedOf { base: str, generation: u64 }
+
+/// What a feed asked for, and which one: the generation of its [[FeedOf]].
+struct FromFeed { generation: u64, event: FeedEvent }
+
+/// The connection a feed is read from, for whoever has to end it from another task. Has to be closed.
+struct FeedLine { priv held: std.sync.Mutex<HeldLine> }
+
+priv struct HeldLine {
+    /// Feeds before this one are over, and none of them opens again.
+    priv oldest: u64
+    /// The generation of the one that is open.
+    priv generation: u64
+    /// What ends it: one while it is open.
+    priv cancels: Vec<std.tasks.CancelSource>
+    /// The same for one that macOS reads.
+    priv stopper: Option<keeno.net.SseStopper>
+}
+
+fn FeedLine.new() -> FeedLine { FeedLine { held: std.sync.Mutex.new(HeldLine { oldest: 0, generation: 0, cancels: Vec.new_linear<std.tasks.CancelSource>(), stopper: .None }) } }
+
+fn FeedLine.close(move line: FeedLine) {
+    let FeedLine { held } = move line
+    let HeldLine { cancels, .. } = std.sync.Mutex.into_inner(move held)
+    cancels.drain_with { move c => c.close() }
+}
+
+/// Ends the feed that is open at once, if it is from before `generation`, and keeps others from before that from opening.
+fn FeedLine.cut(line: FeedLine, generation: u64) needs { keeno.net.UrlSession } {
+    let stopper: Option<keeno.net.SseStopper> = line.held.with { mut h =>
+        h.oldest = std.num.max(h.oldest, generation)
+        if h.generation >= generation { return .None }
+        for i in 0..h.cancels.len_linear() { h.cancels[i].cancel() }
+        h.stopper
+    }
+    if stopper is .Some(s) { s.stop() }
+}
+
+/// Ends whatever is open, for good.
+fn FeedLine.hang_up(line: FeedLine) needs { keeno.net.UrlSession } { line.cut(std.u64.MAX) }
+
+/// What ends the feed that is about to open.
+priv fn FeedLine.begin(line: FeedLine, generation: u64) -> std.tasks.CancelSource {
+    let source = std.tasks.CancelSource.new()
+    let other = source.share()
+    line.held.with { mut h =>
+        if generation < h.oldest { other.cancel() }
+        h.generation = generation
+        h.stopper = .None
+        h.cancels.push_linear(move other)
+    }
+    source
+}
+
+/// Has `stopper` end the open feed as well. False if that is over already.
+priv fn FeedLine.stop_with(line: FeedLine, generation: u64, stopper: keeno.net.SseStopper) -> bool {
+    line.held.with { mut h => h.stopper = .Some(stopper); generation >= h.oldest }
+}
+
+priv fn FeedLine.end(line: FeedLine) {
+    line.held.with { mut h =>
+        h.stopper = .None
+        while h.cancels.try_remove(0) is .Some(c) { c.close() }
+    }
+}
+
+/// Which brain's feed the app listens to. A command counts only if it comes from there: one that the last brain sent
+/// just before the app moved on would otherwise stop the film of the new one.
+struct Listening { base: str = "", generation: u64 = 0 }
+
+/// Moves on to `base`, or rests if that is empty. The connection there was ends at once.
+priv fn Listening.turn_to(mut l: Listening, base: str, brains: std.sync.Channel<FeedOf>, line: FeedLine) needs { keeno.net.UrlSession } {
+    l.base = base.clone()
+    l.generation += 1
+    let _ = brains.send(FeedOf { base: base.clone(), generation: l.generation })
+    line.cut(l.generation)
+}
+
+/// Keeps to the brain the app is with. `has_new_key` starts the feed anew with that. A brain that hasn't answered yet has
+/// no feed to read, and neither has one whose door is shut until this Mac is let in, but the last one's is over.
+fn Listening.keep_to(mut l: Listening, s: AppState, mut has_new_key: bool, brains: std.sync.Channel<FeedOf>, line: FeedLine) needs { keeno.net.UrlSession } {
+    let base = feed_of(s.brain_url)
+    if s.brain is .Online {
+        if base != l.base || has_new_key { l.turn_to(base, brains, line) }
+        has_new_key = false
+    } else if !l.base.is_empty() && (base != l.base || s.enrol.is_some()) { l.turn_to("", brains, line) }
+}
+
+/// The next thing asked for by the brain the app is with. What others asked for before is dropped.
+fn Listening.next(l: Listening, orders: std.sync.Channel<FromFeed>) -> Option<FeedEvent> {
+    loop {
+        let .Ok(h) = orders.try_recv() else { return .None }
+        if h.generation == l.generation { return .Some(h.event.clone()) }
+    }
+}
+
+enum Ended { Quit, Lost, Moved { to: FeedOf } }
 
 /// Reads the feed of whichever brain `brains` named last, and connects again whenever it breaks
 /// off. An empty address rests it. Returns once `quit` is cancelled or `brains` closes. `ring_of_keys` has
 /// the key for a brain on another machine.
-fn follow(ring_of_keys: KeyRing, brains: std.sync.Channel<str>, heard: std.sync.Channel<FeedEvent>, bell: std.os.Fd, quit: std.tasks.CancelToken) needs {
-    std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.tasks.Tasks
+///
+/// `line` ends a wait at once: whoever cancels `quit` hangs up there as well.
+fn follow(ring_of_keys: KeyRing, brains: std.sync.Channel<FeedOf>, heard: std.sync.Channel<FromFeed>, bell: std.os.Fd, quit: std.tasks.CancelToken, line: FeedLine) needs {
+    keeno.net.UrlSession, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.tasks.Tasks
 } {
-    let base = ""
+    let from = FeedOf { base: "", generation: 0 }
     let wait: u64 = 1
     loop {
         if quit.is_cancelled() { return }
-        if base.is_empty() {
+        if from.base.is_empty() {
             let .Ok(to) = (try brains.recv()) else { return }
-            base = to.clone()
+            from = to.clone()
             continue
         }
         let began = std.sys.Clock.now()
-        match attend(ring_of_keys, base, brains, heard, bell, quit) {
+        let ended = if from.base.starts_with("https://") {
+            attend_session(from, ring_of_keys.key_for(from.base), brains, heard, bell, quit, line)
+        } else { attend(ring_of_keys, from, brains, heard, bell, quit, line) }
+        match ended {
             .Quit => return
-            .Moved { to } => { base = to.clone(); wait = 1; continue }
+            .Moved { to } => { from = to.clone(); wait = 1; continue }
             .Lost => {}
         }
         // One that held for a while broke off by chance. One that keeps failing is left alone longer.
         if std.sys.Clock.now() - began > SILENCE_MS * 1_000_000 { wait = 1 }
         match brains.recv_timeout(wait * 1_000_000_000) {
-            .Ok(to) => { base = to.clone(); wait = 1 }
+            .Ok(to) => { from = to.clone(); wait = 1 }
             .Err(.Closed) => return
             .Err(.Timeout) => wait = std.num.min(wait * 2, LONGEST_WAIT_S)
         }
     }
 }
 
+/// The feed's address. It says that this is a player, which phones can then choose.
+fn feed_url(base: str) -> str { "$base/api/v1/events?role=player" }
+
+/// Reads one connection to a brain behind `https://` until it ends. macOS does the TLS, as for everything
+/// else that carries a key.
+fn attend_session(
+    from: FeedOf, key: Option<std.Redacted<str>>, brains: std.sync.Channel<FeedOf>, heard: std.sync.Channel<FromFeed>, bell: std.os.Fd, quit: std.tasks.CancelToken, line: FeedLine
+) -> Ended needs { keeno.net.UrlSession, std.sys.Net, std.tasks.Tasks } {
+    let headers: Vec<keeno.net.Header> = []
+    if key is .Some(token) { headers.push(keeno.net.Header { name: "Authorization", value: std.Redacted.new("Bearer ${token.expose()}") }) }
+    let over = line.begin(from.generation)
+    defer { line.end(); std.tasks.CancelSource.close(move over) }
+    let options = keeno.net.SseOptions { head_timeout_ms: 5_000, idle_ms: SILENCE_MS.to_u32() }
+    let .Ok(stream) = move (try keeno.net.open_sse(std.Redacted.new(feed_url(from.base)), headers, options)) else { return .Lost }
+    defer stream.close()
+    let is_wanted = line.stop_with(from.generation, stream.stopper())
+    if quit.is_cancelled() { return .Quit }
+    if !is_wanted { return .Lost }
+    if !stream.is_ok() {
+        if stream.status() == 401 && heard.send(FromFeed { generation: from.generation, event: .ShutOut }).is_ok() { ring(bell) }
+        return .Lost
+    }
+    // What the brain said before this feed was open went unheard.
+    if heard.send(FromFeed { generation: from.generation, event: .LibraryChanged }).is_err() { return .Quit }
+    ring(bell)
+    let parser = http.SseParser.new()
+    loop {
+        // Heartbeats end this wait well before its time.
+        match try stream.next_chunk(SILENCE_MS.to_u32()) {
+            .Ok(.Bytes { data }) => for event in feed_events(mut parser, data.view_of()) {
+                if heard.send(FromFeed { generation: from.generation, event: event.clone() }).is_err() { return .Quit }
+                ring(bell)
+            }
+            .Ok(.Quiet) => {}
+            .Ok(.Ended) | .Err(_) => return if quit.is_cancelled() { .Quit } else { .Lost }
+        }
+        if quit.is_cancelled() { return .Quit }
+        match brains.try_recv() {
+            .Ok(to) => return .Moved { to: to.clone() }
+            .Err(.Closed) => return .Quit
+            .Err(.Empty) => {}
+        }
+    }
+}
+
 /// Reads one connection until it ends.
-priv fn attend(ring_of_keys: KeyRing, base: str, brains: std.sync.Channel<str>, heard: std.sync.Channel<FeedEvent>, bell: std.os.Fd, quit: std.tasks.CancelToken) -> Ended needs {
+priv fn attend(ring_of_keys: KeyRing, from: FeedOf, brains: std.sync.Channel<FeedOf>, heard: std.sync.Channel<FromFeed>, bell: std.os.Fd, quit: std.tasks.CancelToken, line: FeedLine) -> Ended needs {
     std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.tasks.Tasks
 } {
-    let req = http.ClientRequest.get(with_key("$base/api/v1/events", base, ring_of_keys.key_for(base)))
+    let req = http.ClientRequest.get(with_key(feed_url(from.base), from.base, ring_of_keys.key_for(from.base)))
     req.timeout = http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 0, idle_ms: SILENCE_MS }
-    // The brain is on this Mac or in the house. `keeno.net.HttpsClient` can't read an answer that
-    // never ends, so a brain behind https:// has no feed here.
+    let over = line.begin(from.generation)
+    defer { line.end(); std.tasks.CancelSource.close(move over) }
+    // The brain is on this Mac or in the house.
     let config = http.StreamConfig { allow_http: true, allow_private_ips: true }
     provide { http.TlsNone, http.DnsLookup } {
-        let .Ok(stream) = (try http.HttpStream.open_with_cancel(req, config, quit)) else { return .Lost }
+        let .Ok(stream) = (try http.HttpStream.open_with_cancel(req, config, over.token())) else { return .Lost }
         defer http.HttpStream.close(move stream)
         if !stream.is_ok() {
-            if stream.status() == 401 && heard.send(.ShutOut).is_ok() { ring(bell) }
+            if stream.status() == 401 && heard.send(FromFeed { generation: from.generation, event: .ShutOut }).is_ok() { ring(bell) }
             return .Lost
         }
         // What the brain said before this feed was open went unheard.
-        if heard.send(.LibraryChanged).is_err() { return .Quit }
+        if heard.send(FromFeed { generation: from.generation, event: .LibraryChanged }).is_err() { return .Quit }
         ring(bell)
         let parser = http.SseParser.new()
         loop {
-            // A heartbeat ends this wait as well, so a new address is noticed soon.
-            let .Ok(chunk) = (try stream.next_chunk_with_cancel(quit)) else { return if quit.is_cancelled() { .Quit } else { .Lost } }
+            let .Ok(chunk) = (try stream.next_chunk_with_cancel(over.token())) else { return if quit.is_cancelled() { .Quit } else { .Lost } }
             let .Some(bytes) = chunk else { return .Lost }
             for event in feed_events(mut parser, bytes.view_of()) {
-                if heard.send(event.clone()).is_err() { return .Quit }
+                if heard.send(FromFeed { generation: from.generation, event: event.clone() }).is_err() { return .Quit }
                 ring(bell)
             }
             match brains.try_recv() {

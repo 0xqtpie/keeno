@@ -1,0 +1,245 @@
+namespace keeno.mac
+
+// The in-app updater: what it takes for a newer Keeno, what it lets onto this Mac, and the swap. The
+// releases here are real archives of a real signed app, made on the spot, and signed with a key of the
+// tests' own. Only the download is made up.
+
+priv const FEED: str = "https://releases.example/keeno/latest.json"
+priv const NEW_SHA: str = "4643d18a0b1c2d3e4f5061728394a5b6c7d8e9f0"
+priv const OLD_SHA: str = "88bd808a0b1c2d3e4f5061728394a5b6c7d8e9f0"
+priv const SIGNER: [u8; 32] = [9; 32]
+
+/// Runs a tool, and fails with what it was if it does.
+priv fn run_tool(program: str, args: Vec<str>) -> bool needs { std.sys.Process } { said_by(program, args).is_some() }
+
+priv struct Fake { version: str = "0.2.0", id: str = "com.keeno.app", commit: str = NEW_SHA, name: str = "Keeno.app", signed: bool = true }
+
+/// A `Keeno.app` in `folder` that says what it is, and does nothing.
+priv fn Fake.build(f: Fake, folder: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let app = "$folder/${f.name}"
+    std.sys.Fs.make_dir_all("$app/Contents/MacOS")?
+    std.sys.Fs.write_atomic("$app/Contents/Info.plist", std.bytes.of_str("""
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>keeno-mac-bin</string>
+<key>CFBundleIdentifier</key><string>${f.id}</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>${f.version}</string>
+<key>KeenoBuildCommit</key><string>${f.commit}</string>
+</dict></plist>
+"""))?
+    assert run_tool("/bin/cp", ["/usr/bin/true", "$app/Contents/MacOS/keeno-mac-bin"])
+    if f.signed { assert run_tool("/usr/bin/codesign", ["--force", "--sign", "-", app.clone()]) }
+    app
+}
+
+/// The archive of an app, as the release script packs it.
+priv fn packed(app: str, zip: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    assert run_tool("/usr/bin/ditto", ["-c", "-k", "--keepParent", app.clone(), zip.clone()])
+    std.sys.Fs.read_regular_bounded_nofollow(zip, 50_000_000)?.view_of().to_vec()
+}
+
+/// The announcement of `archive`, signed.
+priv fn announced(archive: Vec<u8>) -> keeno.net.updater.Manifest {
+    keeno.net.updater.Manifest {
+        version: "0.2.0", tag: "v0.2.0", commit: NEW_SHA, built_at: "2026-12-30T12:00:00Z", min_macos: "15.0", asset: "Keeno.zip"
+        sha256: std.enc.hex_str(std.crypto.sha256(archive.view_of())), size_bytes: archive.len()
+        signature_ed25519: .Some(std.enc.base64_str(std.crypto.ed25519_sign_bytes(SIGNER, archive.view_of()), .Standard))
+    }
+}
+
+priv fn installed(app: str) -> UpdateConfig {
+    UpdateConfig { feed_url: FEED, key: std.enc.base64_str(std.crypto.ed25519_public(SIGNER), .Standard), version: "0.1.0", commit: OLD_SHA, app: app.clone(), macos: "26.0" }
+}
+
+priv fn reply_of(url: str, body: Vec<u8>) -> keeno.net.Canned { keeno.net.Canned { url: url.clone(), response: keeno.net.Response { status: 200, body: body.clone() } } }
+
+/// Why a release isn't let in, or nothing if it is.
+priv fn refusal(config: UpdateConfig, m: keeno.net.updater.Manifest, archive: Vec<u8>) -> str needs { keeno.net.Verifier, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    provide { keeno.net.FakeHttps([reply_of("https://releases.example/keeno/Keeno.zip", archive)]) } {
+        match try config.stage(m) { .Ok(_) => "", .Err(e) => e.why.clone() }
+    }
+}
+
+/// What a folder holds, in order.
+priv fn names_in(folder: str) -> str needs { std.sys.Process } { std.text.trim(said_by("/bin/ls", ["-A", folder.clone()]) ?? "?") }
+
+test "this app is the version its package says" {
+    provide { std.sys.Host } {
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded_nofollow("pkg/mac/package.blood", 65_536)?.view_of())
+        assert text.contains("version: \"$APP_VERSION\"")
+    }
+}
+
+test "the updater offers only what is newer and runs here" {
+    let m = announced([1, 2, 3])
+    let here = installed("/Applications/Keeno.app")
+    let news: fn(UpdateConfig, keeno.net.updater.Manifest) -> str = { config, m =>
+        provide { keeno.net.FakeHttps([reply_of(FEED, std.bytes.of_str(std.json.encode(m)))]) } {
+            match try config.newer() { .Ok(.Some(x)) => x.version.clone(), .Ok(.None) => "none", .Err(e) => e.why.clone() }
+        }
+    }
+    assert news(here, m) == "0.2.0"
+    // The same build, and older ones.
+    assert news(UpdateConfig { version: "0.2.0", commit: NEW_SHA, ..here.clone() }, m) == "none"
+    assert news(UpdateConfig { version: "0.3.0", ..here.clone() }, m) == "none"
+    assert news(UpdateConfig { macos: "14.6", ..here.clone() }, m).contains("needs macOS 15.0")
+    // Nothing is asked in the clear, and a page without a release is no update.
+    assert news(UpdateConfig { feed_url: "http://releases.example/latest.json", ..here.clone() }, m).contains("https://")
+    assert news(UpdateConfig { feed_url: "https://elsewhere.example/latest.json", ..here.clone() }, m) != "none"
+    provide { keeno.net.FakeHttps([reply_of(FEED, std.bytes.of_str("<html>"))]) } {
+        assert (try here.newer()) == .Err(NoUpdate { why: "The release page has no release this app can read." })
+    }
+    assert beside("https://x/a/latest.json?token=1/2", "K.zip") == "https://x/a/K.zip"
+    // Letters of more than one byte, also right at the last slash and at the end.
+    for url in ["https://example.com/releases/dernière.json", "https://example.com/releases/é", "https://example.com/releases/?q=é/è"] { assert beside(url, "K.zip") == "https://example.com/releases/K.zip" }
+    assert beside("https://example.com/été/dernière.json", "K.zip") == "https://example.com/été/K.zip" && beside("é", "K.zip") == "K.zip" && beside("", "K.zip") == "K.zip"
+    assert bundle_of("/Applications/Keeno.app/Contents/MacOS/keeno-mac-bin") == "/Applications/Keeno.app"
+    assert bundle_of("/usr/local/bin/keeno-mac") == "" && bundle_of("Keeno.app/Contents/MacOS/x") == ""
+}
+
+@target(os: "macos")
+test "a signed release is staged beside the app, and nothing else gets in or leaves a trace" {
+    provide { std.sys.Host, keeno.net.Verifier } {
+        let dir = std.r#test.TempDir.with_prefix("keeno-update")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        for each in ["home", "a", "b", "c", "d"] { std.sys.Fs.create_dir("$root/$each")? }
+        let mine = Fake { version: "0.1.0", commit: OLD_SHA }.build("$root/home")?
+        let good = packed(Fake {}.build("$root/a")?, "$root/a.zip")?
+        let config = installed(mine)
+        let m = announced(good)
+
+        // A changed byte, a signature by another key, none at all, and a key nobody set.
+        let bent = good.clone()
+        bent[bent.len() / 2] = bent[bent.len() / 2] ^ 1
+        assert refusal(config, m, bent).contains("isn’t the announced release")
+        let forged = keeno.net.updater.Manifest { signature_ed25519: .Some(std.enc.hex_str(std.crypto.ed25519_sign_bytes([8; 32], good.view_of()))), ..m.clone() }
+        assert refusal(config, forged, good).contains("isn’t signed by Keeno’s key")
+        assert refusal(config, keeno.net.updater.Manifest { signature_ed25519: .None, ..m.clone() }, good).contains("isn’t signed")
+        assert refusal(UpdateConfig { key: "", ..config.clone() }, m, good).contains("doesn’t know the key")
+        // The announcement isn't signed. With an old archive that is, it can't pass that off as new.
+        let old = packed(mine, "$root/old.zip")?
+        assert refusal(config, announced(old), old).contains("holds v0.1.0")
+        assert refusal(config, keeno.net.updater.Manifest { version: "0.1.0", commit: OLD_SHA, ..announced(old) }, old).contains("as new already")
+        // Signed by us, but not what it should be.
+        let other = packed(Fake { id: "com.example.other" }.build("$root/b")?, "$root/b.zip")?
+        assert refusal(config, announced(other), other).contains("another app")
+        let stray = packed(Fake { commit: "1111111a0b1c2d3e4f5061728394a5b6c7d8e9f0" }.build("$root/c")?, "$root/c.zip")?
+        assert refusal(config, announced(stray), stray).contains("another build")
+        let broken = Fake {}.build("$root/d")?
+        std.sys.Fs.write_atomic("$broken/Contents/MacOS/keeno-mac-bin", std.bytes.of_str("#!/bin/sh\n"))?
+        let damaged = packed(broken, "$root/d.zip")?
+        assert refusal(config, announced(damaged), damaged).contains("damaged")
+        // Outside of an app there is nothing to replace.
+        assert refusal(UpdateConfig { app: "", ..config.clone() }, m, good).contains("Only Keeno.app")
+        assert names_in("$root/home") == "Keeno.app"
+
+        provide { keeno.net.FakeHttps([reply_of("https://releases.example/keeno/Keeno.zip", good)]) } {
+            let ready = config.stage(m) catch { NoUpdate { why } => { assert why == ""; return } }
+            assert ready.app == mine && ready.stage.starts_with("$root/home/.keeno-update-") && plist_value(ready.fresh, "CFBundleShortVersionString") == .Some("0.2.0")
+            // The app that runs is as it was until it ends.
+            assert plist_value(mine, "CFBundleShortVersionString") == .Some("0.1.0")
+        }
+    }
+}
+
+/// Runs the script as if the app had ended: no process has this number.
+priv fn swap_in(app: str, fresh: str, stage: str, opener: str = "/usr/bin/true") -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("$stage/swap.sh", std.bytes.of_str(SWAP))?
+    run_tool("/bin/sh", ["$stage/swap.sh", "999999", app.clone(), fresh.clone(), stage.clone(), opener.clone()])
+}
+
+/// An unpacked app in a stage of its own.
+priv fn place_for(root: str, version: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let stage = "$root/.keeno-update-$version"
+    std.sys.Fs.create_dir(stage)?
+    std.sys.Fs.create_dir("$stage/unpacked")?
+    Fake { version: version.clone(), signed: false }.build("$stage/unpacked")?
+}
+
+@target(os: "macos")
+test "the new app takes the old one's place in one step, and the old one stays beside it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("keeno-update")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let app = Fake { version: "0.1.0", signed: false }.build(root)?
+        for (version, before) in [("0.2.0", "0.1.0"), ("0.3.0", "0.2.0")] {
+            let fresh = place_for(root, version)?
+            assert swap_in(app, fresh, "$root/.keeno-update-$version")?
+            assert plist_value(app, "CFBundleShortVersionString") == .Some(version.clone()) && plist_value("$app.old", "CFBundleShortVersionString") == .Some(before.clone())
+            assert names_in(root) == "Keeno.app\nKeeno.app.old"
+        }
+        // Without a new app the old one goes back.
+        std.sys.Fs.create_dir("$root/.keeno-update-x")?
+        assert swap_in(app, "$root/.keeno-update-x/unpacked/Keeno.app", "$root/.keeno-update-x")?
+        assert plist_value(app, "CFBundleShortVersionString") == .Some("0.3.0")
+        // Something of somebody's own in the way isn't thrown out.
+        let kept = place_for(root, "0.4.0")?
+        assert run_tool("/bin/rm", ["-rf", "$app.old"])
+        std.sys.Fs.create_dir("$app.old")?
+        std.sys.Fs.write_atomic("$app.old/notes.txt", std.bytes.of_str("mine"))?
+        assert swap_in(app, kept, "$root/.keeno-update-0.4.0")?
+        assert plist_value(app, "CFBundleShortVersionString") == .Some("0.3.0") && names_in("$app.old") == "notes.txt"
+        // `take_over` leaves the script behind and doesn't wait for it: this process still runs.
+        let next = place_for(root, "0.5.0")?
+        assert Staged { app: app.clone(), fresh: next, stage: "$root/.keeno-update-0.5.0" }.take_over("/usr/bin/true")
+        assert plist_value(app, "CFBundleShortVersionString") == .Some("0.3.0")
+    }
+}
+
+@target(os: "macos")
+test "a new app that doesn't open gives its place back to the old one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("keeno-update")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let app = Fake { version: "0.1.0", signed: false }.build(root)?
+        assert !swap_in(app, place_for(root, "0.2.0")?, "$root/.keeno-update-0.2.0", "/usr/bin/false")?
+        assert plist_value(app, "CFBundleShortVersionString") == .Some("0.1.0") && names_in(root) == "Keeno.app"
+        // An opener that takes only the old one: it is what is opened in the end, and the update still counts as failed.
+        std.sys.Fs.write_atomic("$root/opener", std.bytes.of_str("#!/bin/sh\ngrep -q '<string>0.1.0</string>' \"$$1/Contents/Info.plist\" && touch \"$$(dirname \"$$0\")/opened\"\n"))?
+        assert run_tool("/bin/chmod", ["755", "$root/opener"])
+        assert !swap_in(app, place_for(root, "0.3.0")?, "$root/.keeno-update-0.3.0", "$root/opener")?
+        assert plist_value(app, "CFBundleShortVersionString") == .Some("0.1.0") && names_in(root) == "Keeno.app\nopened\nopener"
+        // The next one that opens is taken as ever.
+        assert swap_in(app, place_for(root, "0.4.0")?, "$root/.keeno-update-0.4.0")?
+        assert plist_value(app, "CFBundleShortVersionString") == .Some("0.4.0") && plist_value("$app.old", "CFBundleShortVersionString") == .Some("0.1.0")
+    }
+}
+
+test "one press installs and relaunches, and a quiet look says nothing unless there is news" {
+    let s = AppState.sample()
+    let m = announced([1])
+    let jobs: fn(Vec<Effect>) -> str = { effects =>
+        let out: Vec<str> = []
+        for e in effects { match e { .Update { job: .Check { quiet } } => out.push(if quiet { "look" } else { "check" }), .Update { job: .Install { .. } } => out.push("install"), .Relaunch { now } => out.push(if now { "now" } else { "relaunch" }), _ => {} } }
+        std.text.join(out, " ")
+    }
+    send(mut s, [.CheckUpdates { quiet: true }])
+    assert s.update.step is .Idle
+    send(mut s, [.Brain { reply: .Update { news: .Failed { why: "Away.", quiet: true } } }, .Brain { reply: .Update { news: .Current { quiet: true } } }])
+    assert s.update.step is .Idle && s.update.note == "" && s.notice == ""
+    send(mut s, [.CheckUpdates {}, .CheckUpdates {}])
+    assert s.update.step is .Checking && jobs(std.mem.take(mut s.outbox)) == "look check"
+    send(mut s, [.InstallUpdate])
+    assert s.outbox.is_empty()
+    send(mut s, [.Brain { reply: .Update { news: .Found { manifest: m, quiet: false } } }])
+    assert s.update.headline() == "Update available (v0.2.0)"
+    send(mut s, [.InstallUpdate, .InstallUpdate, .CheckUpdates {}])
+    assert s.update.step is .Installing && jobs(std.mem.take(mut s.outbox)) == "install"
+    // What went wrong can be tried again.
+    send(mut s, [.Brain { reply: .Update { news: .Failed { why: "Broke off.", quiet: false } } }])
+    assert s.update.step is .Found && s.update.note == "Broke off."
+    send(mut s, [.InstallUpdate, .Brain { reply: .Update { news: .Staged { staged: Staged { app: "/A/Keeno.app", fresh: "/A/x", stage: "/A/s" } } } }])
+    assert s.update.step is .Ready && jobs(std.mem.take(mut s.outbox)) == "install relaunch"
+    send(mut s, [.Relaunch])
+    assert jobs(std.mem.take(mut s.outbox)) == "now"
+}
+
+test "Setup says when the app and the brain come from different builds" {
+    let told: fn(str, str) -> str = { mac, brain => UpdateState { commit: mac.clone(), brain_commit: brain.clone() }.mismatch() }
+    assert told(OLD_SHA, NEW_SHA).contains("4643d18") && told(OLD_SHA, NEW_SHA).contains("88bd808")
+    assert told(OLD_SHA, "88bd808") == "" && told("unknown", NEW_SHA) == "" && told(OLD_SHA, "unknown") == "" && told(OLD_SHA, "") == ""
+}

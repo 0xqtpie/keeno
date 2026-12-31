@@ -1,0 +1,366 @@
+/// What the brain gets films from, and how it is set: the household's addons, folders and accounts, the
+/// keys for TMDb and live channels, and where it keeps films. The brain never tells a key or an address it
+/// was given, only whether it has one.
+namespace keeno.mac
+
+/// One place films come from.
+@derive(std.Eq, std.Show)
+pub struct SourceItem {
+    pub id: str
+    /// `stremio_addon`, `torbox`, `local_dir`, `m3u` or `ssd_cache`.
+    pub kind: str
+    pub name: str
+    pub enabled: bool = true
+    /// Whether it has the address or key its kind needs.
+    pub configured: bool = true
+}
+
+pub fn SourceItem.kind_label(x: SourceItem) -> str {
+    match x.kind { "stremio_addon" => "ADDON", "torbox" => "TORBOX", "local_dir" => "FOLDER", "m3u" => "LIVE TV", "ssd_cache" => "CACHE", _ => "SOURCE" }
+}
+
+@derive(std.Eq, std.Show)
+pub struct BrainSettings {
+    pub tmdb: bool = false
+    pub iptv: bool = false
+    pub cache_dir: str = ""
+    pub cache_dir_is_default: bool = true
+    /// 0 when nothing is kept.
+    pub cache_gb: i64 = 100
+}
+
+/// What to do before reading the sources again.
+pub enum SourceChange {
+    Look
+    Enable { id: str, on: bool }
+    Drop { id: str }
+    /// Adds every addon whose address is in `text`. `many` leaves out those that find no films, which
+    /// somebody's whole collection has some of.
+    Add { text: std.Redacted<str>, many: bool }
+    /// `REMOVE` beside a key.
+    ForgetTmdb
+    ForgetIptv
+}
+
+/// How a change went.
+@derive(std.Eq, std.Show)
+pub struct SourcesTold {
+    /// `Added 3 · Skipped 1 · Errors 0`
+    pub note: str = ""
+    /// Why something wasn't added, a line each.
+    pub lines: Vec<str> = []
+    pub added: u64 = 0
+    pub failed: u64 = 0
+}
+
+/// What Setup shows of all this.
+@derive(std.Eq, std.Show)
+pub struct SourcesState {
+    pub items: Vec<SourceItem> = []
+    /// `.None` until the brain has said, or for one from before it had settings.
+    pub settings: Option<BrainSettings> = .None
+    pub loaded: bool = false
+    /// What is under way, ready to show. Empty for nothing.
+    pub busy: str = ""
+    pub told: SourcesTold = SourcesTold {}
+    pub problem: str = ""
+    /// The source whose `DELETE` was pressed, and has yet to be confirmed.
+    pub confirming: str = ""
+    /// Counts requests, so that a late answer doesn't bring back what was changed since.
+    pub gen: u64 = 0
+}
+
+/// Lines to show of what an import couldn't take.
+const MOST_TOLD: u64 = 3
+
+// ---------------------------------------------------------------- wire
+
+@derive(std.Json)
+priv struct SourceWire { id: str, kind: str, name: str, enabled: Option<bool>, configured: Option<bool> }
+
+@derive(std.Json)
+priv struct SourcesWire { sources: Vec<SourceWire> }
+
+@derive(std.Json)
+priv struct SourceConfigWire {
+    @std.Json(omit_empty)
+    api_key: Option<str>
+    @std.Json(omit_empty)
+    path: Option<str>
+}
+
+@derive(std.Json)
+priv struct SourceDraftWire {
+    @std.Json(omit_empty)
+    id: Option<str>
+    @std.Json(omit_empty)
+    kind: Option<str>
+    @std.Json(omit_empty)
+    name: Option<str>
+    @std.Json(omit_empty)
+    enabled: Option<bool>
+    @std.Json(omit_empty)
+    config: Option<SourceConfigWire>
+    validate: bool
+}
+
+@derive(std.Json)
+priv struct ImportWire { raw_text: str, skip_utility: bool, validate: bool }
+
+@derive(std.Json)
+priv struct SkippedWire { host: Option<str>, name: Option<str>, reason: Option<str> }
+
+@derive(std.Json)
+priv struct FailedWire { host: Option<str>, name: Option<str>, message: Option<str> }
+
+@derive(std.Json)
+priv struct ImportedWire { added: Vec<SourceWire>, skipped: Vec<SkippedWire>, errors: Vec<FailedWire> }
+
+@derive(std.Json)
+priv struct SettingsWire { tmdb_configured: Option<bool>, iptv_configured: Option<bool>, cache_dir: Option<str>, cache_dir_is_default: Option<bool>, cache_gb: Option<i64> }
+
+@derive(std.Json)
+priv struct SettingsChangesWire {
+    @std.Json(omit_empty)
+    tmdb_token: Option<str>
+    @std.Json(omit_empty)
+    iptv_m3u_url: Option<str>
+    @std.Json(omit_empty)
+    cache_dir: Option<str>
+    @std.Json(omit_empty)
+    cache_gb: Option<i64>
+}
+
+// ---------------------------------------------------------------- requests
+
+/// The brain tries out up to forty addons, for a minute at most.
+const IMPORT_MS: u32 = 65_000
+/// Its database, and for one new source somebody else's server.
+priv const CHANGE_MS: u32 = 15_000
+
+/// The most text to send it in one go.
+const MOST_PASTED: u64 = 1_000_000
+
+/// The longest import the brain takes in, as it is sent: `keeno.brain.server.MAX_IMPORT_BODY`.
+const MOST_SENT: u64 = 1_572_864
+
+/// Everything the brain gets films from, and its settings if it has any.
+fn read_sources(base: str) -> (Vec<SourceItem>, Option<BrainSettings>) needs { keeno.net.HttpsClient } fails { BrainError } {
+    let w = std.json.decode_bytes<SourcesWire>(get(base, "sources")?) ?? fail BrainError.Garbled
+    let items = [SourceItem { id: x.id.clone(), kind: x.kind.clone(), name: one_line(x.name), enabled: x.enabled ?? true, configured: x.configured ?? true } for x in w.sources]
+    // An older brain has none, which is no reason to hide its sources.
+    let settings: Option<BrainSettings> = match try get(base, "settings") {
+        .Ok(body) => if (try std.json.decode_bytes<SettingsWire>(body)) is .Ok(s) {
+            .Some(BrainSettings {
+                tmdb: s.tmdb_configured ?? false, iptv: s.iptv_configured ?? false, cache_dir: one_line(s.cache_dir ?? "")
+                cache_dir_is_default: s.cache_dir_is_default ?? true, cache_gb: std.num.clamp(s.cache_gb ?? 0, 0, MOST_CACHE_GB)
+            })
+        } else { .None }
+        .Err(.Refused { .. }) | .Err(.Garbled) => .None
+        .Err(e) => fail e
+    }
+    (items, settings)
+}
+
+fn change_sources(base: str, change: SourceChange) -> SourcesTold needs { keeno.net.HttpsClient } fails { BrainError } {
+    match change {
+        .Look => SourcesTold {}
+        .Enable { id, on } => {
+            let draft = SourceDraftWire { id: .Some(id.clone()), kind: .None, name: .None, enabled: .Some(on), config: .None, validate: false }
+            let _ = post(base, "sources", std.json.encode(draft), CHANGE_MS)?
+            SourcesTold {}
+        }
+        .Drop { id } => {
+            let _ = post(base, "sources/${escaped(id)}/delete", "{}", CHANGE_MS)?
+            SourcesTold {}
+        }
+        .Add { text, many } => add_addons(base, text, many)?
+        .ForgetTmdb => { change_settings(base, SettingsChangesWire { tmdb_token: .Some(""), iptv_m3u_url: .None, cache_dir: .None, cache_gb: .None })?; SourcesTold {} }
+        .ForgetIptv => { change_settings(base, SettingsChangesWire { tmdb_token: .None, iptv_m3u_url: .Some(""), cache_dir: .None, cache_gb: .None })?; SourcesTold {} }
+    }
+}
+
+priv fn change_settings(base: str, changes: SettingsChangesWire) needs { keeno.net.HttpsClient } fails { BrainError } {
+    // A playlist is read once before it is kept.
+    let _ = post(base, "settings", std.json.encode(changes), IMPORT_MS)?
+}
+
+/// Has the brain take in the addons in `text`. It tries each one, names it as its own manifest does, and
+/// leaves out those it has. So one address goes the same way as a whole collection.
+priv fn add_addons(base: str, text: std.Redacted<str>, many: bool) -> SourcesTold needs { keeno.net.HttpsClient } fails { BrainError } {
+    let raw = "${text.expose()}"
+    if raw.len() > MOST_PASTED { fail BrainError.Refused { reason: "That is too much text for one import." } }
+    // Quotes and line ends take more room on the way than in the text, and the brain hangs up on what is too long.
+    let body = std.json.encode(ImportWire { raw_text: raw, skip_utility: many, validate: true })
+    if body.len() > MOST_SENT { fail BrainError.Refused { reason: "That is too much text for one import." } }
+    let w = std.json.decode_bytes<ImportedWire>(post(base, "sources/import", body, IMPORT_MS)?) ?? fail BrainError.Garbled
+    let lines: Vec<str> = []
+    for e in w.errors { lines.push("${addon_name(e.name, e.host)}: ${one_line(e.message ?? "couldn’t be added")}") }
+    for x in w.skipped {
+        let why = match x.reason ?? "" { "duplicate" => "is here already", "utility" => "finds no films", "no_streams" => "has no streams", _ => "was left out" }
+        lines.push("${addon_name(x.name, x.host)} $why")
+    }
+    let note = "Added ${w.added.len()} · Skipped ${w.skipped.len()} · Errors ${w.errors.len()}"
+    SourcesTold { note, lines, added: w.added.len(), failed: w.errors.len() }
+}
+
+/// A line of text from the brain, which has it from anywhere.
+priv fn one_line(text: str) -> str {
+    let out = std.text.trim(std.text.replace(std.text.replace(text, "\n", " "), "\r", " "))
+    if out.len() <= 300 { out } else { "${out[..out.floor_char_boundary(299)]}…" }
+}
+
+priv fn addon_name(name: Option<str>, host: Option<str>) -> str {
+    let shown = one_line(name ?? host ?? "")
+    if shown.is_empty() { "An addon" } else { shown }
+}
+
+/// Stores the sources and settings Setup names. The same again changes nothing.
+fn save_sources(base: str, form: SetupState) needs { keeno.net.HttpsClient } fails { BrainError } {
+    let torbox = std.text.trim(form.torbox.expose())
+    let folder = std.text.trim(form.ssd_path)
+    if !torbox.is_empty() || !folder.is_empty() {
+        let known = std.json.decode_bytes<SourcesWire>(get(base, "sources")?) ?? fail BrainError.Garbled
+        // An account takes the place of the last one. A folder joins the others, by its own path.
+        for (kind, name, config) in [
+            ("torbox", "TorBox", SourceConfigWire { api_key: .Some(torbox.clone()), path: .None })
+            ("local_dir", folder.clone(), SourceConfigWire { api_key: .None, path: .Some(folder.clone()) })
+        ] {
+            if name.is_empty() || (kind == "torbox" && torbox.is_empty()) { continue }
+            let id: Option<str> = .None
+            for x in known.sources { if x.kind == kind && x.name == name { id = .Some(x.id.clone()) } }
+            let draft = SourceDraftWire { id, kind: .Some(kind.clone()), name: .Some(name.clone()), enabled: .None, config: .Some(config.clone()), validate: kind == "torbox" }
+            let _ = post(base, "sources", std.json.encode(draft), IMPORT_MS)?
+        }
+    }
+    let addon = std.text.trim(form.addon.expose())
+    if !addon.is_empty() {
+        let told = add_addons(base, std.Redacted.new(addon), false)?
+        if told.failed > 0 { fail BrainError.Refused { reason: told.lines.get_cloned(0) ?? "The addon couldn’t be added." } }
+    }
+    let changes = form.setting_changes()
+    if changes.tmdb_token.is_some() || changes.iptv_m3u_url.is_some() || changes.cache_dir.is_some() || changes.cache_gb.is_some() { change_settings(base, changes)? }
+}
+
+/// What the form says anew. A key left empty stays as it was: `REMOVE` is for taking it out.
+priv fn SetupState.setting_changes(f: SetupState) -> SettingsChangesWire {
+    let token = std.text.trim(f.tmdb.expose())
+    let playlist = std.text.trim(f.iptv.expose())
+    SettingsChangesWire {
+        tmdb_token: if token.is_empty() { .None } else { .Some(token) }
+        iptv_m3u_url: if playlist.is_empty() { .None } else { .Some(playlist) }
+        cache_dir: if f.touched.contains(.CacheDir) { .Some(std.text.trim(f.cache_dir)) } else { .None }
+        cache_gb: if f.touched.contains(.CacheGb) { cache_limit(f.cache_gb) } else { .None }
+    }
+}
+
+const MOST_CACHE_GB: i64 = 1_000_000
+
+/// The limit somebody typed, in GB: 0 or `OFF` for none. Nothing if that is no number.
+fn cache_limit(text: str) -> Option<i64> {
+    let t = std.text.lower(std.text.trim(text))
+    if t.is_empty() || t == "off" { return .Some(0) }
+    if t.len() > 7 || !std.bytes.of_str(t).all({ b => b >= '0' && b <= '9' }) { return .None }
+    let n = (std.num.parse_u64(t) ?? return .None).to_i64()
+    if n <= MOST_CACHE_GB { .Some(n) } else { .None }
+}
+
+// ---------------------------------------------------------------- state
+
+/// Asks for a change, if the brain can hear it.
+fn AppState.change_sources(mut s: AppState, change: SourceChange, busy: str) {
+    if !(s.brain is .Online) { s.sources.problem = "keeno-brain has to answer first. Save its address above."; return }
+    if !s.sources.busy.is_empty() { return }
+    s.sources.gen += 1
+    s.sources.busy = busy.clone()
+    s.sources.problem = ""
+    s.sources.confirming = ""
+    if !(change is .Look) { s.sources.told = SourcesTold {} }
+    s.ask(.Sources { change: change.clone(), gen: s.sources.gen })
+}
+
+/// Fills Setup with what the brain has.
+fn AppState.look_at_sources(mut s: AppState) {
+    if !(s.brain is .Online) { return }
+    s.sources.busy = ""
+    s.change_sources(.Look, if s.sources.loaded { "" } else { "Asking keeno-brain" })
+    s.ask(.Health)
+}
+
+/// Adds what is typed or pasted. `many` is the bulk import.
+fn AppState.add_addons(mut s: AppState, many: bool) {
+    let .Some(f) = s.setup.clone() else { return }
+    let text = if many { f.pasted.clone() } else { f.addon.clone() }
+    if std.text.trim(text.expose()).is_empty() { return }
+    if clean_base(f.brain_url) != s.brain_url { s.sources.problem = "Save the new address of keeno-brain first."; return }
+    if !keeps_secrets(s.brain_url) { s.sources.problem = SECRETS_NEED_HTTPS; return }
+    if !many && !is_addon_address(text.expose()) { s.sources.problem = ADDON_ADDRESS; return }
+    s.change_sources(.Add { text, many }, if many { "Trying every addon. This takes up to a minute" } else { "Trying the addon" })
+}
+
+fn AppState.heard_sources(mut s: AppState, items: Vec<SourceItem>, settings: Option<BrainSettings>, told: SourcesTold, gen: u64) {
+    if gen != s.sources.gen { return }
+    let changed = s.sources.loaded && s.sources.items != items
+    s.sources.items = items.clone()
+    s.sources.settings = settings.clone()
+    s.sources.loaded = true
+    s.sources.busy = ""
+    if !told.note.is_empty() { s.sources.told = told.clone() }
+    // New films to look for. The brain reads folders and lists only when asked.
+    if changed { s.ask(.Sync) }
+    let .Some(f) = s.setup.clone() else { return }
+    let next = f.clone()
+    // What went in leaves the form. What didn't stays, to be put right.
+    if !told.note.is_empty() && told.failed == 0 { next.addon = std.Redacted.new(""); next.pasted = std.Redacted.new("") }
+    if settings is .Some(have) {
+        if !next.touched.contains(.CacheDir) { next.cache_dir = if have.cache_dir_is_default { "" } else { have.cache_dir.clone() } }
+        if !next.touched.contains(.CacheGb) { next.cache_gb = "${have.cache_gb}" }
+    }
+    s.setup = .Some(next)
+}
+
+fn AppState.sources_failed(mut s: AppState, reason: str, gen: u64) {
+    if gen != s.sources.gen { return }
+    s.sources.busy = ""
+    s.sources.problem = reason.clone()
+}
+
+/// Another brain has other sources.
+fn AppState.forget_sources(mut s: AppState) { s.sources = SourcesState { gen: s.sources.gen + 1 } }
+
+const SECRETS_NEED_HTTPS: str = "Keys can't travel over plain http:// to another machine. Use https://, or run Setup on the brain's own Mac."
+const ADDON_ADDRESS: str = "The addon's address starts with https:// or stremio://."
+
+/// Whether what is sent to this brain stays between this Mac and it.
+fn keeps_secrets(base: str) -> bool { !base.starts_with("http://") || is_loopback(base) }
+
+fn is_addon_address(text: str) -> bool { let t = std.text.trim(text); t.starts_with("https://") || t.starts_with("stremio://") }
+
+/// The pasted text with `typed` after it. The field itself always looks empty: addresses hold accounts.
+fn pasted_more(old: str, typed: str) -> str {
+    if old.is_empty() || !typed.contains("://") { "$old$typed" } else { "$old\n$typed" }
+}
+
+/// What there is to import, for the empty field to say.
+fn pasted_label(text: str) -> str {
+    let t = std.text.trim(text)
+    if t.is_empty() { return "Paste addresses or a collection" }
+    if t.starts_with("[") || t.starts_with("{") { return "A collection is ready to import" }
+    let n: u64 = 0
+    for word in std.text.replace(std.text.replace(t, "\r", " "), "\n", " ").split(" ") { if word.contains("://") { n += 1 } }
+    if n == 0 { "No address in it yet" } else if n == 1 { "1 address is ready to import" } else { "$n addresses are ready to import" }
+}
+
+/// The sources of the sample household.
+fn sample_sources() -> SourcesState {
+    SourcesState {
+        items: [
+            SourceItem { id: "s1", kind: "stremio_addon", name: "Torrentio" }
+            SourceItem { id: "s3", kind: "stremio_addon", name: "Public Domain Movies", enabled: false }, SourceItem { id: "s4", kind: "torbox", name: "TorBox" }
+            SourceItem { id: "s5", kind: "local_dir", name: "/Volumes/Films" }, SourceItem { id: "source-iptv", kind: "m3u", name: "Live channels" }
+        ]
+        settings: .Some(BrainSettings { tmdb: true, iptv: true, cache_dir: "/Volumes/Scratch/Keeno", cache_dir_is_default: false, cache_gb: 250 })
+        loaded: true
+        told: SourcesTold { note: "Added 2 · Skipped 1 · Errors 1", lines: ["Orion: The addon wants a key in its address.", "Torrentio is here already"], added: 2, failed: 1 }
+    }
+}

@@ -82,17 +82,67 @@ pub fn Store.set_source_enabled(mut s: Store, id: str, enabled: bool) -> bool ne
     run(mut s.db, "UPDATE sources SET enabled = ?2 WHERE id = ?1", [text(id), flag(enabled)])? > 0
 }
 
+/// Deletes a source with everything that was only here because of it: its files, and titles that nothing else
+/// speaks for. A title stays if another folder has it, if it came from the online catalog, or if somebody
+/// watched it, wished for it, cached it or put it in a channel. Returns whether the source existed.
+pub fn Store.delete_source(mut s: Store, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    s.transaction({ mut s =>
+        let found = fetch(mut s.db, "SELECT DISTINCT media_id FROM local_files WHERE source_id = ?1 AND media_id IS NOT NULL", [text(id)])?
+        if run(mut s.db, "DELETE FROM sources WHERE id = ?1", [text(id)])? == 0 { return false }
+        // Whether nobody has a title 4K is only known of the sources that were asked.
+        s.forget_stream_checks(id)?
+        let mixes = [text_at(row, 0)? for row in fetch(mut s.db, "SELECT shows_json FROM channels", [])?.rows]
+        for row in found.rows {
+            let title = text_at(row, 0)?
+            // A channel names its shows in JSON, where an id stands between quotes.
+            let quoted = std.json.encode(title)
+            if title.starts_with("imdb:") || mixes.any({ shows => shows.contains(quoted) }) { continue }
+            let _ = run(mut s.db, """
+                DELETE FROM media_items WHERE id = ?1
+                    AND id NOT IN (SELECT media_id FROM local_files WHERE media_id = ?1)
+                    AND id NOT IN (SELECT media_id FROM watch_state WHERE media_id = ?1)
+                    AND id NOT IN (SELECT media_id FROM letterboxd_entries WHERE media_id = ?1)
+                    AND id NOT IN (SELECT media_id FROM ssd_cache WHERE media_id = ?1)
+            """, [text(title)])?
+        }
+        true
+    })?
+}
+
+// Settings
+
+/// What was chosen for `key`, or `.None`. It never prints, since it may be a token.
+pub fn Store.get_setting(mut s: Store, key: str) -> Option<std.Redacted<str>> needs { std.sys.Fs } fails { Error } {
+    let found = fetch(mut s.db, "SELECT value FROM app_settings WHERE key = ?1", [text(key)])?
+    if found.get(0) is .Some(row) { .Some(std.Redacted.new(text_at(row, 0)?)) } else { .None }
+}
+
+pub fn Store.set_setting(mut s: Store, key: str, value: std.Redacted<str>, now_ms: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s.db, """
+        INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    """, [text(key), text(value.expose()), .Int(now_ms)])?
+}
+
+/// Goes back to the default. Returns whether anything had been chosen.
+pub fn Store.delete_setting(mut s: Store, key: str) -> bool needs { std.sys.Fs } fails { Error } {
+    run(mut s.db, "DELETE FROM app_settings WHERE key = ?1", [text(key)])? > 0
+}
+
 // Media and episodes
 
+/// Leaves a shape that a player measured alone, unless `m` has a measured one too.
 pub fn Store.upsert_media(mut s: Store, m: MediaItem) needs { std.sys.Fs } fails { Error } {
     let _ = run(mut s.db, """
         INSERT INTO media_items (id, kind, tmdb_id, imdb_id, title, original_title, year, runtime_min, aspect_ratio,
-            director, cinematographer, overview, genres_json, poster_path, backdrop_path, palette_json, updated_at, original_language)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            director, cinematographer, overview, genres_json, poster_path, backdrop_path, palette_json, updated_at, original_language, aspect_measured)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
         ON CONFLICT(id) DO UPDATE SET
             kind = excluded.kind, tmdb_id = excluded.tmdb_id, imdb_id = excluded.imdb_id,
             title = excluded.title, original_title = excluded.original_title, year = excluded.year,
-            runtime_min = excluded.runtime_min, aspect_ratio = excluded.aspect_ratio,
+            runtime_min = excluded.runtime_min,
+            aspect_ratio = CASE WHEN media_items.aspect_measured > excluded.aspect_measured THEN media_items.aspect_ratio ELSE excluded.aspect_ratio END,
+            aspect_measured = CASE WHEN media_items.aspect_measured > excluded.aspect_measured THEN 1 ELSE excluded.aspect_measured END,
             director = excluded.director, cinematographer = excluded.cinematographer,
             overview = excluded.overview, genres_json = excluded.genres_json,
             poster_path = excluded.poster_path, backdrop_path = excluded.backdrop_path,
@@ -103,8 +153,47 @@ pub fn Store.upsert_media(mut s: Store, m: MediaItem) needs { std.sys.Fs } fails
         maybe_text(m.original_title), maybe_int(m.year), maybe_int(m.runtime_min), maybe_real(m.aspect_ratio),
         maybe_text(m.director), maybe_text(m.cinematographer), maybe_text(m.overview), text(m.genres_json),
         maybe_text(m.poster_path), maybe_text(m.backdrop_path), maybe_text(m.palette_json), .Int(m.updated_at),
-        maybe_text(m.original_language),
+        maybe_text(m.original_language), flag(m.aspect_measured),
     ])?
+}
+
+/// Note the shape a player measured, in thousandths: 2390 for 2.39 to 1. It holds against whatever TMDb says
+/// later. Returns whether there is such a title.
+pub fn Store.set_measured_aspect(mut s: Store, media_id: str, aspect_x1000: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    let m = s.get_media(media_id)? ?? return false
+    run(mut s.db, "UPDATE media_items SET aspect_ratio = ?2, aspect_measured = 1 WHERE id = ?1", [text(m.id), .Real(aspect_x1000.to_f64() / 1000.0)])? > 0
+}
+
+/// Keep the palette of a title's poster, also for a title that isn't in the library. One in the library that
+/// has a palette keeps it.
+pub fn Store.keep_art_palette(mut s: Store, media_id: str, palette_json: str, now_ms: i64) needs { std.sys.Fs } fails { Error } {
+    s.transaction({ mut s =>
+        if s.get_media(media_id)? is .Some(m) {
+            let _ = run(mut s.db, "UPDATE media_items SET palette_json = ?2 WHERE id = ?1 AND palette_json IS NULL", [text(m.id), text(palette_json)])?
+            return
+        }
+        let _ = run(mut s.db, """
+            INSERT INTO art_palettes (media_id, palette_json, made_at) VALUES (?1, ?2, ?3)
+            ON CONFLICT(media_id) DO UPDATE SET palette_json = excluded.palette_json, made_at = excluded.made_at
+        """, [text(media_id), text(palette_json), .Int(now_ms)])?
+    })?
+}
+
+/// The palette that was kept for a title that isn't in the library.
+pub fn Store.get_art_palette(mut s: Store, media_id: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let found = fetch(mut s.db, "SELECT palette_json FROM art_palettes WHERE media_id = ?1", [text(media_id)])?
+    if found.get(0) is .Some(row) { .Some(text_at(row, 0)?) } else { .None }
+}
+
+/// Titles without a palette that have a poster, or could have one from the online catalog, the latest first.
+pub fn Store.list_uncolored_media(mut s: Store, limit: u64) -> Vec<MediaItem> needs { std.sys.Fs } fails { Error } {
+    // `;` follows `:`.
+    let found = fetch(mut s.db, """
+        SELECT ${MEDIA_COLUMNS} FROM media_items
+        WHERE palette_json IS NULL AND (poster_path IS NOT NULL OR (id >= 'imdb:' AND id < 'imdb;'))
+        ORDER BY updated_at DESC, id LIMIT ?1
+    """, [row_limit(limit)])?
+    [media_from(row)? for row in found.rows]
 }
 
 /// The title `id`, also by an id it had before it was merged with another. The row says which id counts.
@@ -139,7 +228,7 @@ pub fn Store.get_media_by_imdb(mut s: Store, imdb_id: str) -> Option<MediaItem> 
 
 /// Stores a title and its episodes, all or nothing. A title that is there stays as it is. So does an
 /// episode, if its series has one of the same season and number: it keeps its id, and only gets what it
-/// lacks, such as a proper title.
+/// lacks, such as a proper title. A new title without a palette gets the one kept for its poster.
 pub fn Store.add_title(mut s: Store, m: MediaItem, episodes: Vec<Episode>) needs { std.sys.Fs } fails { Error } {
     s.transaction({ mut s => add_title_now(mut s, m, episodes)? })?
 }
@@ -147,7 +236,10 @@ pub fn Store.add_title(mut s: Store, m: MediaItem, episodes: Vec<Episode>) needs
 /// The body of [[Store.add_title]], under the write lock.
 priv fn add_title_now(mut s: Store, m: MediaItem, episodes: Vec<Episode>) needs { std.sys.Fs } fails { Error } {
     let series_id = m.id.clone()
-    if s.get_media(m.id)? is .Some(row) { series_id = row.id } else { s.upsert_media(m)? }
+    if s.get_media(m.id)? is .Some(row) { series_id = row.id } else {
+        s.upsert_media(MediaItem { palette_json: either(m.palette_json, s.get_art_palette(m.id)?), ..m.clone() })?
+        let _ = run(mut s.db, "DELETE FROM art_palettes WHERE media_id = ?1", [text(m.id)])?
+    }
     let there: Map<str, Episode> = []
     for e in s.list_episodes(series_id)? { there.insert("${e.season} ${e.episode}", e.clone()) }
     for e in episodes {
@@ -336,7 +428,7 @@ pub fn Store.list_continue_watching(mut s: Store, profile_id: str, limit: u64) -
 ///
 /// A film is there while it is unfinished. A series is there with the episode that was left unfinished,
 /// or else with the one from [[Store.next_up_episode]], which has a `position_sec`, `duration_sec` and
-/// `play_count` of 0 and the time the series was last watched. `today_iso` is as described there.
+/// `play_count` of 0, and the time the series was last watched and who reported that. `today_iso` is as described there.
 pub fn Store.list_continue_watching_on(mut s: Store, profile_id: str, limit: u64, today_iso: Option<str>) -> Vec<WatchState> needs { std.sys.Fs } fails { Error } {
     let found = fetch(mut s.db, """
         SELECT ${WATCH_COLUMNS} FROM watch_state
@@ -366,7 +458,7 @@ priv fn resume_point(mut s: Store, states: Vec<WatchState>, today_iso: Option<st
     // Also a special, which is never next up but can be left unfinished.
     if states.find({ w => !is_watched(w) }) is .Some(unfinished) { return .Some(unfinished) }
     let .Some(next) = next_up(s.list_episodes(latest.media_id)?, states, today_iso) else { return .None }
-    .Some(WatchState { episode_id: .Some(next.id), position_sec: 0, duration_sec: 0, completed: false, play_count: 0, interrupted: false, reporter: "", report_seq: 0, ..latest })
+    .Some(WatchState { episode_id: .Some(next.id), position_sec: 0, duration_sec: 0, completed: false, play_count: 0, interrupted: false, report_seq: 0, ..latest })
 }
 
 /// Ids of the episodes of a series this profile has watched to the end, specials included.
@@ -537,23 +629,41 @@ pub fn Store.delete_channel(mut s: Store, id: str) -> bool needs { std.sys.Fs } 
 
 /// Append to a channel's play log, which the anti-repeat shuffle reads.
 pub fn Store.record_channel_play(mut s: Store, play: ChannelPlay) needs { std.sys.Fs } fails { Error } {
+    if play.film_id is .Some(film) {
+        let _ = run(mut s.db, "INSERT INTO channel_film_plays (channel_id, media_id, played_at) VALUES (?1, ?2, ?3)", [text(play.channel_id), text(film), .Int(play.played_at)])?
+        return
+    }
     let _ = run(mut s.db, "INSERT INTO channel_history (channel_id, episode_id, played_at) VALUES (?1, ?2, ?3)", [text(play.channel_id), text(play.episode_id), .Int(play.played_at)])?
 }
 
 /// How many plays a channel has logged.
 pub fn Store.count_channel_plays(mut s: Store, channel_id: str) -> i64 needs { std.sys.Fs } fails { Error } {
-    let found = fetch(mut s.db, "SELECT count(*) FROM channel_history WHERE channel_id = ?1", [text(channel_id)])?
-    let .Some(row) = found.get(0) else { fail .BadRow { column: 0 } }
-    int_at(row, 0)?
+    let count: i64 = 0
+    for table in ["channel_history", "channel_film_plays"] {
+        let found = fetch(mut s.db, "SELECT count(*) FROM $table WHERE channel_id = ?1", [text(channel_id)])?
+        let .Some(row) = found.get(0) else { fail .BadRow { column: 0 } }
+        count += int_at(row, 0)?
+    }
+    count
 }
 
-/// A channel's plays, latest first.
+/// A channel's plays of episodes and films, latest first.
 pub fn Store.list_channel_history(mut s: Store, channel_id: str, limit: u64) -> Vec<ChannelPlay> needs { std.sys.Fs } fails { Error } {
     let found = fetch(mut s.db, """
         SELECT channel_id, episode_id, played_at FROM channel_history WHERE channel_id = ?1
         ORDER BY played_at DESC, rowid DESC LIMIT ?2
     """, [text(channel_id), row_limit(limit)])?
-    [channel_play_from(row)? for row in found.rows]
+    let plays = [channel_play_from(row)? for row in found.rows]
+    let films = fetch(mut s.db, """
+        SELECT channel_id, media_id, played_at FROM channel_film_plays WHERE channel_id = ?1
+        ORDER BY played_at DESC, rowid DESC LIMIT ?2
+    """, [text(channel_id), row_limit(limit)])?
+    if films.is_empty() { return plays }
+    for row in films.rows { plays.push(film_play_from(row)?) }
+    // Stable, so that each kind stays in its own order.
+    plays.sort_by { a, b => b.played_at.cmp(a.played_at) }
+    plays.truncate(limit)
+    plays
 }
 
 // What Keeno has looked up about a title
@@ -706,6 +816,12 @@ pub fn Store.upsert_cache_entry(mut s: Store, c: CacheEntry) needs { std.sys.Fs 
 /// The cached copy of a stream, if there is one.
 pub fn Store.get_cache_entry(mut s: Store, stream_key: str) -> Option<CacheEntry> needs { std.sys.Fs } fails { Error } {
     let found = fetch(mut s.db, "SELECT ${CACHE_COLUMNS} FROM ssd_cache WHERE stream_key = ?1", [text(stream_key)])?
+    if found.get(0) is .Some(row) { .Some(cache_entry_from(row)?) } else { .None }
+}
+
+/// The cached copy called `id`.
+pub fn Store.find_cache_entry(mut s: Store, id: str) -> Option<CacheEntry> needs { std.sys.Fs } fails { Error } {
+    let found = fetch(mut s.db, "SELECT ${CACHE_COLUMNS} FROM ssd_cache WHERE id = ?1", [text(id)])?
     if found.get(0) is .Some(row) { .Some(cache_entry_from(row)?) } else { .None }
 }
 

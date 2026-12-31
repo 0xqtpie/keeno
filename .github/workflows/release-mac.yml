@@ -5,6 +5,17 @@
 #
 # It runs on macOS 15 because a bundled Keeno.app needs the macOS that Homebrew built its libraries
 # for: made here, it opens on macOS 15 and on everything newer.
+#
+# It works without any secrets. These add to it:
+#
+#   KEENO_UPDATE_SIGNING_KEY   Ed25519 private key in PEM, from `openssl genpkey -algorithm ed25519`.
+#                              Signs the zip in latest.json, for the app's updater.
+#   APPLE_CERT_P12             Developer ID Application certificate with its key, in base64. Signs the
+#                              app with it instead of ad hoc, and has Apple notarize it. Needs the rest:
+#   APPLE_CERT_PASSWORD        the password of that .p12
+#   APPLE_API_KEY_P8           App Store Connect API key, the text of the .p8 file
+#   APPLE_API_KEY_ID           its key ID
+#   APPLE_API_ISSUER_ID        its issuer ID
 
 name: Release Mac app
 
@@ -37,7 +48,11 @@ env:
 jobs:
   release:
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 75
+    env:
+      # Only whether they are set: the secrets themselves go to nothing but the step that needs them.
+      HAS_UPDATE_KEY: ${{ secrets.KEENO_UPDATE_SIGNING_KEY != '' }}
+      HAS_APPLE_CERT: ${{ secrets.APPLE_CERT_P12 != '' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -66,7 +81,7 @@ jobs:
             sh -s -- --version "$BLOOD_VERSION"
 
       - name: Install mpv and ffmpeg
-        run: brew install mpv ffmpeg
+        run: brew install mpv ffmpeg openssl
 
       - name: Gate
         run: |
@@ -97,8 +112,74 @@ jobs:
       - name: Test Keeno.app
         run: ./scripts/test_build_app.sh --use-existing-out --app out/Keeno.app --skip-render
 
+      # After the tests, because they look into the app in ways that the hardened runtime forbids.
+      - name: Sign with Developer ID and notarize
+        if: env.HAS_APPLE_CERT == 'true'
+        env:
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          for name in APPLE_CERT_PASSWORD APPLE_API_KEY_P8 APPLE_API_KEY_ID APPLE_API_ISSUER_ID; do
+            if [ -z "${!name}" ]; then echo "::error::APPLE_CERT_P12 is set, but $name isn't"; exit 1; fi
+          done
+          umask 077
+          app=out/Keeno.app
+          private=$(mktemp -d "$RUNNER_TEMP/apple.XXXXXX")
+          keychain="$private/keeno.keychain-db"
+          trap 'security delete-keychain "$keychain" 2>/dev/null || true; rm -rf -- "$private"' EXIT
+
+          password=$(uuidgen)
+          printf '%s' "$APPLE_CERT_P12" | base64 --decode >"$private/cert.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$private/cert.p12" -k "$keychain" -f pkcs12 -P "$APPLE_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ { print $2; exit }')
+          if [ -z "$identity" ]; then echo "::error::APPLE_CERT_P12 holds no valid Developer ID Application certificate"; exit 1; fi
+
+          # From the inside out, as each signature covers what is within.
+          sign() { codesign --force --options runtime --timestamp --keychain "$keychain" --sign "$identity" "$@"; }
+          while IFS= read -r -d '' file; do sign "$file"; done < <(
+            find "$app/Contents/Frameworks" "$app/Contents/Helpers" "$app/Contents/MacOS/keeno-mac-bin" -type f -print0)
+          sign "$app"
+          codesign --verify --deep --strict "$app"
+
+          # The hardened runtime loads only libraries of the same signer.
+          "$app/Contents/Helpers/keeno-brain" --version
+          "$app/Contents/Helpers/ffmpeg" -v error -f lavfi -i testsrc=d=0.1 -f null -
+          "$app/Contents/Helpers/ffprobe" -v error -f lavfi -i testsrc=d=0.1
+          rc=0
+          "$app/Contents/MacOS/keeno-mac-bin" --brain nonsense || rc=$?
+          if [ "$rc" != 2 ]; then echo "::error::keeno-mac doesn't open under the hardened runtime"; exit 1; fi
+
+          printf '%s\n' "$APPLE_API_KEY_P8" >"$private/key.p8"
+          account=(--key "$private/key.p8" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID")
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$private/app.zip"
+          xcrun notarytool submit "$private/app.zip" "${account[@]}" --wait --timeout 20m --output-format json >"$private/answer.json" || true
+          if [ "$(jq -r .status "$private/answer.json")" != Accepted ]; then
+            cat "$private/answer.json"
+            xcrun notarytool log "$(jq -r .id "$private/answer.json")" "${account[@]}" || true
+            echo "::error::Apple didn't notarize Keeno.app"
+            exit 1
+          fi
+          # So that it also opens on a Mac that is offline.
+          xcrun stapler staple "$app"
+          spctl --assess --type execute --verbose "$app"
+
       - name: Package
         run: |
+          # The app's updater compares this with latest.json.
+          commit=$(plutil -extract KeenoBuildCommit raw -o - out/Keeno.app/Contents/Info.plist)
+          case "$GITHUB_SHA" in
+            "$commit"*) ;;
+            *) echo "::error::Keeno.app says it was built from $commit, not $GITHUB_SHA"; exit 1 ;;
+          esac
+
           cd out
           zip=Keeno-macos-arm64.zip
           ditto -c -k --sequesterRsrc --keepParent Keeno.app "$zip"
@@ -108,6 +189,34 @@ jobs:
           codesign --verify --deep --strict "$RUNNER_TEMP/unpacked/Keeno.app"
 
           shasum -a 256 "$zip" >SHA256SUMS.txt
+
+      # As keeno.net.updater checks it: a plain Ed25519 signature over the bytes of the zip.
+      - name: Sign the zip for the updater
+        if: env.HAS_UPDATE_KEY == 'true'
+        env:
+          KEENO_UPDATE_SIGNING_KEY: ${{ secrets.KEENO_UPDATE_SIGNING_KEY }}
+        run: |
+          # macOS brings LibreSSL, which has no -rawin.
+          openssl="$(brew --prefix openssl)/bin/openssl"
+          umask 077
+          private=$(mktemp -d "$RUNNER_TEMP/update.XXXXXX")
+          trap 'rm -rf -- "$private"' EXIT
+          printf '%s\n' "$KEENO_UPDATE_SIGNING_KEY" >"$private/key.pem"
+
+          zip=out/Keeno-macos-arm64.zip
+          "$openssl" pkey -in "$private/key.pem" -pubout -out "$private/public.pem"
+          "$openssl" pkeyutl -sign -rawin -inkey "$private/key.pem" -in "$zip" -out "$private/signature"
+          "$openssl" pkeyutl -verify -rawin -pubin -inkey "$private/public.pem" -in "$zip" -sigfile "$private/signature"
+          # Another kind of key would sign as well, but no Keeno would take it.
+          if [ "$(stat -f %z "$private/signature")" != 64 ]; then echo "::error::KEENO_UPDATE_SIGNING_KEY is no Ed25519 key"; exit 1; fi
+          echo "UPDATE_SIGNATURE=$(base64 -i "$private/signature")" >>"$GITHUB_ENV"
+          echo "Signed. The public key, which the app has to know: $("$openssl" pkey -pubin -in "$private/public.pem" -outform DER | tail -c 32 | base64)"
+
+      # Without a signature it has no `signature_ed25519`.
+      - name: Write latest.json
+        run: |
+          cd out
+          zip=Keeno-macos-arm64.zip
           plist=Keeno.app/Contents/Info.plist
           jq -n \
             --arg version "$(plutil -extract CFBundleShortVersionString raw -o - "$plist")" \
@@ -118,7 +227,8 @@ jobs:
             --arg asset "$zip" \
             --arg sha256 "$(cut -d ' ' -f 1 SHA256SUMS.txt)" \
             --argjson size_bytes "$(stat -f %z "$zip")" \
-            '$ARGS.named' >latest.json
+            --arg signature_ed25519 "${UPDATE_SIGNATURE:-}" \
+            '$ARGS.named | if .signature_ed25519 == "" then del(.signature_ed25519) else . end' >latest.json
           cat SHA256SUMS.txt latest.json
 
       - name: Publish
@@ -127,12 +237,17 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           cd out
+          if [ "$HAS_APPLE_CERT" = true ]; then
+            opening="Unzip it and move Keeno.app to Applications. It is signed, and notarized by Apple."
+          else
+            opening="Unzip it and move Keeno.app to Applications. It is signed ad hoc, not notarized by Apple, so allow it once:
+
+              xattr -dr com.apple.quarantine /Applications/Keeno.app"
+          fi
           cat >notes.md <<NOTES
           Keeno $(jq -r .version latest.json) for Apple Silicon, macOS $(jq -r .min_macos latest.json) or later. Built from $GITHUB_SHA.
 
-          Unzip it and move Keeno.app to Applications. It is signed ad hoc, not notarized by Apple, so allow it once:
-
-              xattr -dr com.apple.quarantine /Applications/Keeno.app
+          $opening
           NOTES
 
           if [ "$RELEASE_TAG" = latest ]; then

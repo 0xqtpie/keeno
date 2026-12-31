@@ -1,0 +1,603 @@
+namespace keeno.mac
+
+// Setup with many sources, the offline screen, true shapes, the keys to get around with, and channels that
+// take films. Nothing here leaves this machine.
+
+/// Where the parts of a screen are, once it is drawn.
+priv fn laid(s: AppState, w: f32, h: f32) -> ui.Scene<AppMsg> {
+    let scene = ui.Scene.open<AppMsg>(4096, w, h)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_browse)
+    scene
+}
+
+priv fn page_of(name: str) -> ui.Id { ui.key("app").child("page").child(name) }
+priv fn dossier_id() -> ui.Id { ui.key("app").child("dossier").child("sheet").child("in").child("paper").child("page") }
+
+/// Runs one question against made-up answers, and returns what went out as well.
+priv fn trade(ask: BrainAsk, replies: Vec<keeno.net.Canned>) -> (BrainReply, Vec<str>) {
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let reply = provide { std.sys.Random.Fixed, Recorder(log, replies) } { ask_brain(BRAIN, ask) }
+    let sent: Vec<str> = []
+    let _ = log.drain(mut sent)
+    (reply, sent)
+}
+
+// ---------------------------------------------------------------- sources
+
+priv const TWO_SOURCES: str = "{\"sources\":[{\"id\":\"a1\",\"kind\":\"stremio_addon\",\"name\":\"Torrentio\",\"enabled\":true,\"configured\":true},{\"id\":\"f1\",\"kind\":\"local_dir\",\"name\":\"/Volumes/Films\",\"enabled\":false}]}"
+priv const SETTINGS: str = "{\"tmdb_configured\":true,\"iptv_configured\":false,\"cache_dir\":\"/Volumes/Scratch\",\"cache_dir_is_default\":false,\"cache_gb\":250}"
+
+test "the sources are listed with what they are, and each can be turned off or deleted" {
+    let listed = [canned("sources", 200, TWO_SOURCES), canned("settings", 200, SETTINGS)]
+    let (reply, sent) = trade(.Sources { change: .Enable { id: "f1", on: true }, gen: 3 }, listed.to_vec())
+    assert sent[0].starts_with("POST /api/v1/sources ") && sent[0].contains("\"id\":\"f1\"") && sent[0].contains("\"enabled\":true") && !sent[0].contains("\"config\"")
+    let .Sources { items, settings, gen, .. } = reply else { fail std.NotFound {} }
+    assert gen == 3 && [x.kind_label() for x in items] == ["ADDON", "FOLDER"] && [x.enabled for x in items] == [true, false]
+    let have = settings ?? fail std.NotFound {}
+    assert have.tmdb && !have.iptv && have.cache_dir == "/Volumes/Scratch" && !have.cache_dir_is_default && have.cache_gb == 250
+
+    let gone = listed.to_vec()
+    gone.push(canned("sources/a%2F1/delete", 200, "{\"deleted\":true}"))
+    let (_, asked_for) = trade(.Sources { change: .Drop { id: "a/1" }, gen: 1 }, gone)
+    assert asked_for[0].starts_with("POST /api/v1/sources/a%2F1/delete")
+    // A brain from before there were settings still lists its sources.
+    let (old, _) = trade(.Sources { change: .Look, gen: 1 }, [canned("sources", 200, TWO_SOURCES), canned("settings", 404, "{\"error\":\"no such route\"}")])
+    assert old is .Sources { items, settings, .. } && items.len() == 2 && settings.is_none()
+
+    // On screen, `DELETE` asks first, and only the second press does it.
+    let s = at_home([])
+    s.brain = .Online
+    send(mut s, [.OpenSetup])
+    let looked = asked(mut s)
+    assert looked.any({ a => a is .Sources { change: .Look, .. } }) && looked.any({ a => a is .Health })
+    send(mut s, [.Brain { reply: trade(.Sources { change: .Look, gen: s.sources.gen }, listed.to_vec()).0 }])
+    let scene = laid(s, 1280.0, 800.0)
+    let rows = ui.key("app").child("setup").child("form").child("fields").child("columns").child("right").child("sources")
+    assert scene.rect_of(rows.child("a1")).is_some() && scene.rect_of(rows.child("f1")).is_some()
+    send(mut s, [.AskDropSource { id: "a1" }])
+    assert asked(mut s).is_empty() && s.sources.confirming == "a1"
+    send(mut s, [.DropSource { id: "a1" }, .DropSource { id: "a1" }])
+    let drops = asked(mut s)
+    assert drops.len() == 1 && drops[0] is .Sources { change: .Drop { id }, .. } && id == "a1"
+    // An answer from before the press changes nothing.
+    send(mut s, [.Brain { reply: .Sources { items: [], settings: .None, told: SourcesTold {}, gen: s.sources.gen - 1 } }])
+    assert s.sources.items.len() == 2 && !s.sources.busy.is_empty()
+    send(mut s, [.Brain { reply: .Sources { items: [s.sources.items[1].clone()], settings: s.sources.settings.clone(), told: SourcesTold {}, gen: s.sources.gen } }])
+    // Other sources have other films.
+    assert s.sources.items.len() == 1 && only(mut s)? is .Sync
+}
+
+test "pasted addons are tried by the brain, counted, and what is wrong is said without an address" {
+    let answer = "{\"added\":[{\"id\":\"n\",\"kind\":\"stremio_addon\",\"name\":\"New\"}],\"skipped\":[{\"host\":\"a.example\",\"name\":\"Cinemeta\",\"reason\":\"utility\"},{\"name\":\"Torrentio\",\"reason\":\"duplicate\"}],\"errors\":[{\"host\":\"b.example\",\"message\":\"It wants\\na key.\"}]}"
+    let text = "https://a.example/account-key/manifest.json\nstremio://b.example/manifest.json"
+    let (reply, sent) = trade(.Sources { change: .Add { text: std.Redacted.new(text), many: true }, gen: 1 }, [canned("sources/import", 200, answer), canned("sources", 200, TWO_SOURCES), canned("settings", 200, SETTINGS)])
+    assert sent[0].starts_with("POST /api/v1/sources/import ") && sent[0].contains("\"skip_utility\":true") && sent[0].contains("\"validate\":true") && IMPORT_MS >= 65_000
+    let .Sources { told, items, .. } = reply else { fail std.NotFound {} }
+    assert told.note == "Added 1 · Skipped 2 · Errors 1" && told.added == 1 && told.failed == 1 && items.len() == 2
+    assert told.lines == ["b.example: It wants a key.", "Cinemeta finds no films", "Torrentio is here already"]
+
+    // The brain's own words for an addon that doesn't work, and none of its address.
+    let (no, _) = trade(.Sources { change: .Add { text: std.Redacted.new("https://a.example/account-key"), many: false }, gen: 2 }, [canned("sources/import", 422, "{\"error\":\"That addon has no manifest.\",\"validation_error\":{\"code\":\"no_manifest\",\"message\":\"That addon has no manifest.\"}}")])
+    assert no is .Failed { reason, .. } && reason.contains("no manifest") && !reason.contains("account-key")
+
+    // What gets too long on the way is refused here, in words. The brain would only hang up on it.
+    assert MOST_SENT == keeno.brain.server.MAX_IMPORT_BODY
+    for (pasted, goes) in [("x".repeat(900_000), true), ("\"\n".repeat(400_000), false), ("x".repeat(1_000_001), false)] {
+        let (said, out) = trade(.Sources { change: .Add { text: std.Redacted.new(pasted.clone()), many: true }, gen: 3 }, [canned("sources/import", 200, answer), canned("sources", 200, TWO_SOURCES), canned("settings", 200, SETTINGS)])
+        if goes { assert said is .Sources { .. } } else { assert said is .Failed { reason, .. } && reason.contains("too much text") }
+        assert out.any({ line => line.contains("sources/import") }) == goes
+    }
+
+    let s = at_home([])
+    s.brain = .Online
+    s.brain_url = BRAIN
+    send(mut s, [.OpenSetup])
+    let _ = asked(mut s)
+    s.sources.busy = ""
+    s.sources.loaded = true
+    send(mut s, [.SetupType { field: .Addon, text: "ftp://x" }, .AddAddons { many: false }])
+    assert asked(mut s).is_empty() && s.sources.problem.contains("https://")
+    send(mut s, [.SetupType { field: .Pasted, text: "https://a.example/account-key/manifest.json" }])
+    let f = s.setup.clone() ?? fail std.NotFound {}
+    // The box counts what is in it. It doesn't show it: most addresses hold an account.
+    assert pasted_label(f.pasted.expose()) == "1 address is ready to import" && "${f.pasted}" == "<REDACTED>"
+    send(mut s, [.SetupType { field: .Pasted, text: "https://b.example/manifest.json" }, .AddAddons { many: true }, .AddAddons { many: true }])
+    let .Sources { change: .Add { text: whole, many }, gen } = only(mut s)? else { fail std.NotFound {} }
+    assert many && whole.expose() == "https://a.example/account-key/manifest.json\nhttps://b.example/manifest.json"
+    // What went in leaves the box. With an error in it, it stays to be put right.
+    send(mut s, [.Brain { reply: .Sources { items: [], settings: .None, told: SourcesTold { note: "Added 1 · Skipped 0 · Errors 1", failed: 1, added: 1 }, gen } }])
+    assert !(s.setup.clone() ?? fail std.NotFound {}).pasted.expose().is_empty()
+    send(mut s, [.AddAddons { many: true }])
+    send(mut s, [.Brain { reply: .Sources { items: [], settings: .None, told: SourcesTold { note: "Added 2 · Skipped 0 · Errors 0", added: 2 }, gen: s.sources.gen } }])
+    assert (s.setup.clone() ?? fail std.NotFound {}).pasted.expose().is_empty() && s.sources.told.note.starts_with("Added 2")
+    // Over plain http to another machine no address with an account in it goes out.
+    let far_off = s.clone()
+    far_off.brain_url = "http://192.168.1.20:7878"
+    far_off.setup = .Some(SetupState { brain_url: far_off.brain_url.clone(), addon: std.Redacted.new("https://a.example/k"), ..filled_form() })
+    far_off.outbox = []
+    send(mut far_off, [.AddAddons { many: false }])
+    assert asked(mut far_off).is_empty() && far_off.sources.problem == SECRETS_NEED_HTTPS
+}
+
+test "keys and the cache are saved only when they were typed, and no stored key is ever shown" {
+    let base: fn(SetupState) -> Vec<str> = { f =>
+        let log = std.sync.Channel.unbounded<str>()
+        provide { Recorder(log, [canned("settings", 200, "{}"), canned("sources", 200, "{\"sources\":[]}")]) } { let _ = try save_sources(BRAIN, f) }
+        let sent: Vec<str> = []
+        let _ = log.drain(mut sent)
+        std.sync.Channel.release(move log)
+        sent
+    }
+    let s = at_home([])
+    s.brain = .Online
+    s.sources.settings = .Some(BrainSettings { tmdb: true, cache_dir: "/Volumes/Scratch", cache_dir_is_default: false, cache_gb: 250 })
+    send(mut s, [.OpenSetup])
+    let open = s.setup.clone() ?? fail std.NotFound {}
+    assert open.tmdb.expose().is_empty() && open.cache_dir == "/Volumes/Scratch" && open.cache_gb == "250" && base(open).is_empty()
+    send(mut s, [.SetupType { field: .Tmdb, text: " token-1 " }, .SetupType { field: .CacheGb, text: "0" }])
+    let sent = base(s.setup.clone() ?? fail std.NotFound {})
+    assert sent == ["POST /api/v1/settings {\"tmdb_token\":\"token-1\",\"cache_gb\":0}"]
+    assert "${(s.setup.clone() ?? fail std.NotFound {}).tmdb}" == "<REDACTED>"
+    // An empty folder is the usual one again.
+    send(mut s, [.OpenSetup, .SetupType { field: .CacheDir, text: "" }])
+    assert base(s.setup.clone() ?? fail std.NotFound {}) == ["POST /api/v1/settings {\"cache_dir\":\"\"}"]
+    for (text, want) in [("0", 0i64), ("off", 0), ("", 0), (" 250 ", 250), ("1000000", 1_000_000)] { assert cache_limit(text) == .Some(want) }
+    for text in ["-1", "1.5", "1000001", "99999999999999999999", "ten"] { assert cache_limit(text).is_none() }
+    // `REMOVE` beside a badge takes a key out at once.
+    s.sources.busy = ""
+    let _ = asked(mut s)
+    send(mut s, [.ForgetTmdb])
+    assert only(mut s)? is .Sources { change: .ForgetTmdb, .. }
+    let (_, forgot) = trade(.Sources { change: .ForgetIptv, gen: 1 }, [canned("settings", 200, SETTINGS), canned("sources", 200, TWO_SOURCES)])
+    assert forgot[0] == "POST /api/v1/settings {\"iptv_m3u_url\":\"\"}"
+}
+
+// ---------------------------------------------------------------- which brain, and none
+
+test "this Mac remembers its brain in a file only its owner reads" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-client")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("Keeno/client.json")?
+        assert remembered_brain(path).is_none()
+        assert remember_brain(path, "https://Brain.example/") && remembered_brain(path) == .Some(clean_base("https://Brain.example/")) && mode_of(path)? == 0o600
+        // Nothing that isn't an address, and none with a password in it, replaces it.
+        for bad in ["", "ftp://x", "brain", "https://ada:secret@brain.example"] { assert !remember_brain(path, bad) }
+        assert remembered_brain(path).is_some()
+        for text in ["", "{", "[]", "{\"brain_url\":7}", "{\"brain_url\":\"javascript:1\"}", "{\"later\":true}"] {
+            std.sys.Fs.write(path, std.bytes.of_str(text))?
+            assert remembered_brain(path).is_none()
+        }
+        assert !remember_brain("", "http://a") && remembered_brain("").is_none()
+    }
+    provide { std.sys.Env.Test } {
+        assert client_file() == ""
+        std.sys.Env.Test.set("HOME", "/home/ada")
+        assert client_file() == "/home/ada/Library/Application Support/Keeno/client.json"
+        std.sys.Env.Test.set("KEENO_CLIENT_CONFIG", "/tmp/c.json")
+        assert client_file() == "/tmp/c.json"
+    }
+    let (told, env, kept) = (Option<str>.Some("http://told"), Option<str>.Some("http://env"), Option<str>.Some("http://kept"))
+    assert first_brain(told, env, kept) == "http://told" && first_brain(.None, env, kept) == "http://env"
+    assert first_brain(.None, .None, kept) == "http://kept" && first_brain(.None, .Some("nonsense"), .None) == DEFAULT_BRAIN
+}
+
+test "Setup that reached a brain is remembered, and one that didn't isn't" {
+    let kept: fn(AppState) -> u64 = { s => [e.clone() for e in s.outbox if e is .KeepBrain { .. }].len() }
+    let s = at_home([])
+    s.brain = .Online
+    let people = s.people.clone()
+    send(mut s, [.OpenSetup])
+    s.setup = .Some(filled_form())
+    send(mut s, [.SaveSetup, .Brain { reply: .Failed { topic: .Setup, reason: "No.", gen: s.look_gen, away: true } }])
+    assert kept(s) == 0
+    send(mut s, [.SaveSetup])
+    send(mut s, [.Brain { reply: .SetUp { people, gen: s.look_gen } }])
+    assert kept(s) == 1
+}
+
+test "without a brain the app says which one it can't reach, and offers a retry and Setup" {
+    let a = alone()?
+    assert a.state.is_cut_off() && a.state.home().library.is_empty() && a.state.channels.is_empty() && !a.state.away.is_empty()
+    let what = ui.key("app").child("offline").child("what").child("in").child("lines")
+    let scene = laid(a.state, 1280.0, 800.0)
+    assert scene.rect_of(what.child("actions").child("retry")).is_some() && scene.rect_of(what.child("actions").child("setup")).is_some()
+    assert scene.a11y.speak(what.child("where")).contains(OLD_BRAIN)
+    // R looks at once, though the next look is up to five seconds away.
+    for _i in 0..30 { send(mut a.state, [.FindBrain]); let out = only(mut a.state)?; send(mut a.state, [heard_from(OLD_BRAIN, out, false)]) }
+    assert looks_in(a) == .Some(5)
+    type_into(mut a.state, [char_key('r')])
+    let out = only(mut a.state)?
+    assert out is .Profiles { .. }
+    send(mut a.state, [heard_from(OLD_BRAIN, out, true)])
+    assert !a.state.is_cut_off() && a.state.brain is .Online && laid(a.state, 1280.0, 800.0).rect_of(what).is_none()
+    // Once there is something to see, a brain that goes away doesn't take it off the screen.
+    let s = at_home([card("a")])
+    s.brain = .Offline
+    assert !s.is_cut_off()
+    // The samples of a preview are no outage.
+    assert !AppState.sample().is_cut_off()
+}
+
+// ---------------------------------------------------------------- the feed
+
+@target(os: "macos")
+test "a feed by way of macOS says it is a player, carries the key, and ends with the app" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, keeno.net.UrlSession } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let bell = open_bell()?
+        defer std.sys.Net.close_quiet(move bell)
+        let brains = std.sync.Channel.unbounded<FeedOf>()
+        let orders = std.sync.Channel.unbounded<FromFeed>()
+        let go = std.sync.Channel.unbounded<bool>()
+        let heads = std.sync.Channel.unbounded<str>()
+        let line = FeedLine.new()
+        let got: Vec<FromFeed> = []
+        let rang = false
+        let ended = false
+        let took: i64 = 0
+        scope {
+            let server = fork { serve_headed_feed(listener, "event: remote_command\ndata: {\"command\":\"pause\"}\n\n", go, heads) }
+            let quit = std.tasks.scope_token()
+            let reader = fork { attend_session(FeedOf { base: "http://127.0.0.1:$port", generation: 1 }, .Some(std.Redacted.new(TOKEN.clone())), brains, orders, bell, quit, line) }
+            rang = rings(bell, 5000)
+            let _ = go.send(true)
+            rang = rang && rings(bell, 5000)
+            let began = std.sys.Clock.now()
+            std.tasks.CancelToken.cancel(quit)
+            line.hang_up()
+            ended = (move reader).join() is .Ok(_)
+            took = (std.sys.Clock.now() - began).to_i64()
+            std.sync.Channel.close(go)
+            let _ = (move server).join()
+        }
+        let _ = orders.drain(mut got)
+        let said: Vec<str> = []
+        let _ = heads.drain(mut said)
+        let head = std.text.lower(said.get_cloned(0) ?? "")
+        assert head.starts_with("get /api/v1/events?role=player ") && head.contains("authorization: bearer $TOKEN") && head.contains("text/event-stream")
+        assert rang && ended && took < 2_000_000_000 && [h.event.clone() for h in got] == [FeedEvent.LibraryChanged, .Pause]
+        std.sync.Channel.release(move brains)
+        std.sync.Channel.release(move orders)
+        std.sync.Channel.release(move go)
+        std.sync.Channel.release(move heads)
+        FeedLine.close(move line)
+    }
+}
+
+/// Like `serve_feed`, and says what it was asked.
+priv fn serve_headed_feed(listener: std.os.Fd, then: str, go: std.sync.Channel<bool>, heads: std.sync.Channel<str>) needs { std.sys.Net } {
+    let .Ok(conn) = (try std.sys.Net.accept(listener)) else { return }
+    defer std.sys.Net.close_quiet(move conn)
+    let heard = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(heard.view_of()).contains("\r\n\r\n") { if (std.sys.Net.recv_upto(conn, mut heard, 4096) ?? 0) == 0 { return } }
+    let _ = heads.send(std.text.from_utf8_lossy(heard.view_of()))
+    let _ = try std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: hi\n\n"))
+    let _ = try go.recv()
+    let _ = try std.sys.Net.send(conn, std.bytes.of_str(then))
+    let _ = try go.recv()
+}
+
+// ---------------------------------------------------------------- shapes and the dossier
+
+test "a shape is named only once it was measured, and the player's is told once" {
+    let guess = FilmCard { aspect: 1.85, year: 2020, ..card("a") }
+    assert guess.shape() == "" && !guess.telemetry(1300).contains(":1") && FilmCard { aspect_measured: true, ..guess.clone() }.shape() == "1.85:1"
+    // The brain's word for it, on a card.
+    let body: fn(str) -> str = { more => "{\"query\":\"q\",\"results\":[{\"id\":\"m\",\"kind\":\"movie\",\"title\":\"M\",\"aspect_ratio\":2.39,\"palette\":${std.json.encode(keeno.core.color_world.default_world())}$more}]}" }
+    for (more, want) in [("", ""), (",\"aspect_measured\":false", ""), (",\"aspect_measured\":true", "2.39:1")] {
+        let .Found { films, .. } = trade(.Search { query: "q", gen: 1 }, [canned("search?q=q", 200, body(more))]).0 else { fail std.NotFound {} }
+        assert films.len() == 1 && films[0].shape() == want && films[0].aspect == 2.39
+    }
+
+    let s = at_home([guess])
+    s.brain = .Online
+    send(mut s, [.OpenFilm { id: "a" }])
+    s.outbox = []
+    let told: fn(AppState) -> Vec<str> = { s =>
+        let out: Vec<str> = []
+        for e in s.outbox { if e is .Aside { ask: .Aspect { media_id, aspect } } { out.push("$media_id $aspect") } }
+        out
+    }
+    s.learn_shape("a", 0.0)
+    s.learn_shape("a", 0.0 / 0.0)
+    assert told(s).is_empty() && s.home().heroes[0].shape() == ""
+    for _i in 0..3 { s.learn_shape("a", 2.0) }
+    assert told(s) == ["a 2.0"] && s.home().heroes[0].shape() == "2.00:1" && s.home().library[0].shape() == "2.00:1" && sheet(s)?.film.shape() == "2.00:1"
+    let (reply, sent) = trade(.Aspect { media_id: "a b", aspect: 2.0 }, [canned("media/a%20b/aspect", 200, "{}")])
+    assert reply is .Measured { .. } && sent == ["POST /api/v1/media/a%20b/aspect {\"aspect\":2.0}"]
+}
+
+test "a dossier tells what the film is about before its versions, and shows one of those until asked" {
+    let s = at_home([FilmCard { overview: "Two thieves.", ..card("a") }])
+    send(mut s, [.OpenFilm { id: "a" }])
+    let streams = [StreamOption { token: "x", resolution: "4K", source: "Torrentio", instant: true, playable: true }, version("y", "1080p"), version("z", "720p"), version("w", "720p")].to_vec()
+    s.dossier = .Some(DossierState { streams, seeking_streams: false, ..sheet(s)? })
+    let film = dossier_id().child("below").child("film")
+    let rows: fn(ui.Scene<AppMsg>, ui.Id) -> u64 = { scene, list => let n: u64 = 0; for i in 0..12 { if scene.rect_of(list.index(i)).is_some() { n += 1 } }; n }
+    let folded = laid(s, 1280.0, 800.0)
+    let about = folded.rect_of(film.child("synopsis")) ?? fail std.NotFound {}
+    let list = folded.rect_of(film.child("versions")) ?? fail std.NotFound {}
+    assert about.y + about.h <= list.y && rows(folded, film.child("versions")) == 1
+    assert folded.a11y.speak(film.child("versions").child("top").child("fold")).contains("3 more")
+    type_into(mut s, [char_key('v')])
+    assert sheet(s)?.unfolded && rows(laid(s, 1280.0, 800.0), film.child("versions")) == 4
+    // Folded again, the one that was picked shows, wherever it is.
+    send(mut s, [.PickStream { ix: 2 }, .FoldVersions])
+    let again = laid(s, 1280.0, 800.0)
+    assert rows(again, film.child("versions")) == 1 && again.rect_of(film.child("versions").index(2)).is_some()
+}
+
+test "a sheet covers its page whole, and takes every click" {
+    for size in [ui.Size { w: 1100.0, h: 700.0 }, ui.Size { w: 1280.0, h: 800.0 }, ui.Size { w: 2560.0, h: 1440.0 }] {
+        for name in ["dossier", "setup", "search", "offline"] {
+            let s = at_home([card("a"), card("b")])
+            match name { "dossier" => send(mut s, [.OpenFilm { id: "a" }]), "setup" => send(mut s, [.OpenSetup]), "search" => send(mut s, [.OpenSearch]), _ => { s = alone()?.state } }
+            let scene = laid(s, size.w, size.h)
+            let r = scene.rect_of(ui.key("app").child(name)) ?? fail std.NotFound {}
+            assert r.x == 0.0 && r.y == 0.0 && r.w == size.w && r.h == size.h
+        }
+    }
+}
+
+// ---------------------------------------------------------------- getting around
+
+test "the page grows with the room, never so far that it doesn't fit" {
+    // At the size it was drawn for, and smaller, nothing changes.
+    for (w, h) in [(1100.0f32, 700.0f32), (1280.0, 800.0), (1000.0, 600.0)] { assert room_scale(w, h, 100) == 1.0 }
+    assert room_scale(2560.0, 1440.0, 100) == 1.6 && room_scale(1920.0, 1080.0, 100) == 1.36
+    // A wide and low window has no room to grow, nor has a narrow and tall one.
+    assert room_scale(3000.0, 700.0, 100) == 1.0 && room_scale(1100.0, 2000.0, 100) == 1.0
+    for w in [1100.0f32, 1470.0, 1920.0, 2560.0, 3840.0] {
+        for h in [700.0f32, 900.0, 1080.0, 1440.0, 2160.0] {
+            for zoom in [50u32, 100, 130, 200] {
+                let k = room_scale(w, h, zoom)
+                assert k >= 0.75 && k <= 2.0 && (k <= 1.0 || (w / k >= MIN_PAGE.w - 12.0 && h / k >= MIN_PAGE.h - 8.0))
+            }
+        }
+    }
+    assert MIN_PAGE.w == 1100.0 && MIN_PAGE.h == 700.0
+
+    let s = at_home([card("a")])
+    s.window_w = 1600.0
+    s.window_h = 900.0
+    s.scale = 1.6
+    type_into(mut s, [cmd_key('-')])
+    assert s.zoom == 90
+    type_into(mut s, [cmd_key('='), cmd_key('0')])
+    assert s.zoom == 100
+    // Where a step would change nothing, it isn't taken in silence.
+    s.window_w = 1100.0
+    s.window_h = 700.0
+    s.scale = 1.0
+    send(mut s, [.Zoom { by: 1 }])
+    assert s.zoom == 100 && !s.notice.is_empty()
+}
+
+priv fn push_key(k: ui.KeyIn) -> ui.Input { .Key { key: k } }
+
+/// A Home with a hero, and a shelf of `n`.
+priv fn with_shelf(n: u64) -> AppState {
+    let films = [card("f$i") for i in 0..n]
+    let s = at_home([card("a"), card("b")])
+    for i in 0..3 { s.homes[i].shelves = [Shelf { kind: .WatchlistOverlap, title: "Watchlist", items: films.clone() }] }
+    s.window_w = 1280.0
+    s.window_h = 800.0
+    s
+}
+
+test "arrows go from the hero to the shelves and along them, and Enter opens what they are on" {
+    let s = with_shelf(20)
+    type_into(mut s, [push_key(.Down)])
+    assert s.spot == .Some(Spot { row: 0, col: 0 })
+    type_into(mut s, [push_key(.Right), push_key(.Right), push_key(.Right), push_key(.Up)])
+    assert s.spot == .Some(Spot { row: 0, col: 2 })
+    type_into(mut s, [push_key(.Down)])
+    assert s.spot == .Some(Spot { row: 1, col: 0 }) && s.reveal > 0
+    // Past the shelf's edge its next page comes in, and at its end it stays.
+    for _i in 0..30 { type_into(mut s, [push_key(.Right)]) }
+    assert s.spot == .Some(Spot { row: 1, col: 19 }) && s.home().shelves[0].page > 0
+    type_into(mut s, [push_key(.Left)])
+    assert s.spot == .Some(Spot { row: 1, col: 18 })
+    // One place is marked, and it is on the page that shows.
+    let (_, id) = s.spotted()
+    assert laid(s, 1280.0, 800.0).rect_of(id ?? fail std.NotFound {}).is_some()
+    assert s.space_on_home() is .PlayFilm { id } && id == "f18"
+    let w = ui.Scene.open<AppMsg>(4096, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_browse)
+    let press: fn(mut ui.Scene<AppMsg>, mut AppState, ui.Input) -> () = { mut w, mut s, input => w.input_with(mut s, input, draw_browse, { mut s, move m, move c => update(mut s, move m, mut c); c }) }
+    press(mut w, mut s, push_key(.Left))
+    press(mut w, mut s, push_key(.Enter))
+    assert s.dossier is .Some(d) && d.film.id == "f17"
+    // With a sheet up, the page under it stays put.
+    let was = s.spot
+    type_into(mut s, [push_key(.Left), push_key(.Down)])
+    assert s.spot == was
+}
+
+test "arrows go through the grid, the list and a series' episodes, and scroll what is out of sight" {
+    let wall = long_wall(60)
+    wall.spot = .None
+    let (n, _) = poster_columns(wall.window_w - COLUMN - MARGIN)
+    let _ = act(mut wall, [.Arrow { dx: 0, dy: 1 }, .Arrow { dx: 0, dy: 1 }, .Arrow { dx: 1, dy: 0 }])
+    assert wall.spot == .Some(Spot { row: 0, col: n + 1 })
+    for _i in 0..40 { let _ = act(mut wall, [.Arrow { dx: 0, dy: 1 }]) }
+    assert wall.spot is .Some(at) && at.col < 60 && at.col >= 60 - n
+
+    let s = at_home([card("a"), card("b"), card("c")])
+    send(mut s, [.Go { tab: .Library }, .Arrow { dx: 0, dy: 1 }, .Arrow { dx: 0, dy: 1 }, .Arrow { dx: 1, dy: 0 }])
+    assert s.spot is .Some(at) && at.col == 1
+    let (_, row) = s.spotted()
+    assert laid(s, 1280.0, 800.0).rect_of(row ?? fail std.NotFound {}).is_some()
+
+    let sheet_of = opened_sheet([part(1, 1), part(1, 2), part(2, 1)])
+    let _ = act(mut sheet_of, [.Arrow { dx: 0, dy: 1 }, .Arrow { dx: 0, dy: 1 }])
+    assert sheet(sheet_of)?.at_cursor() is .Some(e) && e.episode == 2
+    let _ = act(mut sheet_of, [.Arrow { dx: 1, dy: 0 }])
+    assert sheet(sheet_of)?.season == 2 && sheet(sheet_of)?.at_cursor() is .Some(e) && e.season == 2
+
+    let view = ui.Rect.new(0.0, 48.0, 1280.0, 752.0)
+    assert scroll_to_show(ui.Rect.new(0.0, 300.0, 100.0, 100.0), view) == 0.0
+    assert scroll_to_show(ui.Rect.new(0.0, 900.0, 100.0, 100.0), view) > 0.0 && scroll_to_show(ui.Rect.new(0.0, 10.0, 100.0, 100.0), view) < 0.0
+}
+
+test "an arrow brings its place into view, and then nothing asks for another frame" {
+    let a = App { state: with_shelf(20) }
+    for i in 0..3 { let one = a.state.homes[i].shelves[0].clone(); a.state.homes[i].shelves = [one.clone(), one.clone(), one.clone(), one.clone(), one] }
+    let scene = ui.Scene.open<AppMsg>(4096, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let paint: fn(mut ui.Scene<AppMsg>, App, mut ui.FakeShell) -> () = { mut scene, a, mut sh => let _ = scene.step_with(a, mut sh, ui.OutlineText {}, { a, mut v => draw_app(a, mut v) }) }
+    paint(mut scene, a, mut sh)
+    for _i in 0..5 { send(mut a.state, [.Arrow { dx: 0, dy: 1 }]) }
+    let frames: u64 = 0
+    while a.bring_into_view(mut scene) { frames += 1; paint(mut scene, a, mut sh); assert frames < 10 }
+    let at = scene.rect_of(a.state.spotted().1 ?? fail std.NotFound {}) ?? fail std.NotFound {}
+    assert at.y > RAIL_HEIGHT && at.y + at.h <= 800.0
+    // It is still from here on: no arrow, no work.
+    assert a.state.reveal == 0 && !a.bring_into_view(mut scene)
+}
+
+test "a sideways swipe turns a shelf by one page, however long it glides" {
+    let s = with_shelf(30)
+    let at: u64 = 1_000_000_000
+    for i in 0..20 { send(mut s, [.SwipeShelf { shelf: 0, dx: 12.0, at_ns: at + i * 16_000_000 }]) }
+    assert s.home().shelves[0].page == 1
+    // The fingers rest, then swipe on.
+    at += 2_000_000_000
+    for i in 0..20 { send(mut s, [.SwipeShelf { shelf: 0, dx: 12.0, at_ns: at + i * 16_000_000 }]) }
+    assert s.home().shelves[0].page == 2
+    at += 2_000_000_000
+    for i in 0..20 { send(mut s, [.SwipeShelf { shelf: 0, dx: -12.0, at_ns: at + i * 16_000_000 }]) }
+    assert s.home().shelves[0].page == 1
+    // A brush is no swipe, and a shelf that isn't there is none either.
+    send(mut s, [.SwipeShelf { shelf: 0, dx: 9.0, at_ns: at + 5_000_000_000 }, .SwipeShelf { shelf: 9, dx: 90.0, at_ns: at }])
+    assert s.home().shelves[0].page == 1
+
+    // On screen: sideways it turns, and up or down it scrolls the page as before.
+    let live = with_shelf(30)
+    for i in 0..3 { let one = live.homes[i].shelves[0].clone(); live.homes[i].shelves = [one.clone(), one.clone(), one] }
+    let w = laid(live, 1280.0, 800.0)
+    let shelf = w.rect_of(page_of("home").child("shelf-0")) ?? fail std.NotFound {}
+    let wheel: fn(f32, f32, ui.Rect) -> ui.Input = { dx, dy, r => ui.Input.Wheel { x: r.x + 500.0, y: r.y + 40.0, dx, dy, phase: .None, momentum_phase: .None, precise: true } }
+    w.input_with(mut live, wheel(80.0, 3.0, shelf), draw_browse, { mut s, move m, move c => update(mut s, move m, mut c); c })
+    assert live.home().shelves[0].page == 1
+    w.input_with(mut live, wheel(3.0, 80.0, shelf), draw_browse, { mut s, move m, move c => update(mut s, move m, mut c); c })
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(live, mut sh, ui.OutlineText {}, draw_browse)
+    assert live.home().shelves[0].page == 1 && (w.rect_of(page_of("home").child("shelf-0")) ?? fail std.NotFound {}).y < shelf.y
+}
+
+// ---------------------------------------------------------------- Match Night
+
+test "Match Night has a code for phones that can reach the brain, and says so to the others" {
+    let s = at_home([card("a")])
+    s.brain = .Online
+    s.tab = .Match
+    s.match_night.room = "AB12"
+    let room = page_of("match").child("board").child("table").child("room")
+    for (url, reaches) in [("http://192.168.1.20:7878", true), ("https://brain.example", true), ("http://127.0.0.1:7878", false), ("http://localhost:7878", false)] {
+        s.brain_url = url.clone()
+        s.match_night.join = join_url(url, "AB12")
+        let scene = laid(s, 1280.0, 800.0)
+        assert scene.rect_of(room.child("qr")).is_some() == reaches && s.phone_url().is_some() == reaches
+        assert scene.rect_of(room.child("words").child("url")).is_some() == reaches && scene.rect_of(room.child("words").child("note")).is_some() != reaches
+        if reaches {
+            let to = s.phone_url() ?? ""
+            assert to.starts_with("$url/remote/match") && qr_code(to).is_some()
+            // Whole points, so that its edges are sharp.
+            let r = scene.rect_of(room.child("qr")) ?? fail std.NotFound {}
+            assert r.w == r.h && r.w == std.f32.round(r.w) && r.w >= 160.0
+        }
+    }
+}
+
+// ---------------------------------------------------------------- films on channels
+
+test "the mix finds films and series anywhere, and takes either with one press" {
+    let s = at_home([card("a"), FilmCard { title: "Heat", imdb_id: "tt1", ..card("heat") }])
+    s.brain = .Online
+    s.brain_url = BRAIN
+    s.channels = [ChannelItem { id: "c1", name: "Late", shows: [ShowMix { series_id: "s1", title: "Show" }] }]
+    s.tab = .Channels
+    let later = act(mut s, [.MixType { text: "he" }, .MixType { text: "heat" }])
+    // What is here shows at once. The catalog is asked when typing pauses, for the last word only.
+    assert [f.id.clone() for f in s.mix_hits()] == ["heat"] && s.mix.searching && asked(mut s).is_empty() && later.len() == 2
+    send(mut s, later)
+    let ask = only(mut s)?
+    assert ask is .MixSearch { query, .. } && query == "heat"
+    let world = std.json.encode(keeno.core.color_world.default_world())
+    let body = "{\"query\":\"heat\",\"results\":[{\"id\":\"imdb:tt1\",\"imdb_id\":\"tt1\",\"kind\":\"movie\",\"title\":\"Heat\",\"palette\":$world,\"in_library\":false},{\"id\":\"imdb:tt2\",\"imdb_id\":\"tt2\",\"kind\":\"series\",\"title\":\"In the Heat of the Night\",\"palette\":$world,\"in_library\":false}],\"note\":null}"
+    let (reply, sent) = trade(ask, [canned("search?q=heat", 200, body)])
+    assert sent[0].starts_with("GET /api/v1/search?q=heat")
+    send(mut s, [.Brain { reply }])
+    // The household's own copy stands for both.
+    assert [f.id.clone() for f in s.mix_hits()] == ["heat", "imdb:tt2"] && !s.mix.searching
+    send(mut s, [.AddShow { id: "heat" }])
+    let mix = s.channels[0].shows.clone()
+    assert mix.len() == 2 && mix[1].film && mix[1].seasons.is_empty() && s.mix.query.is_empty()
+    let .SaveChannel { channel, profile_id } = asked(mut s).find({ a => a is .SaveChannel { .. } }) ?? fail std.NotFound {} else { fail std.NotFound {} }
+    let (_, saved) = trade(.SaveChannel { profile_id, channel }, [])
+    assert saved[0].contains("\"series_id\":\"heat\",\"kind\":\"movie\"") && saved[0].contains("\"series_id\":\"s1\",\"kind\":\"series\"")
+    // What is in the mix isn't offered again, and a late answer to an older word is dropped.
+    send(mut s, [.MixType { text: "heat" }])
+    assert !s.mix_hits().any({ f => f.id == "heat" })
+    send(mut s, [.Brain { reply: .MixFound { films: [card("zzz")], note: "", gen: s.mix.gen - 1 } }])
+    assert s.mix.found.is_empty()
+    // A film has no seasons to choose.
+    let rows = page_of("channels").child("board").child("channel").child("below").child("mix")
+    let scene = laid(s, 1280.0, 1400.0)
+    assert scene.rect_of(rows).is_some()
+}
+
+test "a dossier puts its title in a channel, or in one of its own" {
+    for f in [FilmCard { title: "Heat", ..card("heat") }, FilmCard { title: "Rome", ..show("rome") }] {
+        let s = at_home([f.clone()])
+        s.brain = .Online
+        s.channels = [ChannelItem { id: "c1", name: "Late", shows: [ShowMix { series_id: "s1", title: "Show" }] }]
+        send(mut s, [.OpenFilm { id: f.id.clone() }])
+        s.outbox = []
+        let choices = dossier_id().child("channels")
+        assert laid(s, 1280.0, 800.0).rect_of(choices).is_none()
+        type_into(mut s, [char_key('c')])
+        let scene = laid(s, 1280.0, 800.0)
+        assert scene.rect_of(choices.index(0).child("to-0")).is_some() && scene.rect_of(choices.index(0).child("new")).is_some()
+        send(mut s, [.AddToChannel { ix: 0 }])
+        assert s.channels[0].shows.len() == 2 && s.channels[0].shows[1].film == !f.series && s.notice == "${f.title} is in Late." && !sheet(s)?.adding
+        // Twice is once.
+        send(mut s, [.AddToChannel { ix: 0 }, .AddToChannel { ix: 7 }])
+        assert s.channels[0].shows.len() == 2 && s.notice.contains("already")
+        send(mut s, [.AddToNewChannel])
+        assert s.channels.len() == 2 && s.channels[1].name == f.title && [m.series_id.clone() for m in s.channels[1].shows] == [f.id.clone()]
+    }
+}
+
+test "a channel plays a film as a film" {
+    let next = "{\"channel_id\":\"c1\",\"next\":{\"media_id\":\"heat\",\"kind\":\"movie\",\"episode_id\":null,\"series_title\":\"Heat\",\"episode\":{\"id\":\"heat\",\"season\":0,\"episode\":0,\"title\":\"Heat\",\"runtime_min\":170},\"repeated\":false},\"upcoming\":[]}"
+    let (reply, _) = trade(.Next { channel_id: "c1", gen: 4 }, [canned("channels/c1/next", 200, next)])
+    let .OnAir { on_air, .. } = reply else { fail std.NotFound {} }
+    assert on_air.film && on_air.episode().is_none() && on_air.code == "FILM" && on_air.name() == "Heat" && on_air.series_id == "heat"
+
+    let s = at_home([FilmCard { title: "Heat", ..card("heat") }])
+    s.brain = .Online
+    s.channels = [ChannelItem { id: "c1", name: "Late", shows: [ShowMix { series_id: "heat", title: "Heat", film: true }], tuning: 4 }]
+    s.tab = .Channels
+    send(mut s, [.Brain { reply }, .PlayOnAir { mini: false }])
+    let streams = asked(mut s).find({ a => a is .Streams { quick, .. } && quick }) ?? fail std.NotFound {}
+    assert streams is .Streams { media_id, episode_id, kind, .. } && media_id == "heat" && episode_id.is_none() && kind != "series"
+}
+
+test "the brain's own ids for what it had to look up take the place of the catalog's" {
+    let s = at_home([])
+    s.brain = .Online
+    let m: fn(str) -> ShowMix = { id => ShowMix { series_id: id.clone(), title: "T" } }
+    s.channels = [ChannelItem { id: "c1", name: "Late", shows: [m("s1"), m("imdb:tt1"), m("imdb:tt2")] }]
+    s.take_ids(ChannelItem { id: "c1", name: "Late", shows: [m("s1"), m("m7"), m("imdb:tt2")] })
+    assert [x.series_id.clone() for x in s.channels[0].shows] == ["s1", "m7", "imdb:tt2"]
+    s.take_ids(ChannelItem { id: "other", name: "", shows: [] })
+    assert s.channels[0].shows.len() == 3
+}

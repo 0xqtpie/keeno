@@ -240,9 +240,9 @@ priv fn live_on(ring: KeyRing, mut s: AppState, want: |AppState| -> bool) -> boo
     false
 }
 
-priv fn hears_from_feed(orders: std.sync.Channel<FeedEvent>, want: FeedEvent) -> bool needs { std.sys.Clock } {
+priv fn hears_from_feed(orders: std.sync.Channel<FromFeed>, want: FeedEvent) -> bool needs { std.sys.Clock } {
     for _i in 0..250 {
-        if orders.try_recv() is .Ok(e) && e == want { return true }
+        if orders.try_recv() is .Ok(h) && h.event == want { return true }
         std.sys.Clock.sleep(std.time.millis(20))
     }
     false
@@ -270,7 +270,7 @@ priv fn use_all(ring: KeyRing, base: str, profile_id: str) -> str needs { keeno.
 
 /// A Mac on the other side of the house, from its first look at the brain on.
 priv fn move_in(base: str, key_path: str, data_dir: str, state: keeno.brain.api.State) -> str needs {
-    http.SseHub, keeno.net.HttpsClient, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    http.SseHub, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
 } fails { std.sys.IoError } {
     for body in ["{\"name\":\"Ada\"}", "{\"name\":\"Bo\"}", "{\"name\":\"Us\",\"kind\":\"together\"}"] { if as_phone(base, "profiles", body) != 200 && as_phone(base, "profiles", body) != 201 { return "no household" } }
     let ring = KeyRing.open(key_path)
@@ -280,25 +280,28 @@ priv fn move_in(base: str, key_path: str, data_dir: str, state: keeno.brain.api.
     if use_all(ring, base, "x") != "home" { return "let in without a key" }
     let bell = open_bell()?
     defer std.sys.Net.close_quiet(move bell)
-    let brains = std.sync.Channel.unbounded<str>()
-    let orders = std.sync.Channel.unbounded<FeedEvent>()
+    let brains = std.sync.Channel.unbounded<FeedOf>()
+    let orders = std.sync.Channel.unbounded<FromFeed>()
+    let line = FeedLine.new()
     let result = ""
     scope {
         let quit = std.tasks.scope_token()
-        let reader = fork { follow(ring, brains, orders, bell, quit) }
-        let _ = brains.send(base.clone())
+        let reader = fork { follow(ring, brains, orders, bell, quit, line) }
+        let _ = brains.send(FeedOf { base: base.clone(), generation: 1 })
         result = pair_up(ring, base, key_path, mut s, brains, orders, data_dir, state)
         std.sync.Channel.close(brains)
         std.tasks.CancelToken.cancel(quit)
+        line.hang_up()
         let _ = (move reader).join()
     }
     std.sync.Channel.release(move brains)
     std.sync.Channel.release(move orders)
+    FeedLine.close(move line)
     result
 }
 
 priv fn pair_up(
-    ring: KeyRing, base: str, key_path: str, mut s: AppState, brains: std.sync.Channel<str>, orders: std.sync.Channel<FeedEvent>, data_dir: str, state: keeno.brain.api.State
+    ring: KeyRing, base: str, key_path: str, mut s: AppState, brains: std.sync.Channel<FeedOf>, orders: std.sync.Channel<FromFeed>, data_dir: str, state: keeno.brain.api.State
 ) -> str needs { http.SseHub, keeno.net.HttpsClient, keeno.player.Mpv, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     if !hears_from_feed(orders, .ShutOut) { return "the feed isn't shut" }
     if !live_on(ring, mut s, { s => s.enrol is .Some(e) && e.step is .Waiting }) { return "no code" }
@@ -307,7 +310,7 @@ priv fn pair_up(
     if !live_on(ring, mut s, { s => s.brain is .Online && s.homes.any({ h => h.loaded }) }) { return "not let in" }
     if s.enrol.is_some() || s.people[0].name != "Ada" { return "not at home" }
     if (try mode_of(key_path)).ok() != .Some(0o600) { return "others can read the key" }
-    let _ = brains.send(base.clone())
+    let _ = brains.send(FeedOf { base: base.clone(), generation: 2 })
     if !hears_from_feed(orders, .LibraryChanged) { return "the feed is still shut" }
     let used = use_all(ring, base, s.people[0].id)
     if used != "ok" { return "refused: $used" }
@@ -356,7 +359,7 @@ test "a Mac elsewhere in the house shows a code, is let in, and then sees, hears
 }
 
 priv fn visited(config: keeno.brain.api.Config, state: keeno.brain.api.State, key_path: str) -> str needs {
-    http.SseHub, keeno.net.HttpsClient, keeno.player.Mpv, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks
+    http.SseHub, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.player.Mpv, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks
 } {
     let result = "no port"
     let ports = std.sync.Channel.unbounded<u16>()

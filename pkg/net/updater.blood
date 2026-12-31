@@ -1,0 +1,196 @@
+/// What Keeno's updater needs to know before it touches the app: what the newest release is, whether it
+/// is newer than this one, and whether a downloaded archive is really it.
+///
+/// `latest.json` comes from `.github/workflows/release-mac.yml`. Its signature is over the bytes of the
+/// archive itself, as `openssl pkeyutl -sign -rawin -inkey KEY -in Keeno-macos-arm64.zip` makes it.
+/// The rest of `latest.json` isn't signed: whoever can change it can offer an older release that we did
+/// sign under a new number. So compare the version inside the unpacked app with [[Manifest.version]].
+namespace keeno.net.updater
+
+/// `latest.json`, checked for what the updater relies on.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Manifest {
+    /// Such as `0.2.0`.
+    pub version: str
+    pub tag: str
+    /// The full SHA of the commit it was built from.
+    pub commit: str
+    /// ISO 8601, in UTC.
+    pub built_at: str
+    /// The oldest macOS it runs on, such as `15.0`.
+    pub min_macos: str
+    /// The archive's file name, never a path. It is next to `latest.json`.
+    pub asset: str
+    /// Of the archive, in lower-case hex.
+    pub sha256: str
+    pub size_bytes: u64
+    /// Of the archive's bytes, in base64 or hex. Releases from before Keeno signed them have none.
+    pub signature_ed25519: Option<str> = .None
+}
+
+/// Why there is no update to install. Nothing that fails may be unpacked, let alone run.
+@derive(Copy, std.Eq, std.Show)
+pub enum Error {
+    /// The feed didn't answer.
+    Offline { why: keeno.net.HttpsError }
+    /// The feed answered with this status. A private repository without a token says 404.
+    Refused { status: u16 }
+    /// The feed isn't a `latest.json` to rely on.
+    Malformed
+    /// Not a 32-byte Ed25519 public key.
+    BadKey
+    /// The archive is longer or shorter than announced.
+    WrongSize
+    /// The archive isn't the one announced.
+    WrongChecksum
+    /// The release has no signature.
+    Unsigned
+    /// The signature is not the key owner's, or not for this archive.
+    BadSignature
+}
+
+/// `latest.json` is a few hundred bytes. More than this is something else.
+priv const MAX_FEED_BYTES: u64 = 65_536
+
+/// Fetches and reads `latest.json`. `auth_token` goes out as a bearer token, and not to another origin
+/// if the feed redirects there. That works for a file on the web, a brain at home, and an asset of a
+/// private GitHub repository by its address in the API.
+pub fn fetch_latest_manifest(url: str, auth_token: Option<std.Redacted<str>>) -> Manifest needs { keeno.net.HttpsClient } fails { Error } {
+    // For anything else GitHub's API describes the asset instead of sending it.
+    let headers: Vec<keeno.net.Header> = [keeno.net.Header { name: "Accept", value: std.Redacted.new("application/octet-stream") }]
+    if auth_token is .Some(token) {
+        headers.push(keeno.net.Header { name: "Authorization", value: std.Redacted.new("Bearer ${std.Redacted.expose(token)}") })
+    }
+    let req = keeno.net.Request { headers, max_bytes: MAX_FEED_BYTES, ..keeno.net.Request.get(url) }
+    let res = match try keeno.net.HttpsClient.send(req) {
+        .Ok(answer) => answer
+        .Err(why) => fail .Offline { why }
+    }
+    if res.status != 200 { fail .Refused { status: res.status } }
+    parse_manifest(res.body)?
+}
+
+/// Reads `latest.json`. Fails `Error.Malformed` unless every field can be relied on.
+pub fn parse_manifest(json: [u8]) -> Manifest fails { Error } {
+    let text = std.text.from_utf8_slice(json) catch { std.Malformed { .. } => fail .Malformed }
+    let m = std.json.decode<Manifest>(text) catch { std.json.Bad { .. } => fail .Malformed }
+    let digest = decode_exact(m.sha256, 32) ?? fail .Malformed
+    let fits = Version.parse(m.version).is_some() && Version.parse(m.min_macos).is_some()
+        && is_commit(m.commit) && is_file_name(m.asset) && m.size_bytes > 0
+    if !fits { fail .Malformed }
+    Manifest { sha256: std.enc.hex_str(digest), commit: std.text.lower(m.commit), ..m }
+}
+
+/// Whether `feed` is worth installing over the app of version `current_ver` built from
+/// `current_commit`: a higher version, or the same version from another commit, as the rolling
+/// `latest` release has. A short SHA will do.
+///
+/// An older version never is. Nor is the same one for an app that doesn't know its commit, as one built
+/// by hand, and nothing is for an app whose version makes no sense.
+pub fn is_newer(current_ver: str, current_commit: str, feed: Manifest) -> bool {
+    let (.Some(mine), .Some(theirs)) = (Version.parse(current_ver), Version.parse(feed.version)) else { return false }
+    match theirs.compare(mine) {
+        .Greater => true
+        .Less => false
+        .Equal => is_commit(current_commit) && !std.text.lower(feed.commit).starts_with(std.text.lower(current_commit))
+    }
+}
+
+/// Whether the release runs on this macOS, such as `15.3.1`. False if that can't be told.
+pub fn Manifest.runs_on(m: Manifest, macos: str) -> bool {
+    let (.Some(have), .Some(need)) = (Version.parse(macos), Version.parse(m.min_macos)) else { return false }
+    !(have.compare(need) is .Less)
+}
+
+// ---- Versions ----
+
+/// A semantic version. Missing numbers are 0, and what follows a `+` is ignored.
+priv struct Version { priv numbers: Vec<u64>, priv pre: Vec<str> }
+
+priv fn Version.parse(text: str) -> Option<Version> {
+    if text.is_empty() || text.len() > 64 { return .None }
+    let rest = if text.starts_with("v") { text[1..text.len()].clone() } else { text.clone() }
+    if (try rest.find("+")) is .Ok(plus) { rest = rest[..plus].clone() }
+    let pre: Vec<str> = []
+    if (try rest.find("-")) is .Ok(dash) {
+        pre = rest[dash + 1..rest.len()].clone().split(".")
+        rest = rest[..dash].clone()
+        for part in pre { if part.is_empty() { return .None } }
+    }
+    let numbers: Vec<u64> = []
+    for part in rest.split(".") { numbers.push(number_of(part)?) }
+    if numbers.len() > 3 { return .None }
+    while numbers.len() < 3 { numbers.push(0) }
+    .Some(Version { numbers, pre })
+}
+
+/// Digits only, and few enough not to overflow.
+priv fn number_of(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 9 || !std.bytes.of_str(text).all({ b => std.text.is_ascii_digit(b) }) { return .None }
+    .Some(std.num.parse_u64(text) ?? return .None)
+}
+
+/// As semver.org has it: `1.0.0-rc.2` is before `1.0.0-rc.10`, and both are before `1.0.0`.
+priv fn Version.compare(a: Version, b: Version) -> Ordering {
+    for i in 0..3 {
+        let step = a.numbers[i].cmp(b.numbers[i])
+        if !(step is .Equal) { return step }
+    }
+    if a.pre.is_empty() || b.pre.is_empty() { return b.pre.len().cmp(a.pre.len()) }
+    for i in 0..std.num.min(a.pre.len(), b.pre.len()) {
+        let step = match (number_of(a.pre[i]), number_of(b.pre[i])) {
+            (.Some(x), .Some(y)) => x.cmp(y)
+            (.Some(_), .None) => Ordering.Less
+            (.None, .Some(_)) => Ordering.Greater
+            (.None, .None) => a.pre[i].cmp(b.pre[i])
+        }
+        if !(step is .Equal) { return step }
+    }
+    a.pre.len().cmp(b.pre.len())
+}
+
+/// A commit's SHA, or enough of it.
+priv fn is_commit(text: str) -> bool { text.len() >= 7 && text.len() <= 64 && std.bytes.of_str(text).all({ b => std.enc.hex_nibble(b).is_some() }) }
+
+/// A plain name that stays in the folder it is put in.
+priv fn is_file_name(text: str) -> bool {
+    !text.is_empty() && text.len() <= 128 && !text.starts_with(".") && std.bytes.of_str(text).all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' })
+}
+
+// ---- Is it ours? ----
+
+/// The public half of the key that signs releases.
+@derive(std.Eq, std.Show)
+pub struct PublicKey { priv bytes: Vec<u8> }
+
+/// Reads a 32-byte Ed25519 public key in base64 or hex.
+pub fn PublicKey.parse(text: str) -> PublicKey fails { Error } {
+    PublicKey { bytes: decode_exact(text, 32) ?? fail .BadKey }
+}
+
+/// Succeeds only if `archive` has the announced length and SHA-256 and `key` signed it. Call it before
+/// unpacking; there is no way to skip the signature.
+pub fn verify_archive(m: Manifest, archive: [u8], key: PublicKey) needs { keeno.net.Verifier } fails { Error } {
+    if archive.len() != m.size_bytes { fail .WrongSize }
+    let digest: Vec<u8> = Vec.filled(32, 0)
+    let is_hashed = keeno.net.Verifier.sha256(archive, mut digest) == 1
+    let want = decode_exact(m.sha256, 32) ?? fail .Malformed
+    if !is_hashed || digest != want { fail .WrongChecksum }
+    let .Some(text) = m.signature_ed25519 else { fail .Unsigned }
+    let signature = decode_exact(text, 64) ?? fail .BadSignature
+    if !is_signed_by(key, archive, signature) { fail .BadSignature }
+}
+
+/// Whether `signature` is the 64-byte Ed25519 signature of exactly `message` by the owner of `key`.
+pub fn is_signed_by(key: PublicKey, message: [u8], signature: [u8]) -> bool needs { keeno.net.Verifier } {
+    keeno.net.Verifier.ed25519(key.bytes, message, signature) == 1
+}
+
+/// `text` as exactly `len` bytes: hex if it is as long as that would be, else base64.
+priv fn decode_exact(text: str, len: u64) -> Option<Vec<u8>> {
+    let word = text.trim().clone()
+    let bytes = if word.len() == len * 2 { std.enc.hex_decode_vec(word) ?? return .None } else {
+        std.enc.base64_decode_vec(std.bytes.of_str(word), .Standard) ?? return .None
+    }
+    if bytes.len() == len { .Some(bytes) } else { .None }
+}

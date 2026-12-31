@@ -5,7 +5,8 @@
 #   Contents/MacOS/Keeno           launcher: starts keeno-brain if none answers, then the app
 #   Contents/MacOS/keeno-mac-bin   the app (keeno.mac)
 #   Contents/Helpers/keeno-brain   the server (keeno.brain)
-#   Contents/Helpers/ffmpeg        for Watch Here            } only with
+#   Contents/Helpers/ffmpeg        for Watch Here            }
+#   Contents/Helpers/ffprobe       finds its subtitles       } only with
 #   Contents/Frameworks/*.dylib    libmpv and what it needs  } --bundle-libs
 #   Contents/Resources/Keeno.icns  drawn by this script
 #
@@ -19,13 +20,16 @@ usage() {
 usage: scripts/build-app.sh [options]
 
   --out DIR            where Keeno.app goes (default: out/ in this repository)
-  --bundle-libs        put libmpv, ffmpeg and their libraries in the app, so that it runs on a Mac
-                       without Homebrew (default)
+  --bundle-libs        put libmpv, ffmpeg, ffprobe and their libraries in the app, so that it runs
+                       on a Mac without Homebrew (default)
   --link-homebrew      use Homebrew's mpv and ffmpeg where they are: a small app for this Mac, or
                        for the Homebrew cask, which installs both
   --use-existing-out   package keeno-brain and keeno-mac as they are, and build nothing
   --bin-dir DIR        where those two are (default: out/ in this repository)
   -h, --help           show this help
+
+The app and its keeno-brain say which commit they were built from: $KEENO_BUILD_COMMIT, or else the
+one checked out here.
 
 The app is signed ad hoc, not notarized. A bundled app needs the macOS version that Homebrew built
 its libraries for, which is the one on this Mac. It also contains GPL software (mpv, ffmpeg, x264,
@@ -96,6 +100,15 @@ done
 version=$(sed -n 's/^ *version: "\([0-9][0-9.]*\)".*/\1/p' "$repo/pkg/mac/package.blood" | head -n 1)
 [ -n "$version" ] || die "pkg/mac/package.blood has no version"
 
+# The commit goes into the launcher and Info.plist as it is, so it has to be a plain word.
+commit=${KEENO_BUILD_COMMIT:-}
+if [ -z "$commit" ] && [ "$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null)" = "$repo" ]; then
+  commit=$(git -C "$repo" rev-parse --short HEAD 2>/dev/null) || commit=""
+fi
+commit=${commit:-unknown}
+case "$commit" in *[!A-Za-z0-9._-]*) die "KEENO_BUILD_COMMIT should be a commit, but it is: $commit" ;; esac
+[ "${#commit}" -le 64 ] || die "KEENO_BUILD_COMMIT is longer than any commit"
+
 app="$work/Keeno.app"
 contents="$app/Contents"
 mkdir -p "$contents/MacOS" "$contents/Helpers" "$contents/Resources"
@@ -131,6 +144,8 @@ cat >"$contents/Info.plist" <<EOF
     <string>$version</string>
     <key>CFBundleVersion</key>
     <string>$version</string>
+    <key>KeenoBuildCommit</key>
+    <string>$commit</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.entertainment</string>
     <key>LSArchitecturePriority</key>
@@ -187,7 +202,12 @@ while [ -L "$self" ]; do
 done
 contents=$(CDPATH='' cd -- "$(dirname "$self")/.." && pwd -P) || exit 1
 
-# keeno-brain looks for ffmpeg in Homebrew, then on $PATH. An app opened from the Finder has a short one.
+# What both programs were built from. Whatever opened Keeno may have another one's in its environment.
+KEENO_BUILD_COMMIT='@KEENO_BUILD_COMMIT@'
+export KEENO_BUILD_COMMIT
+
+# keeno-brain looks for ffmpeg and ffprobe in Homebrew, beside itself, and then on $PATH. An app opened from the
+# Finder has a short one.
 PATH="${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}:$contents/Helpers"
 export PATH
 
@@ -244,6 +264,7 @@ fi
 
 exec "$contents/MacOS/keeno-mac-bin" "$@"
 LAUNCHER
+sed -i '' "s/@KEENO_BUILD_COMMIT@/$commit/" "$contents/MacOS/Keeno"
 chmod 755 "$contents/MacOS/Keeno" "$contents/MacOS/keeno-mac-bin" "$contents/Helpers/keeno-brain"
 sh -n "$contents/MacOS/Keeno" || die "the launcher is malformed"
 
@@ -450,16 +471,18 @@ bring() {
 
 if [ "$bundle_libs" = 1 ]; then
   say "Bundling libmpv, ffmpeg and their libraries"
-  for file in "$homebrew/bin/ffmpeg" "$homebrew/lib/libMoltenVK.dylib"; do
+  for file in "$homebrew/bin/ffmpeg" "$homebrew/bin/ffprobe" "$homebrew/lib/libMoltenVK.dylib"; do
     [ -f "$file" ] || die "$file is missing. Run: brew install mpv ffmpeg molten-vk"
   done
   mkdir "$contents/Frameworks" "$work/edits"
   : >"$work/queue"
-  cp -X "$homebrew/bin/ffmpeg" "$contents/Helpers/ffmpeg"
-  chmod 755 "$contents/Helpers/ffmpeg"
+  for name in ffmpeg ffprobe; do
+    cp -X "$homebrew/bin/$name" "$contents/Helpers/$name"
+    chmod 755 "$contents/Helpers/$name"
+  done
   adopt "$contents/MacOS/keeno-mac-bin" "$bin_dir/keeno-mac"
   adopt "$contents/Helpers/keeno-brain" "$bin_dir/keeno-brain"
-  adopt "$contents/Helpers/ffmpeg" "$(realpath "$homebrew/bin/ffmpeg")"
+  for name in ffmpeg ffprobe; do adopt "$contents/Helpers/$name" "$(realpath "$homebrew/bin/$name")"; done
 
   # mpv draws with Vulkan, whose loader finds its Metal driver through this file. See the launcher.
   bring "$(realpath "$homebrew/lib/libMoltenVK.dylib")" libMoltenVK.dylib
@@ -526,7 +549,7 @@ if [ -e "$target" ] || [ -L "$target" ]; then
 fi
 mv -- "$app" "$target"
 
-say "Built $target ($version, $(du -sh "$target" | awk '{ print $1 }'))"
+say "Built $target ($version, commit $commit, $(du -sh "$target" | awk '{ print $1 }'))"
 if [ "$newest" -gt 15 ]; then
   echo "note: its libraries were built for macOS $newest. On an older one it may not open."
 fi

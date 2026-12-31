@@ -26,6 +26,9 @@ usage: deploy/install-launchd.sh [options]
 
 Set TMDB_BEARER_TOKEN in the environment to store a TMDb read access token in the agent, which
 only you can read. Without it, the token of an agent installed earlier is kept.
+
+The agent also tells keeno-brain which commit it was built from: $KEENO_BUILD_COMMIT, or else that of
+the Keeno.app it is in, or the one checked out here for a keeno-brain in this repository.
 USAGE
 }
 
@@ -133,6 +136,23 @@ if [ "$found" = 1 ]; then
   esac
 fi
 
+# Only for show in /api/v1/health, so nothing fails without it.
+commit=${KEENO_BUILD_COMMIT:-}
+if [ -z "$commit" ]; then
+  real=$(realpath "$bin" 2>/dev/null) || real=$bin
+  case "$real" in
+    */Contents/Helpers/keeno-brain)
+      commit=$(plutil -extract KeenoBuildCommit raw -o - "${real%/Helpers/keeno-brain}/Info.plist" 2>/dev/null) || commit=""
+      ;;
+    "$repo"/*)
+      if [ "$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null)" = "$repo" ]; then
+        commit=$(git -C "$repo" rev-parse --short HEAD 2>/dev/null) || commit=""
+      fi
+      ;;
+  esac
+fi
+case "$commit" in "" | *[!A-Za-z0-9._-]*) commit=unknown ;; esac
+
 token=${TMDB_BEARER_TOKEN:-}
 if [ -z "$token" ] && [ -f "$target" ]; then
   token=$(plutil -extract EnvironmentVariables.TMDB_BEARER_TOKEN raw -o - "$target" 2>/dev/null) || token=""
@@ -150,7 +170,7 @@ if [ "$dry_run" = 1 ] && [ -n "$token" ]; then token="(hidden)"; fi
 # Values go through the environment, because a process's arguments are visible to every user.
 render() {
   R_BIN=$bin R_DATA=$data_dir R_HOME=$HOME R_HOST=$host R_PORT=$port R_CACHE=$cache_gb \
-    R_USE_CACHE=$use_cache R_TOKEN=$token awk '
+    R_USE_CACHE=$use_cache R_COMMIT=$commit R_TOKEN=$token awk '
     function xml(s) { gsub(/&/, "\\&amp;", s); gsub(/</, "\\&lt;", s); gsub(/>/, "\\&gt;", s); return s }
     function fill(line, name, value,   at) {
       at = index(line, name)
@@ -158,10 +178,12 @@ render() {
     }
     # Comments are for readers of the template.
     /^[ \t]*<!-- __KEENO_ENVIRONMENT__ -->$/ {
+      print "    <key>EnvironmentVariables</key>\n    <dict>\n        <key>KEENO_BUILD_COMMIT</key>"
+      print "        <string>" xml(ENVIRON["R_COMMIT"]) "</string>"
       if (ENVIRON["R_TOKEN"] != "") {
-        print "    <key>EnvironmentVariables</key>\n    <dict>\n        <key>TMDB_BEARER_TOKEN</key>"
-        print "        <string>" xml(ENVIRON["R_TOKEN"]) "</string>\n    </dict>"
+        print "        <key>TMDB_BEARER_TOKEN</key>\n        <string>" xml(ENVIRON["R_TOKEN"]) "</string>"
       }
+      print "    </dict>"
       next
     }
     /<!--/ { comment = 1 }
@@ -201,7 +223,8 @@ Start it now, and at every login:
 Stop it, and don't start it at login. Do this before loading a changed agent:
   launchctl bootout gui/$(id -u)/$label
 
-Restart it, after building a new keeno-brain:
+Restart it, after building a new keeno-brain. Its health page names the old commit until you run
+this installer again:
   launchctl kickstart -k gui/$(id -u)/$label
 
 Check on it:
