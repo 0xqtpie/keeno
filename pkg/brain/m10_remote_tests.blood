@@ -1,0 +1,173 @@
+/// What `/remote` needs from the daemon: a feed that tells players from phones, going to a place in the film,
+/// and Match Night with series, genres and answers taken back.
+namespace keeno.brain.api
+
+/// Asks for the feed the way one client does, with the end of its address and its headers.
+priv fn tune_in(fd: std.os.Fd, query: str, headers: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Net.send(fd, "GET /api/v1/events$query HTTP/1.1\r\nHost: localhost\r\n$headers\r\n")?
+}
+
+/// Waits until this many listen, as a connection is noticed as gone only a moment later.
+priv fn count_up_to(players: u64, remotes: u64) -> bool needs { http.SseHub, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < deadline {
+        if http.SseHub.subscriber_count(keeno.brain.sse.TOPIC) == players && http.SseHub.subscriber_count(keeno.brain.sse.REMOTES) == remotes { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+/// A Mac, a phone, and clients that don't say what they are. Returns the first thing that went wrong.
+priv fn tell_apart(port: u16) -> str needs { http.SseHub, std.sys.Clock, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+    let throw_it = "/api/v1/remote/throw"
+    let phone = connect(port)?
+    defer std.sys.Net.close_quiet(move phone)
+    tune_in(phone, "?role=remote", "")?
+    let seen = std.bytes.Bytes.new()
+    if !wait_for(phone, mut seen, "event: beat\ndata: {\"players\":0}")? { return "the phone wasn't told that no player is there" }
+    let alone = ask(port, "POST", throw_it, "{\"action\":\"pause\"}")
+    if !alone.contains("\"listeners\":0,\"player_listeners\":0") { return "a phone was counted as a player: $alone" }
+    {
+        let mac = connect(port)?
+        defer std.sys.Net.close_quiet(move mac)
+        tune_in(mac, "?role=player", "User-Agent: Mozilla/5.0\r\n")?
+        let older = connect(port)?
+        defer std.sys.Net.close_quiet(move older)
+        tune_in(older, "", "User-Agent: keeno-mac\r\n")?
+        let page = connect(port)?
+        defer std.sys.Net.close_quiet(move page)
+        tune_in(page, "", "User-Agent: Mozilla/5.0 (iPhone)\r\n")?
+        let other = connect(port)?
+        defer std.sys.Net.close_quiet(move other)
+        tune_in(other, "?role=toaster", "")?
+        if !count_up_to(2, 3) { return "miscounted" }
+        let sent = ask(port, "POST", throw_it, "{\"action\":\"seek_to\",\"value\":3725.9}")
+        if !sent.contains("\"command\":\"seek\",\"listeners\":5,\"player_listeners\":2") { return "wrong counts: $sent" }
+        let heard = std.bytes.Bytes.new()
+        if !wait_for(mac, mut heard, "\"seek_to_sec\":3725")? { return "the Mac didn't hear" }
+        if !wait_for(phone, mut seen, "\"seek_to_sec\":3725")? { return "the phone didn't hear" }
+        if !std.bytes.to_str(heard.view_of())?.contains("event: beat\ndata: {}\n") { return "a player's beat changed" }
+        // What was ordered while nobody was there would have come first.
+        if std.bytes.to_str(seen.view_of())?.contains("\"command\":\"pause\"") { return "the phone heard an order that reached nobody" }
+        if !wait_for(phone, mut seen, "data: {\"players\":2}")? { return "the phone wasn't told of the players" }
+    }
+    if !count_up_to(0, 1) { return "still counted" }
+    if !ask(port, "POST", throw_it, "{\"action\":\"next\"}").contains("\"player_listeners\":0") { return "a Mac that is gone was counted" }
+    "ok"
+}
+
+test "orders count the Macs that listen, and no phone is one of them" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m10")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let signals = std.sys.Signals.open([])?
+        defer { signals.close() ?? () }
+        let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
+        let port = bound.port()
+        let outcome: str = scope {
+            let token = std.tasks.scope_token()
+            let client = fork {
+                let result = tell_apart(port) catch {
+                    std.sys.IoError { kind, .. } => "the connection failed: $kind"
+                    std.Malformed { .. } => "the server sent something other than text"
+                }
+                std.tasks.CancelToken.cancel(token)
+                result
+            }
+            let _ = try (move bound).serve(Config { beat_ns: 200_000_000, ..config_for(temp.path()) }, signals)
+            match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => "the client task died" }
+        }
+        assert outcome == "ok"
+    }
+}
+
+test "a phone goes to a place in the film, and nowhere else" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m10")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let throw_it = "/api/v1/remote/throw"
+                for (given, place) in [("0", 0i64), ("3725", 3_725), ("1000000", 1_000_000)] {
+                    let res = post(server, throw_it, "{\"action\":\"seek_to\",\"value\":$given}").json<ThrowReply>()?
+                    assert res.command == "seek" && res.player_listeners == 1
+                    let heard = events()
+                    assert heard.len() == 1 && heard[0].contains("\"seek_to_sec\":$place") && heard[0].contains("\"seek_by_sec\":null")
+                }
+                for bad_value in ["-1", "1000001", "1e300", "\"60\"", "null", "[]"] { assert is_error(post(server, throw_it, "{\"action\":\"seek_to\",\"value\":$bad_value}"), 400) }
+                assert is_error(post(server, throw_it, "{\"action\":\"seek_to\"}"), 400) && events().is_empty()
+                // An order without a place looks as it always did.
+                assert post(server, throw_it, "{\"action\":\"seek\",\"value\":-10}").status == 200 && !events()[0].contains("seek_to_sec")
+            }
+        }
+    }
+}
+
+test "Match Night deals films, series or both, by genre" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m10")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        {
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            store.upsert_media(keeno.store.MediaItem { kind: .Series, genres_json: "[\"Comedy\"]", ..film("fawlty", "Fawlty Towers") })?
+        }
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let rooms = "/api/v1/match/rooms"
+                let cases = [
+                    ("{}", "heat movie,mood movie"), ("{\"kind\":\"movie\"}", "heat movie,mood movie"), ("{\"kind\":\"series\"}", "fawlty series,seinfeld series")
+                    ("{\"kind\":\"both\"}", "fawlty series,heat movie,mood movie,seinfeld series"), ("{\"kind\":\"both\",\"genre\":\"crime\"}", "heat movie,mood movie,seinfeld series")
+                    ("{\"kind\":\"series\",\"genre\":\"Comedy\"}", "fawlty series")
+                    // The length of an evening goes for films only.
+                    ("{\"kind\":\"both\",\"max_runtime_min\":120}", "fawlty series,mood movie,seinfeld series")
+                ]
+                for (body, dealt) in cases {
+                    let made = [ "${c.media_id} ${c.kind}" for c in post(server, rooms, body).json<RoomMade>()?.candidates]
+                    made.sort_unstable()
+                    assert std.text.join(made, ",") == dealt
+                }
+                assert is_error(post(server, rooms, "{\"kind\":\"anime\"}"), 400) && is_error(post(server, rooms, "{\"kind\":\"movie\",\"genre\":\"Comedy\"}"), 422)
+            }
+        }
+    }
+}
+
+priv fn vote(server: http.TestServer, room: str, who: str, id: str, word: str) -> http.TestRes needs { http.Exchange } {
+    post(server, "/api/v1/match/$room/swipe", "{\"participant_id\":\"$who\",\"media_id\":\"$id\",\"vote\":\"$word\"}")
+}
+
+/// How many titles each phone in the room has answered.
+priv fn swiped(server: http.TestServer, room: str) -> Vec<u64> needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    [p.swiped for p in server.get("/api/v1/match/$room").json<keeno.brain.matchmaker.RoomView>()?.participants]
+}
+
+test "an answer that is taken back counts for nothing, until there is a match" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m10")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let room = post(server, "/api/v1/match/rooms", "{}").json<RoomMade>()?.room_id
+                // Never given, so there is nothing to take back, and nobody has joined.
+                assert !vote(server, room, "a", "heat", "undo").json<SwipeReply>()?.matched && swiped(server, room)?.is_empty()
+                assert !vote(server, room, "a", "heat", "yes").json<SwipeReply>()?.matched && !vote(server, room, "a", "mood", "no").json<SwipeReply>()?.matched && swiped(server, room)? == [2]
+                assert !vote(server, room, "a", "heat", "undo").json<SwipeReply>()?.matched && !vote(server, room, "a", "heat", "undo").json<SwipeReply>()?.matched && swiped(server, room)? == [1]
+                assert !vote(server, room, "b", "heat", "yes").json<SwipeReply>()?.matched
+                // Changed their mind.
+                assert !vote(server, room, "a", "mood", "undo").json<SwipeReply>()?.matched && !vote(server, room, "a", "mood", "yes").json<SwipeReply>()?.matched
+                assert vote(server, room, "a", "heat", "yes").json<SwipeReply>()?.title == Option.Some("Heat")
+                assert vote(server, room, "a", "heat", "undo").json<SwipeReply>()?.matched
+                assert is_error(vote(server, room, "a", "ran", "undo"), 400) && is_error(post(server, "/api/v1/match/NOROOM/swipe", "{\"participant_id\":\"a\",\"media_id\":\"heat\",\"vote\":\"undo\"}"), 404)
+            }
+        }
+    }
+}

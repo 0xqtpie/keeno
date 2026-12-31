@@ -2,13 +2,24 @@
 /// play without the internet. The oldest copies make room for new ones; pinned ones, and those being
 /// watched, stay.
 ///
-/// A copy is two files in `{data_dir}/cache`: `{id}.media`, and `{id}.json` with what a player wants
-/// to know about it. The store has the rest. Copies are made one after another on a thread of their
+/// A copy is two files in `{data_dir}/cache`, or in the folder chosen instead: `{id}.media`, and `{id}.json`
+/// with what a player wants to know about it. For one that is elsewhere, `{data_dir}/cache/{id}.at` says where. The store has the rest, and what was chosen in Setup. Copies are made one after another on a thread of their
 /// own. Whatever goes wrong here only costs the copy: the film still streams from where it was.
 namespace keeno.brain.ssd_cache
 
 /// What `--cache-gb` starts out as.
 pub const DEFAULT_GB: u64 = 100
+
+/// A petabyte, far from where a number of bytes would overflow.
+pub const MAX_GB: u64 = 1_000_000
+
+/// What the store calls the folder and the gigabytes that were chosen in Setup. They hold against the command
+/// line, since `launchd` starts the daemon with the same flags again after every restart.
+pub const FOLDER_KEY: str = "cache_dir"
+pub const GB_KEY: str = "cache_gb"
+
+/// The folder that `--cache-dir` names, for as long as the daemon is started with it.
+pub const START_FOLDER_KEY: str = "cache_dir_flag"
 
 /// Copies waiting to be made. More are refused.
 priv const MAX_WAITING: u64 = 32
@@ -184,7 +195,48 @@ priv fn Copier.is_cancelled(copier: Copier, id: str) -> bool { copier.board.with
 
 // ---------------------------------------------------------------- files
 
+/// Where copies go unless another folder was chosen.
 pub fn folder(data_dir: str) -> str { std.path.join(data_dir, "cache") }
+
+/// Where new copies go now.
+pub fn folder_in_use(mut store: keeno.store.Store, data_dir: str) -> str needs { std.sys.Fs } fails { keeno.store.Error } {
+    for key in [FOLDER_KEY, START_FOLDER_KEY] {
+        if store.get_setting(key)? is .Some(kept) && checked_folder(kept.expose()) is .Some(dir) { return dir }
+    }
+    folder(data_dir)
+}
+
+/// How many bytes the copies may take now: what was chosen in Setup, or else what the daemon was `started_with`.
+pub fn quota_in_use(mut store: keeno.store.Store, started_with: u64) -> u64 needs { std.sys.Fs } fails { keeno.store.Error } {
+    let kept = store.get_setting(GB_KEY)? ?? return started_with
+    let gb = std.num.parse_u64(kept.expose()) ?? return started_with
+    std.num.min(gb, MAX_GB) * 1_000_000_000
+}
+
+/// `given` as a folder that copies may go to, or `.None`. Only a full path that doesn't climb out of what it
+/// names will do.
+pub fn checked_folder(given: str) -> Option<str> {
+    let path = given.trim()
+    if !path.starts_with("/") || path.len() > MAX_PATH || path.split("/").any({ part => part == ".." }) { return .None }
+    if std.bytes.of_str(path).any({ b => b < 32 || b == 127 }) { return .None }
+    let plain = std.path.normalize(path)
+    if plain == "/" { .None } else { .Some(plain) }
+}
+
+/// Longest path accepted. macOS takes 1,023 bytes, and a copy's name needs some of them.
+priv const MAX_PATH: u64 = 900
+
+/// Whether copies can go to `dir`, which is made if only its last part is missing: more than that, and a drive
+/// is probably not plugged in.
+pub fn can_write_to(dir: str) -> bool needs { std.sys.Fs } {
+    let probe = std.path.join(dir, ".keeno-can-write")
+    let outcome = try {
+        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+        std.sys.Fs.write_atomic(probe, b"keeno")?
+        std.sys.Fs.remove(probe)?
+    }
+    outcome is .Ok(_)
+}
 
 /// Whether `id` is one of ours: 32 hexadecimal digits. Nothing else ever becomes a path.
 pub fn is_cache_id(id: str) -> bool { id.len() == 32 && std.bytes.of_str(id).all({ b => std.text.is_ascii_hexdigit(b) }) }
@@ -192,45 +244,104 @@ pub fn is_cache_id(id: str) -> bool { id.len() == 32 && std.bytes.of_str(id).all
 /// The copy's file, or `.None` if it isn't there.
 pub fn media_path(data_dir: str, id: str) -> Option<str> needs { std.sys.Fs } {
     if !is_cache_id(id) { return .None }
-    let path = file_of(data_dir, id, "media")
-    let found = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
-    if found.kind == .File { .Some(path) } else { .None }
+    let usual = file_of(data_dir, id, "media")
+    if is_file(usual) { return .Some(usual) }
+    let note = std.sys.Fs.read_text(file_of(data_dir, id, "at")) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let elsewhere = file_in(checked_folder(note) ?? return .None, id, "media")
+    if is_file(elsewhere) { .Some(elsewhere) } else { .None }
 }
 
-priv fn file_of(data_dir: str, id: str, ending: str) -> str { std.path.join(folder(data_dir), "$id.$ending") }
+/// Notes that the copy called `id` is in `dir`, unless that is the usual folder.
+priv fn note_place(data_dir: str, dir: str, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir != folder(data_dir) { std.sys.Fs.write(file_of(data_dir, id, "at"), std.bytes.of_str(dir))? }
+}
+
+/// [[media_path]] of an entry that has been read already.
+pub fn path_of(data_dir: str, entry: keeno.store.CacheEntry) -> Option<str> needs { std.sys.Fs } {
+    let path = place_of(data_dir, entry)
+    if is_cache_id(entry.id) && is_file(path) { .Some(path) } else { .None }
+}
+
+/// Where a copy belongs: in the usual folder, or else in the one that was in use when it was made. A copy stays
+/// there when another folder is chosen.
+priv fn place_of(data_dir: str, entry: keeno.store.CacheEntry) -> str needs { std.sys.Fs } {
+    let usual = file_of(data_dir, entry.id, "media")
+    let is_elsewhere = entry.file_path.starts_with("/") && entry.file_path.ends_with("/${entry.id}.media") && !is_file(usual)
+    if is_elsewhere { entry.file_path.clone() } else { usual }
+}
+
+/// Whether the copy is on a drive that isn't plugged in now.
+priv fn is_away(data_dir: str, entry: keeno.store.CacheEntry) -> bool needs { std.sys.Fs } {
+    let dir = std.path.parent(place_of(data_dir, entry)) ?? return false
+    dir.starts_with("/Volumes/") && !(std.sys.Fs.exists(dir) ?? false)
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let found = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    found.kind == .File
+}
+
+priv fn file_of(data_dir: str, id: str, ending: str) -> str { file_in(folder(data_dir), id, ending) }
+
+priv fn file_in(dir: str, id: str, ending: str) -> str { std.path.join(dir, "$id.$ending") }
 
 /// What was known about the stream when it was copied.
 pub fn read_details(data_dir: str, id: str) -> Details needs { std.sys.Fs } {
-    if !is_cache_id(id) { return Details {} }
-    let text = std.sys.Fs.read_text(file_of(data_dir, id, "json")) catch { std.sys.IoError { .. } | std.Malformed { .. } => return Details {} }
+    details_beside(media_path(data_dir, id) ?? return Details {})
+}
+
+/// The same for the copy at `path`.
+pub fn details_beside(path: str) -> Details needs { std.sys.Fs } {
+    let beside = std.path.with_extension(path, "json") catch { std.NotFound {} => return Details {} }
+    let text = std.sys.Fs.read_text(beside) catch { std.sys.IoError { .. } | std.Malformed { .. } => return Details {} }
     std.json.decode<Details>(text) ?? Details {}
 }
 
-/// Removes a copy's files, which nothing in the store may name any more.
-priv fn remove_files(data_dir: str, id: str) needs { std.sys.Fs } {
+/// Removes the files in `dir` of a copy that nothing in the store may name any more.
+priv fn remove_files(dir: str, id: str) needs { std.sys.Fs } {
     if !is_cache_id(id) { return }
-    for ending in ["media", "json", "part"] { std.sys.Fs.remove(file_of(data_dir, id, ending)) ?? () }
+    for ending in ["media", "json", "part"] { std.sys.Fs.remove(file_in(dir, id, ending)) ?? () }
+}
+
+/// The same for an entry that has just left the store.
+priv fn remove_copy(data_dir: str, entry: keeno.store.CacheEntry) needs { std.sys.Fs } {
+    remove_files(std.path.parent(place_of(data_dir, entry)) ?? folder(data_dir), entry.id)
+    if is_cache_id(entry.id) { std.sys.Fs.remove(file_of(data_dir, entry.id, "at")) ?? () }
 }
 
 /// Deletes a copy, pinned or not. Returns whether it existed.
 pub fn delete(mut store: keeno.store.Store, data_dir: str, id: str) -> bool needs { std.sys.Fs } fails { keeno.store.Error } {
+    let entry = store.find_cache_entry(id)? ?? return false
     if !store.delete_cache_entry(id)? { return false }
-    remove_files(data_dir, id)
+    remove_copy(data_dir, entry)
     true
 }
 
 /// Brings folder and store back in step after a crash or a deletion by hand: files without an entry
-/// go, and so do entries without a file. Then the oldest copies go until the rest fits `quota`, which
-/// may be smaller than last time. A quota of 0 switches copying off and leaves everything as it is.
+/// go, and so do entries without a file, unless their drive isn't plugged in. Then the oldest copies go until
+/// the rest fits `quota`, which may be smaller than last time. A quota of 0 switches copying off and leaves everything as it is.
 pub fn tidy(mut store: keeno.store.Store, data_dir: str, quota: u64) needs { std.sys.Fs } fails { keeno.store.Error } {
     let kept: Set<str> = []
     for entry in store.list_cache_entries()? {
-        if media_path(data_dir, entry.id) is .Some(_) { kept.insert(entry.id.clone()) } else { let _ = delete(mut store, data_dir, entry.id)? }
+        if path_of(data_dir, entry) is .Some(_) || is_away(data_dir, entry) {
+            kept.insert(entry.id.clone())
+            // The note may be gone with the usual folder.
+            note_place(data_dir, std.path.parent(place_of(data_dir, entry)) ?? folder(data_dir), entry.id) ?? ()
+        } else {
+            let _ = delete(mut store, data_dir, entry.id)?
+        }
     }
     for found in std.sys.Fs.list(folder(data_dir)) ?? [] {
         let parts = found.name.split_once(".") ?? continue
         let (id, ending) = (parts.before.clone(), parts.after.clone())
-        if !is_cache_id(id) || !(ending is "media" | "json" | "part") { continue }
+        if !is_cache_id(id) || !(ending is "media" | "json" | "part" | "at") { continue }
+        if ending == "at" && !kept.contains(id) {
+            // Only what is noted here is ours in a folder that somebody chose: another daemon may keep its copies there.
+            let dir = checked_folder(std.sys.Fs.read_text(file_of(data_dir, id, "at")) ?? "") ?? folder(data_dir)
+            // Later, if its drive isn't plugged in.
+            if !(std.sys.Fs.exists(dir) ?? false) { continue }
+            remove_files(dir, id)
+        }
         if ending == "part" || !kept.contains(id) { std.sys.Fs.remove(file_of(data_dir, id, ending)) ?? () }
     }
     if quota > 0 { let _ = make_room(mut store, data_dir, quota, 0, { _path => false })? }
@@ -244,7 +355,7 @@ pub fn make_room(mut store: keeno.store.Store, data_dir: str, quota: u64, extra:
     let movable: Vec<keeno.store.CacheEntry> = []
     let freed: u64 = 0
     for entry in store.list_lru_eviction_candidates(std.u64.MAX)? {
-        if is_playing(file_of(data_dir, entry.id, "media")) { continue }
+        if is_playing(place_of(data_dir, entry)) { continue }
         freed += size_of(entry)
         movable.push(entry.clone())
         if fits(minus(used, freed), extra, quota) { break }
@@ -252,7 +363,7 @@ pub fn make_room(mut store: keeno.store.Store, data_dir: str, quota: u64, extra:
     if extra > 0 && !fits(minus(used, freed), extra, quota) { return false }
     for entry in movable {
         // The entry goes first and only if still unpinned. A crash in between leaves a file for `tidy`.
-        if store.evict_unpinned_cache_entry(entry.id)? { remove_files(data_dir, entry.id) }
+        if store.evict_unpinned_cache_entry(entry.id)? { remove_copy(data_dir, entry) }
     }
     // Somebody may have pinned one of them meanwhile.
     fits(bytes_used(mut store)?, extra, quota)
@@ -268,14 +379,14 @@ priv fn fits(used: u64, extra: u64, quota: u64) -> bool { used <= quota && extra
 
 // ---------------------------------------------------------------- copying
 
-/// Makes the copies that were asked for until `stop` is set.
+/// Makes the copies that were asked for until `stop` is set. `quota` counts while none was chosen in Setup.
 pub fn run(copier: Copier, readers: keeno.brain.media.Readers, data_dir: str, quota: u64, stop: std.sync.WaitFlag) needs {
     keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Stdio
 } {
     let is_tidy = try {
         let store = keeno.store.Store.open(keeno.store.db_path(data_dir))?
         defer keeno.store.Store.close(move store)
-        tidy(mut store, data_dir, quota)?
+        tidy(mut store, data_dir, quota_in_use(mut store, quota)?)?
     }
     if is_tidy is .Err(e) { std.sys.Stdio.eprintln("keeno-brain: can't tidy the cache: $e") }
     while !stop.is_set() {
@@ -304,7 +415,7 @@ priv fn copy_one(copier: Copier, readers: keeno.brain.media.Readers, data_dir: s
     defer keeno.store.Store.close(move store)
     // It may have been finished since somebody asked for it again.
     let known = store.get_cache_entry(job.stream_key) catch { _ => fail .Library }
-    if known is .Some(entry) && media_path(data_dir, entry.id) is .Some(_) {
+    if known is .Some(entry) && path_of(data_dir, entry) is .Some(_) {
         // Unless it goes to make room at this very moment. Then it is copied again.
         let is_there = if job.pinned { store.pin_cache_entry(entry.id, true) catch { _ => fail .Library } } else { true }
         if is_there { return size_of(entry) }
@@ -312,7 +423,9 @@ priv fn copy_one(copier: Copier, readers: keeno.brain.media.Readers, data_dir: s
         // Its file was deleted by hand.
         delete(mut store, data_dir, entry.id) catch { _ => fail .Library }
     }
-    make_folder(data_dir)?
+    let dir = folder_in_use(mut store, data_dir) catch { _ => fail .Library }
+    make_folder(folder(data_dir))?
+    make_folder(dir)?
     // Room for all of it at once where the size is known, so that a film that can't fit doesn't push
     // others out on its way to failing.
     let expected: u64 = match job.origin {
@@ -320,12 +433,18 @@ priv fn copy_one(copier: Copier, readers: keeno.brain.media.Readers, data_dir: s
         .Address(_) => job.expected_bytes
     }
     let now = std.sys.Clock.now()
-    let has_room = make_room(mut store, data_dir, quota, expected, { path => readers.is_playing(path, now) }) catch { _ => fail .Library }
+    let limit = quota_in_use(mut store, quota) catch { _ => fail .Library }
+    let has_room = make_room(mut store, data_dir, limit, expected, { path => readers.is_playing(path, now) }) catch { _ => fail .Library }
     if !has_room { fail .NoRoom }
     copier.set_stage(job.id, .Running(0))
 
-    let part = file_of(data_dir, job.id, "part")
-    errdefer remove_files(data_dir, job.id)
+    let part = file_in(dir, job.id, "part")
+    // First, so that `tidy` finds whatever a crash leaves.
+    note_place(data_dir, dir, job.id) catch { std.sys.IoError { .. } => fail .Disk }
+    errdefer {
+        remove_files(dir, job.id)
+        std.sys.Fs.remove(file_of(data_dir, job.id, "at")) ?? ()
+    }
     let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .CreateNew, PRIVATE_MODE) catch { _ => fail .Disk }
     let outcome = try {
         let written = fill(copier, readers, mut store, data_dir, quota, stop, job, file)?
@@ -342,8 +461,8 @@ priv fn copy_one(copier: Copier, readers: keeno.brain.media.Readers, data_dir: s
     if is_flushed is .Err(_) || is_closed is .Err(_) { fail .Disk }
     if size == 0 { fail .Unreachable }
 
-    std.sys.Fs.write(file_of(data_dir, job.id, "json"), std.bytes.of_str(std.json.encode(job.details))) catch { std.sys.IoError { .. } => fail .Disk }
-    let path = file_of(data_dir, job.id, "media")
+    std.sys.Fs.write(file_in(dir, job.id, "json"), std.bytes.of_str(std.json.encode(job.details))) catch { std.sys.IoError { .. } => fail .Disk }
+    let path = file_in(dir, job.id, "media")
     std.sys.Fs.rename(part, path) catch { std.sys.IoError { .. } => fail .Disk }
     if copier.is_cancelled(job.id) { fail .Cancelled }
     enter(copier, mut store, job, path, size) catch { _ => fail .Library }
@@ -369,15 +488,14 @@ priv fn enter(copier: Copier, mut store: keeno.store.Store, job: Job, path: str,
     })?
 }
 
-/// The cache's folder, for its owner only.
-priv fn make_folder(data_dir: str) needs { std.sys.Fs } fails { Failure } {
-    let dir = folder(data_dir)
+/// The cache's folder, for its owner only. Not what is above it: that may be a drive that isn't plugged in.
+priv fn make_folder(dir: str) needs { std.sys.Fs } fails { Failure } {
     if std.sys.Fs.exists(dir) ?? false { return }
     std.sys.Fs.create_dir_mode(dir, 0o700) catch { std.sys.IoError { .. } => fail .Disk }
 }
 
 /// Writes all of the origin to `file`, making room before each step, so that the cache is never
-/// larger than its quota. Returns the number of bytes.
+/// larger than its quota, not even one that was made smaller meanwhile. Returns the number of bytes.
 priv fn fill(
     copier: Copier, readers: keeno.brain.media.Readers, mut store: keeno.store.Store, data_dir: str, quota: u64, stop: std.sync.WaitFlag
     job: Job, file: std.os.Fd
@@ -393,7 +511,8 @@ priv fn fill(
         if done == 0 && is_message(bytes) { fail .Unreachable }
         if !bytes.is_empty() {
             let now = std.sys.Clock.now()
-            let has_room = make_room(mut store, data_dir, quota, done + bytes.len(), { path => readers.is_playing(path, now) }) catch { _ => fail .Library }
+            let limit = quota_in_use(mut store, quota) catch { _ => fail .Library }
+            let has_room = make_room(mut store, data_dir, limit, done + bytes.len(), { path => readers.is_playing(path, now) }) catch { _ => fail .Library }
             if !has_room { fail .NoRoom }
             std.sys.Fs.write_all(file, bytes) catch { std.sys.IoError { .. } => fail .Disk }
             done += bytes.len()

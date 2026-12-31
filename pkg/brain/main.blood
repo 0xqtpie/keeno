@@ -2,7 +2,7 @@
 namespace keeno.brain
 
 /// The home cinema's brain: library, sources, streams and live events over HTTP.
-/// Set $TMDB_BEARER_TOKEN to a TMDb API read access token to get posters and film details.
+/// Set $TMDB_BEARER_TOKEN to a TMDb API read access token to get posters and film details, or enter one in Setup.
 @derive(cli.Command, std.Eq, std.Show)
 @cli.Command(name: "keeno-brain")
 pub struct ServeOptions {
@@ -12,8 +12,10 @@ pub struct ServeOptions {
     pub port: u16 = 7878
     /// Folder for the library and artwork. Defaults to $KEENO_DATA_DIR, then to Keeno in Application Support.
     pub data_dir: Option<str>
-    /// Gigabytes of films to keep on this disk, so that they start at once. 0 keeps none.
+    /// Gigabytes of films to keep on this disk, so that they start at once. 0 keeps none. What was chosen in Setup counts first.
     pub cache_gb: u64 = keeno.brain.ssd_cache.DEFAULT_GB
+    /// Folder for those films, as a full path. Defaults to `cache` in the data folder. What was chosen in Setup counts first.
+    pub cache_dir: Option<str> = .None
 }
 
 @derive(std.Eq, std.Show)
@@ -63,12 +65,13 @@ pub fn parse_args(args: Vec<str>) -> Command {
     if listen_address(options.host) is .None {
         return .Invalid("keeno-brain: --host should be an IPv4 address such as 127.0.0.1")
     }
-    if options.cache_gb > MAX_CACHE_GB { return .Invalid("keeno-brain: --cache-gb runs from 0 to $MAX_CACHE_GB") }
+    if options.cache_gb > keeno.brain.ssd_cache.MAX_GB { return .Invalid("keeno-brain: --cache-gb runs from 0 to ${keeno.brain.ssd_cache.MAX_GB}") }
+    if options.cache_dir is .Some(dir) {
+        let .Some(plain) = keeno.brain.ssd_cache.checked_folder(dir) else { return .Invalid("keeno-brain: --cache-dir should be a full path without `..`, such as /Volumes/Films/Keeno") }
+        options.cache_dir = .Some(plain)
+    }
     .Serve(options)
 }
-
-/// A petabyte, far from where a number of bytes would overflow.
-priv const MAX_CACHE_GB: u64 = 1_000_000
 
 priv fn listen_address(host: str) -> Option<u32> {
     if host == "localhost" { return .Some(http.LOOPBACK) }
@@ -91,6 +94,24 @@ priv fn tmdb_config() -> Option<keeno.net.tmdb.TmdbConfig> needs { std.sys.Env }
     let token = (std.sys.Env.var_non_empty("TMDB_BEARER_TOKEN") ?? return .None).trim()
     if token.is_empty() { return .None }
     .Some(keeno.net.tmdb.TmdbConfig { bearer_token: std.Redacted.new(token) })
+}
+
+/// The commit this was built from, which the app's launcher knows. Nothing but a short word gets through.
+priv fn build_commit() -> str needs { std.sys.Env } {
+    let given = std.sys.Env.var_non_empty("KEENO_BUILD_COMMIT") ?? return "unknown"
+    let is_word = given.len() <= 64 && std.bytes.of_str(given).all({ b => std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_' })
+    if is_word { given } else { "unknown" }
+}
+
+/// Lets the cache find the folder of `--cache-dir`, or forget one from an earlier start. A folder that can't be written
+/// to now may be on a drive that isn't plugged in, which is no reason not to start.
+priv fn note_cache_dir(mut store: keeno.store.Store, options: ServeOptions) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { keeno.store.Error } {
+    let .Some(dir) = options.cache_dir else {
+        let _ = store.delete_setting(keeno.brain.ssd_cache.START_FOLDER_KEY)?
+        return
+    }
+    store.set_setting(keeno.brain.ssd_cache.START_FOLDER_KEY, std.Redacted.new(dir.clone()), std.sys.Clock.wall().ns / 1_000_000)?
+    if !keeno.brain.ssd_cache.can_write_to(dir) { std.sys.Stdio.eprintln("keeno-brain: can't write to $dir, so no films are kept there for now") }
 }
 
 /// Homebrew's `ffmpeg`, which a daemon started by `launchd` doesn't have in its `$PATH`, else
@@ -161,13 +182,14 @@ priv fn serve(options: ServeOptions, signals: std.sys.SignalWatcher) needs { Mac
     // database after every request.
     let store = keeno.store.Store.open(keeno.store.db_path(dir)) catch { e => fail StartError { message: "can't open the library in $dir: $e" } }
     defer keeno.store.Store.close(move store)
+    note_cache_dir(mut store, options) catch { e => fail StartError { message: "can't write to the library in $dir: $e" } }
 
     let token_key: [u8; 32] = [0; 32]
     let random = std.sys.Random.bytes(32) catch { e => fail StartError { message: "the system gave no random bytes: $e" } }
     for i in 0..32u64 { token_key[i] = random.get_cloned(i) ?? 0 }
     let config = keeno.brain.api.Config {
         data_dir: dir, started_ns: std.sys.Clock.now(), token_key, tmdb: tmdb_config(), ffmpeg: ffmpeg_path(), cache_bytes: options.cache_gb * 1_000_000_000
-        lan_pairing_enabled: !keeno.brain.gate.is_loopback(addr)
+        lan_pairing_enabled: !keeno.brain.gate.is_loopback(addr), build_commit: build_commit()
     }
 
     try {

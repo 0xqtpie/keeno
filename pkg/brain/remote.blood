@@ -180,9 +180,10 @@ priv struct ThrowRequest {
     channel_id: Option<str>
     /// What to call a `url` on screen.
     title: Option<str>
-    /// `play`, `pause`, `toggle_pause`, `seek`, `audio_preset` or `next`.
+    /// `play`, `pause`, `toggle_pause`, `seek`, `seek_to`, `audio_preset` or `next`.
     action: Option<str>
-    /// For `seek`, seconds to jump, back if negative. For `audio_preset`, the preset's name.
+    /// For `seek`, seconds to jump, back if negative. For `seek_to`, the place to go to, in seconds from the
+    /// beginning. For `audio_preset`, the preset's name.
     value: Option<std.json.Value>
     /// Whose history it counts towards.
     profile_id: Option<str>
@@ -191,8 +192,10 @@ priv struct ThrowRequest {
 @derive(std.Json)
 priv struct ThrowReply {
     command: str
-    /// How many clients heard it, this phone included if it listens. 0 means no player is there.
+    /// How many clients heard it, phones included. A phone that listens hears its own orders.
     listeners: u64
+    /// How many of them can play something. 0 means no Mac is there, and then nobody was told.
+    player_listeners: u64
 }
 
 /// Furthest jump: a day.
@@ -214,7 +217,7 @@ priv fn throw_to_player(config: Config, state: State, mut store: keeno.store.Sto
         give_order(mut order, action, body.value)?
     } else {
         if body.action is .Some(_) && action != "play" { fail bad("only `play` goes with something to play") }
-        if body.value is .Some(_) { fail bad("`value` goes with `seek` and `audio_preset`") }
+        if body.value is .Some(_) { fail bad("`value` goes with `seek`, `seek_to` and `audio_preset`") }
         if body.title is .Some(title) { order.title = .Some(checked_title(title)?) }
         if body.media_id is .Some(id) {
             // A phone can throw what Home and Search show, whether anybody opened it before or not.
@@ -230,13 +233,13 @@ priv fn throw_to_player(config: Config, state: State, mut store: keeno.store.Sto
         if body.channel_id is .Some(id) { pick_channel(state, mut store, mut order, id)? }
     }
     let command = order.command.clone()
-    let listeners = keeno.brain.sse.publish(.RemoteCommand(order))
-    http.Response.json(200, ThrowReply { command, listeners })
+    let heard = keeno.brain.sse.publish_order(order)
+    http.Response.json(200, ThrowReply { command, listeners: heard.players + heard.remotes, player_listeners: heard.players })
 }
 
 priv fn give_order(mut order: keeno.brain.sse.RemoteCommand, action: str, value: Option<std.json.Value>) fails { Refusal } {
     match action {
-        "play" | "pause" | "toggle_pause" | "next" => if value is .Some(_) { fail bad("`value` goes with `seek` and `audio_preset`") }
+        "play" | "pause" | "toggle_pause" | "next" => if value is .Some(_) { fail bad("`value` goes with `seek`, `seek_to` and `audio_preset`") }
         "seek" => {
             let seconds: Option<f64> = if value is .Some(v) { v.as_f64() } else { .None }
             let by = seconds ?? fail bad("`seek` needs a `value`: seconds to jump, back if negative")
@@ -244,12 +247,20 @@ priv fn give_order(mut order: keeno.brain.sse.RemoteCommand, action: str, value:
             if !(by >= 0.0 - MAX_JUMP_SEC && by <= MAX_JUMP_SEC) { fail bad("`seek` jumps a day at most") }
             order.seek_by_sec = .Some(by.to_i64())
         }
+        "seek_to" => {
+            let seconds: Option<f64> = if value is .Some(v) { v.as_f64() } else { .None }
+            let to = seconds ?? fail bad("`seek_to` needs a `value`: seconds from the beginning")
+            if !(to >= 0.0 && to <= MAX_SECONDS.to_f64()) { fail bad("`seek_to` goes from 0 to $MAX_SECONDS") }
+            order.seek_to_sec = .Some(to.to_i64())
+            order.command = "seek"
+            return
+        }
         "audio_preset" => {
             let name = if value is .Some(v) { v.as_str() ?? "" } else { "" }
             order.audio_preset = .Some(preset_name(checked_preset(name)?))
         }
         "" => fail bad("say what to do: `url`, `media_id`, `channel_id` or `action`")
-        _ => fail bad("`action` should be `play`, `pause`, `toggle_pause`, `seek`, `audio_preset` or `next`")
+        _ => fail bad("`action` should be `play`, `pause`, `toggle_pause`, `seek`, `seek_to`, `audio_preset` or `next`")
     }
     order.command = action.clone()
 }

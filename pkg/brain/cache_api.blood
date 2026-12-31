@@ -52,14 +52,19 @@ priv struct TitleRef { media_id: Option<str>, episode_id: Option<str>, season: O
 
 priv fn list_cache(config: Config, state: State, mut store: keeno.store.Store) -> http.Response needs { std.sys.Fs } fails { keeno.store.Error } {
     let entries = [CacheEntryView {
-        id: e.id.clone(), media_id: e.media_id.clone(), episode_id: e.episode_id.clone(), title: keeno.brain.ssd_cache.read_details(config.data_dir, e.id).title.clone()
+        id: e.id.clone(), media_id: e.media_id.clone(), episode_id: e.episode_id.clone(), title: title_of_copy(config, e)
         size_bytes: e.size_bytes, pinned: e.pinned, last_accessed_at: e.last_accessed_at
     } for e in store.list_cache_entries()?]
     let copying = [CopyView {
         id: r.id.clone(), media_id: r.media_id.clone(), episode_id: r.episode_id.clone(), pinned: r.pinned
         copied_bytes: match r.stage { .Running(n) => n, _ => 0 }
     } for r in state.copier.unfinished()]
-    http.Response.json(200, CacheView { quota_bytes: config.cache_bytes, used_bytes: keeno.brain.ssd_cache.bytes_used(mut store)?, entries, copying })
+    http.Response.json(200, CacheView { quota_bytes: keeno.brain.ssd_cache.quota_in_use(mut store, config.cache_bytes)?, used_bytes: keeno.brain.ssd_cache.bytes_used(mut store)?, entries, copying })
+}
+
+priv fn title_of_copy(config: Config, entry: keeno.store.CacheEntry) -> str needs { std.sys.Fs } {
+    let path = keeno.brain.ssd_cache.path_of(config.data_dir, entry) ?? return ""
+    keeno.brain.ssd_cache.details_beside(path).title.clone()
 }
 
 priv fn add_to_cache(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { Services } fails { Refusal, keeno.store.Error } {
@@ -71,7 +76,7 @@ priv fn add_to_cache(config: Config, state: State, mut store: keeno.store.Store,
             let title = title_of(mut store, id, body.episode_id)?
             if title.media_id is .Some(_) {
                 for e in store.list_cache_entries()? {
-                    if is_copy_of(e, title) && keeno.brain.ssd_cache.media_path(config.data_dir, e.id) is .Some(_) {
+                    if is_copy_of(e, title) && keeno.brain.ssd_cache.path_of(config.data_dir, e) is .Some(_) {
                         if keep(mut store, e, body.pinned)? is .Some(kept) { return kept }
                     }
                 }
@@ -85,11 +90,11 @@ priv fn add_to_cache(config: Config, state: State, mut store: keeno.store.Store,
         fail missing("stream")
     }
     let key = stream_key(offer)
-    if store.get_cache_entry(key)? is .Some(e) && keeno.brain.ssd_cache.media_path(config.data_dir, e.id) is .Some(_) {
+    if store.get_cache_entry(key)? is .Some(e) && keeno.brain.ssd_cache.path_of(config.data_dir, e) is .Some(_) {
         if keep(mut store, e, body.pinned)? is .Some(kept) { return kept }
     }
 
-    if config.cache_bytes == 0 { fail Refusal { status: 409, message: "the cache is switched off, start keeno-brain with --cache-gb" } }
+    if keeno.brain.ssd_cache.quota_in_use(mut store, config.cache_bytes)? == 0 { fail Refusal { status: 409, message: "the cache is switched off, give it some room in the settings" } }
     let c = offer.stream.candidate
     let origin = match offered(offer.stream) {
         .LocalFile(id) => keeno.brain.ssd_cache.Origin.File(checked_file(mut store, id)?)
@@ -211,8 +216,8 @@ priv fn voices_of(d: keeno.brain.ssd_cache.Details) -> keeno.net.stremio.Voices 
 priv fn cached_streams(config: Config, mut store: keeno.store.Store, title: TitleRef) -> Vec<keeno.net.stremio.ResolvedStream> needs { std.sys.Fs } fails { keeno.store.Error } {
     let streams: Vec<keeno.net.stremio.ResolvedStream> = []
     for e in store.list_cache_entries()? {
-        if !is_copy_of(e, title) || keeno.brain.ssd_cache.media_path(config.data_dir, e.id) is .None { continue }
-        let d = keeno.brain.ssd_cache.read_details(config.data_dir, e.id)
+        if !is_copy_of(e, title) { continue }
+        let d = keeno.brain.ssd_cache.details_beside(keeno.brain.ssd_cache.path_of(config.data_dir, e) ?? continue)
         let voices = voices_of(d)
         streams.push(keeno.net.stremio.ResolvedStream {
             candidate: keeno.core.models.StreamCandidate {

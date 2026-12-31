@@ -1,0 +1,95 @@
+/// Copies in a folder that somebody chose.
+namespace keeno.brain.ssd_cache
+
+test "copies go to the folder that was chosen, and those from before stay and still play" {
+    provide { std.sys.Host, keeno.net.FakeHttps([]) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m10")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let readers = keeno.brain.media.Readers.new()
+        defer keeno.brain.media.Readers.close(move readers)
+        let dir = temp.path().clone()
+        let source = std.path.join(dir, "film.mkv")
+        std.sys.Fs.write(source, film_of(100))?
+        let store = keeno.store.Store.open(keeno.store.db_path(dir))?
+        defer keeno.store.Store.close(move store)
+        let films = std.path.join(dir, "films")
+
+        assert folder_in_use(mut store, dir)? == folder(dir)
+        assert copy(dir, readers, 1_000, a_job(id_of("1"), Origin.File(source.clone()))) == .Ok(100)
+        // The command line's folder counts until one is chosen in Setup.
+        store.set_setting(START_FOLDER_KEY, std.Redacted.new("/elsewhere"), 1)?
+        assert folder_in_use(mut store, dir)? == "/elsewhere"
+        store.set_setting(FOLDER_KEY, std.Redacted.new(films.clone()), 1)?
+        assert folder_in_use(mut store, dir)? == films
+        assert copy(dir, readers, 1_000, a_job(id_of("2"), Origin.File(source.clone()))) == .Ok(100)
+
+        assert media_path(dir, id_of("1")) == .Some(file_of(dir, id_of("1"), "media"))
+        assert media_path(dir, id_of("2")) == .Some(file_in(films, id_of("2"), "media"))
+        assert read_details(dir, id_of("2")).title == "Film" && media_path(dir, id_of("3")) is .None
+        assert [f.name.clone() for f in std.sys.Fs.list(films)?] == ["${id_of("2")}.json", "${id_of("2")}.media"]
+
+        // After a crash only what is noted as this daemon's goes. Another one may keep its copies there too.
+        for name in ["${id_of("5")}.media", "${id_of("6")}.part", "holiday.mkv"] { std.sys.Fs.write(std.path.join(films, name), b"x")? }
+        note_place(dir, films, id_of("6"))?
+        tidy(mut store, dir, 1_000)?
+        assert [f.name.clone() for f in std.sys.Fs.list(films)?] == ["${id_of("2")}.json", "${id_of("2")}.media", "${id_of("5")}.media", "holiday.mkv"]
+        assert !files_in(dir).contains("${id_of("6")}.at")
+        // Back to the usual folder.
+        assert store.delete_setting(FOLDER_KEY)?
+        // The note may be lost, and comes back.
+        std.sys.Fs.remove(file_of(dir, id_of("2"), "at"))?
+        assert media_path(dir, id_of("2")) is .None
+        tidy(mut store, dir, 1_000)?
+        assert is_there(dir, "1") && is_there(dir, "2")
+
+        // One that is playing there is left alone, and then goes like any other.
+        assert !make_room(mut store, dir, 100, 50, { path => path.starts_with(films) || path.contains(id_of("1")) })?
+        assert make_room(mut store, dir, 100, 50, { _path => false })? && !is_there(dir, "1") && !is_there(dir, "2")
+        assert [f.name.clone() for f in std.sys.Fs.list(films)?] == ["${id_of("5")}.media", "holiday.mkv"] && files_in(dir) == []
+    }
+}
+
+test "a copy on a drive that isn't plugged in is not forgotten" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m10")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+        defer keeno.store.Store.close(move store)
+        for (digit, dir) in [("1", "/Volumes/keeno-no-such-drive/films"), ("2", "/keeno-no-such-folder")] {
+            store.upsert_cache_entry(keeno.store.CacheEntry {
+                id: id_of(digit), stream_key: digit.clone(), media_id: .None, episode_id: .None, file_path: file_in(dir, id_of(digit), "media"), size_bytes: 1, last_accessed_at: 1
+            })?
+        }
+        tidy(mut store, temp.path(), 100)?
+        assert [e.id.clone() for e in store.list_cache_entries()?] == [id_of("1")] && !is_there(temp.path(), "1")
+        assert !can_write_to("/Volumes/keeno-no-such-drive/films")
+    }
+}
+
+test "the quota that was chosen counts before the one the daemon was started with" {
+    provide { std.sys.Host, keeno.net.FakeHttps([]) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m10")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let readers = keeno.brain.media.Readers.new()
+        defer keeno.brain.media.Readers.close(move readers)
+        let source = std.path.join(temp.path(), "film.mkv")
+        std.sys.Fs.write(source, film_of(100))?
+        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+        defer keeno.store.Store.close(move store)
+        assert quota_in_use(mut store, 50)? == 50
+        assert copy(temp.path(), readers, 50, a_job(id_of("1"), Origin.File(source.clone()))) == .Err(.NoRoom)
+        store.set_setting(GB_KEY, std.Redacted.new("1"), 1)?
+        assert copy(temp.path(), readers, 50, a_job(id_of("1"), Origin.File(source.clone()))) == .Ok(100)
+        store.set_setting(GB_KEY, std.Redacted.new("0"), 1)?
+        assert copy(temp.path(), readers, 5_000, a_job(id_of("2"), Origin.File(source.clone()))) == .Err(.NoRoom)
+        assert is_there(temp.path(), "1")
+        // Damage counts as nothing chosen.
+        store.set_setting(GB_KEY, std.Redacted.new("lots"), 1)?
+        assert quota_in_use(mut store, 50)? == 50
+    }
+}
+
+test "only a full path that stays where it says is a folder for copies" {
+    for (given, plain) in [("/Volumes/Films", "/Volumes/Films"), (" /a//b/./c/ ", "/a/b/c"), ("/a/..b", "/a/..b")] { assert checked_folder(given) == .Some(plain.clone()) }
+    for wrong in ["", "films", "~/films", "/", "//", "/a/../b", "/..", "/a\nb", "/${"x".repeat(1_000)}"] { assert checked_folder(wrong) is .None }
+}

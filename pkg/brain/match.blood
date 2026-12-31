@@ -1,5 +1,5 @@
-/// `keeno.brain.matchmaker`: Tonight's Pick. Everybody in a room swipes through the same films, and
-/// the first film two people say yes to is the one.
+/// `keeno.brain.matchmaker`: Match Night. Everybody in a room swipes through the same titles, and
+/// the first one two people say yes to is the one.
 ///
 /// Rooms live in memory. HTTP handlers and WebSockets go through the same [[MatchHub]], so a phone
 /// whose socket won't open still plays along. One thread, [[run]], owns every socket: others leave
@@ -35,14 +35,17 @@ priv const UPGRADE_NS: u64 = 30_000_000_000
 priv const CODE_LETTERS: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 priv const CODE_LEN: u64 = 6
 
-/// A film to swipe on.
+/// A film or a series to swipe on.
 @derive(std.Json)
 pub struct Candidate {
     pub media_id: str
+    /// `movie` or `series`.
+    pub kind: str
     pub title: str
     /// Set only when it differs from `title`.
     pub original_title: Option<str>
     pub year: Option<i64>
+    /// Of one episode, for a series.
     pub runtime_min: Option<i64>
     /// Width over height, such as `2.39`.
     pub aspect_ratio: Option<f64>
@@ -93,7 +96,7 @@ pub struct RoomView {
 /// A message to a phone.
 @derive(std.Json)
 priv struct Notice {
-    /// `welcome`, `joined`, `left`, `swipe`, `match` or `error`.
+    /// `welcome`, `joined`, `left`, `swipe`, `undo`, `match` or `error`.
     @std.Json(rename: "type")
     kind: str
     room_id: str
@@ -119,6 +122,7 @@ priv struct Said {
     @std.Json(rename: "type")
     kind: str
     media_id: Option<str>
+    /// `yes`, `no`, or `undo` to take the answer back.
     vote: Option<str>
 }
 
@@ -262,6 +266,37 @@ pub fn MatchHub.swipe(hub: MatchHub, room_id: str, person: str, media_id: str, y
     result?
 }
 
+/// [[MatchHub.swipe]] or [[MatchHub.undo]], by the word a phone sends: `yes`, `no` or `undo`.
+pub fn MatchHub.vote(hub: MatchHub, room_id: str, person: str, media_id: str, word: str, now_ns: u64) -> Swiped fails { Error } {
+    if word == "undo" { hub.undo(room_id, person, media_id, now_ns)? } else { hub.swipe(room_id, person, media_id, word == "yes", now_ns)? }
+}
+
+/// Takes an answer back, as if it had never been given, and tells the room. An answer that was never given is fine
+/// too, so that asking twice does no harm. A match stays a match: by then the other phone shows it.
+pub fn MatchHub.undo(hub: MatchHub, room_id: str, person: str, media_id: str, now_ns: u64) -> Swiped fails { Error } {
+    let result: Result<Swiped, Error> = hub.lobby.with { mut l => try undo_in(mut l, room_id, person, media_id, now_ns) }
+    hub.wake()
+    result?
+}
+
+priv fn undo_in(mut l: Lobby, room_id: str, person: str, media_id: str, now_ns: u64) -> Swiped fails { Error } {
+    drop_old(mut l.rooms, now_ns)
+    let at = find_room(l.rooms, room_id) ?? fail .NoRoom
+    let film = l.rooms[at].deck.find_index({ c => c.media_id == media_id }) ?? fail .NoFilm
+    if l.rooms[at].matched is .Some(_) { return Swiped { found: found_in(l.rooms[at]), is_new: false } }
+    let none = Swiped { found: .None, is_new: false }
+    let who = l.rooms[at].people.find_index({ p => p.id == person }) ?? return none
+    l.rooms[at].used_ns = now_ns
+    let before = l.rooms[at].people[who].votes.len()
+    l.rooms[at].people[who].votes.retain { v => v.0 != film }
+    if l.rooms[at].people[who].votes.len() == before { return none }
+    let id = l.rooms[at].id.clone()
+    l.outbox.push(tell(id, Notice {
+        kind: "undo", room_id: id.clone(), participant_id: .Some(person.clone()), media_id: .Some(media_id.clone()), participants: .Some(people_of(l.rooms[at]))
+    }))
+    none
+}
+
 priv fn swipe_in(mut l: Lobby, room_id: str, person: str, media_id: str, yes: bool, now_ns: u64) -> Swiped fails { Error } {
     drop_old(mut l.rooms, now_ns)
     let at = find_room(l.rooms, room_id) ?? fail .NoRoom
@@ -307,11 +342,19 @@ pub fn announce(room_id: str, swiped: Swiped) needs { http.SseHub } {
 
 // ---------------------------------------------------------------- sockets
 
-/// Sockets for [[MatchHub]], in front of an exchange that answers everything else. `route` is the id
-/// of the route that upgrades.
-pub layer Sockets(hub: MatchHub, route: u32): http.Exchange needs { http.Exchange, std.sys.Clock, std.sys.Random } {
+/// Sockets for [[MatchHub]] and the event feed for phones, in front of an exchange that answers everything else.
+/// `route` is the id of the route that upgrades.
+pub layer Sockets(hub: MatchHub, route: u32): http.Exchange needs { http.Exchange, http.SseHub, std.sys.Clock, std.sys.Random } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        if meta.route_id == route && meta.match_status == 200 { accept(hub, req) } else { http.Exchange.handle(meta, mut req, body) }
+        if meta.match_status == 200 {
+            if meta.route_id == route { return accept(hub, req) }
+            // The exchange behind this one knows a listener's connection but not its address, so it takes everybody
+            // for a player.
+            if keeno.brain.server.route_of(meta.route_id) is .Some(.Events) && keeno.brain.sse.role_of(req) == .Remote {
+                return keeno.brain.sse.open(meta.conn_id, .Remote) ?? .Reply(keeno.brain.api.error_reply(503, "too many event streams"))
+            }
+        }
+        http.Exchange.handle(meta, mut req, body)
     }
 
     fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
@@ -420,7 +463,7 @@ priv const WAKE_TOKEN: u64 = 0
 pub fn run(hub: MatchHub, stop: std.sync.WaitFlag) needs { http.SseHub, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     serve_lines(hub, stop) catch {
         // Phones fall back to plain requests.
-        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("keeno-brain: Tonight's Pick has no live connections: $kind")
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("keeno-brain: Match Night has no live connections: $kind")
     }
 }
 
@@ -559,9 +602,9 @@ priv fn listen(hub: MatchHub, mut line: Line, now_ns: u64) needs { http.SseHub }
 priv fn obey(hub: MatchHub, mut line: Line, payload: Vec<u8>, now_ns: u64) needs { http.SseHub } {
     let said = std.json.decode_bytes<Said>(payload) catch { std.json.Bad { .. } => return complain(mut line, "that is not a message this room knows") }
     if said.kind == "ping" { return }
-    let is_vote = said.vote is .Some(v) && (v == "yes" || v == "no")
-    if said.kind != "swipe" || !is_vote || said.media_id is .None { return complain(mut line, "send {\"type\":\"swipe\",\"media_id\":\"..\",\"vote\":\"yes\"} or \"no\"") }
-    let swiped = hub.swipe(line.room_id, line.person, said.media_id ?? "", (said.vote ?? "") == "yes", now_ns) catch {
+    let vote = (said.vote ?? "").clone()
+    if said.kind != "swipe" || !(vote == "yes" || vote == "no" || vote == "undo") || said.media_id is .None { return complain(mut line, "send {\"type\":\"swipe\",\"media_id\":\"..\",\"vote\":\"yes\"}, \"no\" or \"undo\"") }
+    let swiped = hub.vote(line.room_id, line.person, said.media_id ?? "", vote, now_ns) catch {
         Error.NoFilm => return complain(mut line, "that film isn't in this room")
         Error.NoRoom | Error.Full => return complain(mut line, "this room has ended")
     }
