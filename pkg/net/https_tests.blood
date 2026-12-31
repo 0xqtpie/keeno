@@ -423,22 +423,21 @@ test "LiveHttps gives each concurrent task its own answer" {
     }
 }
 
-/// Answers thirteen connections: twelve once all of them are there, and then another. Returns whether that
-/// one came only after the others were gone.
-priv fn answer_twelve(listener: std.os.Fd) -> bool needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+/// Answers both connection pools: the first 32 together, then the queued request.
+priv fn answer_both_pools(listener: std.os.Fd) -> bool needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
     {
         let open = Vec.new_linear<std.os.Fd>()
         defer open.drain_with { move conn => std.sys.Net.close_quiet(move conn) }
-        for _ in 0..12 { open.push_linear(std.sys.Net.accept(listener)?) }
+        for _ in 0..32 { open.push_linear(std.sys.Net.accept(listener)?) }
         // Closing a connection with an unread request on it could cost the client its answer.
-        for i in 0..12 { let _ = read_request(open[i])? }
+        for i in 0..32 { let _ = read_request(open[i])? }
         std.sys.Net.set_nonblocking(listener, true)?
         // macOS takes a few hundred milliseconds to open one more.
         std.sys.Clock.sleep(std.time.millis(1_000))
         let early = try std.sys.Net.accept(listener)
         if move early is .Ok(extra) { std.sys.Net.close_quiet(move extra); return false }
         std.sys.Net.set_nonblocking(listener, false)?
-        for i in 0..12 { std.sys.Net.send(open[i], OK_REPLY)? }
+        for i in 0..32 { std.sys.Net.send(open[i], OK_REPLY)? }
     }
     let last = std.sys.Net.accept(listener)?
     defer std.sys.Net.close_quiet(move last)
@@ -448,18 +447,18 @@ priv fn answer_twelve(listener: std.os.Fd) -> bool needs { std.sys.Clock, std.sy
 }
 
 @timeout(ms: 20000)
-test "slow requests take no connection from the others, which still have six to a host" {
+test "slow requests take no connection from the others, which still have sixteen to a host" {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Live } {
-        let listener = listen()?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 40 })?
         defer std.sys.Net.close_quiet(move listener)
         let url = url_of(listener, "/")?
         scope {
-            let server = fork { answer_twelve(listener) ?? false }
+            let server = fork { answer_both_pools(listener) ?? false }
             let clients = Vec.new_linear<std.tasks.Task<u16, HttpsError>>()
-            for i in 0..13 { clients.push_linear(fork { HttpsClient.send(Request { is_slow: i < 6, ..Request.get(url) })?.status }) }
+            for i in 0..33 { clients.push_linear(fork { HttpsClient.send(Request { is_slow: i < 16, ..Request.get(url) })?.status }) }
             let answered: u64 = 0
             clients.drain_with { move client => if std.tasks.Task.join(move client) == .Ok(200) { answered += 1 } }
-            assert std.tasks.Task.join_ok(move server) && answered == 13
+            assert std.tasks.Task.join_ok(move server) && answered == 33
         }
     }
 }

@@ -3,7 +3,7 @@
 namespace keeno.mac
 
 /// A picture to fetch. A `poster` is upright, whatever the film's shape, and then `wide` is false.
-pub struct ArtWant { pub id: str, pub key: str, pub aspect: f64, pub wide: bool, pub poster: bool = false }
+pub struct ArtWant { pub id: str, pub key: str, pub aspect: f64, pub wide: bool, pub poster: bool = false, pub poster_url: Option<str> = .None, gen: u64 = 0 }
 
 /// Width over height of a cinema poster.
 pub const POSTER_ASPECT: f64 = 2.0 / 3.0
@@ -16,7 +16,7 @@ priv const MAX_FILE: u64 = 33_554_432
 
 /// Height of a shelf still's texture: sharp on a Retina display at any size a small still is drawn.
 priv const CARD_LINES: u32 = 320
-priv const POSTER_LINES: u32 = 480
+priv const POSTER_LINES: u32 = 513
 
 /// The most textures to have at once, wide ones, stills and posters together. `pkg/ui` has 256 places
 /// for a window's images and turns away what comes after. A wide one takes about 8 MB, others under 1.
@@ -128,7 +128,7 @@ priv fn show_one(mut out: Vec<ArtWant>, f: FilmCard, wide: bool) {
 }
 
 priv fn show_poster(mut out: Vec<ArtWant>, f: FilmCard) {
-    out.push(ArtWant { id: f.id.clone(), key: if f.art_key.is_empty() { f.id.clone() } else { f.art_key.clone() }, aspect: POSTER_ASPECT, wide: false, poster: true })
+    out.push(ArtWant { id: f.id.clone(), key: if f.art_key.is_empty() { f.id.clone() } else { f.art_key.clone() }, aspect: POSTER_ASPECT, wide: false, poster: true, poster_url: f.poster_url.clone() })
 }
 
 /// Notes that a picture is on its way.
@@ -245,14 +245,19 @@ fn is_plain_name(key: str) -> bool { !key.is_empty() && !key.starts_with(".") &&
 
 /// Reads a film's picture from `dir`: `KEY_bg.jpg` first, then `KEY.jpg` and the same as PNG. A poster
 /// is `KEY_poster.jpg`, or cut from one of those.
-pub fn art_from_dir(dir: str, want: ArtWant) -> Option<Pixels> needs { std.sys.Fs } {
+pub fn art_from_dir(dir: str, want: ArtWant) -> Option<Pixels> needs { std.sys.Fs, ImageIO } {
+    let pool = ArtPool.new("")
+    local_art(pool, dir, want)
+}
+
+fn local_art(pool: ArtPool, dir: str, want: ArtWant) -> Option<Pixels> needs { std.sys.Fs, ImageIO } {
     if !is_plain_name(want.key) { return .None }
     let upright: Vec<str> = if want.poster { ["${want.key}_poster.jpg", "${want.key}_poster.png"] } else { [] }
     for name in upright {
-        if (try std.sys.Fs.read_regular_bounded("$dir/$name", MAX_FILE)) is .Ok(bytes) { return framed(bytes.view_of(), want) }
+        if (try std.sys.Fs.read_regular_bounded("$dir/$name", MAX_FILE)) is .Ok(bytes) { return if pool.stale(want) { .None } else { framed(bytes.view_of(), want) } }
     }
     for name in ["${want.key}_bg.jpg", "${want.key}.jpg", "${want.key}_bg.png", "${want.key}.png"] {
-        if (try std.sys.Fs.read_regular_bounded("$dir/$name", MAX_FILE)) is .Ok(bytes) { return framed(bytes.view_of(), want) }
+        if (try std.sys.Fs.read_regular_bounded("$dir/$name", MAX_FILE)) is .Ok(bytes) { return if pool.stale(want) { .None } else { framed(bytes.view_of(), want) } }
     }
     .None
 }
@@ -261,32 +266,100 @@ pub fn art_from_dir(dir: str, want: ArtWant) -> Option<Pixels> needs { std.sys.F
 /// not the same as none.
 enum ArtAnswer { Here { picture: Pixels }, NotYet, Missing }
 
-/// Asks the brain for a film's picture: its backdrop, or for a film without one its poster. For the
-/// grid it is the other way round. `framed` makes a thumbnail of either. The brain may have to fetch
-/// it first, and this waits for that.
-pub fn art_from_brain(base: str, want: ArtWant) -> Option<Pixels> needs { keeno.net.HttpsClient } {
-    if ask_for_art(base, want, true) is .Here { picture } { .Some(picture) } else { .None }
+/// Only poster jobs are tied to the wall. Home and dossier work survives scrolling.
+struct ArtPool { cache: ArtCache, art_gen: std.sync.Atomic<u64> }
+
+fn ArtPool.new(dir: str) -> ArtPool { ArtPool { cache: ArtCache.new(dir, ART_BYTES), art_gen: std.sync.Atomic.new<u64>(0) } }
+
+fn ArtPool.stale(pool: ArtPool, want: ArtWant) -> bool {
+    std.tasks.scope_cancelled() || (want.poster && pool.art_gen.load(.SeqCst) != want.gen)
 }
 
-/// [[art_from_brain]] for a picture that the brain has already, or else the news that it doesn't. A
-/// brain from before `cached` ignores that, and fetches the picture at once.
-fn cached_art(base: str, want: ArtWant) -> ArtAnswer needs { keeno.net.HttpsClient } { ask_for_art(base, want, false) }
+bundle PictureServices = { ImageIO, std.os.Libc, std.sys.Fs, std.sys.Clock, keeno.net.HttpsClient }
 
-priv fn ask_for_art(base: str, want: ArtWant, wait: bool) -> ArtAnswer needs { keeno.net.HttpsClient } {
-    for variant in if want.poster { ["poster_md", "backdrop_hd"] } else { ["backdrop_hd", "poster_md"] } {
+/// A corrupt hit is a miss. Only a successful decode can replace it.
+priv fn from_disk(pool: ArtPool, key: str, want: ArtWant) -> Option<Pixels> needs { std.sys.Fs, std.os.Libc, ImageIO } {
+    if want.poster && pool.cache.tile(key) is .Some(tile) { return .Some(move tile) }
+    let bytes = pool.cache.read(key) ?? return .None
+    if pool.stale(want) { return .None }
+    let picture = framed(bytes.view_of(), want) ?? return .None
+    if want.poster { pool.cache.keep_tile(key, picture) }
+    .Some(move picture)
+}
+
+priv fn downloaded(pool: ArtPool, key: str, want: ArtWant, bytes: [u8]) -> Option<Pixels> needs { std.sys.Fs, ImageIO } {
+    if pool.stale(want) { return .None }
+    let picture = framed(bytes, want) ?? return .None
+    pool.cache.put(key, bytes)
+    if want.poster { pool.cache.keep_tile(key, picture) }
+    .Some(move picture)
+}
+
+/// Follow at most four redirects. Each hop starts with an empty header list and a fresh host check.
+priv fn public_poster(pool: ArtPool, url: str, want: ArtWant) -> Option<Pixels> needs { keeno.net.HttpsClient, ImageIO, std.sys.Fs } {
+    let address = url.clone()
+    for _ in 0..5 {
+        if !keeno.net.cinemeta.is_image_url(address) || pool.stale(want) { return .None }
+        let req = keeno.net.Request { follow_redirects: false, is_slow: true, timeout_ms: 4_000, ..keeno.net.Request.get(address) }
+        let reply = keeno.net.HttpsClient.send(req) ?? return .None
+        if reply.status == 200 { return downloaded(pool, url, want, reply.body.view_of()) }
+        if !(reply.status is 301 | 302 | 303 | 307 | 308) { return .None }
+        address = reply.location ?? return .None
+    }
+    .None
+}
+
+/// The fast queue checks the Mac cache, then either delegates a public URL immediately or asks
+/// the Brain for an already cached variant. Only the slow queue waits for downloads.
+fn ask_for_art(pool: ArtPool, base: str, want: ArtWant, wait: bool) -> ArtAnswer needs { PictureServices } {
+    if pool.stale(want) { return .Missing }
+    if want.poster && want.poster_url is .Some(url) && keeno.net.cinemeta.is_image_url(url) {
+        if from_disk(pool, url, want) is .Some(p) { return .Here { picture: p } }
+        if !wait { return .NotYet }
+        if public_poster(pool, url, want) is .Some(p) { return .Here { picture: p } }
+    }
+    let variants: Vec<str> = if want.poster { ["poster_sm", "poster_md", "backdrop_hd"] } else { ["backdrop_hd", "poster_md"] }
+    for variant in variants {
+        if pool.stale(want) { return .Missing }
         let url = art_url(base, want.id, variant)
+        // Brain artwork can change after a scan. Respect its one-day cache lifetime.
+        let key = "${std.sys.Clock.wall().ns / 86_400_000_000_000} $url"
+        if from_disk(pool, key, want) is .Some(p) { return .Here { picture: p } }
+        if pool.stale(want) { return .Missing }
         let req = keeno.net.Request.get(if wait { url } else { "$url?cached=1" })
         req.max_bytes = MAX_FILE
         req.is_slow = wait
         let .Ok(res) = (try keeno.net.HttpsClient.send(req)) else { return .Missing }
-        if res.status == 204 { return .NotYet }
-        if res.status == 200 && framed(res.body.view_of(), want) is .Some(p) { return .Here { picture: p } }
+        if res.status == 204 && !wait { return .NotYet }
+        if res.status == 200 && downloaded(pool, key, want, res.body.view_of()) is .Some(p) { return .Here { picture: p } }
     }
     .Missing
 }
 
-/// Decodes a JPEG or PNG and cuts its middle out in the film's shape. A damaged file is no picture.
-pub fn framed(bytes: [u8], want: ArtWant) -> Option<Pixels> {
+pub shareable extern service ImageIO {
+    fn frame(bytes: [u8], aspect: f64, lines: u32, mut rgba: [u8], mut w: u32, mut h: u32) -> i32 = "keeno_image_frame"
+}
+
+/// Common poster and card sizes fit on the first pass. Probe wide images before allocating.
+pub fn framed(bytes: [u8], want: ArtWant) -> Option<Pixels> needs { ImageIO } {
+    if bytes.is_empty() || bytes.len() > MAX_FILE { return .None }
+    let aspect = if want.poster { POSTER_ASPECT } else { usable_aspect(want.aspect) }
+    let lines = if want.wide { 0u32 } else if want.poster { POSTER_LINES } else { CARD_LINES }
+    let (w, h) = (0u32, 0u32)
+    let rgba = Vec.zeroed_u8(std.f64.round(lines.to_f64() * aspect).to_u64() * lines.to_u64() * 4)
+    let result = ImageIO.frame(bytes, aspect, lines, mut rgba, mut w, mut h)
+    if result == 2 {
+        if w == 0 || h == 0 || w.to_u64() * h.to_u64() > image.DEFAULT_MAX_PIXELS { return .None }
+        rgba = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4)
+        result = ImageIO.frame(bytes, aspect, lines, mut rgba, mut w, mut h)
+    }
+    if result == 0 { return software_frame(bytes, ArtWant { aspect, ..want.clone() }) }
+    if result != 1 { return .None }
+    rgba.truncate(w.to_u64() * h.to_u64() * 4)
+    .Some(Pixels { w: w.to_u64(), h: h.to_u64(), rgba: move rgba })
+}
+
+fn software_frame(bytes: [u8], want: ArtWant) -> Option<Pixels> {
     let .Ok(whole) = (try image.decode(bytes, image.Caps.default())) else { return .None }
     let cut = cut_to(whole.pixels.view_of(), whole.w.to_u64(), whole.h.to_u64(), want.aspect) ?? return .None
     let lines = if want.poster { POSTER_LINES } else { CARD_LINES }
@@ -299,7 +372,7 @@ pub fn framed(bytes: [u8], want: ArtWant) -> Option<Pixels> {
 
 /// The largest centred part of an RGBA picture with this shape.
 pub fn cut_to(rgba: [u8], w: u64, h: u64, aspect: f64) -> Option<Pixels> {
-    if w == 0 || h == 0 || rgba.len() < w * h * 4 { return .None }
+    if w == 0 || h == 0 || w > rgba.len() / 4 / h { return .None }
     // The one upright shape. For a film, less than square is a mistake.
     let shape = if aspect == POSTER_ASPECT { aspect } else { usable_aspect(aspect) }
     let to_w = w
@@ -311,4 +384,21 @@ pub fn cut_to(rgba: [u8], w: u64, h: u64, aspect: f64) -> Option<Pixels> {
     let out = Vec.zeroed_u8(to_w * to_h * 4)
     for y in 0..to_h { out.copy_from_slice(y * to_w * 4, rgba, ((top + y) * w + left) * 4, to_w * 4) }
     .Some(Pixels { w: to_w, h: to_h, rgba: out })
+}
+
+/// Anchor scroll at the last generation change so many small wheel steps count as a jump too.
+struct WallPosition { tab: Tab, brain: str, discover: u64, search: u64, scroll: f32 }
+
+fn WallPosition.of(s: AppState) -> WallPosition {
+    WallPosition { tab: s.tab, brain: s.brain_url.clone(), discover: s.discover.gen, search: s.search_gen, scroll: s.wall_scroll }
+}
+
+fn WallPosition.follow(mut at: WallPosition, mut s: AppState, pool: ArtPool) {
+    if at.tab == s.tab && at.brain == s.brain_url && at.discover == s.discover.gen && at.search == s.search_gen &&
+        std.f32.abs(at.scroll - s.wall_scroll) < std.num.max(1.0, s.window_h) { return }
+    at = WallPosition.of(s)
+    let _ = pool.art_gen.fetch_add(1, .SeqCst)
+    // Release pending slots immediately. Replies from older generations can only settle the
+    // outstanding count, never clear a newer request or replace a texture.
+    for e in mut s.art { if e.art.poster.is_none() { e.art.asked_poster = false } }
 }

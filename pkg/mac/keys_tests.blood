@@ -62,7 +62,8 @@ priv layer Gatekeeper(log: std.sync.Channel<str>): keeno.net.HttpsClient {
     }
 }
 
-priv fn knock(ring: KeyRing) needs { keeno.net.HttpsClient, std.sys.Random } {
+priv fn knock(ring: KeyRing) needs { PictureServices, std.sys.Random } {
+    ring.select_brain("http://mini:7878")
     provide { WithKeys(ring) } {
         assert ask_brain("http://mini:7878", .Profiles { gen: 3 }) is .Failed { topic: .Profiles, gen: 3, locked: true, .. }
         assert ask_brain("http://elsewhere:7878", .Home { profile_id: "p" }) is .Failed { locked: true, .. }
@@ -78,7 +79,8 @@ test "only the brain that gave out a key is shown it, in a header, and in the ad
         let ring = KeyRing.open("")
         defer KeyRing.close(move ring)
         let _ = ring.keep("http://mini:7878", std.Redacted.new(TOKEN.clone()))
-        provide { Gatekeeper(log) } { knock(ring) }
+        let _ = ring.keep("http://elsewhere:7878", std.Redacted.new(TOKEN.clone()))
+        provide { ImageIO, std.os.Libc, Gatekeeper(log) } { knock(ring) }
     }
     let sent: Vec<str> = []
     let _ = log.drain(mut sent)
@@ -226,6 +228,7 @@ priv fn as_phone(base: str, path: str, body: str) -> u16 needs { keeno.net.Https
 
 /// Does the app's work until it is as `want` says, for five seconds at most.
 priv fn live_on(ring: KeyRing, mut s: AppState, want: |AppState| -> bool) -> bool needs { keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    ring.select_brain(s.brain_url)
     provide { WithKeys(ring) } {
         for _i in 0..250 {
             for e in s.take_work() {
@@ -249,7 +252,8 @@ priv fn hears_from_feed(orders: std.sync.Channel<FromFeed>, want: FeedEvent) -> 
 }
 
 /// Everything the app asks a brain for, with whatever key it has. Returns the first thing that is refused.
-priv fn use_all(ring: KeyRing, base: str, profile_id: str) -> str needs { keeno.net.HttpsClient, keeno.player.Mpv, std.sys.Clock, std.sys.Random } {
+priv fn use_all(ring: KeyRing, base: str, profile_id: str) -> str needs { PictureServices, keeno.player.Mpv, std.sys.Random } {
+    ring.select_brain(base)
     provide { WithKeys(ring) } {
         if !(ask_brain(base, .Home { profile_id: profile_id.clone() }) is .Home { .. }) { return "home" }
         if art_from_brain(base, ArtWant { id: "heat", key: "heat", aspect: 1.78, wide: true }).is_none() { return "artwork" }
@@ -270,7 +274,7 @@ priv fn use_all(ring: KeyRing, base: str, profile_id: str) -> str needs { keeno.
 
 /// A Mac on the other side of the house, from its first look at the brain on.
 priv fn move_in(base: str, key_path: str, data_dir: str, state: keeno.brain.api.State) -> str needs {
-    http.SseHub, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    ImageIO, std.os.Libc, http.SseHub, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
 } fails { std.sys.IoError } {
     for body in ["{\"name\":\"Ada\"}", "{\"name\":\"Bo\"}", "{\"name\":\"Us\",\"kind\":\"together\"}"] { if as_phone(base, "profiles", body) != 200 && as_phone(base, "profiles", body) != 201 { return "no household" } }
     let ring = KeyRing.open(key_path)
@@ -302,7 +306,7 @@ priv fn move_in(base: str, key_path: str, data_dir: str, state: keeno.brain.api.
 
 priv fn pair_up(
     ring: KeyRing, base: str, key_path: str, mut s: AppState, brains: std.sync.Channel<FeedOf>, orders: std.sync.Channel<FromFeed>, data_dir: str, state: keeno.brain.api.State
-) -> str needs { http.SseHub, keeno.net.HttpsClient, keeno.player.Mpv, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+) -> str needs { ImageIO, std.os.Libc, http.SseHub, keeno.net.HttpsClient, keeno.player.Mpv, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     if !hears_from_feed(orders, .ShutOut) { return "the feed isn't shut" }
     if !live_on(ring, mut s, { s => s.enrol is .Some(e) && e.step is .Waiting }) { return "no code" }
     let code = if s.enrol is .Some(e) { e.code.clone() } else { "" }
@@ -342,7 +346,7 @@ priv fn KeyRing.has_stored(path: str, base: str) -> bool needs { std.sys.Fs } {
 @timeout(ms: 60_000)
 @target(os: "macos")
 test "a Mac elsewhere in the house shows a code, is let in, and then sees, hears and plays everything" {
-    provide { Machine, keeno.net.Live, keeno.player.Mpv, http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([9; 16]), http.SseHubConfig {}) } {
+    provide { ImageIO, Machine, keeno.net.Live, keeno.player.Mpv, http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([9; 16]), http.SseHubConfig {}) } {
         let temp = std.r#test.TempDir.with_prefix("keeno-remote")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let dir = temp.path()
@@ -359,7 +363,7 @@ test "a Mac elsewhere in the house shows a code, is let in, and then sees, hears
 }
 
 priv fn visited(config: keeno.brain.api.Config, state: keeno.brain.api.State, key_path: str) -> str needs {
-    http.SseHub, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.player.Mpv, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks
+    ImageIO, http.SseHub, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.player.Mpv, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks
 } {
     let result = "no port"
     let ports = std.sync.Channel.unbounded<u16>()

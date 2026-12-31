@@ -21,13 +21,15 @@ pub struct KeyRing {
     /// Empty to keep nothing on disk.
     priv path: str
     priv keys: std.sync.Mutex<Vec<Key>>
+    priv active: std.sync.Mutex<Option<str>>
 }
 
 /// Reads the keys that are at `path`. A file that isn't there or makes no sense holds none.
-pub fn KeyRing.open(path: str) -> KeyRing needs { std.sys.Fs } { KeyRing { path: path.clone(), keys: std.sync.Mutex.new<Vec<Key>>(stored(path)) } }
+pub fn KeyRing.open(path: str) -> KeyRing needs { std.sys.Fs } { KeyRing { path: path.clone(), active: std.sync.Mutex.new<Option<str>>(.None), keys: std.sync.Mutex.new<Vec<Key>>(stored(path)) } }
 
 pub fn KeyRing.close(move ring: KeyRing) {
-    let KeyRing { keys, path: _ } = move ring
+    let KeyRing { keys, active, path: _ } = move ring
+    let _ = std.sync.Mutex.into_inner(move active)
     let _ = std.sync.Mutex.into_inner(move keys)
 }
 
@@ -122,10 +124,24 @@ fn with_key(url: str, base: str, key: Option<std.Redacted<str>>) -> str {
     "$url${if url.contains("?") { "&" } else { "?" }}token=${token.expose()}"
 }
 
-/// Shows each brain the key it gave this Mac, and nobody else any.
+/// Setup may switch brains without restarting the workers.
+fn KeyRing.select_brain(ring: KeyRing, base: str) {
+    let origin = brain_of(base)
+    ring.active.with { mut active => active = origin.clone() }
+}
+
+/// An image URL is always public, even if a stale key file names that same origin.
 layer WithKeys(ring: KeyRing): keeno.net.HttpsClient needs { keeno.net.HttpsClient } {
     fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
-        let .Some(key) = ring.key_for(req.url.expose()) else { return keeno.net.HttpsClient.send(req)? }
+        let url = req.url.expose()
+        if keeno.net.cinemeta.is_image_url(url) {
+            return keeno.net.HttpsClient.send(keeno.net.Request { headers: [], follow_redirects: false, ..req.clone() })?
+        }
+        let origin = brain_of(url)
+        if !ring.active.with({ active => active == origin }) {
+            return keeno.net.HttpsClient.send(req)?
+        }
+        let .Some(key) = ring.key_for(url) else { return keeno.net.HttpsClient.send(req)? }
         let signed = req.clone()
         signed.headers.push(keeno.net.Header { name: "Authorization", value: std.Redacted.new("Bearer ${key.expose()}") })
         keeno.net.HttpsClient.send(signed)?

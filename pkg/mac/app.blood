@@ -14,6 +14,7 @@ const SYNC_POLL_S: i64 = 1
 /// everybody, and a request that waits for an addon holds one: more from here, and two Macs could leave
 /// none for anybody's Home.
 const SLOW_AT_ONCE: u64 = 3
+const POSTERS_AT_ONCE: u64 = 12
 /// How long a connection for them is taken to stay open unused. The brain closes one after 60 s.
 const APART_NS: u64 = 20_000_000_000
 
@@ -285,7 +286,7 @@ pub fn App.shell(a: App, mut sh: ui.app.Shell<ui.app.Main, AppMsg>) {
 // ---------------------------------------------------------------- previews
 
 /// Shows one state of the sample library until the window closes, with pictures from `art_dir`.
-pub fn show_sample(move s: AppState, film: Option<Screen>, art_dir: Option<str>) -> u8 needs { ui.WindowHost, keeno.player.Mpv, std.sys.Clock, std.sys.Fs } {
+pub fn show_sample(move s: AppState, film: Option<Screen>, art_dir: Option<str>) -> u8 needs { ui.WindowHost, ImageIO, keeno.player.Mpv, std.sys.Clock, std.sys.Fs } {
     let r = ui.app.Runner.open<ui.app.Main, AppMsg>()
     defer r.close()
     let a = App { state: move s, film: film.clone() }
@@ -399,45 +400,46 @@ layer NamedApp(name: str): keeno.net.HttpsClient needs { keeno.net.HttpsClient }
 
 /// Work for the background, and what comes back.
 /// `Hello` only leaves a connection open, and nothing comes back.
-enum Job { Ask { base: str, ask: BrainAsk }, Art { base: str, dir: Option<str>, want: ArtWant, wait: bool = false }, Hello { base: str } }
+enum Job { Ask { base: str, ask: BrainAsk }, Hello { base: str } }
 /// `slow` says that the place of a slow request is free again.
 enum Done { Reply { reply: BrainReply, slow: bool = false }, Art { want: ArtWant, found: Option<Pixels> } }
 
-/// Does what comes in. A picture that the brain has yet to fetch goes on to `to_fetch`, whose workers
-/// have the time to wait for it. Here it would hold up those that are there.
-fn work(jobs: std.sync.Channel<Job>, to_fetch: std.sync.Channel<Job>, done: std.sync.Channel<Done>) -> () needs { keeno.net.HttpsClient, std.sys.Fs, std.sys.Random } {
+struct ArtJob { base: str, dir: Option<str>, want: ArtWant, wait: bool = false }
+
+/// Each job must settle exactly once, even when dropped, to balance App.due.
+fn picture_work(pool: ArtPool, jobs: std.sync.Channel<ArtJob>, to_fetch: std.sync.Channel<ArtJob>, done: std.sync.Channel<Done>) needs { PictureServices } {
     loop {
         let .Ok(job) = (try jobs.recv()) else { return }
-        // A closed channel still gives what is left in it. Dozens of pictures that nobody will see could
-        // keep the brain busy long after the window is gone.
-        if job is .Art { .. } && std.tasks.scope_cancelled() { continue }
-        let result = match job {
-            .Hello { base } => { say_hello(base); continue }
-            .Ask { base, ask } => Done.Reply { reply: ask_brain(base, ask), slow: ask.is_slow() }
-            .Art { base, dir, want, wait } => {
-                let found: Option<Pixels> = .None
-                if dir is .Some(d) { found = art_from_dir(d, want) }
-                if found.is_none() && wait { found = art_from_brain(base, want) }
-                else if found.is_none() {
-                    match cached_art(base, want) {
-                        .Here { picture } => found = .Some(picture)
-                        .NotYet => {
-                            if to_fetch.send(Job.Art { base: base.clone(), dir: .None, want: want.clone(), wait: true }).is_err() { return }
-                            continue
-                        }
-                        .Missing => {}
-                    }
+        if std.tasks.scope_cancelled() { continue }
+        let found: Option<Pixels> = .None
+        if !pool.stale(job.want) && job.dir is .Some(d) { found = local_art(pool, d, job.want) }
+        if found.is_none() {
+            match ask_for_art(pool, job.base, job.want, job.wait) {
+                .Here { picture } => found = .Some(move picture)
+                .NotYet => {
+                    if to_fetch.send(ArtJob { base: job.base.clone(), dir: .None, want: job.want.clone(), wait: true }).is_err() { return }
+                    continue
                 }
-                Done.Art { want: want.clone(), found }
+                .Missing => {}
             }
         }
-        if done.send(move result).is_err() { return }
+        if done.send(Done.Art { want: job.want.clone(), found: move found }).is_err() { return }
+    }
+}
+
+fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) needs { keeno.net.HttpsClient, std.sys.Random } {
+    loop {
+        let .Ok(job) = (try jobs.recv()) else { return }
+        match job {
+            .Hello { base } => say_hello(base)
+            .Ask { base, ask } => if done.send(Done.Reply { reply: ask_brain(base, ask), slow: ask.is_slow() }).is_err() { return }
+        }
     }
 }
 
 /// Works on questions to the brain in the name of the running app.
-fn answer_jobs(name: str, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) -> () needs { keeno.net.HttpsClient, std.sys.Fs, std.sys.Random } {
-    provide { NamedApp(name) } { work(jobs, jobs, done) }
+fn answer_jobs(name: str, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) -> () needs { keeno.net.HttpsClient, std.sys.Random } {
+    provide { NamedApp(name) } { work(jobs, done) }
 }
 
 /// A slow request, for the brain of the moment it was made.
@@ -451,8 +453,8 @@ layer Apart: keeno.net.HttpsClient needs { keeno.net.HttpsClient } {
     }
 }
 
-fn work_apart(name: str, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) -> () needs { keeno.net.HttpsClient, std.sys.Fs, std.sys.Random } {
-    provide { NamedApp(name) } { provide { Apart } { work(jobs, jobs, done) } }
+fn work_apart(name: str, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) -> () needs { keeno.net.HttpsClient, std.sys.Random } {
+    provide { NamedApp(name) } { provide { Apart } { work(jobs, done) } }
 }
 
 /// A title to warm, at the brain of that moment.
@@ -573,7 +575,7 @@ fn ask_aside(name: str, asks: std.sync.Channel<Slow>, heard: std.sync.Channel<Br
 /// brains on other machines, and `device_name` what they are to call this Mac. `client_path` remembers
 /// the brain Setup reaches, and `updates` says where newer versions of the app come from.
 pub fn run_app(brain_url: str, art_dir: Option<str>, key_path: str, device_name: str, client_path: str, updates: UpdateConfig) -> u8 needs {
-    ui.WindowHost, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.net.Verifier, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks
+    ImageIO, std.os.Libc, std.sys.Env, ui.WindowHost, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.net.Verifier, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks
 } {
     let ring = KeyRing.open(key_path)
     defer KeyRing.close(move ring)
@@ -582,17 +584,19 @@ pub fn run_app(brain_url: str, art_dir: Option<str>, key_path: str, device_name:
 
 /// Whatever a worker sends goes through the keys, pictures and progress as well.
 priv fn run_with_keys(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_name: str, client_path: str, updates: UpdateConfig) -> u8 needs {
-    ui.WindowHost, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.net.Verifier, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks
+    ImageIO, std.os.Libc, std.sys.Env, ui.WindowHost, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.net.Verifier, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks
 } {
+    ring.select_brain(brain_url)
     provide { WithKeys(ring) } { run_with(ring, brain_url, art_dir, device_name, client_path, updates) }
 }
 
 priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_name: str, client_path: str, updates: UpdateConfig) -> u8 needs {
-    ui.WindowHost, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.net.Verifier, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks
+    ImageIO, std.os.Libc, std.sys.Env, ui.WindowHost, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.net.Verifier, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks
 } {
     let jobs = std.sync.Channel.unbounded<Job>()
-    let pictures = std.sync.Channel.unbounded<Job>()
-    let to_fetch = std.sync.Channel.unbounded<Job>()
+    let pool = ArtPool.new(art_cache_dir())
+    let pictures = std.sync.Channel.unbounded<ArtJob>()
+    let to_fetch = std.sync.Channel.unbounded<ArtJob>()
     let done = std.sync.Channel.unbounded<Done>()
     let warm = std.sync.Channel.unbounded<Warming>()
     let brains = std.sync.Channel.unbounded<FeedOf>()
@@ -615,12 +619,9 @@ priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_nam
         let b = fork { answer_jobs(name, jobs, done) }
         let c = fork { answer_jobs(name, jobs, done) }
         let d = fork { warm_up(warm) }
-        let p = fork { work(pictures, to_fetch, done) }
-        let q = fork { work(pictures, to_fetch, done) }
-        let r = fork { work(pictures, to_fetch, done) }
-        let u = fork { work(to_fetch, to_fetch, done) }
-        let v = fork { work(to_fetch, to_fetch, done) }
-        let w = fork { work(to_fetch, to_fetch, done) }
+        let artwork = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..3 { artwork.push_linear(fork { picture_work(pool, pictures, to_fetch, done) }) }
+        for _ in 0..POSTERS_AT_ONCE { artwork.push_linear(fork { picture_work(pool, to_fetch, to_fetch, done) }) }
         let quit = std.tasks.scope_token()
         let e = fork { if bell is .Some(b) { follow(ring, brains, orders, b, quit, line) } }
         let g = fork { keep_place(films) }
@@ -630,7 +631,7 @@ priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_nam
         // opened in a row would otherwise hold up everything else until the slowest addon answers.
         let lookups = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _i in 0..SLOW_AT_ONCE { lookups.push_linear(fork { work_apart(name, slow, done) }) }
-        code = browse(ring, device_name, name, brain_url, art_dir, jobs, pictures, done, warm, brains, orders, line, bell, slow, films, aside, heard, renewals, client_path, updates)
+        code = browse(pool, ring, device_name, name, brain_url, art_dir, jobs, pictures, done, warm, brains, orders, line, bell, slow, films, aside, heard, renewals, client_path, updates)
         // Nobody waits for the rest: requests under way stop with the window.
         std.sync.Channel.close(jobs)
         std.sync.Channel.close(pictures)
@@ -652,12 +653,7 @@ priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_nam
         let _ = (move h).join()
         let _ = (move i).join()
         lookups.drain_with { move one => let _ = (move one).join() }
-        let _ = (move p).join()
-        let _ = (move q).join()
-        let _ = (move r).join()
-        let _ = (move u).join()
-        let _ = (move v).join()
-        let _ = (move w).join()
+        artwork.drain_with { move one => let _ = (move one).join() }
     }
     if move bell is .Some(b) { std.sys.Net.close_quiet(move b) }
     std.sync.Channel.release(move warm)
@@ -680,7 +676,7 @@ priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_nam
 /// that is open.
 /// `films` takes the film whose place to keep, and `aside` questions whose answers come to `heard`.
 priv fn browse(
-    ring: KeyRing, device_name: str, name: str, brain_url: str, art_dir: Option<str>, jobs: std.sync.Channel<Job>, pictures: std.sync.Channel<Job>, done: std.sync.Channel<Done>, warm: std.sync.Channel<Warming>
+    pool: ArtPool, ring: KeyRing, device_name: str, name: str, brain_url: str, art_dir: Option<str>, jobs: std.sync.Channel<Job>, pictures: std.sync.Channel<ArtJob>, done: std.sync.Channel<Done>, warm: std.sync.Channel<Warming>
     brains: std.sync.Channel<FeedOf>, orders: std.sync.Channel<FromFeed>, line: FeedLine, bell: Option<std.os.Fd>, slow: std.sync.Channel<Job>
     films: std.sync.Channel<Option<Beat>>, aside: std.sync.Channel<Slow>, heard: std.sync.Channel<BrainReply>
     renewals: std.sync.Channel<UpdateJob>, client_path: str, updates: UpdateConfig
@@ -700,6 +696,7 @@ priv fn browse(
     // Once, and without a word unless there is something newer.
     if updates.at_start { state.check_updates(true) }
     let a = App { state, reporter: name.clone(), bell: if bell is .Some(b) { .Some(b.borrow().raw_fd()) } else { .None } }
+    let wall = WallPosition.of(a.state)
     let listening = Listening {}
     // Counts keys that came in: the feed starts anew with each.
     let new_key = false
@@ -713,6 +710,8 @@ priv fn browse(
         // The window may have moved to another screen.
         a.state.caps = keeno.player.screen_caps()
         look_at(mut a, mut r)
+        if wall.brain != a.state.brain_url { ring.select_brain(a.state.brain_url) }
+        wall.follow(mut a.state, pool)
         loop {
             let .Ok(result) = done.try_recv() else { break }
             a.due -= 1
@@ -722,7 +721,7 @@ priv fn browse(
                     if reply is .Synced || (reply is .Failed { topic, .. } && topic is .Sync) { a.syncs -= 1 }
                     let _ = r.send(mut a, ui.app.MAIN, AppMsg.Brain { reply }, { mut a, move m, mut c => a.update(move m, mut c) })
                 }
-                .Art { want, found } => hang(mut a.state, mut r, want, move found)
+                .Art { want, found } => if !pool.stale(want) { hang(mut a.state, mut r, want, move found) }
             }
             r.invalidate(ui.app.MAIN)
         }
@@ -778,11 +777,13 @@ priv fn browse(
         // Before anything is sent: the place of a film that was closed is final, and no beat comes after it.
         if a.beat_is_news(mut kept) { let _ = films.send(kept.clone()) }
         let due = a.due
+        if wall.brain != a.state.brain_url { ring.select_brain(a.state.brain_url) }
+        wall.follow(mut a.state, pool)
         a.send(jobs, slow, asks)
         if a.state.brain is .Online || (a.state.brain is .Offline && art_dir.is_some()) {
             for want in wanted_art(a.state) {
-                a.state.mark_asked(want)
-                a.queue(pictures, .Art { base: a.state.brain_url.clone(), dir: art_dir.clone(), want: want.clone() })
+                let job = ArtJob { base: a.state.brain_url.clone(), dir: art_dir.clone(), want: ArtWant { gen: pool.art_gen.load(.SeqCst), ..want.clone() } }
+                if pictures.send(move job).is_ok() { a.state.mark_asked(want); a.due += 1 }
             }
         }
         if a.due > due && a.needs_connection(r.now_ns()) { let _ = slow.send(.Hello { base: a.state.brain_url.clone() }) }
