@@ -504,8 +504,8 @@ priv fn start_a_torrent(dir: str, state: State) -> str needs { Services } fails 
             let made = post(server, "/api/v1/hls/start", "{\"stream_token\":\"${torrent.token}\"}")
             assert made.status == 201 && !made.body_text()?.contains("store.test")
             let session = made.json<HlsReply>()?
-            // By the catalog, since nobody could look into the film.
-            assert session.vod && session.duration_sec == .Some(10_200.0) && session.origin_sec == .Some(0.0) && session.audio_tracks.is_empty()
+            // Nobody could look into the film, and what the catalog says of its length is no reason to promise that much.
+            assert !session.vod && session.duration_sec is .None && session.origin_sec == .Some(0.0) && session.audio_tracks.is_empty()
             // What is playing stays, however many others are looked for.
             assert state.offers.with({ offers => offers.find({ o => o.token == torrent.token }) is .Some(o) && o.active && o.link is .Some(_) })
             let deadline = std.sys.Clock.now() + 10_000_000_000
@@ -550,21 +550,99 @@ test "the best of thousands of streams can be played, and what plays already goe
         let state = State.new()
         defer State.close(move state)
         let config = config_for("/nowhere")
-        remember_offers(config, state, title_named("playing"), [numbered(0), numbered(1)], 0, 5)
+        assert remember_offers(config, state, title_named("playing"), [numbered(0), numbered(0), numbered(1)], 0, 5).len() == 2
         renew_offer(state, stream_token(config, title_named("playing"), numbered(0)), 5)
         // Found again while it plays, it still counts as playing.
-        remember_offers(config, state, title_named("playing"), [numbered(0), numbered(1)], 0, 5)
+        let _ = remember_offers(config, state, title_named("playing"), [numbered(0), numbered(1)], 0, 5)
         let many = [numbered(n) for n in 0..2_500]
-        remember_offers(config, state, title_named("heat"), many, 0, 5)
+        // Whoever asked is told of those that can be started, from the best to the last, and of no others.
+        let told = remember_offers(config, state, title_named("heat"), many, 0, 5)
+        assert told.len() == MAX_OFFERS_PER_TITLE && told.all({ s => (try { find_offer(state, stream_token(config, title_named("heat"), s), 9)? }) is .Ok(_) })
         for n in 0..5 { assert is_known(config, state, "heat", n) }
         assert is_known(config, state, "playing", 0) && is_known(config, state, "heat", MAX_OFFERS_PER_TITLE - 1) && !is_known(config, state, "heat", MAX_OFFERS_PER_TITLE)
         // Of more titles than there is room for, the first to go is the one that was looked for first.
         for id in ["mood", "ran", "ikiru", "stalker"] {
-            remember_offers(config, state, title_named(id), many, 0, 5)
+            let _ = remember_offers(config, state, title_named(id), many, 0, 5)
             for n in 0..5 { assert is_known(config, state, id, n) }
             assert is_known(config, state, "playing", 0) && state.offers.with({ offers => offers.len() }) <= MAX_OFFERS
         }
         assert !is_known(config, state, "playing", 1) && !is_known(config, state, "heat", 0) && is_known(config, state, "mood", MAX_OFFERS_PER_TITLE - 1)
+    }
+}
+
+/// Looks for a film that three addons have 2,500 streams of, while another stream of it plays. Returns how many it was told
+/// of, once each of those was found to be known.
+priv fn offered_of_thousands(config: Config, state: State) -> u64 needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad } {
+    provide { keeno.brain.server.ApiWorker(config, state) } {
+        provide { keeno.brain.server.ApiExchange } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            for n in 0..3 { assert post(server, "/api/v1/sources", "{\"kind\":\"stremio_addon\",\"name\":\"Addon $n\",\"config\":{\"manifest_url\":\"https://many$n.test/manifest.json\"}}").status == 201 }
+            let _ = remember_offers(config, state, title_named("heat"), [numbered(9_999)], state.source_changes.load(.Acquire), std.sys.Clock.now())
+            let playing = stream_token(config, title_named("heat"), numbered(9_999))
+            renew_offer(state, playing, std.sys.Clock.now())
+            let streams = post(server, "/api/v1/streams/resolve", "{\"media_id\":\"heat\",\"fast\":false}").json<ResolveReply>()?.streams
+            for token in [s.token.clone() for s in streams] { assert (try { find_offer(state, token, std.sys.Clock.now())? }) is .Ok(_) }
+            assert (try { find_offer(state, playing, std.sys.Clock.now())? }) is .Ok(Offer { active: true, .. })
+            streams.len()
+        }
+    }
+}
+
+test "of thousands of streams only those that can be started are offered" {
+    let replies: Vec<keeno.net.Canned> = []
+    for n in 0..3 {
+        let all = std.text.join(["{\"name\":\"1080p WEB-DL x264\",\"url\":\"https://cdn.test/$n/film$k\"}" for k in 0..(if n == 2 { 500u64 } else { 1_000 })], ",")
+        replies.push(page("https://many$n.test/stream/movie/tt0113277.json", "{\"streams\":[$all]}"))
+    }
+    provide { Bench, keeno.net.FakeHttps(replies), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let state = State.new()
+        defer State.close(move state)
+        assert offered_of_thousands(config_for(temp.path()), state)? == MAX_OFFERS_PER_TITLE
+    }
+}
+
+/// Starts a film of eighty seconds that the catalog thinks is a minute long, and that nobody could measure. Returns how many
+/// seconds its playlist has in the end, all of whose segments were there.
+priv fn watch_past_the_catalog(dir: str, state: State) -> f64 needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad, std.sys.IoError, std.sys.Nonzero } {
+    let config = Config { ffmpeg: tools_that(std.path.join(dir, "tools"), "", timeless_probe())?, ..config_for(dir) }
+    provide { keeno.brain.server.ApiWorker(config, state) } {
+        provide { keeno.brain.server.ApiExchange } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            let made = post(server, "/api/v1/hls/start", "{\"media_id\":\"heat\"}")
+            assert made.status == 201 && made.body_text()?.contains("\"vod\":false,\"duration_sec\":null")
+            let session = made.json<HlsReply>()?
+            let playlist = ""
+            let deadline = std.sys.Clock.now() + 20_000_000_000
+            while !playlist.contains("#EXT-X-ENDLIST") && std.sys.Clock.now() < deadline { playlist = playlist_of(server, session.playlist)?; std.sys.Clock.sleep(std.time.millis(20)) }
+            assert !playlist.contains("PLAYLIST-TYPE:VOD") && playlist.contains("#EXT-X-ENDLIST")
+            let sec: f64 = 0.0
+            for l in playlist.lines() {
+                if (try l.strip_prefix("#EXTINF:")) is .Ok(rest) { sec += std.num.parse_f64(rest.strip_suffix(",") ?? "") ?? 0.0 }
+                if l.ends_with(".m4s") { assert server.get("/api/v1/hls/${session.session_id}/$l").status == 200 }
+            }
+            sec
+        }
+    }
+}
+
+test "a film that is longer than the catalog says plays to its own end" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_films(temp.path(), 80)?
+        {
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            let heat = store.get_media("heat")? ?? fail std.NotFound {}
+            store.upsert_media(keeno.store.MediaItem { runtime_min: .Some(1), ..heat })?
+        }
+        let state = State.new()
+        defer State.close(move state)
+        let sec = watch_past_the_catalog(temp.path(), state)?
+        assert sec > 79.8 && sec < 80.3
     }
 }
 

@@ -51,6 +51,29 @@ test "a home network's address is preferred, and this machine's own is none" {
     assert best_lan_address([at("127.0.0.1"), at("169.254.10.1"), at("0.0.0.0"), at("224.0.0.1")]) is .None && best_lan_address([]) is .None
 }
 
+test "phones are told of an address only if the brain listens there" {
+    let found: Option<str> = provide { std.sys.Host } { match try std.sys.Net.local_addrs() { .Ok(addrs) => best_lan_address(addrs), .Err(_) => .None } }
+    let cases: Vec<(str, Option<str>)> = [
+        ("127.0.0.1", .None), ("127.8.0.1", .None), ("localhost", .None), ("::1", .None), ("", .None), ("192.168.0.77", .Some("192.168.0.77")), ("100.64.1.2", .Some("100.64.1.2")), ("0.0.0.0", found.clone()), ("::", found)
+    ]
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m11")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        // Unless it is told otherwise, it listens to this machine only.
+        assert config_for(temp.path()).bind_host == "127.0.0.1"
+        for (host, told) in cases {
+            provide { Api(Config { bind_host: host.clone(), ..config_for(temp.path()) }) } {
+                provide { keeno.brain.server.ApiExchange } {
+                    let server = http.TestServer.new(keeno.brain.server.http_config())?
+                    let health = server.get("/api/v1/health")
+                    assert health.body_text()?.contains(if told is .Some(at) { "\"lan_host\":\"$at\"" } else { "\"lan_host\":null" }) && health.json<Health>()?.lan_host == told
+                }
+            }
+        }
+    }
+}
+
 test "sources and settings can come sealed, for their own route only" {
     provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
         let temp = std.r#test.TempDir.with_prefix("keeno-m11")?

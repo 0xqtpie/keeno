@@ -61,14 +61,17 @@ priv fn is_watchable_here(s: keeno.net.stremio.ResolvedStream) -> bool {
 
 /// Remembers what the tokens in a reply stand for. `edits` is `source_changes` from before the sources
 /// were read: if one was edited since, its streams may be the ones [[forget_offers]] just dropped. `streams` come best
-/// first, and it is the best that are kept, whatever else has to go.
-priv fn remember_offers(config: Config, state: State, title: TitleRef, streams: Vec<keeno.net.stremio.ResolvedStream>, edits: u64, now_ns: u64) {
+/// first, and it is the best that are kept, whatever else has to go. Returns those, each once: a token of any other
+/// stream would lead nowhere, so nobody may be told of one.
+priv fn remember_offers(config: Config, state: State, title: TitleRef, streams: Vec<keeno.net.stremio.ResolvedStream>, edits: u64, now_ns: u64) -> Vec<keeno.net.stremio.ResolvedStream> {
+    let kept: Vec<keeno.net.stremio.ResolvedStream> = []
     let fresh: Vec<Offer> = []
     let tokens: Set<str> = []
     for s in streams {
         if fresh.len() >= MAX_OFFERS_PER_TITLE { break }
         let token = stream_token(config, title, s)
         if !tokens.insert(token.clone()) { continue }
+        kept.push(s.clone())
         fresh.push(Offer { token, stream: s.clone(), title: title.clone(), until_ns: now_ns + OFFER_NS })
     }
     state.offers.with { mut offers =>
@@ -84,6 +87,7 @@ priv fn remember_offers(config: Config, state: State, title: TitleRef, streams: 
             false
         }
     }
+    kept
 }
 
 /// What a token stands for, unless it is unknown or too old. To be asked only by who wants to use it: the
@@ -164,10 +168,11 @@ priv struct HlsReply {
     /// are text. Until a slow source has told, this answers 503, and then 404 if there are none. If they can't be read,
     /// it goes on answering 503, with `X-Keeno-Subtitles: unavailable`.
     subtitle_url: Option<str>
-    /// Whether the playlist is whole from the start, so that a player can go anywhere in the film. Otherwise nobody
-    /// knows how long it is, and the playlist grows like a live one.
+    /// Whether the playlist is whole from the start, so that a player can go anywhere in the film. Otherwise the film
+    /// itself didn't say how long it is, and the playlist grows like a live one.
     vod: bool
-    /// How long the film is, if `vod`. By the catalog, as long as a slow source hasn't told.
+    /// How long the film is, as measured in the film itself. Only with `vod`: what the catalog says is often off by
+    /// minutes, and a playlist made from that would end before the film does.
     duration_sec: Option<f64>
     /// The `index` of the voice track that is played. `null` if there is none, or a slow source hasn't told.
     audio_track: Option<u64>
@@ -200,8 +205,7 @@ priv fn start_hls(config: Config, state: State, mut store: keeno.store.Store, re
     // `auto_en` and `off` name no language.
     let tongue = if profile is .Some(p) && keeno.core.models.is_known_language(p.sub_pref) { p.sub_pref.clone() } else { "en" }
     let voice = voice_wanted(mut store, profile, chosen)?
-    let runtime_sec = (if chosen.media_id is .Some(id) { runtime_of(mut store, id, chosen.episode_id)? } else { 0 }).to_f64() * 60.0
-    let id = state.hls.start(config.data_dir, config.ffmpeg, chosen.input, preset, start_sec, tongue, config.hls_waits, voice, body.audio_track, runtime_sec) catch {
+    let id = state.hls.start(config.data_dir, config.ffmpeg, chosen.input, preset, start_sec, tongue, config.hls_waits, voice, body.audio_track) catch {
         keeno.brain.hls.Error.Full => fail Refusal { status: 503, message: "too many screens are watching, stop one first" }
         keeno.brain.hls.Error.Unavailable => fail Refusal { status: 503, message: "ffmpeg couldn't be started on the host" }
     }

@@ -58,6 +58,22 @@ pub struct App {
     /// Counts what the window learned or did about the place in a film: each report of its own, and each
     /// `Beat` it handed to the worker. See `seq_of`.
     snapshot_rev: u64 = 0
+    /// Where the film was paused, for as long as it stands there.
+    paused_at: Option<Checkpoint> = .None
+}
+
+/// The report of a pause as it was sent. Nothing happens in a film that stands still, so nothing newer can be said of it:
+/// the same place under a later time would undo what somebody watched on a phone meanwhile.
+struct Checkpoint { report: BrainAsk, kept: bool = false }
+
+/// Seconds a paused film may seem to move, as the player may settle on a picture beside the one it stopped at.
+const PAUSE_DRIFT_S: i64 = 1
+
+/// Whether `place` is where the pause was, in the same film and for the same people.
+fn Checkpoint.holds(c: Checkpoint, place: BrainAsk) -> bool {
+    let .Progress { profile_id: who, media_id: film, episode_id: part, position_sec: at, .. } = c.report else { return false }
+    place is .Progress { profile_id, media_id, episode_id, position_sec, .. } && profile_id == who && media_id == film && episode_id == part
+        && position_sec - at <= PAUSE_DRIFT_S && at - position_sec <= PAUSE_DRIFT_S
 }
 
 /// What the app goes on with after a restart.
@@ -137,6 +153,11 @@ pub fn App.update(mut a: App, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) -> () ne
             if a.state.pending_play.is_none() { a.learn_series(film, episodes, gen); return }
             update(mut a.state, .Brain { reply: .Series { film, episodes, next_up, next_up_ms, gen } }, mut c)
         }
+        .Brain { reply: .Noted { profile_id, seq } } => {
+            // Only the pause itself counts, and not what was said before it.
+            if a.paused_at is .Some(at) && at.report is .Progress { seq: said, .. } && said == seq { a.paused_at = .Some(Checkpoint { report: at.report.clone(), kept: true }) }
+            update(mut a.state, .Brain { reply: .Noted { profile_id, seq } }, mut c)
+        }
         .Feed { event } => a.order(event, mut c)
         .Clock => {
             let (now_min, now_sec) = local_minute()
@@ -157,10 +178,15 @@ fn App.take_cues(mut a: App, mut c: ui.Cmds<AppMsg>) -> () needs { keeno.player.
     film.wants_replay = false
     film.wants_next = false
     a.film = .Some(film.clone())
-    if was.just_paused { a.note_place(a.progress()) }
+    if !was.play.paused { a.paused_at = .None }
+    if was.just_paused && a.progress() is .Some(place) {
+        let report = a.stamped(place)
+        a.paused_at = .Some(Checkpoint { report: report.clone() })
+        a.state.note_progress(report)
+    }
     if was.slept {
-        // They fell asleep a while before the sound went.
-        a.note_place(a.progress(SLEEP_REWIND_S))
+        // They fell asleep a while before the sound went, unless they had paused it themselves.
+        if a.stands_still() { a.note_last(a.progress()) } else { a.note_place(a.progress(SLEEP_REWIND_S)) }
         film.reported = true
         film.left = true
         a.film = .Some(film)
@@ -194,7 +220,7 @@ fn App.take_cues(mut a: App, mut c: ui.Cmds<AppMsg>) -> () needs { keeno.player.
     else { update(mut a.state, .ChannelGoesOn { id: on.channel.clone(), mini: was.mini }, mut c); if a.state.pending_play.is_none() { return } }
     // Without its controls the screen may not have looked for a while.
     if !was.osd { film.refresh(); film.just_paused = false; film.wants_version = false; film.count = .None; a.film = .Some(film.clone()) }
-    a.note_place(a.progress())
+    a.note_last(a.progress())
     // The episode that is over leaves the screen at once, and makes way when the next one starts.
     if film.player is .Some(p) { let _ = try p.pause() }
     film.reported = true
@@ -263,6 +289,24 @@ fn App.give_up_next(mut a: App) {
 /// Has the brain remember this place.
 fn App.note_place(mut a: App, place: Option<BrainAsk>) -> () needs { std.sys.Clock } {
     if place is .Some(report) { a.state.note_progress(a.stamped(report)) }
+}
+
+/// The same for the last place in a film that is about to go.
+fn App.note_last(mut a: App, place: Option<BrainAsk>) -> () needs { std.sys.Clock } {
+    if a.last_word(place) is .Some(report) { a.state.note_progress(report) }
+}
+
+/// Whether the film still stands where it was paused.
+fn App.stands_still(a: App) -> bool {
+    a.film is .Some(f) && f.play.paused && a.paused_at is .Some(at) && a.progress() is .Some(place) && at.holds(place)
+}
+
+/// What is left to tell the brain of `place`, the last one in a film. Where it was paused the brain knows already, and if it
+/// hasn't said so, it hears the same once more, with the time of the pause: it takes that only if nobody went on since.
+fn App.last_word(mut a: App, place: Option<BrainAsk>) -> Option<BrainAsk> needs { std.sys.Clock } {
+    let now = place ?? return .None
+    if a.film is .Some(f) && f.play.paused && a.paused_at is .Some(at) && at.holds(now) { return if at.kept { .None } else { .Some(at.report.clone()) } }
+    .Some(a.stamped(now))
 }
 
 /// How many reports may follow from one snapshot. At one every 20 s that is most of a year.
@@ -879,7 +923,7 @@ priv fn browse(
     a.keep_habits(client_path, true)
     // The workers are about to stop, so the place in the film is reported from here.
     let _ = films.send(.None)
-    if a.last_progress() is .Some(report) { let _ = ask_brain(a.state.brain_url, a.stamped(report)) }
+    if a.last_word(a.last_progress()) is .Some(report) { let _ = ask_brain(a.state.brain_url, report) }
     // A release that is ready takes over in any case, and opens again only if that was asked for.
     if a.state.update.staged is .Some(st) { let _ = st.take_over(if relaunch { "/usr/bin/open" } else { "/usr/bin/true" }) }
     if opened { 0 } else { 2 }
@@ -968,7 +1012,8 @@ fn place_of(on: Playable, play: keeno.player.Playback, back: f64 = 0.0) -> Optio
 
 /// Closes the film and tells the brain how far it got.
 fn App.stop(mut a: App) -> () needs { keeno.player.Mpv, std.sys.Clock } {
-    a.note_place(a.last_progress())
+    a.note_last(a.last_progress())
+    a.paused_at = .None
     if a.film is .Some(f) {
         a.volume = f.volume
         a.muted = f.muted

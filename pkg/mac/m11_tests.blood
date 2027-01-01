@@ -658,3 +658,151 @@ test "--help says how to start the app, and opens nothing" {
     for word in ["--help", "-h"] { assert read_args([word.clone()]).0 is .Help }
     assert USAGE.contains("--brain") && USAGE.contains("--help")
 }
+
+/// The film is paused, and the window has just seen that.
+priv fn is_paused(mut a: App) -> () needs { keeno.player.Mpv, std.sys.Clock } {
+    look(mut a) { mut s => s.play.paused = true; s.just_paused = true }
+    film_says(mut a, .News)
+}
+
+/// What is sent for `ask`, and with `kept` the app hears that the brain has it. The Home it then asks for doesn't matter here.
+priv fn body_of(mut a: App, ask: BrainAsk, kept: bool) -> str needs { keeno.player.Mpv, std.sys.Clock, std.sys.Random } fails { std.NotFound } {
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let reply = provide { Library(log, 0) } { ask_brain(BASE, ask) }
+    if kept { tell_app(mut a, .Brain { reply }); a.state.outbox = [] }
+    let sent: Vec<str> = []
+    let _ = log.drain(mut sent)
+    sent.get_cloned(0) ?? fail std.NotFound {}
+}
+
+/// An episode is paused at 600 s on the Mac, and watched up to 900 s on a phone if `on_phone`. Then the film is closed, or the
+/// app quits. `kept` is whether the brain got the report of the pause. Returns where the brain has the episode after all that,
+/// and whether the Mac had anything left to say.
+priv fn close_after_pause(quits: bool, kept: bool, on_phone: bool) -> (i64, bool) needs {
+    keeno.player.Mpv, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks
+} fails {
+    http.RouteConflict, keeno.store.Error, std.NotFound, std.sys.IoError
+} {
+    let temp = std.r#test.TempDir.with_prefix("keeno-pause")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let dir = temp.path()
+    stock(dir)?
+    let a = watching(600.4)
+    a.reporter = "run-1"
+    is_paused(mut a)
+    let asks = questions_of(mut a.state)
+    assert asks.len() == 1 && asks[0] is .Progress { position_sec: 600, .. }
+    let pause = body_of(mut a, asks[0], kept)?
+    // However often the window looks again. The player settles on the picture beside it.
+    look(mut a) { mut s => s.play.time_pos = .Some(601.0) }
+    film_says(mut a, .News)
+    assert questions_of(mut a.state).is_empty()
+    std.sys.Clock.sleep(std.time.millis(5))
+    let phone = "{\"profile_id\":\"p2\",\"media_id\":\"s1\",\"episode_id\":\"s2e1\",\"position_sec\":900,\"duration_sec\":1320,\"reporter\":\"phone-1.1\",\"seq\":1,\"watched_at\":${std.sys.Clock.wall().ns / 1_000_000}}"
+    std.sys.Clock.sleep(std.time.millis(5))
+    let last: Option<BrainAsk> = .None
+    if quits { last = a.last_word(a.last_progress()) } else {
+        a.stop()
+        let rest = questions_of(mut a.state)
+        assert rest.len() <= 1 && a.paused_at.is_none()
+        last = rest.get_cloned(0)
+    }
+    let bodies: Vec<str> = []
+    if kept { bodies.push(pause.clone()) }
+    if on_phone { bodies.push(phone) }
+    if last is .Some(ask) {
+        let body = body_of(mut a, ask, false)?
+        // Not a word of it is new, and least of all its time.
+        assert body == pause
+        bodies.push(body)
+    }
+    let config = keeno.brain.api.Config { data_dir: dir.clone(), started_ns: std.sys.Clock.now(), token_key: [7; 32], tmdb: .None, ffmpeg: "ffmpeg", cache_bytes: 0, enable_cinemeta: false }
+    provide { keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([9; 16]), http.SseHubConfig {}) } {
+        provide { WholeBrain(config) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                (remembered(server, dir, "p2", bodies)?.0, last.is_some())
+            }
+        }
+    }
+}
+
+@target(os: "macos")
+test "closing a film that was paused doesn't undo what was watched on a phone since" {
+    provide { Machine, keeno.player.Mpv } {
+        for quits in [false, true] {
+            assert close_after_pause(quits, true, true)? == (900, false)
+            // The brain never got the pause: it hears the same again, and takes it only if nobody went on.
+            assert close_after_pause(quits, false, true)? == (900, true)
+            assert close_after_pause(quits, false, false)? == (600, true)
+        }
+    }
+}
+
+@target(os: "macos")
+test "a film that was paused is heard of again only once it has moved" {
+    provide { Machine, keeno.player.Mpv } {
+        // Somebody looked for another place meanwhile, or went on for a moment, or never paused it.
+        for (way, at) in [("moved", 700i64), ("went on", 600), ("plays", 600)] {
+            let a = watching(600.0)
+            a.reporter = "run-1"
+            let said: i64 = 0
+            if way != "plays" {
+                is_paused(mut a)
+                let asks = questions_of(mut a.state)
+                if asks[0] is .Progress { seq, .. } { said = seq }
+                let _ = body_of(mut a, asks[0], true)?
+            }
+            if way == "moved" { look(mut a) { mut s => s.play.time_pos = .Some(700.0) }; film_says(mut a, .News) }
+            if way == "went on" { look(mut a) { mut s => s.play.paused = false }; film_says(mut a, .News); look(mut a) { mut s => s.play.paused = true } }
+            a.stop()
+            let rest = questions_of(mut a.state)
+            assert rest.len() == 1 && rest[0] is .Progress { position_sec, seq, .. } && position_sec == at && seq > said
+        }
+        // An answer to what was said before the pause says nothing of the pause.
+        let a = watching(600.0)
+        is_paused(mut a)
+        tell_app(mut a, .Brain { reply: .Noted { profile_id: "p2", seq: 1 } })
+        assert a.paused_at is .Some(at) && !at.kept
+        // Nor does falling asleep over it, or going on to the next episode, move it.
+        for asleep in [true, false] {
+            let a = watching(600.0)
+            a.state.brain = .Online
+            is_paused(mut a)
+            let asks = questions_of(mut a.state)
+            let _ = body_of(mut a, asks[0], true)?
+            a.state.outbox = []
+            look(mut a) { mut s => if asleep { s.slept = true } else { s.wants_next = true } }
+            film_says(mut a, .News)
+            assert screen(a)?.reported && reports(mut a.state).is_empty()
+        }
+    }
+}
+
+@target(os: "macos")
+test "the player's own pause is told once, also when the film is closed after it" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let p = keeno.player.Player.headless()?
+        defer p.close()
+        p.pause()?
+        let _ = load(p, tone(60))?
+        assert rests_at(p, 0.0)?
+        p.seek_abs(40.0)?
+        assert rests_at(p, 40.0)?
+        let a = watching(3.0)
+        a.reporter = "run-1"
+        look(mut a) { mut s => s.player = .Some(p) }
+        p.play()?
+        assert goes_so(mut a, { a => a.film is .Some(f) && (f.play.time_pos ?? 0.0) >= 39.9 && !f.play.paused })
+        a.state.outbox = []
+        film_says(mut a, .Pause)
+        assert goes_so(mut a, { a => a.paused_at.is_some() })
+        let asks = questions_of(mut a.state)
+        assert asks.len() == 1
+        let _ = body_of(mut a, asks[0], true)?
+        for _ in 0..5 { film_says(mut a, .News) }
+        a.state.outbox = []
+        assert a.last_word(a.last_progress()).is_none()
+    }
+}

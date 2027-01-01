@@ -476,8 +476,13 @@ test "a film's subtitles run on the clock of the session" {
 // ---------------------------------------------------------------- films of known length
 
 test "a film's playlist is whole from the start" {
-    assert vod_playlist(10.25) == "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:6\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.000,\nseg_000000.m4s\n#EXTINF:4.000,\nseg_000001.m4s\n#EXTINF:2.250,\nseg_000002.m4s\n#EXT-X-ENDLIST\n"
-    for (sec, count) in [(4.1f64, 1u64), (8.0, 2), (8.4, 2), (8.6, 3), (7_200.0, 1_800), (0.0, 1)] { assert segment_count(sec) == count }
+    assert vod_playlist(10.25, 3) == "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:6\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.000,\nseg_000000.m4s\n#EXTINF:4.000,\nseg_000001.m4s\n#EXTINF:2.250,\nseg_000002.m4s\n#EXT-X-ENDLIST\n"
+    // However little is left at the end, it is a segment of its own, but for less than a twentieth of a second.
+    for (sec, count) in [(4.1f64, 2u64), (8.0, 2), (8.04, 2), (8.06, 3), (8.4, 3), (8.6, 3), (52.386, 14), (7_200.0, 1_800), (0.0, 1)] { assert segment_count(sec) == count }
+    assert vod_playlist(52.386, 14).ends_with("#EXTINF:0.386,\nseg_000013.m4s\n#EXT-X-ENDLIST\n") && vod_playlist(8.02, 2).ends_with("#EXTINF:4.020,\nseg_000001.m4s\n#EXT-X-ENDLIST\n")
+    // Sound that goes on is in the last one, which the players are told.
+    assert vod_playlist(15.5, 2).contains("#EXT-X-TARGETDURATION:12\n") && vod_playlist(15.5, 2).contains("#EXTINF:11.500,\n")
+    for (length, picture, cut) in [(52.4f64, Option<f64>.Some(52.0), 52.0f64), (52.4, .None, 52.4), (52.4, .Some(60.0), 52.4), (7_200.0, .Some(600.0), 7_200.0)] { assert cut_length(length, picture) == cut }
     // Too short, too long, or no length at all.
     for odd in [0.0f64, 4.0, -7.0, 1e9, std.f64.NAN, std.f64.INFINITY] { assert !is_film_length(odd) }
 }
@@ -489,6 +494,8 @@ priv fn probed(length: str, tags: str) -> Option<f64> fails { std.json.Bad } {
 test "a film's length is the file's, or else the picture's" {
     assert probed("\"duration\":\"5400.5\"", "")? == .Some(5400.5) && probed("", "\"DURATION\":\"01:42:03.500000000\"")? == .Some(6123.5)
     for tags in ["", "\"DURATION\":\"N/A\"", "\"DURATION\":\"1:2\"", "\"DURATION\":\"a:b:c\"", "\"DURATION\":\"99999:00:00\"", "\"DURATION\":\"-1:00:00\""] { assert probed("\"duration\":\"N/A\"", tags)? is .None }
+    let found = std.json.decode<Probed>("{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"duration\":\"0.04\",\"disposition\":{\"attached_pic\":1}},{\"index\":1,\"codec_type\":\"video\",\"duration\":\"52.0\"}],\"format\":{\"duration\":\"52.4\"}}")?
+    assert length_of(found) == .Some(52.4) && picture_length_of(found) == .Some(52.0)
 }
 
 /// What follows `flag`.
@@ -730,7 +737,39 @@ test "a phone hears the film in the wanted language, or the track somebody chose
     }
 }
 
-test "voices and a length that are found only after the film has begun still count until a phone plays it" {
+/// Makes a film whose picture, of `rate` frames a second, and sound are `picture` and `sound` seconds long.
+priv fn make_uneven(path: str, rate: str, picture: str, sound: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = run("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=$rate:duration=$picture", "-f", "lavfi", "-i", "sine=frequency=440:duration=$sound"
+        "-c:v", "libx264", "-preset", "ultrafast", "-g", "48", "-pix_fmt", "yuv420p", "-c:a", "aac", path.clone()])?
+}
+
+test "the last moments of a film are in its playlist, however few they are, and no more than there is" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-hls")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        // The second has sound that goes on for a while after the picture, which makes no segment of its own.
+        for (name, picture, sound, last, missing, least) in [("short.mkv", "52.386", "52.386", 13u64, 14u64, 52.3f64), ("tail.mkv", "52.0", "52.4", 12, 13, 51.9), ("short.mp4", "52.386", "52.386", 13, 14, 52.3)] {
+            let film = temp.join(name)?
+            make_uneven(film, "24000/1001", picture, sound)?
+            // Both as the last of a run, and as the first thing somebody asks for.
+            for from_sec in [0.0f64, 52.0] {
+                let hls = HlsManager.new()
+                defer HlsManager.close(move hls)
+                let id = hls.start(temp.path(), FFMPEG, .File(film.clone()), .Flat, from_sec)?
+                assert hls.about(id).is_vod
+                let playlist = text_of(hls, id, "index.m3u8")?
+                assert playlist.contains("#EXT-X-PLAYLIST-TYPE:VOD\n") && playlist.ends_with("\n${segment_name(last)}\n#EXT-X-ENDLIST\n")
+                // Every one that is promised is there, and the last picture is in the last.
+                for number in 0..last + 1 { assert answer_to(hls, id, segment_name(number)) == "ready" }
+                assert answer_to(hls, id, segment_name(missing)) == "missing"
+                let (_, _, end) = span_of(fetched(hls, id, last, temp.path())?)?
+                assert end >= least && hls.stop(id)
+            }
+        }
+    }
+}
+
+test "what is found only after the film has begun names its voices, and changes nothing that plays" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("keeno-hls")?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -738,16 +777,13 @@ test "voices and a length that are found only after the film has begun still cou
         make_film(film, "libx264", 60, false)?
         let slow = timeless(temp.path())?
         std.sys.Fs.write(std.path.join(temp.path(), "timeless/ffprobe"), std.bytes.of_str("#!/bin/sh\nuntil [ -e '${temp.path()}/go' ]; do sleep 0.02; done\nexec /opt/homebrew/bin/ffprobe \"$$@\"\n"))?
-        for is_early in [false, true] {
-            let hls = HlsManager.new()
-            defer HlsManager.close(move hls)
-            let _ = try std.sys.Fs.remove(temp.join("go")?)
-            let id = hls.start(temp.path(), slow, .File(film.clone()), .Flat, 0.0, "en", Waits { probe_ns: 20_000_000 }, "en", .None, 5_400.0)?
-            assert hls.about(id).length_sec == .Some(5_400.0) && hls.about(id).audio_tracks.is_empty()
-            if !is_early { assert answer_to(hls, id, "index.m3u8") == "ready" }
-            std.sys.Fs.write(temp.join("go")?, [])?
-            assert hears_voices(hls, id)
-            assert text_of(hls, id, "index.m3u8")?.split("#EXTINF").len() == (if is_early { 16 } else { 1_351 })
-        }
+        let hls = HlsManager.new()
+        defer HlsManager.close(move hls)
+        let id = hls.start(temp.path(), slow, .File(film), .Flat, 0.0, "en", Waits { probe_ns: 20_000_000 })?
+        assert !hls.about(id).is_vod && hls.about(id).audio_tracks.is_empty()
+        std.sys.Fs.write(temp.join("go")?, [])?
+        assert hears_voices(hls, id)
+        let about = hls.about(id)
+        assert !about.is_vod && about.length_sec is .None && turns_of(hls, id) == 1 && !text_of(hls, id, "index.m3u8")?.contains("PLAYLIST-TYPE:VOD")
     }
 }
