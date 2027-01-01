@@ -386,15 +386,26 @@ priv fn ask(events: std.sync.Channel<Event>, query: Query, slot: u64)
 }
 
 /// `streams`, with the average bitrate of those that state their size and either no bitrate or less than
-/// half of that average. Some addons state the bitrate of the audio alone.
+/// half of that average. Some addons state the bitrate of the audio alone. The size of a whole season says
+/// nothing about one episode, so then the bitrate stays as it was stated, or unknown.
 priv fn with_bitrates(streams: Vec<keeno.net.stremio.ResolvedStream>, runtime_min: u32) -> Vec<keeno.net.stremio.ResolvedStream> {
     let known = streams.clone()
     for stream in mut known {
+        if stream.size_from_pack { continue }
         let average = keeno.core.ranker.average_kbps(stream.candidate.size_bytes, runtime_min)
         // Also true if none is stated. Never true if the average is unknown.
         if stream.candidate.bitrate_kbps.to_u64() * 2 < average.to_u64() { stream.candidate.bitrate_kbps = average }
     }
     known
+}
+
+/// What the ranker should know of `stream`. Of streams that are otherwise as good it prefers the largest, so
+/// instead of the size of a whole season it gets what the stated bitrate comes to for one episode, or 0.
+priv fn to_rank(stream: keeno.net.stremio.ResolvedStream, runtime_min: u32) -> keeno.core.models.StreamCandidate {
+    let candidate = stream.candidate.clone()
+    // 1 kbps comes to 7_500 bytes a minute.
+    if stream.size_from_pack { candidate.size_bytes = candidate.bitrate_kbps.to_u64() * 7_500 * runtime_min.to_u64() }
+    candidate
 }
 
 priv fn record(mut slots: Vec<Slot>, move event: Event) {
@@ -434,9 +445,9 @@ priv enum Best {
 }
 
 priv fn best_so_far(query: Query, slots: Vec<Slot>) -> Best {
-    let candidates = [stream.candidate.clone() for stream in query.local_candidates]
+    let candidates = [to_rank(stream, query.runtime_min) for stream in query.local_candidates]
     for slot in slots {
-        for stream in slot.streams { candidates.push(stream.candidate.clone()) }
+        for stream in slot.streams { candidates.push(to_rank(stream, query.runtime_min)) }
     }
     let .Some(best) = keeno.core.ranker.pick_best(candidates, query.caps) else { return .Nothing }
     if !best.candidate.is_instant() { return .Nothing }
@@ -460,7 +471,7 @@ priv fn settle(query: Query, slots: Vec<Slot>, unanswered: SourceFailure) -> Rac
             source_errors.push(SourceError { addon_id: query.addons[i].id.clone(), failure: why })
         }
     }
-    RaceResult { streams: rank(distinct(query, slots), query.caps), source_errors }
+    RaceResult { streams: rank(distinct(query, slots), query.caps, query.runtime_min), source_errors }
 }
 
 /// Every stream once, local ones first and then by addon priority. Of two that lead to the same
@@ -499,12 +510,13 @@ priv fn same_file_key(stream: keeno.net.stremio.ResolvedStream) -> str {
 priv fn rank(
     streams: Vec<keeno.net.stremio.ResolvedStream>,
     caps: keeno.core.models.ClientCaps,
+    runtime_min: u32,
 ) -> Vec<keeno.net.stremio.ResolvedStream> {
     let candidates: Vec<keeno.core.models.StreamCandidate> = []
     for i in 0..streams.len() {
         let id = ""
         std.text.push_u64_pad_start(mut id, i, 20, std.text.Char('0'))
-        candidates.push(keeno.core.models.StreamCandidate { id, ..streams[i].candidate.clone() })
+        candidates.push(keeno.core.models.StreamCandidate { id, ..to_rank(streams[i], runtime_min) })
     }
     let best_first: Vec<keeno.net.stremio.ResolvedStream> = []
     for ranked in keeno.core.ranker.rank_streams(candidates, caps) {

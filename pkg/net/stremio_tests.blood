@@ -490,3 +490,54 @@ test "only addresses are cut out of a label" {
     ]
     for (given, wanted) in cases { assert redact_urls(given) == wanted }
 }
+
+/// What an addon's answer for an episode comes to, with `text` as its title and `hints` beside it.
+priv fn episode_stream(text: str, hints: str) -> ResolvedStream fails { NotFound } {
+    let body = "{\"streams\":[{\"name\":\"[TB+] Torrentio 4k\",\"title\":${std.json.encode(text)},\"url\":\"https://cdn.test/a.mkv\",\"behaviorHints\":{$hints}}]}"
+    let replies = answer("https://addon.test/s3cret/stream/series/tt0436992%3A1%3A2.json", 200, body)
+    provide { keeno.net.FakeHttps(replies) } {
+        match move (try fetch_streams(addon("https://addon.test/s3cret/manifest.json"), .Series, "tt0436992", .Some(1), .Some(2))) {
+            .Ok(streams) => streams.get_cloned(0) ?? fail NotFound {}
+            .Err(_) => fail NotFound {}
+        }
+    }
+}
+
+test "the size of a whole season is told from that of an episode" {
+    let packs: Vec<str> = [
+        "Show S01 Complete 2160p 45 GB", "Show Season 1-7 180 GB", "Show Seasons 1 to 7 180 GB", "Show S01-S04 1080p 90 GB", "Show S01 – S04 90 GB", "Show S01-04 90 GB", "Show Complete Series 200 GB"
+        "Show.S01.2160p.WEB-DL.x265-GROUP\n👤 12 💾 45 GB", "Show Season 3 1080p 30 GB", "Show S1 30 GB", "Show [Batch] 1080p 30 GB", "Show Season Pack 30 GB", "Show 1080p Pack 30 GB"
+        "Show S01E01-E10 20 GB", "Show S01E01-S01E10 20 GB", "Show S01E01-10 20 GB", "Show.S01E01E02.1080p 5 GB", "Show 1x01-1x10 20 GB", "Show S01 Complete\nShow.S01E02.mkv\n💾 45 GB"
+    ]
+    for text in packs {
+        let s = episode_stream(text, "")?
+        if !s.size_from_pack { dbg(text.clone()); assert false }
+        assert s.candidate.size_bytes > GIB
+    }
+    let episodes: Vec<str> = [
+        "Show.S01E02.2160p.WEB-DL.x265-GROUP\n👤 12 💾 4.5 GB", "Show S01 E02 4.5 GB", "📺 S01 • E02\n📦 4.5 GB", "Show Season 1 Episode 2 4.5 GB", "Show 1x02 4.5 GB", "Show s01.ep02 4.5 GB", "Show.S01E02.10bit 4.5 GB"
+        // Titles that only sound like a pack, and a text that says nothing at all.
+        "Star.Wars.The.Bad.Batch.S01E02.2160p 4.5 GB", "The Bad Batch\n📺 S01E02\n📦 4.5 GB", "Wolf.Pack.S01E02.1080p 4.5 GB", "The.Complete.Guide.S01E02.1080p 4.5 GB", "Show.S01E02.The.Pack.1080p 4.5 GB", "4.5 GB"
+    ]
+    for text in episodes {
+        let s = episode_stream(text, "")?
+        if s.size_from_pack { dbg(text.clone()); assert false }
+        assert s.candidate.size_bytes == 4 * GIB + GIB / 2
+    }
+    // No size at all isn't the size of a pack either.
+    assert !episode_stream("Show S01 Complete", "")?.size_from_pack
+}
+
+test "a size that the addon gives for the file itself is always that of the file" {
+    for text in ["Show S01 Complete 45 GB", "Show Season 1-7 180 GB", "Show.S01E02 45 GB"] {
+        let s = episode_stream(text, "\"videoSize\":4500000000")?
+        assert !s.size_from_pack && s.candidate.size_bytes == 4_500_000_000
+    }
+    // 0 is no size. The file's name counts like the rest of the text.
+    assert episode_stream("Show S01 Complete 45 GB", "\"videoSize\":0")?.size_from_pack
+    assert episode_stream("💾 45 GB", "\"filename\":\"Show.S01.1080p\"")?.size_from_pack && !episode_stream("💾 45 GB", "\"filename\":\"Show.S01E02.mkv\"")?.size_from_pack
+}
+
+test "a film is never part of a season" {
+    for s in read("{\"streams\":[{\"name\":\"[TB+]\",\"title\":\"The Complete Pack S01 Season 1 45 GB\",\"url\":\"https://cdn.test/a.mkv\"}]}") { assert !s.size_from_pack && s.candidate.size_bytes == 45 * GIB }
+}

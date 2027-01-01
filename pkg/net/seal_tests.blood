@@ -1,0 +1,109 @@
+namespace keeno.net.seal
+
+const DEVICE: str = "correct horse battery staple"
+const AAD: str = "POST /api/v1/sources"
+const ADDRESS: str = "https://addon.test/configured/manifest.json — ä"
+
+/// Node's `hkdfSync` and `chacha20-poly1305`, which are OpenSSL's, with the nonce 00 01 .. 0b.
+const BY_OPENSSL: str = "v1:AAECAwQFBgcICQoL:u4JkvQq8qw41FVjx5PBVeHTFHkOEx1qdgzNmAr5querNgclf-qxdqWnYtnC15-8H0O3eTPcazPKUJEn2bAvgRyN2"
+const EMPTY_BY_OPENSSL: str = "v1:AAECAwQFBgcICQoL:ladcxr3Kgwwg3vw4CGMyug"
+
+priv fn opened(token: str, aad: str, sealed: str) -> Result<str, Error> { try open_secret(token, aad, sealed) }
+
+/// The nonce of the samples.
+priv layer Counting: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { [i.to_u8() for i in 0..n] }
+}
+
+/// A system that answers with too little.
+priv layer Short: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { [1, 2, 3] }
+}
+
+test "what another implementation seals is opened, and the same is made of it" {
+    provide { Counting } {
+        assert seal_secret(DEVICE, AAD, ADDRESS) == BY_OPENSSL
+        assert seal_secret(DEVICE, "", "") == EMPTY_BY_OPENSSL
+    }
+    assert opened(DEVICE, AAD, BY_OPENSSL) == .Ok(ADDRESS)
+    assert opened(DEVICE, "", EMPTY_BY_OPENSSL) == .Ok("")
+}
+
+test "the cipher is RFC 8439's" {
+    // Section 2.8.2.
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32u64 { key[i] = (128 + i).to_u8() }
+    let nonce: [u8; 12] = [0x07, 0, 0, 0, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47]
+    let plain = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    let out = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_seal(key, nonce, std.enc.hex_decode_vec("50515253c0c1c2c3c4c5c6c7")?, std.bytes.of_str(plain), mut out)?
+    assert std.enc.hex_str(out.view_of()) == "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691"
+}
+
+test "every length comes back as it was" {
+    provide { std.sys.Random.Live } {
+        for text in ["", "x", "{\"a\":1}", "二〇二六年 🎬", "a:b:c", std.text.repeat("0123456789abcdef", 16), std.text.repeat("K", 1_000_000)] {
+            let sealed = seal_secret(DEVICE, AAD, text)
+            assert sealed.starts_with("v1:") && (text.len() < 8 || !sealed.contains(text))
+            assert opened(DEVICE, AAD, sealed) == .Ok(text.clone())
+        }
+    }
+}
+
+test "no two sealed texts are alike" {
+    provide { std.sys.Random.Live } {
+        let seen: Set<str> = []
+        for _ in 0..200 { assert seen.insert(seal_secret(DEVICE, AAD, ADDRESS)) }
+    }
+}
+
+test "one changed character anywhere is noticed" {
+    for at in 0..BY_OPENSSL.len() {
+        // `.` is never valid, and the others are, so that the change reaches the cipher.
+        for other in ["A", "B", "-", "_", ":", "=", "."] {
+            if BY_OPENSSL[at..at + 1] == other { continue }
+            let forged = "${BY_OPENSSL[..at]}$other${BY_OPENSSL[at + 1..]}"
+            assert opened(DEVICE, AAD, forged).is_err()
+        }
+        assert opened(DEVICE, AAD, BY_OPENSSL[..at].clone()).is_err()
+    }
+}
+
+test "one flipped bit of the nonce, the text or the tag is refused as a forgery" {
+    let parts = BY_OPENSSL.split(":")
+    for part in 1..3u64 {
+        let bytes = decode(parts[part])?
+        for i in 0..bytes.len() * 8 {
+            let other = bytes.clone()
+            other[i / 8] ^= 1 << (i % 8).to_u8()
+            let text = std.enc.base64_str(other, .UrlNoPad)
+            let forged = if part == 1 { "v1:$text:${parts[2]}" } else { "v1:${parts[1]}:$text" }
+            assert opened(DEVICE, AAD, forged) == .Err(Error.AuthFailed)
+        }
+    }
+}
+
+test "only the same token and the same purpose open it" {
+    for token in ["", "x", "correct horse battery stapl", "correct horse battery staple ", "Correct horse battery staple"] { assert opened(token, AAD, BY_OPENSSL) == .Err(Error.AuthFailed) }
+    for aad in ["", "POST /api/v1/source", "POST /api/v1/sources/", "PUT /api/v1/sources"] { assert opened(DEVICE, aad, BY_OPENSSL) == .Err(Error.AuthFailed) }
+}
+
+test "what isn't a sealed text is refused, never trapped on" {
+    let body = BY_OPENSSL.split(":")[2]
+    let odd: Vec<str> = [
+        "", ":", "::", ":::", "v1", "v1:", "v1::", "v2:AAECAwQFBgcICQoL:$body", "V1:AAECAwQFBgcICQoL:$body", " $BY_OPENSSL", "$BY_OPENSSL\n", "$BY_OPENSSL:"
+        "v1:AAECAwQFBgcICQo:$body", "v1:AAECAwQFBgcICQoLDA:$body", "v1:$body:AAECAwQFBgcICQoL", "v1:AAECAwQFBgcICQoL:", "v1:AAECAwQFBgcICQoL:AAAA", "v1:AAECAwQFBgcICQoL:$body=="
+        // 15 bytes, one short of a tag.
+        "v1:AAECAwQFBgcICQoL:AAAAAAAAAAAAAAAAAAAA", "v1:ä:$body", "v1:AAECAwQFBgcICQoL:🎬", "https://addon.test/manifest.json", "{\"url\":1}"
+    ]
+    for text in odd { assert opened(DEVICE, AAD, text) == .Err(Error.InvalidFormat) }
+    // The last character of the empty text's tag has four bits to spare, which must be 0.
+    assert EMPTY_BY_OPENSSL.ends_with("ug")
+    assert opened(DEVICE, "", "${EMPTY_BY_OPENSSL[..EMPTY_BY_OPENSSL.len() - 1]}h") == .Err(Error.InvalidFormat)
+}
+
+test "without a token or random bytes nothing is sealed, and nothing leaks" {
+    provide { std.sys.Random.Live } { assert seal_secret("", AAD, ADDRESS) == "" }
+    provide { Short } { assert seal_secret(DEVICE, AAD, ADDRESS) == "" }
+    assert opened("", AAD, "") == .Err(Error.InvalidFormat)
+}
