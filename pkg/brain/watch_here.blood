@@ -3,8 +3,11 @@ namespace keeno.brain.api
 // Watch Here: a film on the phone itself, through `keeno.brain.hls`. A phone never says what to open.
 // It names a file the library knows, or a stream the daemon offered it.
 
-/// Streams remembered at once. The oldest go first.
+/// Streams remembered at once. The oldest go first, but none that is playing.
 priv const MAX_OFFERS: u64 = 2_048
+
+/// Streams remembered from one answer: its best ones, which come first. Several addons together can give thousands.
+priv const MAX_OFFERS_PER_TITLE: u64 = 512
 
 /// How long a stream can be started after it was offered: two hours. Debrid links last longer.
 priv const OFFER_NS: u64 = 7_200_000_000_000
@@ -23,6 +26,8 @@ priv struct Offer {
     until_ns: u64
     /// Where TorBox last said the stream is.
     link: Option<Link> = .None
+    /// Whether something plays it, or did so lately enough to go on.
+    active: bool = false
 }
 
 priv struct Link { address: std.Redacted<str>, since_ns: u64 }
@@ -45,15 +50,23 @@ priv fn offered(s: keeno.net.stremio.ResolvedStream) -> Offered {
     if !s.has_url() && s.info_hash is .Some(hash) { .Torrent(hash.clone()) } else { .Nowhere }
 }
 
-/// Whether [[start_hls]] has something to open for the stream's token.
-priv fn is_watchable_here(s: keeno.net.stremio.ResolvedStream) -> bool { !(offered(s) is .Torrent(_) | .Nowhere) }
+/// Whether [[start_hls]] has something to open for the stream's token. Of a torrent TorBox has to hold it already.
+priv fn is_watchable_here(s: keeno.net.stremio.ResolvedStream) -> bool {
+    match offered(s) {
+        .Torrent(_) => s.candidate.source_kind == .TorBox || s.candidate.cached
+        .Nowhere => false
+        _ => true
+    }
+}
 
 /// Remembers what the tokens in a reply stand for. `edits` is `source_changes` from before the sources
-/// were read: if one was edited since, its streams may be the ones [[forget_offers]] just dropped.
+/// were read: if one was edited since, its streams may be the ones [[forget_offers]] just dropped. `streams` come best
+/// first, and it is the best that are kept, whatever else has to go.
 priv fn remember_offers(config: Config, state: State, title: TitleRef, streams: Vec<keeno.net.stremio.ResolvedStream>, edits: u64, now_ns: u64) {
     let fresh: Vec<Offer> = []
     let tokens: Set<str> = []
     for s in streams {
+        if fresh.len() >= MAX_OFFERS_PER_TITLE { break }
         let token = stream_token(config, title, s)
         if !tokens.insert(token.clone()) { continue }
         fresh.push(Offer { token, stream: s.clone(), title: title.clone(), until_ns: now_ns + OFFER_NS })
@@ -61,13 +74,14 @@ priv fn remember_offers(config: Config, state: State, title: TitleRef, streams: 
     state.offers.with { mut offers =>
         if state.source_changes.load(.Acquire) != edits { return }
         // Looking for a film again while it plays doesn't cut its time short.
-        for old in offers { for o in mut fresh { if o.token == old.token { o.until_ns = std.num.max(o.until_ns, old.until_ns) } } }
+        for old in offers { for o in mut fresh { if o.token == old.token { o.until_ns = std.num.max(o.until_ns, old.until_ns); o.active = old.active } } }
         offers.retain { o => o.until_ns > now_ns && !tokens.contains(o.token) }
         offers.append_cloned(fresh)
-        if offers.len() > MAX_OFFERS {
-            offers.reverse()
-            offers.truncate(MAX_OFFERS)
-            offers.reverse()
+        let excess = if offers.len() > MAX_OFFERS { offers.len() - MAX_OFFERS } else { 0 }
+        offers.retain { o =>
+            if excess == 0 || o.active || tokens.contains(o.token) { return true }
+            excess -= 1
+            false
         }
     }
 }
@@ -85,12 +99,13 @@ priv fn find_offer(state: State, token: str, now_ns: u64) -> Offer fails { Refus
     found ?? fail Refusal { status: 404, message: "no such stream, look for streams again" }
 }
 
-/// Keeps a stream that is playing, also from being the next to go when there are too many.
+/// Keeps a stream that is playing, however many others there are.
 priv fn renew_offer(state: State, token: str, now_ns: u64) {
     state.offers.with { mut offers =>
         let .Some(found) = offers.find({ o => o.token == token }) else { return }
         let next = found.clone()
         next.until_ns = std.num.max(next.until_ns, now_ns + PLAYED_NS)
+        next.active = true
         offers.retain { o => o.token != token }
         offers.push(next)
     }
@@ -125,8 +140,11 @@ priv struct HlsRequest {
     /// answer gives as `origin_sec`.
     /// Left out, it goes on where `profile_id` stopped watching.
     start_sec: Option<f64> = .None
-    /// Whose place in the film counts, and whose language for subtitles.
+    /// Whose place in the film counts, and whose languages for voices and subtitles.
     profile_id: Option<str> = .None
+    /// The `index` of one of `audio_tracks` from an earlier answer. Left out, or if there is none by that number, it is
+    /// one in the profile's language, or in the one the film was made in.
+    audio_track: Option<u64> = .None
 }
 
 @derive(std.Json)
@@ -139,12 +157,22 @@ priv struct HlsReply {
     start_sec: f64
     /// Which second of the film is 0 on the session's clock. A picture can only begin at a key frame, so this is up
     /// to some seconds before `start_sec`, and a player that is to begin there skips the difference. `null` while a slow
-    /// source hasn't told: the playlist, once there is one, says it in `X-Keeno-Origin-Sec`.
+    /// source hasn't told: the playlist, once there is one, says it in `X-Keeno-Origin-Sec`. With `vod` it is always 0,
+    /// so that the session's clock is the film's.
     origin_sec: Option<f64>
     /// The film's own subtitles as WebVTT, on the session's clock. `null` only if it is certain that it has none that
     /// are text. Until a slow source has told, this answers 503, and then 404 if there are none. If they can't be read,
     /// it goes on answering 503, with `X-Keeno-Subtitles: unavailable`.
     subtitle_url: Option<str>
+    /// Whether the playlist is whole from the start, so that a player can go anywhere in the film. Otherwise nobody
+    /// knows how long it is, and the playlist grows like a live one.
+    vod: bool
+    /// How long the film is, if `vod`. By the catalog, as long as a slow source hasn't told.
+    duration_sec: Option<f64>
+    /// The `index` of the voice track that is played. `null` if there is none, or a slow source hasn't told.
+    audio_track: Option<u64>
+    /// Empty if a slow source hasn't told.
+    audio_tracks: Vec<keeno.brain.hls.AudioTrack>
 }
 
 /// What a phone asked for, once it is certain that it may have it.
@@ -155,25 +183,45 @@ priv struct Chosen {
     episode_id: Option<str>
 }
 
+/// Voice tracks a request may count to. No film has as many.
+priv const MAX_AUDIO_TRACK: u64 = 99
+
 priv fn start_hls(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+    keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
 } fails { Refusal, keeno.store.Error } {
     let body = read_json<HlsRequest>(req)?
     let preset = checked_preset(body.audio_preset)?
     // Written so that it also refuses what isn't a number.
     if body.start_sec is .Some(sec) && !(sec >= 0.0 && sec <= MAX_SECONDS.to_f64()) { fail bad("`start_sec` runs from 0 to $MAX_SECONDS") }
+    if body.audio_track is .Some(index) && index > MAX_AUDIO_TRACK { fail bad("`audio_track` runs from 0 to $MAX_AUDIO_TRACK") }
     let profile: Option<keeno.store.Profile> = if body.profile_id is .Some(id) { .Some(find_profile(mut store, id)?) } else { .None }
     let chosen = what_to_watch(config, state, mut store, body)?
     let start_sec = body.start_sec ?? saved_place(mut store, profile, chosen)?
     // `auto_en` and `off` name no language.
     let tongue = if profile is .Some(p) && keeno.core.models.is_known_language(p.sub_pref) { p.sub_pref.clone() } else { "en" }
-    let id = state.hls.start(config.data_dir, config.ffmpeg, chosen.input, preset, start_sec, tongue, config.hls_waits) catch {
+    let voice = voice_wanted(mut store, profile, chosen)?
+    let runtime_sec = (if chosen.media_id is .Some(id) { runtime_of(mut store, id, chosen.episode_id)? } else { 0 }).to_f64() * 60.0
+    let id = state.hls.start(config.data_dir, config.ffmpeg, chosen.input, preset, start_sec, tongue, config.hls_waits, voice, body.audio_track, runtime_sec) catch {
         keeno.brain.hls.Error.Full => fail Refusal { status: 503, message: "too many screens are watching, stop one first" }
         keeno.brain.hls.Error.Unavailable => fail Refusal { status: 503, message: "ffmpeg couldn't be started on the host" }
     }
+    // Somebody who pauses for long starts again with the same token.
+    if body.stream_token is .Some(token) { renew_offer(state, token, std.sys.Clock.now()) }
+    let about = state.hls.about(id)
     let origin_sec = state.hls.origin_sec(id)
     let subtitle_url: Option<str> = if state.hls.may_have_subtitles(id) { .Some("/api/v1/hls/$id/${keeno.brain.hls.SUBTITLES}") } else { .None }
-    http.Response.json(201, HlsReply { session_id: id, playlist: "/api/v1/hls/$id/index.m3u8", audio_preset: preset_name(preset), start_sec, origin_sec, subtitle_url })
+    http.Response.json(201, HlsReply {
+        session_id: id, playlist: "/api/v1/hls/$id/index.m3u8", audio_preset: preset_name(preset), start_sec, origin_sec, subtitle_url
+        vod: about.is_vod, duration_sec: about.length_sec, audio_track: about.audio_track, audio_tracks: about.audio_tracks.clone()
+    })
+}
+
+/// The code of the language to hear: what the profile prefers, or else the one the title was made in, or else English.
+priv fn voice_wanted(mut store: keeno.store.Store, profile: Option<keeno.store.Profile>, chosen: Chosen) -> str needs { std.sys.Fs } fails { keeno.store.Error } {
+    // `original` is no code.
+    if profile is .Some(p) && keeno.core.models.Language.from_code(p.audio_pref) is .Some(language) { return language.code() }
+    if chosen.media_id is .Some(id) && store.get_media(id)? is .Some(media) { return original_language(media).code() }
+    keeno.core.models.Language.english().code()
 }
 
 /// Where the profile stopped watching, or the beginning.
@@ -183,7 +231,7 @@ priv fn saved_place(mut store: keeno.store.Store, profile: Option<keeno.store.Pr
     (store.resume_position_sec(who.id, media_id, chosen.episode_id)? ?? 0).to_f64()
 }
 
-priv fn what_to_watch(config: Config, state: State, mut store: keeno.store.Store, body: HlsRequest) -> Chosen needs { std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
+priv fn what_to_watch(config: Config, state: State, mut store: keeno.store.Store, body: HlsRequest) -> Chosen needs { keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
     let wanted = known_episode(mut store, body.episode_id)?
     match (body.media_id, body.local_file_id, body.stream_token) {
         (.None, .None, .None) if wanted is .Some(_) => file_to_watch(mut store, .None, wanted)?
@@ -211,8 +259,9 @@ priv fn check_episode(actual: Option<str>, wanted: Option<str>) fails { Refusal 
     if wanted is .Some(_) && actual != wanted { fail bad("that isn't the episode `episode_id` names") }
 }
 
-priv fn offered_input(config: Config, state: State, mut store: keeno.store.Store, token: str) -> keeno.brain.hls.Input needs { std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
-    match offered(find_offer(state, token, std.sys.Clock.now())?.stream) {
+priv fn offered_input(config: Config, state: State, mut store: keeno.store.Store, token: str) -> keeno.brain.hls.Input needs { keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let offer = find_offer(state, token, std.sys.Clock.now())?
+    match offered(offer.stream) {
         .LocalFile(id) => .File(checked_file(mut store, id)?)
         .Cached(id) => {
             let path = keeno.brain.ssd_cache.media_path(config.data_dir, id) ?? fail missing("stream")
@@ -220,7 +269,9 @@ priv fn offered_input(config: Config, state: State, mut store: keeno.store.Store
             .File(path)
         }
         .Address(address) => .Address(address)
-        .Torrent(_) | .Nowhere => fail Refusal { status: 409, message: "that stream can only be played through TorBox" }
+        // As when a Mac plays it. TorBox only gives what it already holds.
+        .Torrent(hash) => .Address(torrent_link(config, state, offer, hash)?)
+        .Nowhere => fail Refusal { status: 409, message: "that stream has no address to play" }
     }
 }
 
@@ -268,18 +319,18 @@ priv fn file_to_watch(mut store: keeno.store.Store, media_id: Option<str>, episo
 priv fn get_hls_file(state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Refusal } {
     let id = checked_session(req)?
     let name = path_param(req, 1)?
-    if !keeno.brain.hls.is_file_name(name) { fail bad("a session holds index.m3u8, init.mp4, seg_00000.m4s and subs.vtt") }
+    if !keeno.brain.hls.is_file_name(name) { fail bad("a session holds index.m3u8, init.mp4, seg_000000.m4s and subs.vtt") }
     let is_index = name == "index.m3u8"
     let is_subtitles = name == keeno.brain.hls.SUBTITLES
     match move state.hls.read(id, name) {
         .Ready(bytes) => {
             if is_subtitles { return subtitles_reply(move bytes, true) }
-            let reply = http.Response.bytes(200, if is_index { from_the_start(bytes, query_param(req, "token") ?? "") } else { move bytes })
+            let reply = http.Response.bytes(200, if is_index { from_the_start(bytes, query_param(req, "token") ?? "", state.hls.begins_at(id) ?? "0") } else { move bytes })
                 .with_content_type(if is_index { "application/vnd.apple.mpegurl" } else if name == keeno.brain.hls.INIT { "video/mp4" } else { "video/iso.segment" })
                 .with_header("Cache-Control", if is_index { "no-store" } else { "private, max-age=3600" })
                 .with_header("X-Content-Type-Options", "nosniff")
             // It may not have been known yet when the session was started.
-            if is_index && state.hls.origin_now(id) is .Some(sec) { reply.with_header("X-Keeno-Origin-Sec", "$sec") } else { reply }
+            if is_index && state.hls.origin_now(id) is .Some(sec) { reply.with_header("X-Keeno-Origin-Sec", if sec == 0.0 { "0" } else { "$sec" }) } else { reply }
         }
         .Growing(bytes) => subtitles_reply(move bytes, false)
         .Unreadable => error_reply(503, "the subtitles can't be read").with_header("X-Keeno-Subtitles", "unavailable").with_header("Cache-Control", "no-store")
@@ -299,15 +350,16 @@ priv fn subtitles_reply(move vtt: Vec<u8>, is_whole: bool) -> http.Response {
         .with_header("X-Content-Type-Options", "nosniff")
 }
 
-/// A playlist that is still growing looks live, and players join live streams at the end. If it was asked for
+/// A playlist that is still growing looks live, and players join live streams at the end. One that is whole has them begin
+/// at `start_sec`, or they would first fetch the beginning of the film. If it was asked for
 /// with the token of a paired device, the addresses in it get that too, since a player adds nothing to them.
-priv fn from_the_start(playlist: Vec<u8>, token: str) -> Vec<u8> {
+priv fn from_the_start(playlist: Vec<u8>, token: str, start_sec: str = "0") -> Vec<u8> {
     let text = std.bytes.to_str(playlist) ?? return playlist.clone()
     let rest = text.strip_prefix("#EXTM3U\n") ?? return playlist.clone()
     let lines = if keeno.brain.pairing.is_token(token) {
         std.text.join([signed_line("$line", token) for line in rest.split("\n")], "\n")
     } else { "$rest" }
-    std.bytes.of_str("#EXTM3U\n#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n$lines")
+    std.bytes.of_str("#EXTM3U\n#EXT-X-START:TIME-OFFSET=$start_sec,PRECISE=YES\n$lines")
 }
 
 priv fn signed_line(line: str, token: str) -> str {
