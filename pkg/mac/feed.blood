@@ -1,9 +1,9 @@
 /// The brain's event feed, `GET /api/v1/events`: what a phone asks of this player, the film two
 /// phones agree on, and that there is more to see on Home.
 ///
-/// One background task reads the feed, and keeps heartbeats and everybody's progress to itself. Only
-/// something meant for this app rings the bell, a socket the window's loop watches, so the feed
-/// never wakes a film that nobody touches.
+/// One background task reads the feed, and keeps heartbeats to itself, and what is meant for another Mac. Only
+/// something meant for this app rings the bell, a socket the window's loop watches, and how far somebody got
+/// elsewhere doesn't ring it while a film fills the window: the feed never wakes a film that nobody touches.
 namespace keeno.mac
 
 /// Something the feed asks of this app.
@@ -31,9 +31,15 @@ pub enum FeedEvent {
     ShutOut
     /// Titles, lists or pictures came in, by a sync or from the online catalog.
     LibraryChanged
+    /// Somebody got further in a title, on a phone or another Mac.
+    WatchProgress { profile_id: str, media_id: str, episode_id: Option<str>, completed: bool }
 }
 
-/// What this player is called when a phone picks one.
+/// Who listens here: this Mac's name among the players, and the name of this run of the app in its own reports.
+@derive(std.Eq, std.Show)
+pub struct Listener { pub device_id: str = "", pub reporter: str = "" }
+
+/// What any Mac is called when a phone doesn't pick one.
 priv const PLAYER_NAME: str = "mac"
 
 /// The furthest jump to believe, a day, and the furthest place in a film.
@@ -65,13 +71,16 @@ priv struct MatchWire { room_id: str, media_id: str, title: Option<str> }
 @derive(std.Json)
 priv struct PairRequestWire { request_id: str, code: str, name: Option<str> }
 
+@derive(std.Json)
+priv struct WatchWire { profile_id: str, media_id: str, episode_id: Option<str>, completed: Option<bool>, reporter: Option<str> }
+
 /// What one event asks for. Nothing for an event that is about something else, meant for another
 /// player, or malformed.
-pub fn feed_event(name: str, data: str) -> Option<FeedEvent> {
+pub fn feed_event(name: str, data: str, me: Listener = Listener {}) -> Option<FeedEvent> {
     match name {
         "remote_command" => {
             let w = std.json.decode<OrderWire>(data) ?? return .None
-            if w.target is .Some(player) && player != PLAYER_NAME { return .None }
+            if w.target is .Some(player) && !player.is_empty() && player != PLAYER_NAME && (me.device_id.is_empty() || player != me.device_id) { return .None }
             order_of(w)
         }
         "match_found" => {
@@ -84,6 +93,13 @@ pub fn feed_event(name: str, data: str) -> Option<FeedEvent> {
             // The code is compared with the one on the device, so one that isn't a code can't be approved.
             if !is_name(w.request_id) || !is_code(w.code) { return .None }
             .Some(.PairRequest { request_id: w.request_id.clone(), code: w.code.clone(), name: device_name(w.name) })
+        }
+        "watch_progress" => {
+            let w = std.json.decode<WatchWire>(data) ?? return .None
+            // What this app reported itself it knows.
+            let own = w.reporter is .Some(by) && !by.is_empty() && by == me.reporter
+            if own || !is_name(w.profile_id) || !is_name(w.media_id) { return .None }
+            .Some(.WatchProgress { profile_id: w.profile_id.clone(), media_id: w.media_id.clone(), episode_id: w.episode_id.clone(), completed: w.completed ?? false })
         }
         "sync_complete" => .Some(.LibraryChanged)
         _ => .None
@@ -205,7 +221,15 @@ priv struct HeldLine {
     priv cancels: Vec<std.tasks.CancelSource>
     /// The same for one that macOS reads.
     priv stopper: Option<keeno.net.SseStopper>
+    /// A film fills the window.
+    priv quiet: bool = false
 }
+
+/// Says whether a film fills the window, which then isn't woken for what only Home shows.
+fn FeedLine.keep_quiet(line: FeedLine, quiet: bool) { line.held.with { mut h => h.quiet = quiet } }
+
+/// Whether the window should look at `event` now, or when it is next awake.
+fn FeedLine.rings_for(line: FeedLine, event: FeedEvent) -> bool { !(event is .WatchProgress { .. }) || !line.held.with({ mut h => h.quiet }) }
 
 fn FeedLine.new() -> FeedLine { FeedLine { held: std.sync.Mutex.new(HeldLine { oldest: 0, generation: 0, cancels: Vec.new_linear<std.tasks.CancelSource>(), stopper: .None }) } }
 
@@ -291,7 +315,7 @@ enum Ended { Quit, Lost, Moved { to: FeedOf } }
 /// the key for a brain on another machine.
 ///
 /// `line` ends a wait at once: whoever cancels `quit` hangs up there as well.
-fn follow(ring_of_keys: KeyRing, brains: std.sync.Channel<FeedOf>, heard: std.sync.Channel<FromFeed>, bell: std.os.Fd, quit: std.tasks.CancelToken, line: FeedLine) needs {
+fn follow(ring_of_keys: KeyRing, brains: std.sync.Channel<FeedOf>, heard: std.sync.Channel<FromFeed>, bell: std.os.Fd, quit: std.tasks.CancelToken, line: FeedLine, me: Listener = Listener {}) needs {
     keeno.net.UrlSession, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.tasks.Tasks
 } {
     let from = FeedOf { base: "", generation: 0 }
@@ -305,8 +329,8 @@ fn follow(ring_of_keys: KeyRing, brains: std.sync.Channel<FeedOf>, heard: std.sy
         }
         let began = std.sys.Clock.now()
         let ended = if from.base.starts_with("https://") {
-            attend_session(from, ring_of_keys.key_for(from.base), brains, heard, bell, quit, line)
-        } else { attend(ring_of_keys, from, brains, heard, bell, quit, line) }
+            attend_session(from, ring_of_keys.key_for(from.base), brains, heard, bell, quit, line, me)
+        } else { attend(ring_of_keys, from, brains, heard, bell, quit, line, me) }
         match ended {
             .Quit => return
             .Moved { to } => { from = to.clone(); wait = 1; continue }
@@ -322,20 +346,20 @@ fn follow(ring_of_keys: KeyRing, brains: std.sync.Channel<FeedOf>, heard: std.sy
     }
 }
 
-/// The feed's address. It says that this is a player, which phones can then choose.
-fn feed_url(base: str) -> str { "$base/api/v1/events?role=player" }
+/// The feed's address. It says that this is a player, and which, so that phones can choose it.
+fn feed_url(base: str, device_id: str = "") -> str { "$base/api/v1/events?role=player${if is_device_id(device_id) { "&device_id=$device_id" } else { "" }}" }
 
 /// Reads one connection to a brain behind `https://` until it ends. macOS does the TLS, as for everything
 /// else that carries a key.
 fn attend_session(
-    from: FeedOf, key: Option<std.Redacted<str>>, brains: std.sync.Channel<FeedOf>, heard: std.sync.Channel<FromFeed>, bell: std.os.Fd, quit: std.tasks.CancelToken, line: FeedLine
+    from: FeedOf, key: Option<std.Redacted<str>>, brains: std.sync.Channel<FeedOf>, heard: std.sync.Channel<FromFeed>, bell: std.os.Fd, quit: std.tasks.CancelToken, line: FeedLine, me: Listener = Listener {}
 ) -> Ended needs { keeno.net.UrlSession, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let headers: Vec<keeno.net.Header> = []
     if key is .Some(token) { headers.push(keeno.net.Header { name: "Authorization", value: std.Redacted.new("Bearer ${token.expose()}") }) }
     let over = line.begin(from.generation)
     defer { line.end(); std.tasks.CancelSource.close(move over) }
     let options = keeno.net.SseOptions { head_timeout_ms: 5_000, idle_ms: SILENCE_MS.to_u32() }
-    let .Ok(stream) = move (try keeno.net.open_sse(std.Redacted.new(feed_url(from.base)), headers, options)) else { return .Lost }
+    let .Ok(stream) = move (try keeno.net.open_sse(std.Redacted.new(feed_url(from.base, me.device_id)), headers, options)) else { return .Lost }
     defer stream.close()
     let is_wanted = line.stop_with(from.generation, stream.stopper())
     if quit.is_cancelled() { return .Quit }
@@ -351,9 +375,9 @@ fn attend_session(
     loop {
         // Heartbeats end this wait well before its time.
         match try stream.next_chunk(SILENCE_MS.to_u32()) {
-            .Ok(.Bytes { data }) => for event in feed_events(mut parser, data.view_of()) {
+            .Ok(.Bytes { data }) => for event in feed_events(mut parser, data.view_of(), me) {
                 if heard.send(FromFeed { generation: from.generation, event: event.clone() }).is_err() { return .Quit }
-                ring(bell)
+                if line.rings_for(event) { ring(bell) }
             }
             .Ok(.Quiet) => {}
             .Ok(.Ended) | .Err(_) => return if quit.is_cancelled() { .Quit } else { .Lost }
@@ -368,10 +392,10 @@ fn attend_session(
 }
 
 /// Reads one connection until it ends.
-priv fn attend(ring_of_keys: KeyRing, from: FeedOf, brains: std.sync.Channel<FeedOf>, heard: std.sync.Channel<FromFeed>, bell: std.os.Fd, quit: std.tasks.CancelToken, line: FeedLine) -> Ended needs {
+priv fn attend(ring_of_keys: KeyRing, from: FeedOf, brains: std.sync.Channel<FeedOf>, heard: std.sync.Channel<FromFeed>, bell: std.os.Fd, quit: std.tasks.CancelToken, line: FeedLine, me: Listener = Listener {}) -> Ended needs {
     std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.tasks.Tasks
 } {
-    let req = http.ClientRequest.get(with_key(feed_url(from.base), from.base, ring_of_keys.key_for(from.base)))
+    let req = http.ClientRequest.get(with_key(feed_url(from.base, me.device_id), from.base, ring_of_keys.key_for(from.base)))
     req.timeout = http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 0, idle_ms: SILENCE_MS }
     let over = line.begin(from.generation)
     defer { line.end(); std.tasks.CancelSource.close(move over) }
@@ -391,9 +415,9 @@ priv fn attend(ring_of_keys: KeyRing, from: FeedOf, brains: std.sync.Channel<Fee
         loop {
             let .Ok(chunk) = (try stream.next_chunk_with_cancel(over.token())) else { return if quit.is_cancelled() { .Quit } else { .Lost } }
             let .Some(bytes) = chunk else { return .Lost }
-            for event in feed_events(mut parser, bytes.view_of()) {
+            for event in feed_events(mut parser, bytes.view_of(), me) {
                 if heard.send(FromFeed { generation: from.generation, event: event.clone() }).is_err() { return .Quit }
-                ring(bell)
+                if line.rings_for(event) { ring(bell) }
             }
             match brains.try_recv() {
                 .Ok(to) => return .Moved { to: to.clone() }
@@ -405,13 +429,13 @@ priv fn attend(ring_of_keys: KeyRing, from: FeedOf, brains: std.sync.Channel<Fee
 }
 
 /// What the next bytes of a feed ask for. A line the parser refuses costs its own event only.
-fn feed_events(mut parser: http.SseParser, bytes: [u8]) -> Vec<FeedEvent> {
+fn feed_events(mut parser: http.SseParser, bytes: [u8], me: Listener = Listener {}) -> Vec<FeedEvent> {
     let out: Vec<FeedEvent> = []
     let at: u64 = 0
     while at < bytes.len() {
         let before = at
         match try parser.step(bytes, mut at) {
-            .Ok(.Some(e)) => { if feed_event(e.event, e.data) is .Some(event) { out.push(event.clone()) } }
+            .Ok(.Some(e)) => { if feed_event(e.event, e.data, me) is .Some(event) { out.push(event.clone()) } }
             .Ok(.None) => return out
             .Err(_) => { if at == before { return out } }
         }

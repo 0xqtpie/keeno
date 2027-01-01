@@ -1,0 +1,214 @@
+/// What somebody has seen: marking it by hand, starting over, going on from Home, and taking a title out of
+/// `Continue Watching`. Whatever is pressed shows at once, and the brain's own word follows.
+namespace keeno.mac
+
+/// Has Home say anew what somebody is at, and the dossier of that title how far they are.
+fn AppState.see_progress(mut s: AppState, profile_id: str, media_id: str) {
+    if profile_id.is_empty() || profile_id != s.who() { return }
+    // One question does for several events.
+    if !s.outbox.any({ e => e is .Ask { ask: .Home { profile_id: who } } && who == profile_id }) { s.ask(.Home { profile_id: profile_id.clone() }) }
+    if media_id.is_empty() || !(s.dossier is .Some(d) && d.film.id == media_id) { return }
+    if !s.outbox.any({ e => e is .Ask { ask: .Ticks { media_id: id, .. } } && id == media_id }) { s.ask(.Ticks { media_id: media_id.clone(), profile_id: profile_id.clone() }) }
+}
+
+/// Puts the new marks into the open dossier. The episode on show and its versions stay.
+fn AppState.heard_ticks(mut s: AppState, media_id: str, profile_id: str, film: FilmCard, episodes: Vec<EpisodeItem>, next_up: str, next_up_ms: i64) {
+    let .Some(d) = s.dossier.clone() else { return }
+    if d.film.id != media_id || profile_id != s.who() { return }
+    let next = d.clone()
+    next.film = FilmCard { progress: film.progress, left_min: film.left_min, seen: film.seen, together_note: film.together_note.clone(), ..d.film.clone() }
+    next.next_up_id = next_up.clone()
+    next.next_up_ms = next_up_ms
+    let at: Map<str, u64> = []
+    for i in 0..episodes.len() { at.insert(episodes[i].id.clone(), i) }
+    for i in 0..next.episodes.len() {
+        let .Some(j) = at.get_cloned(next.episodes[i].id) else { continue }
+        next.episodes[i].watched = episodes[j].watched
+        next.episodes[i].progress = episodes[j].progress
+        next.episodes[i].left_min = episodes[j].left_min
+    }
+    s.dossier = .Some(next)
+}
+
+/// `MARK WATCHED` and `MARK UNWATCHED` on a film.
+fn AppState.mark_film(mut s: AppState, seen: bool) {
+    let .Some(d) = s.dossier.clone() else { return }
+    if d.film.series || !s.can_mark() { return }
+    s.dossier = .Some(DossierState { from_start: false, film: FilmCard { seen, progress: 0.0, left_min: 0, ..d.film.clone() }, ..d.clone() })
+    s.unshelve(d.film.id)
+    s.ask(.Mark { profile_id: s.who(), media_id: d.film.id.clone(), completed: seen })
+}
+
+/// The same for one episode.
+fn AppState.mark_episode(mut s: AppState, id: str, seen: bool) {
+    if s.tick([id.clone()], seen) is .Some(d) { s.ask(.Mark { profile_id: s.who(), media_id: d.film.id.clone(), episode_id: .Some(id.clone()), completed: seen }) }
+}
+
+/// `WATCHED UP TO HERE`: this episode and all that were shown before it.
+fn AppState.mark_up_to(mut s: AppState, id: str) {
+    let .Some(d) = s.dossier.clone() else { return }
+    let ids = d.up_to(id)
+    if ids.is_empty() { return }
+    if s.tick(ids, true).is_some() { s.ask(.Mark { profile_id: s.who(), media_id: d.film.id.clone(), episode_ids: ids, completed: true }) }
+}
+
+/// The ids of the episodes up to this one, in order. Specials are a series of their own.
+fn DossierState.up_to(d: DossierState, id: str) -> Vec<str> {
+    let .Some(last) = d.episodes.find({ e => e.id == id }) else { return [] }
+    let all = [e.clone() for e in d.episodes if (e.aired || e.id == id) && (e.season == 0) == (last.season == 0) && e.place() <= last.place()]
+    all.sort_by { a, b => a.place().cmp(b.place()) }
+    [e.id.clone() for e in all]
+}
+
+fn AppState.can_mark(s: AppState) -> bool { s.brain is .Online && !s.who().is_empty() }
+
+/// Shows these episodes of the open dossier as seen, or not. Nothing if that can't be stored.
+priv fn AppState.tick(mut s: AppState, ids: Vec<str>, seen: bool) -> Option<DossierState> {
+    let .Some(d) = s.dossier.clone() else { return .None }
+    if !d.film.series || !s.can_mark() { return .None }
+    let these: Set<str> = []
+    for id in ids { let _ = these.insert(id.clone()) }
+    let next = d.clone()
+    for i in 0..next.episodes.len() {
+        if !these.contains(next.episodes[i].id) { continue }
+        next.episodes[i].watched = seen
+        next.episodes[i].progress = 0.0
+        next.episodes[i].left_min = 0
+    }
+    // That place is no longer one to go on from.
+    if these.contains(d.next_up_id) { next.next_up_ms = 0 }
+    s.dossier = .Some(next.clone())
+    .Some(next)
+}
+
+/// `START OVER`: plays the film from its first picture.
+fn AppState.start_over(mut s: AppState, mut c: ui.Cmds<AppMsg>) {
+    let .Some(d) = s.dossier.clone() else { return }
+    s.dossier = .Some(DossierState { from_start: true, ..d.clone() })
+    s.play_selected(mut c)
+}
+
+/// Goes on with a title from `Continue Watching`, without its dossier in between.
+fn AppState.resume_card(mut s: AppState, id: str, mut c: ui.Cmds<AppMsg>) {
+    for shelf in s.home().shelves.clone() {
+        if !(shelf.kind is .ContinueWatching) { continue }
+        if shelf.items.find({ f => f.id == id }) is .Some(f) { s.play_title(f, s.preset, mut c); return }
+    }
+}
+
+/// `REMOVE` on a card of `Continue Watching`. How far the title was seen stays known.
+fn AppState.dismiss_card(mut s: AppState, id: str) {
+    if !s.can_mark() { return }
+    s.unshelve(id)
+    s.ask(.Dismiss { profile_id: s.who(), media_id: id.clone() })
+}
+
+/// Takes a title off `Continue Watching`, and the arrow keys to the one that takes its place.
+priv fn AppState.unshelve(mut s: AppState, id: str) {
+    let who = s.profile.index()
+    for i in 0..s.homes[who].shelves.len() {
+        if !(s.homes[who].shelves[i].kind is .ContinueWatching) { continue }
+        s.homes[who].shelves[i].items = [f.clone() for f in s.homes[who].shelves[i].items if f.id != id]
+        let left = s.homes[who].shelves[i].items.len()
+        if s.spot is .Some(at) && at.row == i + 1 && at.col >= left { s.spot = if left == 0 { .None } else { .Some(Spot { row: at.row, col: left - 1 }) } }
+    }
+}
+
+/// The title of `Continue Watching` that the arrow keys are at.
+fn AppState.card_at_hand(s: AppState) -> Option<FilmCard> {
+    let at: Spot = s.spot ?? return .None
+    if at.row == 0 || !(s.tab is .Home) || s.dossier.is_some() { return .None }
+    let .Some(shelf) = s.home().shelves.get_view(at.row - 1) else { return .None }
+    if shelf.kind is .ContinueWatching { shelf.items.get_cloned(at.col) } else { .None }
+}
+
+/// Whoever was chosen when the app was closed, if they still live here.
+fn AppState.restore_profile(mut s: AppState) {
+    if s.wanted_profile.is_empty() || s.people.all({ p => p.id.is_empty() }) { return }
+    for tab in [ProfileTab.You, .Partner, .Together] { if s.people[tab.index()].id == s.wanted_profile { s.profile = tab } }
+    s.wanted_profile = ""
+    // Nobody is there without an id, as the couple isn't in a new household.
+    for tab in [ProfileTab.Together, .You, .Partner] { if s.who().is_empty() && !s.people[tab.index()].id.is_empty() { s.profile = tab } }
+}
+
+/// What Space and the picture's own button do on a card of `Continue Watching`, and the way out of there: over the
+/// still, and only for a card that is pointed at or that the arrow keys are at.
+fn card_actions(mut v: ui.View<AppMsg>, t: Theme, f: FilmCard, w: f32, spotted: bool) {
+    let veil = v.style(ui.Style { opacity: if spotted { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0), inherit_hover: true })
+    let box = v.style(ui.Style { bg: .Some(t.ground.with_alpha(0.86)), hover_bg: .Some(t.surface), pressed_bg: .Some(t.surface), border: .Some(t.hairline), hover_border: .Some(t.accent), border_w: 1.0, radius: 2.0 })
+    let ink = v.style(ui.Style { color: .Some(t.ink) })
+    at(mut v, "ways", ui.Rect.new(0.0, STILL_HEIGHT - 34.0, w, 26.0)) { mut v =>
+        v.row("row", ui.Box { h: .Fill, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(8.0, 0.0), style: veil }) { mut v =>
+            v.row("resume", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: box }) { mut v =>
+                v.on_click(.ResumeCard { id: f.id.clone() })
+                v.describe_label("Resume ${f.title}")
+                v.icon_styled("icon", "play.fill", ui.Size { w: 12.0, h: 12.0 }, ui.IconSpec { pt_size: 10.0 }, ink)
+            }
+            v.row("remove", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, gap: 7.0, pad: ui.Insets.xy(9.0, 0.0), style: box }) { mut v =>
+                v.on_click(.DismissCard { id: f.id.clone() })
+                v.describe_label("Remove ${f.title} from Continue Watching")
+                v.text("label", "REMOVE", type_in(mut v, t.ink, 10.0, ui.FACE_MONO))
+                if spotted { v.text("hint", "X", type_in(mut v, t.muted, 10.0, ui.FACE_MONO)) }
+            }
+        }
+    }
+}
+
+/// Marking by hand, in one quiet row of a film's dossier.
+fn film_marks(s: AppState, d: DossierState, t: Theme, mut v: ui.View<AppMsg>) {
+    if !s.can_mark() { return }
+    v.row("marks", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+        chip(mut v, t, "mark", if d.film.seen { "MARK UNWATCHED" } else { "MARK WATCHED" }, false, .MarkFilm { seen: !d.film.seen })
+        if d.film.progress > 0.0 { chip(mut v, t, "over", "START OVER", false, .StartOver) }
+    }
+}
+
+/// The same for the episode that is open.
+fn episode_marks(s: AppState, d: DossierState, e: EpisodeItem, t: Theme, mut v: ui.View<AppMsg>) {
+    if !s.can_mark() || !e.aired { return }
+    let seen = e.watched && e.progress <= 0.0
+    let before: Set<str> = []
+    for id in d.up_to(e.id) { let _ = before.insert(id.clone()) }
+    v.row("marks", ui.Box { w: .Hug, h: .Fixed { pt: 36.0 }, gap: 6.0 }) { mut v =>
+        chip(mut v, t, "mark", if seen { "MARK UNWATCHED" } else { "MARK WATCHED" }, false, .MarkEpisode { id: e.id.clone(), seen: !seen })
+        if d.episodes.any({ x => !x.watched && x.id != e.id && before.contains(x.id) }) { chip(mut v, t, "up-to", "WATCHED UP TO HERE", false, .MarkUpTo { id: e.id.clone() }) }
+    }
+}
+
+/// `Together is at S01E04`
+fn together_line(f: FilmCard, t: Theme, w: f32, mut v: ui.View<AppMsg>) {
+    if !f.together_note.is_empty() { line_of(mut v, "together", f.together_note, t.muted, 12.5, ui.FACE_REGULAR, w) }
+}
+
+// ---------------------------------------------------------------- phones
+
+/// The brain's address as phones reach it. One that only this Mac can reach stands for the name its machine has
+/// at home, if the brain says that it listens there.
+fn AppState.phone_base(s: AppState) -> Option<str> {
+    if !is_loopback(s.brain_url) { return .Some(s.brain_url.clone()) }
+    if !is_host(s.lan_host) { return .None }
+    let rest = (try std.text.strip_prefix(s.brain_url, "http://")).ok() ?? return .None
+    let host = rest[..std.text.find_byte_from(rest, 0, { b => b == '/' || b == '?' || b == '#' }) ?? rest.len()]
+    let port = if std.text.find_byte_from(host, 0, { b => b == ':' }) is .Some(at) { host[at..].clone() } else { "" }
+    .Some("http://${s.lan_host}$port")
+}
+
+/// Whether this can stand in an address as a machine that another one reaches.
+priv fn is_host(host: str) -> bool {
+    let plain = !host.is_empty() && host.len() <= 253 && std.bytes.of_str(host).all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '.' })
+    plain && !host.starts_with("127.") && host != "localhost" && host != "0.0.0.0"
+}
+
+/// Has Match Night offer the genres there are films of.
+fn AppState.ask_genres(mut s: AppState) {
+    if s.brain is .Online && s.match_night.genres.is_empty() { s.ask(.Genres { kind: "movie" }) }
+}
+
+/// More than these are no help in choosing.
+priv const MOST_GENRES: u64 = 10
+
+fn AppState.heard_genres(mut s: AppState, genres: Vec<str>) {
+    let fit = [std.text.trim(g) for g in genres if !std.text.trim(g).is_empty() && g.len() <= 40]
+    fit.truncate(MOST_GENRES)
+    s.match_night.genres = fit
+}
