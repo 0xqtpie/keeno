@@ -663,3 +663,54 @@ test "a shelf that is still somebody else's gives nobody their episode" {
         }
     }
 }
+
+test "a page that was just opened pauses the Mac that Home names, and never just any" {
+    provide { std.sys.Host } {
+        // Ana's Mac said so 9 s ago. Bob's was used since, so an order without a name would go to his.
+        let setup = "saved = { position_sec: 900, duration_sec: 6000, episode_id: null, last_watched_at: clockMs - 9000, reporter: 'run-a', device_id: DEVICE }; open(); line().say('beat', { players: MACS }); pass(0); check('not heard', text('now-label'), 'Last watched');"
+        for (device, macs, orders) in [
+            ("'mac-ana'", "2", "[{ action: 'pause', target: 'mac-ana' }]"), ("'mac-ana'", "1", "[{ action: 'pause', target: 'mac-ana' }]")
+            // A daemon that has just started doesn't know. With one Mac there is no doubt which it is.
+            ("null", "2", "[]"), ("null", "1", "[{ action: 'pause' }]")
+        ] {
+            assert relay("$setup go('here'); pass(100); check('plays here', [starts().length, video.src], [1, '/api/v1/hls/h1/index.m3u8']); check('the Mac', sent('/remote/throw'), ORDERS);"
+                .replace("DEVICE", device).replace("MACS", macs).replace("ORDERS", orders))? == "ok"
+        }
+    }
+}
+
+test "the search for another version is cut off with the 40 s, and has a limit of its own later" {
+    provide { std.sys.Host } {
+        // The quick answer has one that never gets ready, and the full one never comes.
+        assert relay(r#"
+            versions = asks => asks.fast ? [200, { streams: [version('a')] }] : 'hang'; playlist = () => [503, {}]; open(); mac(); go('here');
+            pass(39900); const full = asksFor('/resolve')[1]; check('still looks', [searches().map(a => a.fast), full.signal.aborted, at('player').hidden], [[true, false], false, false]);
+            pass(200); check('cut off', [full.signal.aborted, at('player').hidden, text('toast'), orders(), closed()], [true, true, 'The film took too long to get ready. The Mac plays on.', [], ['h1']]);
+            pass(120000); check('for good', [searches().length, starts().length], [2, 1]);
+        "#)? == "ok"
+        // It waited for a tap for minutes, and then couldn't be played: the search goes on all the same.
+        assert relay(r#"
+            versions = asks => [200, { streams: [version(asks.fast ? 'a' : 'b')] }]; video.play = () => new Promise(() => {}); watching(); pass(120000);
+            video.setAttribute('src', video.src); video.currentTime = 0; for (let i = 0; i < 4; i++) { video.on.error(); pass(1000); }
+            check('the other', [starts().map(b => b.stream_token), asksFor('/resolve')[1].signal.aborted], [['a', 'b'], false]);
+        "#)? == "ok"
+    }
+}
+
+test "what a source is called is no reason to wait longer than the 40 s" {
+    provide { std.sys.Host } {
+        let setup = r#"
+            const empty = asks => asks.fast ? [200, { streams: [] }] : [200, { streams: [], source_errors: [{ source_id: 'a1', reason: 'timed_out' }] }, 39500];
+            const before = net; net = (path, options, times) => path.endsWith('/sources') ? 'hang' : before(path, options, times);
+        "#
+        assert relay(r#"
+            SETUP versions = empty; open(); mac(); go('here'); pass(39900); check('asks for the name', [asksFor('/sources').length, at('player').hidden], [1, false]);
+            pass(200); check('does without', [asksFor('/sources')[0].signal.aborted, at('player').hidden, text('toast'), orders()], [true, true, 'A source timed out. The Mac plays on.', []]);
+        "#.replace("SETUP", setup))? == "ok"
+        // Nor for the next episode, which is looked for after a count of 10 s.
+        assert relay(r#"
+            SETUP watching('s1e1'); versions = empty; ends(); pass(49900); check('looks', text('coming-in'), 'Looking');
+            pass(200); check('says so', [text('coming-note'), at('coming-play').disabled, asksFor('/sources')[0].signal.aborted], ['A source timed out.', false, true]);
+        "#.replace("SETUP", setup))? == "ok"
+    }
+}

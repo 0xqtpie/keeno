@@ -283,7 +283,7 @@ async function loadHome(signal) {
   if (p.last_watched_at > known) {
     // The same film further on has been playing meanwhile, and most likely still is. If it isn't, no report follows.
     const goesOn = now.playing && last.id === now.media_id && p.episode_id === now.episode_id;
-    setNow({ device: isNow(last.id, p.episode_id, who) ? now.device : null, media_id: last.id, episode_id: p.episode_id, position_sec: p.position_sec, duration_sec: p.duration_sec, who, playing: goesOn, reports: true, told: Math.max(now.told, p.last_watched_at), dated: true }, false);
+    setNow({ device: p.device_id || (isNow(last.id, p.episode_id, who) ? now.device : null), media_id: last.id, episode_id: p.episode_id, position_sec: p.position_sec, duration_sec: p.duration_sec, who, playing: goesOn, reports: true, told: Math.max(now.told, p.last_watched_at), dated: true }, false);
   }
   return true;
 }
@@ -301,7 +301,7 @@ async function filmOf(id) {
  * the place is known before the Mac has reported any. `reports` is whether the Mac says how far this one is, which it does
  * every 20 s while it plays: not for a stream, or a film whose length it doesn't know. `nobody` counts the beats in a
  * row that said no player is there, and `left` is where the film was by then. `who` is the profile that watches, and `device`
- * the Mac it is on, if that is known. */
+ * the Mac it is on, if that is known, which Home says too. */
 const now = { media_id: null, episode_id: null, stream: null, who: null, device: null, position_sec: 0, duration_sec: 0, playing: false, live: false, heard: 0, told: 0, dated: false, given: false, reports: false, nobody: 0, left: 0 };
 
 /** Whether that is what Now Playing has, for that profile. Whoever isn't known may be anybody. */
@@ -429,6 +429,8 @@ function scrubbable(bar) {
 let line = null, heard = 0, opened = 0, redialing = 0, failures = 0;
 /** Whether the daemon beats. An older one doesn't. */
 let listening = false, beats = false;
+/** How many Macs listen, as the last beat said. */
+let macs = 0;
 /** Whether events may have been missed, and whether that is being made up for. */
 let behind = false, catching = false;
 
@@ -538,6 +540,7 @@ function connect() {
   };
   on('beat', e => {
     beats = true;
+    macs = e.players || 0;
     // One such beat may fall into a moment in which the Mac connects again.
     if (e.players === 0 && now.nobody === 1) now.left = placeNow();
     now.nobody = e.players === 0 ? now.nobody + 1 : 0;
@@ -1033,11 +1036,12 @@ const FAULTS = {
   timed_out: 'timed out', unreachable: "can't be reached", refused: 'refused to answer', unexpected_answer: "gave an answer that Keeno can't read",
   bad_address: "has an address that doesn't work", not_configured: "isn't set up",
 };
-/** Those of `errors` that kept streams away, in words, or '' if there are none. */
-async function faultsIn(errors) {
+/** Those of `errors` that kept streams away, in words, or '' if there are none. What a source is called is asked for until
+ * `until` at most, and without that it is just a source. */
+async function faultsIn(errors, until = Infinity) {
   const real = (errors || []).filter(e => e.reason !== 'not_needed' && e.reason !== 'missing_episode'), isCheck = e => e.reason === 'torbox_check_failed';
   if (real.some(e => !isCheck(e) && !sourceNames.has(e.source_id))) {
-    const answer = await within(3000, signal => api('/sources', undefined, signal)).catch(() => null);
+    const answer = await within(Math.max(0, Math.min(3000, until - Date.now())), signal => api('/sources', undefined, signal)).catch(() => null);
     for (const source of (answer && answer.sources) || []) sourceNames.set(source.id, source.name);
   }
   // The check is made for an addon, but it is TorBox that failed.
@@ -1151,7 +1155,7 @@ async function watch(source, from, page = watching, isAuto = false, who = profil
 /** The version to try after the one in `mine`, or null. Asked twice, it says the same. */
 const nextFor = mine => mine.next ||= (async () => {
   if (!mine.others || mine.tries < 2 || mine.until <= Date.now()) return null;
-  const found = await Promise.race([mine.others.next(), wait(mine.until - Date.now())]).catch(() => null);
+  const found = await within(mine.until - Date.now(), signal => mine.others.next(signal)).catch(() => null);
   return found && !found.done ? sourceOf(found.value) : null;
 })();
 const goOnWith = (source, { from, page, isAuto, who, others, ready, tries, until }) => watch(source, from, page, isAuto, who, { others, ready, tries: tries - 1, until });
@@ -1406,13 +1410,20 @@ function giveUp() {
 }
 /** The versions of what is on `page` that can start on this screen for `who` right now, best first. All sources are asked only if
  * the quick answer has none that may start by itself, or none of those could be played, and the slow ones get their time if there
- * was nothing at all. `faults` is filled with what the sources said went wrong. */
-async function* versionsHere(page, group, signal, who, faults) {
+ * was nothing at all. `faults` is filled with what the sources said went wrong. Each `next` has a `signal` of its own, which cuts
+ * off what is asked for it: the one for the first version is long over when another one is needed. */
+function versionsHere(page, group, who, faults) {
+  let signal;
+  const found = searchHere(page, group, () => signal, who, faults);
+  return { next(cut) { signal = cut; return found.next(); } };
+}
+/** Does that. `cut` says which signal counts by now. */
+async function* searchHere(page, group, cut, who, faults) {
   const asks = { media_id: page.film.id || page.film.media_id, client_caps: caps, ...ofEpisode(page), ...(who ? { profile_id: who } : {}), ...(group ? { binge_group: group } : {}) };
   const seen = new Set(), lesser = [];
   for (const fast of [true, false]) {
-    const answer = await api('/streams/resolve', { ...asks, fast, ...(fast || seen.size ? {} : { patient: true }) }, signal).catch(error => {
-      if (signal.aborted || !(fast || seen.size)) throw error;
+    const answer = await api('/streams/resolve', { ...asks, fast, ...(fast || seen.size ? {} : { patient: true }) }, cut()).catch(error => {
+      if (cut().aborted || !(fast || seen.size)) throw error;
       return { streams: [] };
     });
     faults.splice(0, Infinity, ...(answer.source_errors || []));
@@ -1450,12 +1461,13 @@ async function takeOver(film, episodeId, from, { who = profile, ready = null, or
     if (episodeId) asked.catch(() => {}); else await asked;
     if (isOff()) return;
     const which = page.episode && page.episode.id, faults = [];
-    others = versionsHere({ film, episode: which && { id: which } }, null, mine.signal, who, faults);
-    first = (await others.next()).value;
-    if (!first) throw new Error(await faultsIn(faults) || NOTHING);
+    others = versionsHere({ film, episode: which && { id: which } }, null, who, faults);
+    first = (await others.next(mine.signal)).value;
+    if (!first) throw Object.assign(new Error(await faultsIn(faults, limit.until) || NOTHING), { isAnswer: true });
   } catch (error) {
     if (isOff()) return;
-    fail(limit.isLate ? tooLate() : error);
+    // What the sources said is worth more than that it took them long.
+    fail(limit.isLate && !error.isAnswer ? tooLate() : error);
   } finally { limit.end(); }
   if (isOff()) return;
   errand = null;
@@ -1488,6 +1500,8 @@ async function watchNow() {
   const ready = () => {
     if (!isLoud || !isNow(id, episode, who) || (device && now.device && device !== now.device)) return;
     const target = device || now.device;
+    // Without a name it would go to whichever Mac was used last, which may be somebody else's.
+    if (!target && macs > 1) return;
     send({ action: 'pause', ...(target ? { target } : {}) }).catch(() => {});
   };
   await takeOver(films.get(id) || { id, title: $('now-title').textContent }, episode, from, { ready, orElse: isLoud ? '. The Mac plays on' : '' });
@@ -1582,11 +1596,11 @@ async function playNext() {
   $('coming-play').disabled = true;
   $('coming-in').textContent = 'Looking';
   $('coming-note').textContent = '';
-  const limit = limitOf(mine), faults = [], others = versionsHere(next.page, next.group, mine.signal, next.who, faults);
+  const limit = limitOf(mine), faults = [], others = versionsHere(next.page, next.group, next.who, faults);
   let best = null, why = NOTHING;
   try {
-    best = (await others.next()).value;
-    if (!best) why = await faultsIn(faults) || NOTHING;
+    best = (await others.next(mine.signal)).value;
+    if (!best) why = await faultsIn(faults, limit.until) || NOTHING;
   } catch (error) { why = (limit.isLate ? tooLate() : error).message; } finally { limit.end(); }
   if (errand !== mine) return;
   errand = null;
