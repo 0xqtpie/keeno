@@ -333,28 +333,33 @@ pub fn Store.list_matched_files(mut s: Store) -> Vec<LocalFile> needs { std.sys.
 /// Record one progress report. Reading, counting and writing happen under one write lock, so
 /// reports that arrive together can't undo each other.
 ///
-/// A report older than the stored state moves nothing. Of two from the same `reporter`, that is the one with
-/// the lower `seq`, and otherwise the one with the earlier `watched_at`. If it completes a title nobody had counted
-/// as played, though, that play still counts, whichever of the two got here first. Fails like
-/// [[Store.upsert_watch_state]].
+/// A report that was overtaken moves nothing. Of two from the same `reporter`, that is the one whose `seq` isn't
+/// higher, also if another player was heard in between. Otherwise it is the one with the earlier `watched_at`. If
+/// it completes a title nobody had counted as played, though, that play still counts, whichever of the two got
+/// here first. What is played again is back on Continue Watching. Fails like [[Store.upsert_watch_state]].
 pub fn Store.record_progress(mut s: Store, p: Progress) -> Recorded needs { std.sys.Fs } fails { Error } {
-    run_script(mut s.db, "BEGIN IMMEDIATE")?
-    errdefer roll_back(mut s.db)
+    s.transaction({ mut s => record_now(mut s, p)? })?
+}
+
+/// The body of [[Store.record_progress]], under the write lock.
+priv fn record_now(mut s: Store, p: Progress) -> Recorded needs { std.sys.Fs } fails { Error } {
     let state = WatchState {
         profile_id: p.profile_id.clone(), media_id: p.media_id.clone(), episode_id: p.episode_id.clone()
         position_sec: p.position_sec, duration_sec: p.duration_sec, completed: p.completed
         play_count: if p.completed { 1 } else { 0 }, last_watched_at: p.watched_at
         interrupted: p.interrupted && !p.completed, reporter: p.reporter.clone(), report_seq: p.seq
     }
-    let applied = true
+    let is_numbered = !p.reporter.is_empty() && p.seq > 0
+    let applied = !is_numbered || p.seq > last_seq(mut s, p)?
     if s.get_watch_state(p.profile_id, p.media_id, p.episode_id)? is .Some(before) {
-        if !p.reporter.is_empty() && p.reporter == before.reporter {
-            applied = p.seq >= before.report_seq
+        if is_numbered && p.reporter == before.reporter {
             // The later report stays the later one, even if a clock was set back in between.
             state.last_watched_at = std.num.max(p.watched_at, before.last_watched_at)
         } else {
-            applied = p.watched_at >= before.last_watched_at
+            applied = applied && p.watched_at >= before.last_watched_at
         }
+        // Nobody went on with it if this was still on its way when it was taken off.
+        if p.watched_at < before.dismissed_at { state.dismissed_at = before.dismissed_at }
         let is_new_play = p.completed && (before.play_count == 0 || (applied && !before.completed))
         let plays = before.play_count
         if is_new_play && plays < std.i64.MAX { plays += 1 }
@@ -362,33 +367,124 @@ pub fn Store.record_progress(mut s: Store, p: Progress) -> Recorded needs { std.
         state.play_count = plays
     }
     s.upsert_watch_state(state)?
-    run_script(mut s.db, "COMMIT")?
+    if applied && is_numbered { note_writer(mut s, state)? }
     Recorded { state, applied }
 }
 
-/// Store a whole state, unless the stored one was watched more recently. `play_count` never goes
-/// down. An `episode_id` that is not an episode of the series `media_id` fails `UnknownEpisode`.
-/// To report playback, use [[Store.record_progress]], which counts plays itself.
-pub fn Store.upsert_watch_state(mut s: Store, w: WatchState) needs { std.sys.Fs } fails { Error } {
+/// The number of the last report that `p.reporter` made of the same film or episode, or 0.
+priv fn last_seq(mut s: Store, p: Progress) -> i64 needs { std.sys.Fs } fails { Error } {
+    let found = fetch(mut s.db, """
+        SELECT last_seq FROM watch_progress_writers
+        WHERE profile_id = ?1 AND media_id = ?2 AND episode_id = ?3 AND reporter = ?4
+    """, [text(p.profile_id), text(p.media_id), text(p.episode_id ?? ""), text(p.reporter)])?
+    if found.get(0) is .Some(row) { int_at(row, 0)? } else { 0 }
+}
+
+/// Remembers `w.report_seq` as the last one of `w.reporter`. Never takes a number back.
+priv fn note_writer(mut s: Store, w: WatchState) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s.db, """
+        INSERT INTO watch_progress_writers (profile_id, media_id, episode_id, reporter, last_seq, last_watched_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ON CONFLICT(profile_id, media_id, episode_id, reporter) DO UPDATE SET
+            last_seq = excluded.last_seq, last_watched_at = excluded.last_watched_at
+        WHERE excluded.last_seq > watch_progress_writers.last_seq
+    """, [text(w.profile_id), text(w.media_id), text(w.episode_id ?? ""), text(w.reporter), .Int(w.report_seq), .Int(w.last_watched_at)])?
+}
+
+/// Store a whole state, unless the stored one was watched more recently. With `force` it is stored all the
+/// same. `play_count` never goes down. An `episode_id` that is not an episode of the series `media_id` fails
+/// `UnknownEpisode`. To report playback, use [[Store.record_progress]], which counts plays itself.
+pub fn Store.upsert_watch_state(mut s: Store, w: WatchState, force: bool = false) needs { std.sys.Fs } fails { Error } {
     let episode_id = w.episode_id ?? ""
     let saved = run(mut s.db, """
         INSERT INTO watch_state (media_id, episode_id, profile_id, position_sec, duration_sec,
-            completed, play_count, last_watched_at, interrupted, reporter, report_seq)
-        SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11 WHERE ?2 = '' OR EXISTS ($EPISODE_OF_SERIES)
+            completed, play_count, last_watched_at, interrupted, reporter, report_seq, dismissed_at)
+        SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE ?2 = '' OR EXISTS ($EPISODE_OF_SERIES)
         ON CONFLICT(profile_id, media_id, episode_id) DO UPDATE SET
             position_sec = excluded.position_sec, duration_sec = excluded.duration_sec,
             completed = excluded.completed,
             play_count = CASE WHEN excluded.play_count > watch_state.play_count THEN excluded.play_count ELSE watch_state.play_count END,
             last_watched_at = excluded.last_watched_at,
-            interrupted = excluded.interrupted, reporter = excluded.reporter, report_seq = excluded.report_seq
-        WHERE excluded.last_watched_at >= watch_state.last_watched_at
+            interrupted = excluded.interrupted, reporter = excluded.reporter, report_seq = excluded.report_seq,
+            dismissed_at = excluded.dismissed_at
+        WHERE ?13 = 1 OR excluded.last_watched_at >= watch_state.last_watched_at
     """, [
         text(w.media_id), text(episode_id), text(w.profile_id), .Int(w.position_sec), .Int(w.duration_sec),
         flag(w.completed), .Int(w.play_count), .Int(w.last_watched_at), flag(w.interrupted), text(w.reporter), .Int(w.report_seq),
+        .Int(w.dismissed_at), flag(force),
     ])?
     if saved > 0 || episode_id == "" { return }
     // Nothing was written: either the heartbeat was late, or the episode was refused.
     if fetch(mut s.db, EPISODE_OF_SERIES, [text(w.media_id), text(episode_id)])?.is_empty() { fail .UnknownEpisode }
+}
+
+/// Take a title off Continue Watching until this profile plays it again. What was watched, and how far, stays.
+///
+/// A series has one entry there, so all of it goes: otherwise the next episode would take the place of
+/// `episode_id`, which may also be one that was only offered and never begun. Nothing happens to a title that this
+/// profile hasn't played, or if `episode_id` isn't of this title.
+pub fn Store.dismiss_watch_state(mut s: Store, profile_id: str, media_id: str, episode_id: Option<str>, now_ms: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s.db, """
+        UPDATE watch_state SET dismissed_at = ?4
+        WHERE profile_id = ?3 AND media_id = ?1 AND (?2 = '' OR EXISTS ($EPISODE_OF_SERIES))
+    """, [text(media_id), text(episode_id ?? ""), text(profile_id), .Int(now_ms)])?
+}
+
+/// Mark a film or an episode as watched or as not watched, whatever was reported before. Reports from before
+/// `now_ms` that are still on their way don't change that again.
+///
+/// Watched means at its end, and played once at least. Not watched means at its start and not on Continue
+/// Watching, but the plays stay counted. Fails like [[Store.upsert_watch_state]].
+pub fn Store.mark_watch_state(mut s: Store, profile_id: str, media_id: str, episode_id: Option<str>, completed: bool, now_ms: i64) -> WatchState needs { std.sys.Fs } fails { Error } {
+    s.transaction({ mut s =>
+        let (duration_sec, plays): (i64, i64) = match s.get_watch_state(profile_id, media_id, episode_id)? {
+            .Some(before) => (before.duration_sec, before.play_count)
+            .None => (0, 0)
+        }
+        let state = WatchState {
+            profile_id: profile_id.clone(), media_id: media_id.clone(), episode_id: episode_id.clone()
+            position_sec: if completed { duration_sec } else { 0 }, duration_sec, completed
+            play_count: if completed { std.num.max(plays, 1) } else { plays }, last_watched_at: now_ms
+            dismissed_at: if completed { 0 } else { now_ms }
+        }
+        s.upsert_watch_state(state, true)?
+        state
+    })?
+}
+
+/// [[Store.mark_watch_state]] for several episodes of one series, all or nothing. Returns how many that were, each
+/// counted once.
+pub fn Store.mark_episodes_watched(mut s: Store, profile_id: str, media_id: str, episode_ids: Vec<str>, completed: bool, now_ms: i64) -> u64 needs { std.sys.Fs } fails { Error } {
+    s.transaction({ mut s =>
+        let marked: Set<str> = []
+        for id in episode_ids {
+            if !marked.insert(id.clone()) { continue }
+            // "" stands for a film, and this is about episodes.
+            if id.is_empty() { fail .UnknownEpisode }
+            let _ = s.mark_watch_state(profile_id, media_id, .Some(id.clone()), completed, now_ms)?
+        }
+        marked.len()
+    })?
+}
+
+/// What the Together profile `together_profile_id` has watched to the end, each of its members has too. That
+/// counts as a play for everybody who hadn't finished it, and never undoes what somebody watched later. Telling it
+/// again changes nothing. Returns for how many members it was noted: 0 if this isn't a Together profile.
+pub fn Store.propagate_together_completion(mut s: Store, together_profile_id: str, media_id: str, episode_id: Option<str>, duration_sec: i64, now_ms: i64) -> u64 needs { std.sys.Fs } fails { Error } {
+    s.transaction({ mut s =>
+        let noted: u64 = 0
+        for member in s.list_together_members(together_profile_id)? {
+            let length = std.num.max(duration_sec, 0)
+            // Without a length, the one that is known stays.
+            if length == 0 && s.get_watch_state(member.id, media_id, episode_id)? is .Some(before) { length = before.duration_sec }
+            let recorded = record_now(mut s, Progress {
+                profile_id: member.id.clone(), media_id: media_id.clone(), episode_id: episode_id.clone()
+                position_sec: length, duration_sec: length, completed: true, watched_at: now_ms
+            })?
+            if recorded.applied { noted += 1 }
+        }
+        noted
+    })?
 }
 
 /// One row if episode `?2` belongs to series `?1`, else none.
@@ -424,7 +520,8 @@ pub fn Store.list_continue_watching(mut s: Store, profile_id: str, limit: u64) -
     s.list_continue_watching_on(profile_id, limit, .None)?
 }
 
-/// What this profile can go on with, one entry per title, the title it watched last first.
+/// What this profile can go on with, one entry per title, the title it watched last first. A title that was
+/// taken off with [[Store.dismiss_watch_state]] is missing until it is played again.
 ///
 /// A film is there while it is unfinished. A series is there with the episode that was left unfinished,
 /// or else with the one from [[Store.next_up_episode]], which has a `position_sec`, `duration_sec` and
@@ -454,11 +551,14 @@ pub fn Store.list_continue_watching_on(mut s: Store, profile_id: str, limit: u64
 /// Where to go on with one title. `states` holds all that was played of it, latest first.
 priv fn resume_point(mut s: Store, states: Vec<WatchState>, today_iso: Option<str>) -> Option<WatchState> needs { std.sys.Fs } fails { Error } {
     let .Some(latest) = states.get_cloned(0) else { return .None }
+    if states.all({ w => w.dismissed_at > 0 }) { return .None }
     if latest.episode_id is .None { return if latest.completed { .None } else { .Some(latest) } }
+    // An episode that was taken off doesn't come back with the next one that is played, but what was watched counts.
+    let kept = [w.clone() for w in states if w.dismissed_at == 0 || is_watched(w)]
     // Also a special, which is never next up but can be left unfinished.
-    if states.find({ w => !is_watched(w) }) is .Some(unfinished) { return .Some(unfinished) }
-    let .Some(next) = next_up(s.list_episodes(latest.media_id)?, states, today_iso) else { return .None }
-    .Some(WatchState { episode_id: .Some(next.id), position_sec: 0, duration_sec: 0, completed: false, play_count: 0, interrupted: false, report_seq: 0, ..latest })
+    if kept.find({ w => !is_watched(w) }) is .Some(unfinished) { return .Some(unfinished) }
+    let .Some(next) = next_up(s.list_episodes(latest.media_id)?, kept, today_iso) else { return .None }
+    .Some(WatchState { episode_id: .Some(next.id), position_sec: 0, duration_sec: 0, completed: false, play_count: 0, interrupted: false, report_seq: 0, dismissed_at: 0, ..latest })
 }
 
 /// Ids of the episodes of a series this profile has watched to the end, specials included.
@@ -527,13 +627,43 @@ priv fn has_aired(e: Episode, today_iso: Option<str>) -> bool {
 /// The date in `2005-08-28` or `2005-08-28T20:00:00Z`.
 priv fn day_of(iso: str) -> str { iso[..iso.floor_char_boundary(std.num.min(iso.len(), 10))].clone() }
 
-/// Everything this profile has played, finished or not, latest first.
+/// Everything this profile has played, finished or not, latest first. What was marked as not watched is left out.
 pub fn Store.list_watch_history(mut s: Store, profile_id: str, limit: u64) -> Vec<WatchState> needs { std.sys.Fs } fails { Error } {
     let found = fetch(mut s.db, """
-        SELECT ${WATCH_COLUMNS} FROM watch_state WHERE profile_id = ?1
+        SELECT ${WATCH_COLUMNS} FROM watch_state
+        WHERE profile_id = ?1 AND NOT (completed = 0 AND position_sec = 0 AND dismissed_at > 0)
         ORDER BY last_watched_at DESC, media_id, episode_id LIMIT ?2
     """, [text(profile_id), row_limit(limit)])?
     [watch_state_from(row)? for row in found.rows]
+}
+
+// Tracks
+
+/// What a profile chose for a series, or in general if `series_id` is "". `.None` if it chose nothing.
+pub fn Store.get_track_pref(mut s: Store, profile_id: str, series_id: str) -> Option<TrackPref> needs { std.sys.Fs } fails { Error } {
+    let found = fetch(mut s.db, "SELECT ${TRACK_COLUMNS} FROM track_prefs WHERE profile_id = ?1 AND series_id = ?2", [text(profile_id), text(series_id)])?
+    if found.get(0) is .Some(row) { .Some(track_pref_from(row)?) } else { .None }
+}
+
+/// Keep a choice in place of the one before.
+pub fn Store.set_track_pref(mut s: Store, t: TrackPref) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s.db, """
+        INSERT INTO track_prefs (profile_id, series_id, audio_lang, sub_lang, sub_off, sub_sdh, sub_forced, sub_scale, updated_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        ON CONFLICT(profile_id, series_id) DO UPDATE SET
+            audio_lang = excluded.audio_lang, sub_lang = excluded.sub_lang, sub_off = excluded.sub_off,
+            sub_sdh = excluded.sub_sdh, sub_forced = excluded.sub_forced, sub_scale = excluded.sub_scale,
+            updated_at = excluded.updated_at
+    """, [
+        text(t.profile_id), text(t.series_id), text(t.audio_lang), text(t.sub_lang), flag(t.sub_off),
+        flag(t.sub_sdh), flag(t.sub_forced), .Real(t.sub_scale), .Int(t.updated_at),
+    ])?
+}
+
+/// All that a profile chose, the latest first.
+pub fn Store.list_track_prefs(mut s: Store, profile_id: str) -> Vec<TrackPref> needs { std.sys.Fs } fails { Error } {
+    let found = fetch(mut s.db, "SELECT ${TRACK_COLUMNS} FROM track_prefs WHERE profile_id = ?1 ORDER BY updated_at DESC, series_id", [text(profile_id)])?
+    [track_pref_from(row)? for row in found.rows]
 }
 
 // Letterboxd
