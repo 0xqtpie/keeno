@@ -1,14 +1,33 @@
-/// What this Mac remembers between two starts: the brain it belongs to. It is in a small file of its own
-/// that only its owner can read, since an address says where somebody lives on the network.
+/// What this Mac remembers between two starts: the brain it belongs to, whose evening it was last, how loud
+/// films were, and the keys that seal what it tells brains. It is in a small file of its own that only its
+/// owner can read, since an address says where somebody lives on the network.
 namespace keeno.mac
 
-/// Far more than one address takes.
+/// Far more than all of it takes.
 priv const MAX_CLIENT_FILE: u64 = 65_536
 
-@derive(std.Json)
-priv struct ClientWire {
+/// Brains whose sealing keys are remembered, the latest ones.
+priv const MOST_PINNED: u64 = 32
+
+/// The key that seals secrets for the brain at `brain_url`, as it was when this Mac first trusted it.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PinnedKey { pub brain_url: str, pub public_key: str }
+
+/// `client.json`. Whatever an older app didn't write is as in a new file.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ClientConfig {
     @std.Json(omit_empty)
-    brain_url: Option<str>
+    pub brain_url: Option<str> = .None
+    /// The profile that was chosen last, empty if none ever was.
+    pub profile_id: str = ""
+    /// In percent.
+    @std.Json(omit_empty)
+    pub volume: Option<f64> = .None
+    /// `flat`, `dialogue_boost` or `night_mode`, as the brain writes them.
+    pub audio_preset: str = ""
+    /// Names this Mac to the brain, so that a phone can send a film to this one and not to another.
+    pub device_id: str = ""
+    pub pinned_seal_keys: Vec<PinnedKey> = []
 }
 
 /// Where that is: `KEENO_CLIENT_CONFIG`, or the usual place in this account. Empty without either.
@@ -17,12 +36,33 @@ pub fn client_file() -> str needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("HOME") is .Some(home) { "$home/Library/Application Support/Keeno/client.json" } else { "" }
 }
 
+/// What the file says. One that isn't there or makes no sense says nothing.
+pub fn read_client(path: str) -> ClientConfig needs { std.sys.Fs } { (try client_at(path)).ok() ?? ClientConfig {} }
+
+/// The same, failing for a file that is there but can't be read, which nobody should write over.
+priv fn client_at(path: str) -> ClientConfig needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() { return ClientConfig {} }
+    let bytes = match try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CLIENT_FILE) {
+        .Ok(b) => b
+        .Err(e) => if e.kind is .NotFound { return ClientConfig {} } else { fail e }
+    }
+    std.json.decode_bytes<ClientConfig>(bytes.view_of()) ?? ClientConfig {}
+}
+
+/// Changes what the file says, and leaves the rest of it as it is now: another window of this app may have
+/// written since. False if it couldn't be stored.
+pub fn change_client(path: str, edit: |mut ClientConfig| -> ()) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let .Ok(have) = (try client_at(path)) else { return false }
+    let next = have.clone()
+    edit(mut next)
+    if next == have { return true }
+    (try write_private(path, std.json.encode(next))).is_ok()
+}
+
 /// The brain Setup last reached from here. A file that isn't there or makes no sense names none.
 pub fn remembered_brain(path: str) -> Option<str> needs { std.sys.Fs } {
-    if path.is_empty() { return .None }
-    let .Ok(bytes) = (try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CLIENT_FILE)) else { return .None }
-    let w = std.json.decode_bytes<ClientWire>(bytes.view_of()) ?? return .None
-    let url = clean_base(w.brain_url.clone() ?? "")
+    let url = clean_base(read_client(path).brain_url ?? "")
     if brain_of(url).is_some() { .Some(url) } else { .None }
 }
 
@@ -30,9 +70,57 @@ pub fn remembered_brain(path: str) -> Option<str> needs { std.sys.Fs } {
 /// for one that carries somebody's name and password.
 pub fn remember_brain(path: str, url: str) -> bool needs { std.sys.Fs } {
     let base = clean_base(url)
-    if path.is_empty() || brain_of(base) is .None { return false }
-    (try write_private(path, std.json.encode(ClientWire { brain_url: .Some(base) }))).is_ok()
+    if brain_of(base) is .None { return false }
+    change_client(path) { mut c => c.brain_url = .Some(base.clone()) }
 }
+
+/// What this Mac is called among the household's players, `mac-` and a random number. It is made once, and
+/// kept in the file as far as that can be written.
+pub fn device_id_of(path: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    let known = read_client(path).device_id
+    if is_device_id(known) { return known }
+    let id = "mac-${std.text.to_hex((try std.sys.Random.bytes(8)).ok() ?? [])}"
+    if !is_device_id(id) { return "" }
+    let _ = change_client(path) { mut c => c.device_id = id.clone() }
+    id
+}
+
+/// Whether this can go into an address as it is.
+fn is_device_id(id: str) -> bool {
+    id.len() >= 8 && id.len() <= 64 && std.bytes.of_str(id).all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '_' })
+}
+
+/// The key that was pinned for the brain at `base`, empty if none was.
+pub fn ClientConfig.seal_for(c: ClientConfig, base: str) -> str {
+    let .Some(brain) = brain_of(base) else { return "" }
+    for k in c.pinned_seal_keys { if k.brain_url == brain && is_seal_key(k.public_key) { return k.public_key.clone() } }
+    ""
+}
+
+/// Pins `key` for the brain at `base`, in place of an older one.
+fn ClientConfig.pin(mut c: ClientConfig, base: str, key: str) {
+    let .Some(brain) = brain_of(base) else { return }
+    if !is_seal_key(key) { return }
+    c.pinned_seal_keys = [k.clone() for k in c.pinned_seal_keys if k.brain_url != brain]
+    c.pinned_seal_keys.push(PinnedKey { brain_url: brain, public_key: key.clone() })
+    while c.pinned_seal_keys.len() > MOST_PINNED { let _ = c.pinned_seal_keys.try_remove(0) }
+}
+
+/// Whether this is written like an X25519 public key: 32 bytes in unpadded base64url.
+fn is_seal_key(key: str) -> bool {
+    key.len() == 43 && std.bytes.of_str(key).all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '_' })
+}
+
+/// The volume as the player takes it, or nothing for what is no volume.
+fn ClientConfig.loudness(c: ClientConfig) -> Option<i32> {
+    let v = c.volume ?? return .None
+    if v >= 0.0 && v <= 100.0 { .Some(v.to_i32()) } else { .None }
+}
+
+/// An audio preset as the brain and `client.json` write it, and back. What isn't one is the plain mix.
+fn preset_word(a: keeno.core.models.AudioPreset) -> str { match a { .Flat => "flat", .DialogueBoost => "dialogue_boost", .NightMode => "night_mode" } }
+
+fn preset_of(word: str) -> keeno.core.models.AudioPreset { match word { "dialogue_boost" => .DialogueBoost, "night_mode" => .NightMode, _ => .Flat } }
 
 /// Which brain to open with: what the command line says, else `KEENO_BRAIN_URL`, else the one Setup
 /// last reached, else the one on this Mac.

@@ -1,0 +1,226 @@
+/// Which voices and subtitles somebody picked, and finding the same ones again in another file: the next
+/// episode, or another version of the same one. Files number their tracks as they like, so what counts is the
+/// language, what the track is for, and what it is called.
+namespace keeno.mac
+
+/// What one person picked for one series, or with an empty `series_id` for films. This goes to the brain and
+/// comes back from it as it is.
+@derive(std.Json, std.Eq, std.Show)
+pub struct TrackPref {
+    pub series_id: str = ""
+    /// A code such as `ja`, or what the file says instead. Empty if no choice was made, as is `sub_lang`.
+    pub audio_lang: str = ""
+    pub sub_lang: str = ""
+    pub sub_off: bool = false
+    /// Subtitles that also say what there is to hear.
+    pub sub_sdh: bool = false
+    /// Only what is said in another language than the film's, and signs.
+    pub sub_forced: bool = false
+    pub sub_scale: f64 = 1.0
+}
+
+/// A choice as it goes from film to film on this Mac.
+@derive(std.Eq, std.Show)
+pub struct TrackChoice {
+    pub pref: TrackPref = TrackPref {}
+    /// How much later subtitles show. It belongs to one release, `delay_of`, and is never stored.
+    pub sub_delay_ms: i64 = 0
+    pub delay_of: str = ""
+    /// What the tracks were called, to tell two of one language apart.
+    pub audio_title: str = ""
+    pub sub_title: str = ""
+    /// The filmmakers are talking. That is for this evening only, and never stored.
+    pub commentary: bool = false
+}
+
+/// What a profile picked, as far as this Mac knows.
+@derive(std.Eq, std.Show)
+pub struct KeptTracks { pub profile_id: str, pub prefs: Vec<TrackPref> }
+
+priv fn words_in(title: str, any: [str]) -> bool {
+    let lower = std.text.ascii_lower_str(title)
+    for w in any { if lower.contains(w) { return true } }
+    false
+}
+
+/// A track's own name, empty without one.
+fn title_of(t: keeno.player.Track) -> str { std.text.trim(t.title ?? "") }
+
+/// Words that stand alone: `CC` is in no other word's middle then.
+priv fn has_word(title: str, word: str) -> bool {
+    let plain = ""
+    for ch in std.text.ascii_lower_str(title).chars() { if (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) { plain.push_scalar(ch + 0) } else { plain.push(" ") } }
+    plain.split(" ").any({ w => w == word })
+}
+
+fn is_sdh(title: str) -> bool { has_word(title, "sdh") || has_word(title, "cc") || words_in(title, ["hearing", "hoh"]) }
+fn is_forced(title: str) -> bool { words_in(title, ["forced", "foreign parts"]) || has_word(title, "signs") }
+/// Nobody wants these without having asked for them.
+fn is_aside(title: str) -> bool { words_in(title, ["comment", "descri", "director's", "isolated score"]) }
+
+/// Whether two tags name one language: `jpn`, `ja` and `ja-JP` do.
+fn same_tongue(a: str, b: str) -> bool { !a.is_empty() && !b.is_empty() && tongue_code(a) == tongue_code(b) }
+
+/// The track that is most like the chosen voice, or nothing if none speaks that language.
+fn TrackChoice.voice_in(c: TrackChoice, tracks: Vec<keeno.player.Track>) -> Option<i64> {
+    let best: Option<i64> = .None
+    let most: u64 = 0
+    for t in tracks {
+        if !(t.kind is .Audio) { continue }
+        let name = title_of(t)
+        let named = !c.audio_title.is_empty() && std.text.eq_ignore_ascii_case(name, c.audio_title)
+        if c.pref.audio_lang.is_empty() { if !named { continue } } else if !same_tongue(t.lang ?? "", c.pref.audio_lang) { continue }
+        if is_aside(name) && !c.commentary && !named { continue }
+        let points: u64 = 1 + (if named { 4 } else { 0 }) + (if is_aside(name) == c.commentary { 2 } else { 0 })
+        if points > most { most = points; best = .Some(t.id) }
+    }
+    best
+}
+
+/// The same for subtitles. Those for what is said in another language only are no stand-in for all of them,
+/// nor the other way round.
+fn TrackChoice.lines_in(c: TrackChoice, tracks: Vec<keeno.player.Track>) -> Option<i64> {
+    let best: Option<i64> = .None
+    let most: u64 = 0
+    for t in tracks {
+        if !(t.kind is .Subtitle) { continue }
+        let name = title_of(t)
+        let named = !c.sub_title.is_empty() && std.text.eq_ignore_ascii_case(name, c.sub_title)
+        if c.pref.sub_lang.is_empty() { if !named { continue } } else if !same_tongue(t.lang ?? "", c.pref.sub_lang) { continue }
+        if is_forced(name) != c.pref.sub_forced || (is_aside(name) && !named) { continue }
+        let points: u64 = 1 + (if is_sdh(name) == c.pref.sub_sdh { 4 } else { 0 }) + (if named { 2 } else { 0 })
+        if points > most { most = points; best = .Some(t.id) }
+    }
+    best
+}
+
+fn TrackChoice.has_voice(c: TrackChoice) -> bool { !c.pref.audio_lang.is_empty() || !c.audio_title.is_empty() }
+fn TrackChoice.has_lines(c: TrackChoice) -> bool { c.pref.sub_off || !c.pref.sub_lang.is_empty() || !c.sub_title.is_empty() }
+
+/// What the player is told before the film loads, so that it mostly opens with the right tracks by itself.
+fn Speech.with_choice(s: Speech, c: TrackChoice) -> Speech {
+    let out = s.clone()
+    let voice = tags_of(tongue_code(c.pref.audio_lang))
+    if !voice.is_empty() { out.audio = "$voice,${s.audio}" }
+    let lines = tags_of(tongue_code(c.pref.sub_lang))
+    if !lines.is_empty() { out.subs = if s.subs.is_empty() { lines } else { "$lines,${s.subs}" } }
+    if c.has_lines() { out.subs_shown = !c.pref.sub_off }
+    out
+}
+
+// ---------------------------------------------------------------- the film's screen
+
+/// Takes over what was chosen before. The tracks themselves follow once the file has told which it has.
+fn Screen.wear(mut s: Screen, c: TrackChoice) -> () needs { keeno.player.Mpv } {
+    s.choice = c.clone()
+    s.voice_due = c.has_voice()
+    s.lines_due = c.has_lines() && !c.pref.sub_off
+    if c.has_lines() { s.sub_visible = !c.pref.sub_off }
+    s.sub_scale = if c.pref.sub_scale >= 0.5 && c.pref.sub_scale <= 2.5 { c.pref.sub_scale } else { 1.0 }
+    s.sub_delay_ms = c.sub_delay_ms
+    let .Some(p) = s.player else { return }
+    if s.sub_scale != 1.0 { let _ = try p.set_sub_scale(s.sub_scale) }
+    if s.sub_delay_ms != 0 { let _ = try p.set_sub_delay(s.sub_delay_ms.to_f64() / 1000.0) }
+}
+
+/// The file says which tracks it has: turns to the ones that were chosen, once. After that they are the viewer's.
+fn Screen.find_tracks(mut s: Screen) -> () needs { keeno.player.Mpv } {
+    if s.voice_due && s.choice.voice_in(s.tracks) is .Some(id) { s.voice_due = false; s.turn_to_voice(id) }
+    if s.lines_due && s.choice.lines_in(s.tracks) is .Some(id) { s.lines_due = false; s.show_lines(id) }
+}
+
+/// Notes the voice somebody picked.
+fn Screen.chose_voice(mut s: Screen, id: i64) {
+    s.voice_due = false
+    let .Some(t) = s.tracks_of(.Audio).find({ t => t.id == id }) else { return }
+    let name = title_of(t)
+    s.choice.audio_title = name.clone()
+    s.choice.commentary = is_aside(name)
+    if !s.choice.commentary { s.choice.pref.audio_lang = tongue_code(t.lang ?? "") }
+    s.chose = true
+}
+
+/// Notes the subtitles somebody picked, 0 for none.
+fn Screen.chose_lines(mut s: Screen, id: i64) {
+    s.lines_due = false
+    s.choice.pref.sub_off = id == 0
+    s.chose = true
+    let .Some(t) = s.tracks_of(.Subtitle).find({ t => t.id == id }) else { return }
+    let name = title_of(t)
+    s.choice.sub_title = name.clone()
+    s.choice.pref.sub_lang = tongue_code(t.lang ?? "")
+    s.choice.pref.sub_sdh = is_sdh(name)
+    s.choice.pref.sub_forced = is_forced(name)
+}
+
+// ---------------------------------------------------------------- remembering
+
+/// What a choice made during `on` is filed under: its series, or nothing for any film. `.None` for what is
+/// nobody's, such as an address from a phone.
+fn Playable.tracks_key(on: Playable) -> Option<str> {
+    if on.media_id.is_empty() || on.profile_id.is_empty() { return .None }
+    .Some(if on.episode_id.is_some() { on.media_id.clone() } else { "" })
+}
+
+/// What was picked for a series, or for films, before.
+fn AppState.choice_for(s: AppState, on: Playable) -> Option<TrackChoice> {
+    let key = on.tracks_key() ?? return .None
+    for k in s.track_prefs { if k.profile_id == on.profile_id { for p in k.prefs { if p.series_id == key { return .Some(TrackChoice { pref: p.clone() }) } } } }
+    .None
+}
+
+fn AppState.heard_track_prefs(mut s: AppState, profile_id: str, prefs: Vec<TrackPref>) {
+    // What was picked while this answer was on its way is newer.
+    let mine = [p.clone() for p in s.unsent_tracks(profile_id)]
+    let all = [p.clone() for p in prefs if !mine.any({ m => m.series_id == p.series_id })]
+    all.append_cloned(mine)
+    s.track_prefs = [k.clone() for k in s.track_prefs if k.profile_id != profile_id]
+    s.track_prefs.push(KeptTracks { profile_id: profile_id.clone(), prefs: all })
+}
+
+priv fn AppState.unsent_tracks(s: AppState, profile_id: str) -> Vec<TrackPref> {
+    let out: Vec<TrackPref> = []
+    for e in s.outbox { if e is .Aside { ask: .KeepTracks { profile_id: who, pref } } && who == profile_id { out.push(pref.clone()) } }
+    out
+}
+
+/// Remembers what was picked during `on`, here and at the brain. Something picked twice is told once.
+fn AppState.keep_tracks(mut s: AppState, on: Playable) {
+    let key = on.tracks_key() ?? return
+    let .Some(c) = on.choice.clone() else { return }
+    let pref = TrackPref { series_id: key.clone(), ..c.pref.clone() }
+    let kept: Vec<TrackPref> = []
+    for k in s.track_prefs { if k.profile_id == on.profile_id { kept = k.prefs.clone() } }
+    // Nor is there anything to tell of a voice that was only for tonight.
+    if kept.contains(pref) || (pref == TrackPref { series_id: key.clone() } && !kept.any({ p => p.series_id == key })) { return }
+    kept = [p.clone() for p in kept if p.series_id != key]
+    kept.push(pref.clone())
+    s.track_prefs = [k.clone() for k in s.track_prefs if k.profile_id != on.profile_id]
+    s.track_prefs.push(KeptTracks { profile_id: on.profile_id.clone(), prefs: kept })
+    s.outbox = [e.clone() for e in s.outbox if !(e is .Aside { ask: .KeepTracks { profile_id, pref: old } } && profile_id == on.profile_id && old.series_id == key)]
+    if s.brain is .Online { s.outbox.push(.Aside { ask: .KeepTracks { profile_id: on.profile_id.clone(), pref } }) }
+}
+
+/// What `on` starts with: what came along with it, or what the last episode of the same series had, or what
+/// was picked another day. Subtitles that ran late in one release are on time in another.
+fn App.choice_of(a: App, on: Playable) -> Option<TrackChoice> {
+    let last: Option<TrackChoice> = if a.last is .Some(was) && on.episode_id.is_some() && was.episode_id.is_some() && was.media_id == on.media_id && was.profile_id == on.profile_id { was.choice.clone() } else { .None }
+    let c = on.choice.clone() ?? last.clone() ?? a.state.choice_for(on) ?? return .None
+    if c.sub_delay_ms != 0 && !c.delay_of.is_empty() && !on.binge_group.is_empty() && c.delay_of != on.binge_group { c.sub_delay_ms = 0 }
+    .Some(c)
+}
+
+/// Takes note of what was picked since the last look, for the episodes and versions to come.
+fn App.note_choice(mut a: App) {
+    let .Some(f) = a.film.clone() else { return }
+    if !f.chose && !f.chose_audio { return }
+    a.film = .Some(Screen { chose: false, chose_audio: false, ..f.clone() })
+    let .Some(on) = a.playing.clone() else { return }
+    // A channel has a sound of its own.
+    if f.chose_audio && on.channel.is_empty() { a.state.preset = f.audio }
+    if !f.chose { return }
+    let next = on.clone()
+    next.choice = .Some(TrackChoice { delay_of: on.binge_group.clone(), sub_delay_ms: f.sub_delay_ms, pref: TrackPref { sub_scale: f.sub_scale, ..f.choice.pref.clone() }, ..f.choice.clone() })
+    a.playing = .Some(next.clone())
+    a.state.keep_tracks(next)
+}

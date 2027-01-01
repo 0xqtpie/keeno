@@ -3,6 +3,16 @@
 /// was given, only whether it has one.
 namespace keeno.mac
 
+/// How the last request to a source went.
+@derive(std.Eq, std.Show)
+pub struct SourceHealth {
+    pub ok: bool
+    /// What was wrong, in the brain's words. Empty if it didn't say.
+    pub last_error: str = ""
+    /// In Unix milliseconds, 0 if it was never asked.
+    pub checked_at_ms: i64 = 0
+}
+
 /// One place films come from.
 @derive(std.Eq, std.Show)
 pub struct SourceItem {
@@ -13,6 +23,15 @@ pub struct SourceItem {
     pub enabled: bool = true
     /// Whether it has the address or key its kind needs.
     pub configured: bool = true
+    /// `.None` from an older brain, and for a source that nobody has asked yet.
+    pub health: Option<SourceHealth> = .None
+}
+
+/// What is wrong with a source that is in use, in a few words. Empty if nothing is known to be.
+pub fn SourceItem.trouble(x: SourceItem) -> str {
+    let .Some(h) = x.health else { return "" }
+    if h.ok || !x.enabled || !x.configured { return "" }
+    if h.last_error.is_empty() { "The last request failed." } else { fault_words(h.last_error) ?? h.last_error.clone() }
 }
 
 pub fn SourceItem.kind_label(x: SourceItem) -> str {
@@ -76,7 +95,10 @@ const MOST_TOLD: u64 = 3
 // ---------------------------------------------------------------- wire
 
 @derive(std.Json)
-priv struct SourceWire { id: str, kind: str, name: str, enabled: Option<bool>, configured: Option<bool> }
+priv struct SourceHealthWire { ok: bool, last_error: Option<str> = .None, checked_at_ms: i64 = 0 }
+
+@derive(std.Json)
+priv struct SourceWire { id: str, kind: str, name: str, enabled: Option<bool>, configured: Option<bool>, health: Option<SourceHealthWire> = .None }
 
 @derive(std.Json)
 priv struct SourcesWire { sources: Vec<SourceWire> }
@@ -131,7 +153,24 @@ priv struct SettingsChangesWire {
     cache_gb: Option<i64>
 }
 
+/// A request that only the brain can read.
+@derive(std.Json)
+priv struct SealedWire { sealed: str }
+
 // ---------------------------------------------------------------- requests
+
+/// Sends `json`, in which there may be somebody's keys. To another machine over plain `http://` it goes sealed
+/// with `seal`, the brain's public key that this Mac has pinned, and what can't be sealed doesn't go at all.
+fn send_sealed(method: keeno.net.Method, base: str, path: str, json: str, timeout_ms: u32, seal: str) -> Vec<u8> needs { keeno.net.HttpsClient, std.sys.Random } fails { BrainError } {
+    if keeps_secrets(base) { return send_json(method, base, path, json, timeout_ms)? }
+    if seal.is_empty() { fail BrainError.Refused { reason: SECRETS_NEED_HTTPS } }
+    let word = match method { .Patch => "PATCH", _ => "POST" }
+    let sealed = keeno.net.seal.seal_box(seal, "$word /api/v1/$path", json)
+    if sealed.is_empty() { fail BrainError.Refused { reason: SEAL_FAILED } }
+    let body = std.json.encode(SealedWire { sealed })
+    if body.len() > MOST_SENT { fail BrainError.Refused { reason: "That is too much text for one import." } }
+    send_json(method, base, path, body, timeout_ms)?
+}
 
 /// The brain tries out up to forty addons, for a minute at most.
 const IMPORT_MS: u32 = 65_000
@@ -147,7 +186,7 @@ const MOST_SENT: u64 = 1_572_864
 /// Everything the brain gets films from, and its settings if it has any.
 fn read_sources(base: str) -> (Vec<SourceItem>, Option<BrainSettings>) needs { keeno.net.HttpsClient } fails { BrainError } {
     let w = std.json.decode_bytes<SourcesWire>(get(base, "sources")?) ?? fail BrainError.Garbled
-    let items = [SourceItem { id: x.id.clone(), kind: x.kind.clone(), name: one_line(x.name), enabled: x.enabled ?? true, configured: x.configured ?? true } for x in w.sources]
+    let items = [SourceItem { id: x.id.clone(), kind: x.kind.clone(), name: one_line(x.name), enabled: x.enabled ?? true, configured: x.configured ?? true, health: health_of(x.health) } for x in w.sources]
     // An older brain has none, which is no reason to hide its sources.
     let settings: Option<BrainSettings> = match try get(base, "settings") {
         .Ok(body) => if (try std.json.decode_bytes<SettingsWire>(body)) is .Ok(s) {
@@ -162,38 +201,44 @@ fn read_sources(base: str) -> (Vec<SourceItem>, Option<BrainSettings>) needs { k
     (items, settings)
 }
 
-fn change_sources(base: str, change: SourceChange) -> SourcesTold needs { keeno.net.HttpsClient } fails { BrainError } {
+priv fn health_of(w: Option<SourceHealthWire>) -> Option<SourceHealth> {
+    let .Some(h) = w else { return .None }
+    .Some(SourceHealth { ok: h.ok, last_error: one_line(h.last_error ?? ""), checked_at_ms: std.num.max(h.checked_at_ms, 0) })
+}
+
+/// `seal` is as for `send_sealed`.
+fn change_sources(base: str, change: SourceChange, seal: str = "") -> SourcesTold needs { keeno.net.HttpsClient, std.sys.Random } fails { BrainError } {
     match change {
         .Look => SourcesTold {}
         .Enable { id, on } => {
             let draft = SourceDraftWire { id: .Some(id.clone()), kind: .None, name: .None, enabled: .Some(on), config: .None, validate: false }
-            let _ = post(base, "sources", std.json.encode(draft), CHANGE_MS)?
+            let _ = send_sealed(.Post, base, "sources", std.json.encode(draft), CHANGE_MS, seal)?
             SourcesTold {}
         }
         .Drop { id } => {
             let _ = post(base, "sources/${escaped(id)}/delete", "{}", CHANGE_MS)?
             SourcesTold {}
         }
-        .Add { text, many } => add_addons(base, text, many)?
-        .ForgetTmdb => { change_settings(base, SettingsChangesWire { tmdb_token: .Some(""), iptv_m3u_url: .None, cache_dir: .None, cache_gb: .None })?; SourcesTold {} }
-        .ForgetIptv => { change_settings(base, SettingsChangesWire { tmdb_token: .None, iptv_m3u_url: .Some(""), cache_dir: .None, cache_gb: .None })?; SourcesTold {} }
+        .Add { text, many } => add_addons(base, text, many, seal)?
+        .ForgetTmdb => { change_settings(base, SettingsChangesWire { tmdb_token: .Some(""), iptv_m3u_url: .None, cache_dir: .None, cache_gb: .None }, seal)?; SourcesTold {} }
+        .ForgetIptv => { change_settings(base, SettingsChangesWire { tmdb_token: .None, iptv_m3u_url: .Some(""), cache_dir: .None, cache_gb: .None }, seal)?; SourcesTold {} }
     }
 }
 
-priv fn change_settings(base: str, changes: SettingsChangesWire) needs { keeno.net.HttpsClient } fails { BrainError } {
+priv fn change_settings(base: str, changes: SettingsChangesWire, seal: str) needs { keeno.net.HttpsClient, std.sys.Random } fails { BrainError } {
     // A playlist is read once before it is kept.
-    let _ = post(base, "settings", std.json.encode(changes), IMPORT_MS)?
+    let _ = send_sealed(.Post, base, "settings", std.json.encode(changes), IMPORT_MS, seal)?
 }
 
 /// Has the brain take in the addons in `text`. It tries each one, names it as its own manifest does, and
 /// leaves out those it has. So one address goes the same way as a whole collection.
-priv fn add_addons(base: str, text: std.Redacted<str>, many: bool) -> SourcesTold needs { keeno.net.HttpsClient } fails { BrainError } {
+priv fn add_addons(base: str, text: std.Redacted<str>, many: bool, seal: str) -> SourcesTold needs { keeno.net.HttpsClient, std.sys.Random } fails { BrainError } {
     let raw = "${text.expose()}"
     if raw.len() > MOST_PASTED { fail BrainError.Refused { reason: "That is too much text for one import." } }
     // Quotes and line ends take more room on the way than in the text, and the brain hangs up on what is too long.
     let body = std.json.encode(ImportWire { raw_text: raw, skip_utility: many, validate: true })
     if body.len() > MOST_SENT { fail BrainError.Refused { reason: "That is too much text for one import." } }
-    let w = std.json.decode_bytes<ImportedWire>(post(base, "sources/import", body, IMPORT_MS)?) ?? fail BrainError.Garbled
+    let w = std.json.decode_bytes<ImportedWire>(send_sealed(.Post, base, "sources/import", body, IMPORT_MS, seal)?) ?? fail BrainError.Garbled
     let lines: Vec<str> = []
     for e in w.errors { lines.push("${addon_name(e.name, e.host)}: ${one_line(e.message ?? "couldn’t be added")}") }
     for x in w.skipped {
@@ -215,8 +260,8 @@ priv fn addon_name(name: Option<str>, host: Option<str>) -> str {
     if shown.is_empty() { "An addon" } else { shown }
 }
 
-/// Stores the sources and settings Setup names. The same again changes nothing.
-fn save_sources(base: str, form: SetupState) needs { keeno.net.HttpsClient } fails { BrainError } {
+/// Stores the sources and settings Setup names. The same again changes nothing. `seal` is as for `send_sealed`.
+fn save_sources(base: str, form: SetupState, seal: str = "") needs { keeno.net.HttpsClient, std.sys.Random } fails { BrainError } {
     let torbox = std.text.trim(form.torbox.expose())
     let folder = std.text.trim(form.ssd_path)
     if !torbox.is_empty() || !folder.is_empty() {
@@ -230,16 +275,16 @@ fn save_sources(base: str, form: SetupState) needs { keeno.net.HttpsClient } fai
             let id: Option<str> = .None
             for x in known.sources { if x.kind == kind && x.name == name { id = .Some(x.id.clone()) } }
             let draft = SourceDraftWire { id, kind: .Some(kind.clone()), name: .Some(name.clone()), enabled: .None, config: .Some(config.clone()), validate: kind == "torbox" }
-            let _ = post(base, "sources", std.json.encode(draft), IMPORT_MS)?
+            let _ = send_sealed(.Post, base, "sources", std.json.encode(draft), IMPORT_MS, seal)?
         }
     }
     let addon = std.text.trim(form.addon.expose())
     if !addon.is_empty() {
-        let told = add_addons(base, std.Redacted.new(addon), false)?
+        let told = add_addons(base, std.Redacted.new(addon), false, seal)?
         if told.failed > 0 { fail BrainError.Refused { reason: told.lines.get_cloned(0) ?? "The addon couldn’t be added." } }
     }
     let changes = form.setting_changes()
-    if changes.tmdb_token.is_some() || changes.iptv_m3u_url.is_some() || changes.cache_dir.is_some() || changes.cache_gb.is_some() { change_settings(base, changes)? }
+    if changes.tmdb_token.is_some() || changes.iptv_m3u_url.is_some() || changes.cache_dir.is_some() || changes.cache_gb.is_some() { change_settings(base, changes, seal)? }
 }
 
 /// What the form says anew. A key left empty stays as it was: `REMOVE` is for taking it out.
@@ -271,12 +316,15 @@ fn cache_limit(text: str) -> Option<i64> {
 fn AppState.change_sources(mut s: AppState, change: SourceChange, busy: str) {
     if !(s.brain is .Online) { s.sources.problem = "keeno-brain has to answer first. Save its address above."; return }
     if !s.sources.busy.is_empty() { return }
+    // Looking and taking out name no address and no key.
+    let why_not = if change is .Look | .Drop { .. } { "" } else { s.secrets_fault() }
+    if !why_not.is_empty() { s.sources.problem = why_not; return }
     s.sources.gen += 1
     s.sources.busy = busy.clone()
     s.sources.problem = ""
     s.sources.confirming = ""
     if !(change is .Look) { s.sources.told = SourcesTold {} }
-    s.ask(.Sources { change: change.clone(), gen: s.sources.gen })
+    s.ask(.Sources { change: change.clone(), gen: s.sources.gen, seal: s.seal() })
 }
 
 /// Fills Setup with what the brain has.
@@ -293,14 +341,17 @@ fn AppState.add_addons(mut s: AppState, many: bool) {
     let text = if many { f.pasted.clone() } else { f.addon.clone() }
     if std.text.trim(text.expose()).is_empty() { return }
     if clean_base(f.brain_url) != s.brain_url { s.sources.problem = "Save the new address of keeno-brain first."; return }
-    if !keeps_secrets(s.brain_url) { s.sources.problem = SECRETS_NEED_HTTPS; return }
+    let why_not = s.secrets_fault()
+    if !why_not.is_empty() { s.sources.problem = why_not; return }
     if !many && !is_addon_address(text.expose()) { s.sources.problem = ADDON_ADDRESS; return }
     s.change_sources(.Add { text, many }, if many { "Trying every addon. This takes up to a minute" } else { "Trying the addon" })
 }
 
 fn AppState.heard_sources(mut s: AppState, items: Vec<SourceItem>, settings: Option<BrainSettings>, told: SourcesTold, gen: u64) {
     if gen != s.sources.gen { return }
-    let changed = s.sources.loaded && s.sources.items != items
+    // How a source did last isn't what it is.
+    let plain: fn(Vec<SourceItem>) -> Vec<SourceItem> = { all => [SourceItem { health: .None, ..x.clone() } for x in all] }
+    let changed = s.sources.loaded && plain(s.sources.items) != plain(items)
     s.sources.items = items.clone()
     s.sources.settings = settings.clone()
     s.sources.loaded = true
@@ -328,11 +379,52 @@ fn AppState.sources_failed(mut s: AppState, reason: str, gen: u64) {
 /// Another brain has other sources.
 fn AppState.forget_sources(mut s: AppState) { s.sources = SourcesState { gen: s.sources.gen + 1 } }
 
-const SECRETS_NEED_HTTPS: str = "Keys can't travel over plain http:// to another machine. Use https://, or run Setup on the brain's own Mac."
+const SECRETS_NEED_HTTPS: str = "Over plain http:// sources and keys only go to a keeno-brain that has let this Mac in. Pair first, use https://, or run Setup on the brain's own Mac."
+const SEAL_FAILED: str = "This couldn’t be sealed for keeno-brain, so it wasn’t sent."
+const SEAL_CHANGED: str = "keeno-brain has another key than the one this Mac knows, so no source or key is sent to it. Trust the new one only if you set keeno-brain up anew."
 const ADDON_ADDRESS: str = "The addon's address starts with https:// or stremio://."
 
 /// Whether what is sent to this brain stays between this Mac and it.
 fn keeps_secrets(base: str) -> bool { !base.starts_with("http://") || is_loopback(base) }
+
+/// The pinned key for what goes to the brain in use, empty without one that can be trusted. Only a paired Mac
+/// has any use for it.
+fn AppState.seal(s: AppState) -> str {
+    if keeps_secrets(s.brain_url) || s.key.is_none() || !s.seal_offer.is_empty() { return "" }
+    ClientConfig { pinned_seal_keys: s.pins.clone() }.seal_for(s.brain_url)
+}
+
+/// Why this Mac can't send keys to the brain in use, or nothing if it can.
+fn AppState.secrets_fault(s: AppState) -> str {
+    if keeps_secrets(s.brain_url) || !s.seal().is_empty() { "" } else if !s.seal_offer.is_empty() { SEAL_CHANGED } else { SECRETS_NEED_HTTPS }
+}
+
+/// The key the brain gives out now. The first one that a paired Mac hears is the one it keeps to. Another one
+/// after that may be somebody else's, so until a person says otherwise nothing is sealed for it.
+fn AppState.heard_seal(mut s: AppState, key: str) {
+    s.seal_offer = ""
+    if keeps_secrets(s.brain_url) || s.key.is_none() || !is_seal_key(key) { return }
+    let known = ClientConfig { pinned_seal_keys: s.pins.clone() }.seal_for(s.brain_url)
+    if known == key { return }
+    if known.is_empty() { s.pin_seal(key) } else { s.seal_offer = key.clone() }
+}
+
+/// `TRUST NEW KEY`
+fn AppState.trust_offer(mut s: AppState) {
+    if s.seal_offer.is_empty() { return }
+    let key = s.seal_offer.clone()
+    s.seal_offer = ""
+    s.pin_seal(key)
+    if s.sources.problem == SEAL_CHANGED { s.sources.problem = "" }
+    if s.setup is .Some(f) && f.problem == SEAL_CHANGED { let next = f.clone(); next.problem = ""; s.setup = .Some(next) }
+}
+
+priv fn AppState.pin_seal(mut s: AppState, key: str) {
+    let all = ClientConfig { pinned_seal_keys: s.pins.clone() }
+    all.pin(s.brain_url, key)
+    s.pins = all.pinned_seal_keys
+    s.outbox.push(.KeepSeal { base: s.brain_url.clone(), key: key.clone() })
+}
 
 fn is_addon_address(text: str) -> bool { let t = std.text.trim(text); t.starts_with("https://") || t.starts_with("stremio://") }
 
