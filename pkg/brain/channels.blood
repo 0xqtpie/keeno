@@ -257,10 +257,7 @@ priv fn next_episode(state: State, mut store: keeno.store.Store, req: http.Reque
     if count < 1 || count > MAX_LOOKAHEAD { fail bad("`count` runs from 1 to $MAX_LOOKAHEAD") }
 
     let view = channel_view(channel)
-    let weights = [keeno.core.shuffle.ShowWeight {
-        series_id: s.series_id.clone(), weight: s.weight
-        allowed_seasons: s.allowed_seasons.clone(), blocked_seasons: s.blocked_seasons.clone()
-    } for s in view.shows]
+    let weights = show_weights(view.shows)
     let choice = playables(mut store, view.shows)?
 
     // One more than anybody asked for, to have its streams ready when this one ends.
@@ -280,6 +277,26 @@ priv fn next_episode(state: State, mut store: keeno.store.Store, req: http.Reque
     })
 }
 
+/// What the channel would play if somebody pressed Play now, without playing it: nothing is logged and nobody is
+/// told. The same each time until something plays, and then what [[next_episode]] picks. `?count=` says how many.
+priv fn preview_channel(mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let channel = store.get_channel(path_param(req, 0)?)? ?? fail missing("channel")
+    let count = query_number(req, "count", 3, 1, MAX_LOOKAHEAD)?
+    let view = channel_view(channel)
+    let picks = pick_sequence(mut store, channel.id, show_weights(view.shows), playables(mut store, view.shows)?, count, now_ms())?
+    let next = picks.try_remove(0) ?? fail Refusal { status: 422, message: "the channel has nothing to play yet" }
+    http.Response.json(200, NextReply {
+        channel_id: channel.id.clone(), next, upcoming: picks, audio_preset: view.audio_preset.clone(), sleep_min: view.sleep_min
+    })
+}
+
+priv fn show_weights(shows: Vec<ShowView>) -> Vec<keeno.core.shuffle.ShowWeight> {
+    [keeno.core.shuffle.ShowWeight {
+        series_id: s.series_id.clone(), weight: s.weight
+        allowed_seasons: s.allowed_seasons.clone(), blocked_seasons: s.blocked_seasons.clone()
+    } for s in shows]
+}
+
 /// Lines up what a channel of `profile_id` is going to play.
 priv fn prewarm_pick(state: State, mut store: keeno.store.Store, pick: PickView, profile_id: str) needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
     if pick.episode_id is .Some(id) { prewarm_episode(state, mut store, pick.media_id, id, profile_id)?; return }
@@ -297,11 +314,24 @@ priv fn prewarm_pick(state: State, mut store: keeno.store.Store, pick: PickView,
 /// The channel's next `count` episodes and films, the first of them logged as played. Only one call may run at
 /// a time.
 priv fn advance(mut store: keeno.store.Store, channel_id: str, weights: Vec<keeno.core.shuffle.ShowWeight>, choice: Vec<Playable>, count: u64) -> Vec<PickView> needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+    let now = now_ms()
+    let picks = pick_sequence(mut store, channel_id, weights, choice, count, now)?
+    if picks.get_view(0) is .Some(next) {
+        let film_id: Option<str> = if next.episode_id is .None { .Some(next.media_id.clone()) } else { .None }
+        store.record_channel_play(keeno.store.ChannelPlay { channel_id: channel_id.clone(), episode_id: next.episode_id.clone() ?? "", played_at: now, film_id })?
+    }
+    picks
+}
+
+/// What a channel plays next, `count` episodes and films of it, by what it played so far. Changes nothing, and
+/// gives the same again until something plays.
+priv fn pick_sequence(
+    mut store: keeno.store.Store, channel_id: str, weights: Vec<keeno.core.shuffle.ShowWeight>, choice: Vec<Playable>, count: u64, now: i64
+) -> Vec<PickView> needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
     let at: Map<str, u64> = []
     for i in 0..choice.len() { if choice.get_view(i) is .Some(p) { at.insert(p.entry.episode_id.clone(), i) } }
     let entries = [p.entry.clone() for p in choice]
 
-    let now = now_ms()
     let history = play_records(store.list_channel_history(channel_id, PLAYS_REMEMBERED)?, entries, at)
     let played = store.count_channel_plays(channel_id)?
     let picks: Vec<PickView> = []
@@ -319,10 +349,6 @@ priv fn advance(mut store: keeno.store.Store, channel_id: str, weights: Vec<keen
             episode_id: if is_film { .None } else { .Some(p.entry.episode_id.clone()) }, series_title: p.title.clone()
             episode: if p.episode is .Some(e) { episode_view(e, .None, today_utc_iso()) } else { film_as_episode(p, today_utc_iso()) }, repeated: pick.fallback_used
         })
-    }
-    if picks.get_view(0) is .Some(next) {
-        let film_id: Option<str> = if next.episode_id is .None { .Some(next.media_id.clone()) } else { .None }
-        store.record_channel_play(keeno.store.ChannelPlay { channel_id: channel_id.clone(), episode_id: next.episode_id.clone() ?? "", played_at: now, film_id })?
     }
     picks
 }

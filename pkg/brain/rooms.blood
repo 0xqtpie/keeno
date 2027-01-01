@@ -27,25 +27,37 @@ priv struct RoomMade {
     room_id: str
     /// Where to send the other phone.
     join_path: str
-    /// `watchlist_overlap`, or `catalog` when the watchlists had nothing.
+    /// `watchlist_overlap`, or `catalog` when the watchlists had nothing: the library, and what is popular online.
     deck_source: str
     candidates: Vec<keeno.brain.matchmaker.Candidate>
 }
 
-priv fn create_room(state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Refusal, keeno.store.Error } {
+priv fn create_room(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
+    keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks
+} fails { Refusal, keeno.store.Error } {
     let wish = read_json<NewRoom>(req)?
     if wish.max_runtime_min is .Some(most) && (most < 1 || most > 1_440) { fail bad("`max_runtime_min` runs from 1 to 1440") }
     if wish.kind != "movie" && wish.kind != "series" && wish.kind != "both" { fail bad("`kind` should be `movie`, `series` or `both`") }
-    let (deck, source) = deal(mut store, wish)?
+    let (deck, source) = deal(config, state, mut store, wish)?
     if deck.is_empty() { fail Refusal { status: 422, message: "nothing fits, try fewer filters" } }
     let id = state.matches.create(deck, std.sys.Clock.now()) catch { _ => fail Refusal { status: 503, message: "too many rooms are open" } }
     http.Response.json(201, RoomMade { room_id: id.clone(), join_path: "/remote/match?room=$id", deck_source: source, candidates: deck })
 }
 
-/// The films to swipe on, best first, and where they come from. The same library, history and
-/// filters always give the same deck.
-priv fn deal(mut store: keeno.store.Store, wish: NewRoom) -> (Vec<keeno.brain.matchmaker.Candidate>, str) needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
-    let (person, together) = who_picks(mut store, wish.profile_id)?
+/// What is known about the titles a room could get, before any filter.
+priv struct Dealable {
+    /// Best first, and only what may be shown at all.
+    catalog: Vec<keeno.core.recs.CatalogTitle>
+    library: Vec<keeno.store.MediaItem>
+    signals: Vec<keeno.core.recs.WatchSignal>
+    /// On every member's watchlist.
+    overlap: Vec<str>
+    /// What somebody who picks has watched to the end.
+    seen: Set<str>
+}
+
+priv fn gather(mut store: keeno.store.Store, profile_id: Option<str>) -> Dealable needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let (person, together) = who_picks(mut store, profile_id)?
     let overlap: Vec<str> = []
     let wished_by_any: Vec<str> = []
     let seen: Set<str> = []
@@ -65,6 +77,16 @@ priv fn deal(mut store: keeno.store.Store, wish: NewRoom) -> (Vec<keeno.brain.ma
     }
     let library = store.list_media()?
     let catalog = browse(mut store, library, signals, wished_by_any)?.catalog
+    Dealable { catalog, library, signals, overlap, seen }
+}
+
+/// The films to swipe on, best first, and where they come from. The same library, history, filters and popular
+/// titles always give the same deck.
+priv fn deal(config: Config, state: State, mut store: keeno.store.Store, wish: NewRoom) -> (Vec<keeno.brain.matchmaker.Candidate>, str) needs {
+    keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+} fails { Refusal, keeno.store.Error } {
+    let all = gather(mut store, wish.profile_id)?
+    let Dealable { catalog, library, signals, overlap, seen } = all
     let at: Map<str, u64> = []
     for i in 0..library.len() { if library.get_view(i) is .Some(m) { at.insert(m.id.clone(), i) } }
     let fitting: Map<str, bool> = []
@@ -75,7 +97,90 @@ priv fn deal(mut store: keeno.store.Store, wish: NewRoom) -> (Vec<keeno.brain.ma
         if !agreed.is_empty() { return (agreed, "watchlist_overlap") }
     }
     let ranked = [s.media_id.clone() for s in keeno.core.recs.score_catalog(catalog, signals)]
-    (candidates_for(library, at, ranked, fitting), "catalog")
+    let deck = candidates_for(library, at, ranked, fitting)
+    // Nobody knows yet which of the others can start in 4K.
+    if deck.len() < DECK_LEN && !wish.cached_4k_only {
+        let more = popular_cards(config, state, mut store, wish.kind, library, catalog, seen)?
+        for c in more { if deck.len() < DECK_LEN && fits_card(wish, c) { deck.push(candidate(c, false)) } }
+    }
+    (deck, "catalog")
+}
+
+/// What is popular and nobody who picks has seen, without the titles that `judged` holds. Films and series take
+/// turns. A household that streams has little in its library, and still wants something to choose from.
+priv fn popular_cards(
+    config: Config, state: State, mut store: keeno.store.Store, kind: str, library: Vec<keeno.store.MediaItem>, judged: Vec<keeno.core.recs.CatalogTitle>, seen: Set<str>
+) -> Vec<Card> needs { keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { keeno.store.Error } {
+    let PopularTitles { films, series } = popular_now(config, state, kind != "series", kind != "movie")
+    let titles: Vec<keeno.net.cinemeta.CinemetaMeta> = []
+    for i in 0..std.num.max(films.len(), series.len()) {
+        if kind != "series" && films.get_cloned(i) is .Some(t) { titles.push(t) }
+        if kind != "movie" && series.get_cloned(i) is .Some(t) { titles.push(t) }
+    }
+    let known: Set<str> = []
+    for t in judged { let _ = known.insert(t.media_id.clone()) }
+    for id in seen.items_view() { let _ = known.insert(id.clone()) }
+    let at = by_imdb_id(library)
+    let names: Set<str> = []
+    // Letterboxd and the scanner name a title before anybody knows its IMDb id.
+    for m in library { if m.imdb_id is .None { let _ = names.insert(m.id.clone()) } }
+    let fresh: Vec<keeno.net.cinemeta.CinemetaMeta> = []
+    for t in titles {
+        if names.contains(keeno.brain.scanner.media_id(t.kind, t.title, t.year)) { continue }
+        if library.get_view(at.get_cloned(t.imdb_id) ?? std.u64.MAX) is .Some(m) && known.contains(m.id) { continue }
+        // A title can be in both lists.
+        if known.insert("imdb:${t.imdb_id}") { fresh.push(t.clone()) }
+    }
+    state.catalog.remember(fresh)
+    let cards = catalog_cards(fresh, library, true)
+    color_cards(mut store, mut cards)?
+    cards
+}
+
+/// [[fits]] for a title that only Cinemeta has. One whose length it doesn't say is taken: it seldom does.
+priv fn fits_card(wish: NewRoom, c: Card) -> bool {
+    if wish.kind != "both" && wish.kind != c.kind { return false }
+    if wish.max_runtime_min is .Some(most) && c.kind == "movie" && c.runtime_min is .Some(length) && length > most { return false }
+    is_of_genre(c.genres, wish.genre)
+}
+
+/// Every genre is of some title.
+priv fn is_of_genre(genres: Vec<str>, wanted: Option<str>) -> bool {
+    let genre = (wanted ?? "").trim()
+    genre.is_empty() || genres.any({ g => std.text.eq_ignore_ascii_case(g, genre) })
+}
+
+@derive(std.Json)
+priv struct GenreList { genres: Vec<str> }
+
+/// Answers `GET /api/v1/match/genres?kind=both`: the genres of which a room would get at least one title, by name.
+/// `profile_id` counts as in [[NewRoom]].
+priv fn match_genres(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
+    keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+} fails { Refusal, keeno.store.Error } {
+    let kind = query_param(req, "kind") ?? "movie"
+    if kind != "movie" && kind != "series" && kind != "both" { fail bad("`kind` should be `movie`, `series` or `both`") }
+    let Dealable { catalog, library, seen, .. } = gather(mut store, query_param(req, "profile_id"))?
+    let found: Vec<str> = []
+    for t in catalog {
+        if seen.contains(t.media_id) || (kind != "both" && kind != media_kind_name(t.kind)) { continue }
+        found.append_cloned(t.genres)
+    }
+    for c in popular_cards(config, state, mut store, kind, library, catalog, seen)? {
+        if kind != "both" && kind != c.kind { continue }
+        found.append_cloned(c.genres)
+    }
+    http.Response.json(200, GenreList { genres: distinct_names(found) })
+}
+
+/// `names` from A to Z, each once however it is spelled.
+priv fn distinct_names(names: Vec<str>) -> Vec<str> {
+    let keyed = [(std.text.ascii_lower_str(n.trim()), n.trim()) for n in names if !n.trim().is_empty()]
+    keyed.sort_unstable()
+    let found: Vec<str> = []
+    let last = ""
+    for (key, name) in keyed { if key != last { last = key.clone(); found.push(name.clone()) } }
+    found
 }
 
 /// Whoever starts the room, and the Together profile they belong to.
@@ -98,8 +203,7 @@ priv fn fits(wish: NewRoom, t: keeno.core.recs.CatalogTitle) -> bool {
     // A film whose length nobody knows may well be a long one.
     if wish.max_runtime_min is .Some(most) && t.kind == .Movie && (t.runtime_min == 0 || t.runtime_min.to_i64() > most) { return false }
     if wish.cached_4k_only && !t.cached_4k { return false }
-    let genre = (wish.genre ?? "").trim()
-    genre.is_empty() || t.genres.any({ g => std.text.eq_ignore_ascii_case(g, genre) })
+    is_of_genre(t.genres, wish.genre)
 }
 
 /// The films among `ids` that `fitting` holds, in their order. It also says which are in 4K.
@@ -109,13 +213,17 @@ priv fn candidates_for(library: Vec<keeno.store.MediaItem>, at: Map<str, u64>, i
         if deck.len() >= DECK_LEN { break }
         let .Some(in_4k) = fitting.get_cloned(id) else { continue }
         let .Some(m) = find_title(library, at, id) else { continue }
-        let c = card(m, .None, .None)
-        deck.push(keeno.brain.matchmaker.Candidate {
-            media_id: c.id, kind: c.kind, title: c.title, original_title: c.original_title, year: c.year, runtime_min: c.runtime_min
-            aspect_ratio: c.aspect_ratio, director: c.director, overview: m.overview.clone(), genres: c.genres, palette: c.palette, in_4k
-        })
+        deck.push(candidate(card(m, .None, .None), in_4k))
     }
     deck
+}
+
+priv fn candidate(c: Card, in_4k: bool) -> keeno.brain.matchmaker.Candidate {
+    keeno.brain.matchmaker.Candidate {
+        media_id: c.id.clone(), kind: c.kind.clone(), title: c.title.clone(), original_title: c.original_title.clone(), year: c.year, runtime_min: c.runtime_min
+        aspect_ratio: c.aspect_ratio, director: c.director.clone(), overview: c.overview.clone(), genres: c.genres.clone(), palette: c.palette, in_4k
+        poster_url: c.poster_url.clone()
+    }
 }
 
 /// The room as it is, for a phone that joins or that lost its socket.

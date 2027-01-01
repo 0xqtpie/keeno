@@ -65,23 +65,29 @@ priv fn query_number(req: http.Request, name: str, fallback: u64, least: u64, mo
     n
 }
 
+/// What `catalog` may be.
+priv const CATALOGS: [str; 5] = ["top", "year", "imdbRating", "featured", "top_rated"]
+
 /// Answers `GET /api/v1/discover?kind=movie&catalog=top&genre=Drama&skip=40&limit=40`. `catalog` may also
-/// be `year`, whose `genre` is a year, or `imdbRating`. With `profile_id`, titles of the library have that
-/// profile's progress. Without an answer from Cinemeta the first page is the library's.
+/// be `year`, whose `genre` is a year, `featured`, which Cinemeta calls `imdbRating`, or `top_rated`, which TMDb
+/// tells to those who have a token. With `profile_id`, titles of the library have that profile's progress.
+/// Without an answer the first page is the library's.
 priv fn get_discover(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
     keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
 } fails { Refusal, keeno.store.Error } {
     let kind = checked_media_kind(query_param(req, "kind") ?? "movie")?
     let catalog = query_param(req, "catalog") ?? "top"
-    if !["top", "year", "imdbRating"].any({ known => known == catalog }) { fail bad("`catalog` should be `top`, `year` or `imdbRating`") }
+    if !CATALOGS.any({ known => known == catalog }) { fail bad("`catalog` should be `top`, `year`, `featured` or `top_rated`") }
     let genre = query_param(req, "genre")
     if genre is .Some(name) && !keeno.net.cinemeta.is_genre(name) { fail bad("that is not a genre") }
     let skip = query_number(req, "skip", 0, 0, std.u32.MAX.to_u64())?
     let limit = query_number(req, "limit", PAGE_LEN, 1, keeno.net.cinemeta.MAX_PAGE)?
-    let viewer: Option<str> = if query_param(req, "profile_id") is .Some(id) { .Some(find_profile(mut store, id)?.id) } else { .None }
+    let viewer: Option<keeno.store.Profile> = if query_param(req, "profile_id") is .Some(id) { .Some(find_profile(mut store, id)?) } else { .None }
 
     let library = store.list_media()?
-    let page = find_page(config, state.catalog, asker_of(req), kind, catalog, genre, skip, limit)
+    let (page, told): (Option<DiscoverPage>, Option<str>) = if catalog == "top_rated" {
+        find_top_rated(config, state.catalog, tmdb_of(config, mut store)?, asker_of(req), kind, genre, skip, limit)
+    } else { (find_page(config, state.catalog, asker_of(req), kind, online_name(catalog), genre, skip, limit), .None) }
     let items: Vec<Card> = []
     let has_more = false
     let next_skip = skip
@@ -92,25 +98,33 @@ priv fn get_discover(config: Config, state: State, mut store: keeno.store.Store,
         items = catalog_cards(p.titles, library, true)
         has_more = p.has_more
         next_skip = std.num.min(skip + p.consumed, std.u32.MAX.to_u64())
+        note = told.clone()
     } else {
         if skip == 0 && genre is .None {
             for m in library { if m.kind == kind && items.len() < limit { items.push(card(m, .None, .None)) } }
         }
-        let why = if config.enable_cinemeta { "The online catalog didn't answer." } else { "The online catalog is switched off." }
+        let why = if told is .Some(reason) { reason.clone() } else if config.enable_cinemeta { "The online catalog didn't answer." } else { "The online catalog is switched off." }
         note = .Some(if items.is_empty() { why.clone() } else { "$why These titles are from your library." })
     }
-    if viewer is .Some(id) { add_progress(mut store, id, mut items)? }
+    if viewer is .Some(who) {
+        add_progress(mut store, who.id, mut items)?
+        let notes = together_notes(mut store, who)?
+        add_notes(mut notes, mut store, mut items)?
+    }
     http.Response.json(200, DiscoverReply { kind: media_kind_name(kind), catalog, genre, skip, has_more, next_skip: next_skip.to_u32(), items, note })
 }
 
 /// The latest the profile watched of each title. Those outside the library have none.
 priv fn add_progress(mut store: keeno.store.Store, profile_id: str, mut items: Vec<Card>) needs { std.sys.Fs } fails { keeno.store.Error } {
-    let latest: Map<str, ProgressView> = []
+    let latest: Map<str, keeno.store.WatchState> = []
     for w in store.list_watch_history(profile_id, HISTORY_LEN)? {
-        if !latest.contains(w.media_id) { latest.insert(w.media_id.clone(), progress_view(w)) }
+        if !latest.contains(w.media_id) { latest.insert(w.media_id.clone(), w.clone()) }
     }
-    for c in mut items { c.progress = latest.get_cloned(c.id) }
+    for c in mut items { c.progress = if latest.get_view(c.id) is .Some(w) { .Some(progress_of(mut store, w)?) } else { .None } }
 }
+
+/// What Cinemeta calls a catalog.
+priv fn online_name(catalog: str) -> str { if catalog == "featured" || catalog == "top_rated" { "imdbRating" } else { catalog.clone() } }
 
 /// A page from the cache or else from Cinemeta. `.None` if Cinemeta is switched off or didn't answer.
 /// Trying again helps, if need be after the pause that [[Catalog.ask]] starts.

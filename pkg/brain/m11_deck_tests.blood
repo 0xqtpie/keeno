@@ -1,0 +1,219 @@
+/// Discover's Featured and Top Rated, and Match Night for a household that only streams. TMDb and Cinemeta are made up.
+namespace keeno.brain.api
+
+
+priv fn with_tmdb(dir: str) -> Config needs { std.sys.Clock, std.sys.Fs } {
+    Config { tmdb: .Some(keeno.net.tmdb.TmdbConfig { bearer_token: std.Redacted.new("s3cret-reader") }), ..online(dir) }
+}
+
+priv fn rated_json(titles: str, pages: u64) -> Vec<u8> { std.bytes.of_str("{\"page\":1,\"results\":[$titles],\"total_pages\":$pages}") }
+
+/// `count` films with the numbers from `from` on, each a drama with a poster.
+priv fn rated_films(from: u64, count: u64) -> str {
+    std.text.join(["{\"id\":${from + i},\"title\":\"Rated ${from + i}\",\"release_date\":\"1994-09-23\",\"overview\":\"Hope.\",\"genre_ids\":[18,80],\"poster_path\":\"/p${from + i}.jpg\"}" for i in 0..count], ",")
+}
+
+/// What TMDb says each of them is called at IMDb.
+priv fn imdb_ids(part: str, from: u64, count: u64) -> Vec<Timed> {
+    [Timed { url: "$TMDB/$part/${from + i}/external_ids", body: std.bytes.of_str("{\"imdb_id\":\"tt${7_000_000 + from + i}\"}") } for i in 0..count]
+}
+
+test "Top Rated is TMDb's own list, page by page, and each title opens like any other" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    let replies = [
+        Timed { url: "$TMDB/movie/top_rated?page=1", body: rated_json(rated_films(1, 20), 3) }, Timed { url: "$TMDB/movie/top_rated?page=2", body: rated_json(rated_films(21, 20), 3) }
+        Timed { url: "$TMDB/movie/top_rated?page=3", body: rated_json(rated_films(41, 5), 3) }
+        Timed { url: "$TMDB/tv/top_rated?page=1", body: rated_json("{\"id\":900,\"name\":\"Seinfeld\",\"first_air_date\":\"1989-07-05\",\"genre_ids\":[35]}", 1) }
+        Timed { url: "$TMDB/discover/movie?include_adult=false&sort_by=vote_average.desc&vote_count.gte=200&with_genres=878&page=1", body: rated_json(rated_films(1, 2), 1) }
+        // The library has Heat already, and nobody at IMDb has heard of the next one.
+        Timed { url: "$TMDB/movie/1/external_ids", body: std.bytes.of_str("{\"imdb_id\":\"tt0113277\"}") }, Timed { url: "$TMDB/movie/2/external_ids", body: std.bytes.of_str("{\"imdb_id\":null}") }
+    ].to_vec()
+    replies.append_cloned(imdb_ids("movie", 3, 43))
+    replies.append_cloned(imdb_ids("tv", 900, 1))
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m11")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        provide { Api(with_tmdb(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let first = discover(server, "?catalog=top_rated")?
+                assert first.catalog == "top_rated" && first.note is .None && first.has_more && first.next_skip == 40 && first.items.len() == 39
+                let (heat, third) = (first.items[0].clone(), first.items[1].clone())
+                assert heat.id == "heat" && heat.in_library && third.id == "imdb:tt7000003" && !third.in_library && third.year == .Some(1994) && third.genres == ["Crime", "Drama"]
+                assert third.overview == .Some("Hope.") && third.poster_url == .Some("https://image.tmdb.org/t/p/w500/p3.jpg")
+                let asked = count_of(sent)
+                assert asked == 42 && ids_of(discover(server, "?catalog=top_rated&skip=0&limit=40")?.items) == ids_of(first.items) && count_of(sent) == asked
+                let last = discover(server, "?catalog=top_rated&skip=40")?
+                assert last.items.len() == 5 && !last.has_more && last.next_skip == 45 && last.items[0].id == "imdb:tt7000041"
+                // A page that begins in the middle of one of TMDb's.
+                let middle = discover(server, "?catalog=top_rated&skip=15&limit=10")?
+                assert ids_of(middle.items) == ["imdb:tt${7_000_016 + i}" for i in 0..10u64] && middle.has_more && middle.next_skip == 25
+                let past = discover(server, "?catalog=top_rated&skip=20000")?
+                assert past.items.is_empty() && !past.has_more && past.note is .None
+                let shows = discover(server, "?kind=series&catalog=top_rated")?
+                assert shows.items.len() == 1 && shows.items[0].kind == "series" && shows.items[0].genres == ["Comedy"] && !shows.has_more
+                assert ids_of(discover(server, "?catalog=top_rated&genre=Sci-Fi")?.items) == ["heat"]
+            }
+        }
+    }
+}
+
+test "a page of Top Rated that came in part ends where it broke off, and isn't kept" {
+    let config = keeno.net.tmdb.TmdbConfig { bearer_token: std.Redacted.new("s3cret-reader") }
+    provide { Bench } {
+        let pages = [Timed { url: "$TMDB/movie/top_rated?page=1", body: rated_json(rated_films(1, 20), 9) }].to_vec()
+        pages.append_cloned(imdb_ids("movie", 1, 6))
+        pages.push(Timed { url: "$TMDB/movie/7/external_ids", body: [], status: 429 })
+        pages.append_cloned(imdb_ids("movie", 8, 13))
+        let sent = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move sent)
+        provide { TimedHttps(move pages, sent.share()) } {
+            // The second page never came.
+            let (page, is_whole) = fetch_rated(config, .Movie, .None, 0, 40)?
+            assert page.titles.len() == 6 && page.consumed == 6 && page.has_more && !is_whole
+            assert (try fetch_rated(config, .Movie, .None, 6, 10)) is .Err(.RateLimited)
+            let (rest, _) = fetch_rated(config, .Movie, .None, 7, 40)?
+            assert rest.titles.len() == 13 && rest.consumed == 13 && rest.has_more
+        }
+    }
+}
+
+test "without TMDb, Top Rated is Featured and says so" {
+    let featured = list_page("movie/imdbRating", many_metas("Film", 1_000, 3))
+    let by_genre = list_page("movie/imdbRating/genre=Biography", many_metas("Life", 2_000, 2))
+    for (has_token, status) in [(false, 200u16), (true, 401), (true, 500)] {
+        let sent = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move sent)
+        let replies = [
+            Timed { url: featured.url.clone(), body: featured.body.clone() }, Timed { url: by_genre.url.clone(), body: by_genre.body.clone() }
+            Timed { url: "$TMDB/movie/top_rated?page=1", body: [], status }, Timed { url: "$TMDB/movie/top_rated?page=2", body: [], status }
+        ].to_vec()
+        provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+            let temp = std.r#test.TempDir.with_prefix("keeno-m11")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            seed(temp.path())?
+            provide { Api(if has_token { with_tmdb(temp.path()) } else { online(temp.path()) }) } {
+                provide { keeno.brain.server.ApiExchange } {
+                    let server = http.TestServer.new(keeno.brain.server.http_config())?
+                    let shown = discover(server, "?catalog=featured")?
+                    assert shown.catalog == "featured" && shown.items.len() == 3 && shown.note is .None
+                    // The same list under its old name, and kept under both.
+                    assert ids_of(discover(server, "?catalog=imdbRating")?.items) == ids_of(shown.items) && count_of(sent) == 1
+                    let rated = discover(server, "?catalog=top_rated")?
+                    assert rated.catalog == "top_rated"
+                    if status == 500 { assert rated.note == .Some("TMDb didn't answer. These titles are from your library.") && ids_of(rated.items) == ["heat", "mood"]; continue }
+                    assert ids_of(rated.items) == ids_of(shown.items)
+                    assert rated.note == .Some(if has_token { "TMDb refused the token in Setup — showing Featured instead." } else { "Add a TMDb token in Setup for real Top Rated — showing Featured instead." })
+                    let lives = discover(server, "?catalog=top_rated&genre=Biography")?
+                    assert lives.items.len() == 2 && lives.note is .Some(_)
+                    assert is_error(server.get("/api/v1/discover?catalog=best"), 400)
+                }
+            }
+        }
+    }
+}
+
+test "a token from Setup is enough for Top Rated" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    let replies = [Timed { url: "$TMDB/movie/top_rated?page=1", body: rated_json(rated_films(1, 2), 1) }].to_vec()
+    replies.append_cloned(imdb_ids("movie", 1, 2))
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m11")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { Api(online(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                assert post(server, "/api/v1/settings", "{\"tmdb_token\":\"tmdb.s3cret.token\"}").status == 200
+                let rated = discover(server, "?catalog=top_rated")?
+                assert rated.items.len() == 2 && rated.note is .None && !rated.has_more
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Match Night
+
+priv const POPULAR_FILMS: str = """
+{"id":"tt0113277","name":"Heat","releaseInfo":"1995","genres":["Crime"]},
+{"id":"tt1000001","name":"Dune","releaseInfo":"2024","runtime":"166 min","genres":["Sci-Fi","Adventure"],"poster":"https://images.metahub.space/poster/small/tt15239678/img"},
+{"id":"tt1000002","name":"Short One","releaseInfo":"2023","runtime":"80 min","genres":["Comedy"]},
+{"id":"tt1000003","name":"Who Knows","releaseInfo":"2022","genres":["comedy","Drama"]},
+{"id":"tt1000004","name":"Ran","releaseInfo":"1995","genres":["War"]}
+"""
+priv const POPULAR_SERIES: str = """
+{"id":"tt2000001","name":"The Office","releaseInfo":"2005-2013","genres":["Comedy"]},
+{"id":"tt2000002","name":"Chernobyl","releaseInfo":"2019","genres":["History"]}
+"""
+
+priv fn dealt(server: http.TestServer, body: str) -> Vec<str> needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    [c.media_id.clone() for c in post(server, "/api/v1/match/rooms", body).json<RoomMade>()?.candidates]
+}
+
+test "a household without a library still gets a deck for Match Night, of what is popular" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    let replies = [list_page("movie/top", POPULAR_FILMS), list_page("series/top", POPULAR_SERIES)].to_vec()
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m11")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { Api(online(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let (rooms, genres) = ("/api/v1/match/rooms", "/api/v1/match/genres")
+                // The list comes when the first room is made, and is kept.
+                let made = post(server, rooms, "{}").json<RoomMade>()?
+                assert made.deck_source == "catalog" && made.candidates.len() == 5 && count_of(sent) == 1
+                let dune = made.candidates.find({ c => c.media_id == "imdb:tt1000001" }) ?? fail std.NotFound {}
+                assert dune.title == "Dune" && dune.kind == "movie" && !dune.in_4k && dune.runtime_min == .Some(166) && dune.poster_url == .Some(LARGE_POSTER.clone())
+                // Films and series take turns.
+                assert dealt(server, "{\"kind\":\"both\"}")?.slice(0, 4) == ["imdb:tt0113277", "imdb:tt2000001", "imdb:tt1000001", "imdb:tt2000002"]
+                assert dealt(server, "{\"kind\":\"series\"}")? == ["imdb:tt2000001", "imdb:tt2000002"] && count_of(sent) == 2
+                assert dealt(server, "{\"kind\":\"both\",\"genre\":\"Comedy\"}")? == ["imdb:tt2000001", "imdb:tt1000002", "imdb:tt1000003"]
+                // Out only if it is known to be too long.
+                assert dealt(server, "{\"max_runtime_min\":100,\"genre\":\"Comedy\"}")? == ["imdb:tt1000002", "imdb:tt1000003"] && !dealt(server, "{\"max_runtime_min\":100}")?.contains("imdb:tt1000001")
+                assert is_error(post(server, rooms, "{\"cached_4k_only\":true}"), 422) && is_error(post(server, rooms, "{\"genre\":\"Western\"}"), 422)
+
+                assert server.get(genres).json<GenreList>()?.genres == ["Adventure", "Comedy", "Crime", "Drama", "Sci-Fi", "War"]
+                assert server.get("$genres?kind=series").json<GenreList>()?.genres == ["Comedy", "History"]
+                for genre in server.get("$genres?kind=both").json<GenreList>()?.genres { assert !dealt(server, "{\"kind\":\"both\",\"genre\":\"$genre\"}")?.is_empty() }
+                assert is_error(server.get("$genres?kind=anime"), 400) && is_error(server.get("$genres?profile_id=nobody"), 404)
+            }
+        }
+    }
+}
+
+test "a small library comes first, and nothing is dealt twice or that somebody has seen" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    let replies = [list_page("movie/top", POPULAR_FILMS), list_page("series/top", POPULAR_SERIES)].to_vec()
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m11")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        couple(temp.path())?
+        {
+            // Letterboxd told of this one, by name only.
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            store.upsert_media(film(keeno.brain.scanner.media_id(.Movie, "Ran", .Some(1995)), "Ran"))?
+        }
+        provide { Api(online(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                // Bob has seen Heat, which the library and the popular films both have.
+                let deck = dealt(server, "{}")?
+                assert deck.slice(0, 3).contains("mood") && deck.slice(0, 3).contains("ran") && !deck.contains("heat") && !deck.contains("imdb:tt0113277") && !deck.contains("imdb:tt1000004")
+                assert deck.slice(3, deck.len()) == ["imdb:tt1000001", "imdb:tt1000002", "imdb:tt1000003"]
+                let distinct: Set<str> = []
+                for id in deck { assert distinct.insert(id.clone()) }
+                // What both wished for stays as it is.
+                assert dealt(server, "{\"together_overlap\":true}")? == ["mood"]
+                // Seen since, by either of them.
+                assert post(server, "/api/v1/watch/mark", "{\"profile_id\":\"bob\",\"media_id\":\"mood\",\"completed\":true}").status == 200
+                assert !dealt(server, "{}")?.contains("mood")
+            }
+        }
+    }
+}

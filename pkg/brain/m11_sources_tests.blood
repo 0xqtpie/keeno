@@ -1,0 +1,324 @@
+/// Secrets that come sealed, how sources do, streams that are kept while a source is away, and which Mac is meant.
+namespace keeno.brain.api
+
+/// A body sealed for the brain behind `server`.
+priv fn sealed_for(server: http.TestServer, route: str, body: str) -> str needs { http.Exchange, std.sys.Random } fails { std.Malformed, std.json.Bad } {
+    let key = server.get("/api/v1/health").json<Health>()?.seal_public_key ?? ""
+    "{\"sealed\":\"${keeno.net.seal.seal_box(key, route, body)}\"}"
+}
+
+test "the brain has one key for sealing, and keeps the private half to itself" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m11")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let shown: Vec<str> = []
+        // As if the daemon was started twice.
+        for _ in 0..2 {
+            provide { Api(config_for(temp.path())) } {
+                provide { keeno.brain.server.ApiExchange } {
+                    let server = http.TestServer.new(keeno.brain.server.http_config())?
+                    for _ in 0..2 {
+                        let health = server.get("/api/v1/health").json<Health>()?
+                        assert health.status == "ok" && health.lan_host != .Some("127.0.0.1")
+                        shown.push(health.seal_public_key ?? "")
+                    }
+                }
+            }
+        }
+        assert shown[0].len() == 43 && shown.all({ k => k == shown[0] })
+        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+        defer keeno.store.Store.close(move store)
+        let private = store.get_setting(SEAL_KEY)? ?? fail std.NotFound {}
+        assert keeno.net.seal.public_key_of(private.expose())? == shown[0]
+        // One that is damaged gives way to a new one.
+        store.set_setting(SEAL_KEY, std.Redacted.new("damaged"), 1)?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let body = server.get("/api/v1/health").body_text()?
+                assert !body.contains(private.expose()) && !body.contains("private") && !server.get("/api/v1/settings").body_text()?.contains("seal")
+                assert server.get("/api/v1/health").json<Health>()?.seal_public_key is .Some(key) && key.len() == 43 && key != shown[0]
+            }
+        }
+    }
+}
+
+test "a home network's address is preferred, and this machine's own is none" {
+    let at: fn(str) -> std.sys.Ipv4Addr = { text => std.sys.Ipv4Addr.parse(text) ?? std.sys.Ipv4Addr.UNSPECIFIED }
+    assert best_lan_address([at("127.0.0.1"), at("100.64.1.2"), at("10.0.0.5"), at("192.168.0.199"), at("192.168.64.1")]) == .Some("192.168.0.199")
+    assert best_lan_address([at("100.64.1.2"), at("172.16.4.4"), at("172.32.0.1")]) == .Some("172.16.4.4") && best_lan_address([at("100.64.1.2")]) == .Some("100.64.1.2")
+    assert best_lan_address([at("127.0.0.1"), at("169.254.10.1"), at("0.0.0.0"), at("224.0.0.1")]) is .None && best_lan_address([]) is .None
+}
+
+test "sources and settings can come sealed, for their own route only" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m11")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let sources = "/api/v1/sources"
+                let draft = "{\"kind\":\"stremio_addon\",\"name\":\"Addon\",\"config\":{\"manifest_url\":\"$ADDON_URL\"}}"
+                let made = post(server, sources, sealed_for(server, "POST $sources", draft)?)
+                assert made.status == 201 && !made.body_text()?.contains("s3cret")
+                let id = made.json<SourceView>()?.id
+
+                // Each way to change it.
+                let one = "$sources/$id"
+                let patched = server.call(http.TestReq.new(.Patch, one).body_json(sealed_for(server, "PATCH $one", "{\"name\":\"Renamed\"}")?))
+                assert patched.status == 200 && patched.json<SourceView>()?.name == "Renamed"
+                assert server.call(http.TestReq.new(.Patch, one).body_json("{\"priority\":7}")).json<SourceView>()?.priority == 7
+                assert post(server, "$one/update", sealed_for(server, "POST $one/update", "{\"enabled\":false}")?).json<SourceView>()?.enabled == false
+                assert is_error(server.call(http.TestReq.new(.Patch, one).body_json("{\"id\":\"other\",\"name\":\"X\"}")), 400)
+                assert is_error(server.call(http.TestReq.new(.Patch, "$sources/nothing").body_json("{\"name\":\"X\"}")), 404)
+
+                let several = sealed_for(server, "POST $sources/import", "{\"urls\":[\"https://other.test/s3cret-x/manifest.json\"],\"validate\":false}")?
+                assert post(server, "$sources/import", several).json<ImportReply>()?.added.len() == 1
+                let settings = "/api/v1/settings"
+                let token = "{\"tmdb_token\":\"tmdb.s3cret.token\"}"
+                let saved = server.call(http.TestReq.new(.Patch, settings).body_json(sealed_for(server, "PATCH $settings", token)?))
+                assert saved.status == 200 && saved.json<SettingsView>()?.tmdb_configured && !saved.body_text()?.contains("s3cret")
+                assert post(server, settings, sealed_for(server, "POST $settings", "{\"cache_gb\":3}")?).json<SettingsView>()?.cache_gb == 3
+
+                // Meant for another route, another brain, changed on the way, or nothing of the kind.
+                let good = sealed_for(server, "POST $sources", draft)?
+                let strange = keeno.net.seal.seal_box(keeno.net.seal.generate_keypair().public_key, "POST $sources", draft)
+                let cut = good[..good.len() - 2]
+                let changed = "${cut[..cut.len() - 1]}${if cut.ends_with("A") { "B" } else { "A" }}\"}"
+                let refused = "{\"error\":\"sealed request could not be opened\"}"
+                for body in [changed, "{\"sealed\":\"$strange\"}", sealed_for(server, "PATCH $sources", draft)?, sealed_for(server, "POST $settings", draft)?, "{\"sealed\":\"v2:a:b:c\"}", "{\"sealed\":\"\"}", "{\"sealed\":7}"] {
+                    let res = post(server, sources, body)
+                    assert res.status == 400 && res.body_text()? == refused
+                }
+                assert is_error(post(server, sources, "${cut}\",\"name\":\"X\"}"), 400) && is_error(post(server, sources, "{\"sealed\""), 400)
+                // What was sealed is checked like anything else, and not repeated.
+                let wrong = post(server, sources, sealed_for(server, "POST $sources", "{\"api_key\":\"hunter2-fake-key\"}")?)
+                assert is_error(wrong, 400) && !wrong.body_text()?.contains("hunter2")
+                assert server.get(sources).json<SourceList>()?.sources.len() == 2
+            }
+        }
+    }
+}
+
+/// Asks two addons and TorBox for Heat, of which only one addon answers.
+priv fn check_health(config: Config, state: State) needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad } {
+    provide { ApiOver(config, state) } {
+        provide { keeno.brain.server.ApiExchange } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            let health: fn(Vec<SourceView>, str) -> Option<SourceHealthView> = { all, id => for s in all { if s.id == id { return s.health.clone() } }; .None }
+            assert server.get("/api/v1/sources").json<SourceList>()?.sources.all({ s => s.health is .None })
+            let _ = resolved(server, "{\"media_id\":\"heat\",\"fast\":false}")?
+            let now = server.get("/api/v1/sources").json<SourceList>()?.sources
+            // One answered, one is away, and TorBox couldn't say whether it has the torrent.
+            assert health(now, "addon.test") is .Some(a) && a.ok && a.last_error is .None && a.checked_at_ms > 0
+            assert health(now, "other.test") is .Some(b) && !b.ok && b.last_error is .Some(why) && !why.is_empty() && !why.contains("other")
+            assert health(now, "torbox") is .Some(c) && !c.ok && c.last_error is .Some(_)
+            // A new name says nothing about that, and a new address does.
+            let change: fn(str) -> str = { more => "{\"id\":\"other.test\",$more}" }
+            assert post(server, "/api/v1/sources", change("\"name\":\"Other\"")).json<SourceView>()?.health is .Some(_)
+            assert post(server, "/api/v1/sources", change("\"config\":{\"manifest_url\":\"https://third.test/x/manifest.json\"}")).json<SourceView>()?.health is .None
+            assert health(server.get("/api/v1/sources").json<SourceList>()?.sources, "addon.test") is .Some(_)
+        }
+    }
+}
+
+test "a source says how it did when it was last asked" {
+    provide { Bench } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m11")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let config = config_for(temp.path())
+        let state = State.new()
+        defer State.close(move state)
+        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+        defer keeno.store.Store.close(move store)
+        store.upsert_source(addon_at("addon.test"))?
+        store.upsert_source(addon_at("other.test"))?
+        store.upsert_source(keeno.store.Source { id: "torbox", kind: .TorBox, name: "TorBox", config_json: std.Redacted.new("{\"api_key\":\"$TORBOX_KEY\"}"), enabled: true, priority: 2, created_at: 1 })?
+        let pack = "{\"streams\":[{\"name\":\"2160p REMUX x265\",\"infoHash\":\"$HASH\"}]}"
+        provide { keeno.net.FakeHttps([page(HEAT_STREAMS, pack)]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+            check_health(config, state)?
+        }
+    }
+}
+
+test "streams that a failed source is missing from are good for 30 seconds only" {
+    provide { Bench } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m11")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let config = config_for(temp.path())
+        let state = State.new()
+        defer State.close(move state)
+        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+        defer keeno.store.Store.close(move store)
+        store.upsert_source(addon_at("addon.test"))?
+        store.upsert_source(addon_at("other.test"))?
+        let job = WarmJob { key: warm_key(what_to_find(mut store, heat())?, heat().client_caps), body: heat(), language: what_to_find(mut store, heat())?.language, full: true }
+        let all = ResolveRequest { fast: false, patient: true, ..heat() }
+        let lasts: fn(State, str) -> Option<u64> = { s, key => s.warmer.shelf.with { shelf => for e in shelf.entries { if e.key == key { return .Some(e.lasts_ns) } }; .None } }
+        // The addon with the 4K version is away while somebody hovers.
+        let sharp = "{\"streams\":[{\"name\":\"[TB+] 2160p WEB-DL x265\",\"url\":\"https://cdn.test/4k\"}]}"
+        provide { keeno.net.FakeHttps([page(HEAT_STREAMS, HEAT_LINK)]) } { assert look_once(config, state, job, all)? }
+        assert lasts(state, job.key) == .Some(ERROR_TTL_NS) && ERROR_TTL_NS == 30_000_000_000
+        let since = state.warmer.shelf.with { shelf => shelf.entries[0].since_ns }
+        assert find_warm(state.warmer, job.key, since + ERROR_TTL_NS - 1) is .Some(_) && find_warm(state.warmer, job.key, since + ERROR_TTL_NS) is .None
+        let wanted = what_to_find(mut store, heat())?
+        provide { keeno.net.FakeHttps([page(HEAT_STREAMS, HEAT_LINK), page(OTHER_STREAMS, sharp)]) } {
+            assert find_streams(config, state, mut store, heat(), wanted)?.result.streams.len() == 1
+            // Half a minute later it is back, and Play finds it.
+            state.warmer.shelf.with { mut shelf =>
+                for e in mut shelf.entries { e.lasts_ns = 0 }
+                for l in mut shelf.lists { l.lasts_ns = 0 }
+            }
+            let found = find_streams(config, state, mut store, heat(), wanted)?.result.streams
+            assert found.len() >= 1 && found[0].candidate.height == 2160
+            assert look_once(config, state, job, all)? && lasts(state, job.key) == .Some(WARM_NS)
+        }
+        // One that nobody waited for hasn't failed.
+        assert !has_failures([keeno.net.racer.SourceError { addon_id: "a", failure: .NotNeeded }]) && has_failures([keeno.net.racer.SourceError { addon_id: "a", failure: .TimedOut }])
+    }
+}
+
+test "a list that is kept still knows which size is that of a whole season" {
+    provide { Bench } {
+        let warmer = Warmer.new()
+        defer Warmer.close(move warmer)
+        let streams: Vec<keeno.net.stremio.ResolvedStream> = [keeno.net.stremio.ResolvedStream { size_from_pack: true, ..titled(true, "pack") }, titled(true, "one")]
+        keep_list(warmer, list_era(warmer), "k", keeno.net.racer.RaceResult { streams, source_errors: [] }, client_caps(CapsBody {}, keeno.core.models.Language.english()), 100)
+        let kept = find_list(warmer, "k", 101) ?? fail std.NotFound {}
+        assert [s.size_from_pack for s in kept.streams] == [true, false]
+    }
+}
+
+// ---------------------------------------------------------------- which Mac is meant
+
+test "the Mac that was used last is the one that is meant" {
+    let conn: fn(u32, u32) -> http.ConnId = { slot, gen => http.ConnId { slot, gen } }
+    let players = keeno.brain.players.Players.new()
+    defer keeno.brain.players.Players.close(move players)
+    assert players.active() is .None
+    players.join(conn(1, 1), "den")
+    players.join(conn(2, 1), "attic")
+    assert players.active() == .Some("attic")
+    players.use("den")
+    assert players.active() == .Some("den")
+    players.use("nobody")
+    players.use_reporter("attic.1700000000000")
+    assert players.active() == .Some("attic")
+    players.use_reporter("atticus-1")
+    players.use_reporter("den")
+    assert players.active() == .Some("den")
+    // A connection that is gone already, and then the one that is there.
+    players.leave(conn(1, 9))
+    assert players.active() == .Some("den")
+    players.leave(conn(1, 1))
+    assert players.active() == .Some("attic")
+    // It connects again before the old connection was noticed as gone.
+    players.join(conn(3, 1), "attic")
+    players.leave(conn(2, 1))
+    assert players.active() == .Some("attic")
+    players.leave(conn(3, 1))
+    assert players.active() is .None
+}
+
+/// Whom an order to pause is for, with `more` in its request. "" for whichever is there.
+priv fn order(server: http.TestServer, more: str) -> str needs { http.Exchange, http.SseHub } {
+    let _ = post(server, "/api/v1/remote/throw", "{\"action\":\"pause\"$more}")
+    quoted_after(std.text.join(events(), ""), "\"target\":\"")
+}
+
+/// Orders for two Macs while one and then the other is in use.
+priv fn check_orders(config: Config, state: State) needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad } {
+    provide { ApiOver(config, state) } {
+        provide { keeno.brain.server.ApiExchange } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            // Nobody gave a name, so whoever is there takes it, as ever.
+            assert order(server, "") == "" && order(server, ",\"target\":\"mac\"") == "mac"
+            state.players.join(http.ConnId { slot: 4, gen: 1 }, "den")
+            state.players.join(http.ConnId { slot: 5, gen: 1 }, "attic")
+            assert order(server, "") == "attic"
+            // Somebody watches in the den, and a phone by itself.
+            let heat = "\"media_id\":\"heat\""
+            let _ = told(server, "ada", heat, 1_000, 10, ",\"reporter\":\"run-1\",\"seq\":1,\"device_id\":\"den\"")?
+            let _ = told(server, "bob", heat, 1_000, 10, ",\"reporter\":\"phone-1\",\"seq\":1,\"device_id\":\"attic\"")?
+            let _ = events()
+            assert order(server, "") == "den"
+            assert order(server, ",\"target\":\"attic\"") == "attic" && order(server, "") == "attic"
+            // Every Mac, which makes none of them the one in use.
+            assert order(server, ",\"target\":\"mac\"") == "mac" && order(server, "") == "attic"
+            let _ = told(server, "ada", heat, 2_000, 20, ",\"reporter\":\"den-1700\",\"seq\":1")?
+            let _ = events()
+            assert order(server, "") == "den"
+            assert is_error(post(server, "/api/v1/remote/throw", "{\"action\":\"pause\",\"target\":\"a b\"}"), 400)
+        }
+    }
+}
+
+test "an order without a name goes to the Mac in use, and one with a name to that" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m11")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        couple(temp.path())?
+        assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+        let state = State.new()
+        defer State.close(move state)
+        check_orders(config_for(temp.path()), state)?
+    }
+}
+
+/// Two Macs that say who they are, over real connections. Returns the first thing that went wrong.
+priv fn two_macs(port: u16) -> str needs { http.SseHub, std.sys.Clock, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+    let pause = "{\"action\":\"pause\"}"
+    let den = connect(port)?
+    defer std.sys.Net.close_quiet(move den)
+    tune_in(den, "?role=player&device_id=den", "")?
+    let heard = std.bytes.Bytes.new()
+    if !wait_for(den, mut heard, "event: beat")? { return "the den has no feed" }
+    {
+        let attic = connect(port)?
+        defer std.sys.Net.close_quiet(move attic)
+        tune_in(attic, "?role=player&device_id=attic", "")?
+        // A phone isn't one of them, whatever it says.
+        let phone = connect(port)?
+        defer std.sys.Net.close_quiet(move phone)
+        let (above, aside) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        if !wait_for(attic, mut above, "event: beat")? { return "the attic has no feed" }
+        tune_in(phone, "?role=remote&device_id=phone", "")?
+        if !wait_for(phone, mut aside, "event: beat")? { return "the phone has no feed" }
+        let _ = ask(port, "POST", "/api/v1/remote/throw", pause)
+        if !wait_for(den, mut heard, "\"target\":\"attic\"")? { return "the one that came last isn't meant" }
+    }
+    if !count_up_to(1, 0) { return "still counted" }
+    let _ = ask(port, "POST", "/api/v1/remote/throw", pause)
+    if !wait_for(den, mut heard, "\"target\":\"den\"")? { return "the one that is left isn't meant" }
+    "ok"
+}
+
+test "a Mac is known by name for as long as it listens" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m11")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let signals = std.sys.Signals.open([])?
+        defer { signals.close() ?? () }
+        let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
+        let port = bound.port()
+        let outcome: str = scope {
+            let token = std.tasks.scope_token()
+            let client = fork {
+                let result = two_macs(port) catch {
+                    std.sys.IoError { kind, .. } => "the connection failed: $kind"
+                    std.Malformed { .. } => "the server sent something other than text"
+                }
+                std.tasks.CancelToken.cancel(token)
+                result
+            }
+            let _ = try (move bound).serve(Config { beat_ns: 200_000_000, ..config_for(temp.path()) }, signals)
+            match std.tasks.Task.join(move client) { .Ok(result) => result, .Err(_) => "the client task died" }
+        }
+        assert outcome == "ok"
+    }
+}

@@ -33,6 +33,18 @@ priv struct SourceView {
     priority: i64
     /// Whether the settings its kind needs are there. They are never shown.
     configured: bool
+    /// What came of asking it for streams the last time. Null if that hasn't happened since the daemon started or
+    /// the source changed, and for folders and playlists.
+    health: Option<SourceHealthView> = .None
+}
+
+@derive(std.Json)
+priv struct SourceHealthView {
+    ok: bool
+    /// A stable name such as `timed_out`, as in the `source_errors` of `/api/v1/streams/resolve`.
+    last_error: Option<str>
+    /// Unix milliseconds.
+    checked_at_ms: i64
 }
 
 @derive(std.Json)
@@ -87,14 +99,52 @@ priv fn source_view(s: keeno.store.Source) -> SourceView {
     }
 }
 
-priv fn list_sources(mut store: keeno.store.Store) -> http.Response needs { std.sys.Fs } fails { keeno.store.Error } {
-    http.Response.json(200, SourceList { sources: [source_view(s) for s in store.list_sources()?] })
+/// [[source_view]] with how it did lately.
+priv fn source_with_health(state: State, s: keeno.store.Source) -> SourceView {
+    SourceView { health: state.source_health.with { known => known.get_cloned(s.id) }, ..source_view(s) }
 }
 
-priv fn save_source(state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
+/// Notes what came of asking `sources` for streams, unless one of them changed after `edits` were counted. A source
+/// that nobody waited for keeps what was known of it.
+priv fn note_health(state: State, sources: StreamSources, result: keeno.net.racer.RaceResult, edits: u64) needs { std.sys.Clock } {
+    let at = now_ms()
+    let heard: Vec<(str, Option<str>)> = []
+    let torbox_error: Option<str> = .None
+    for addon in sources.addons {
+        let told: Option<keeno.net.racer.SourceFailure> = .None
+        for e in result.source_errors { if e.addon_id == addon.id { told = .Some(e.failure) } }
+        match told {
+            .Some(.NotNeeded) => {}
+            // The addon answered, and TorBox couldn't say what it has of that.
+            .Some(.TorBox(e)) => { torbox_error = .Some(source_failure(.TorBox(e))); heard.push((addon.id.clone(), .None)) }
+            .Some(failure) => heard.push((addon.id.clone(), .Some(source_failure(failure))))
+            .None => heard.push((addon.id.clone(), .None))
+        }
+    }
+    if sources.torbox is .Some(_) {
+        if torbox_error is .Some(_) { heard.push((sources.torbox_id.clone(), torbox_error.clone())) }
+        else if result.streams.any({ s => s.candidate.source_kind == .TorBox }) { heard.push((sources.torbox_id.clone(), .None)) }
+    }
+    state.source_health.with { mut known =>
+        if state.source_changes.load(.Acquire) != edits { return }
+        for (id, error) in heard { known.insert(id.clone(), SourceHealthView { ok: error is .None, last_error: error.clone(), checked_at_ms: at }) }
+    }
+}
+
+priv fn list_sources(state: State, mut store: keeno.store.Store) -> http.Response needs { std.sys.Fs } fails { keeno.store.Error } {
+    http.Response.json(200, SourceList { sources: [source_with_health(state, s) for s in store.list_sources()?] })
+}
+
+/// Makes a source, or changes the one named in the body or in the address.
+priv fn save_source(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
     keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Random
 } fails { Refusal, keeno.store.Error } {
-    let draft = read_json<SourceDraft>(req)?
+    let draft = read_sealed_json<SourceDraft>(config, state, mut store, req)?
+    let named = path_param(req, 0)?
+    if !named.is_empty() {
+        if draft.id is .Some(id) && id != named { fail bad("the body names another source than the address") }
+        draft.id = .Some(named)
+    }
     let source: keeno.store.Source = match draft.id {
         .Some(id) => find_source(mut store, id)?
         .None => keeno.store.Source {
@@ -113,11 +163,11 @@ priv fn save_source(state: State, mut store: keeno.store.Store, req: http.Reques
     if draft.enabled is .Some(enabled) { source.enabled = enabled }
     if draft.priority is .Some(priority) { source.priority = priority }
     match draft.config {
-        .Some(config) => {
-            if source.kind == .StremioAddon && config.manifest_url is .Some(address) && !address.trim().is_empty() {
+        .Some(given) => {
+            if source.kind == .StremioAddon && given.manifest_url is .Some(address) && !address.trim().is_empty() {
                 if (try checked_address(address)) is .Err(problem) { return problem_reply(400, problem) }
             }
-            source.config_json = checked_config(source.kind, config)?
+            source.config_json = checked_config(source.kind, given)?
         }
         .None => if draft.id is .None { fail bad("a new source needs its `config`") }
     }
@@ -132,7 +182,7 @@ priv fn save_source(state: State, mut store: keeno.store.Store, req: http.Reques
         // What it offers may have changed, and it may have what nobody else did.
         store.forget_stream_checks(source.id)?
     }
-    http.Response.json(if draft.id is .None { 201 } else { 200 }, source_view(source))
+    http.Response.json(if draft.id is .None { 201 } else { 200 }, source_with_health(state, source))
 }
 
 /// Has everything that was learned from the `changed` sources forgotten. Streams they gave stop only if one
@@ -142,7 +192,11 @@ priv fn note_change(state: State, changed: Vec<keeno.store.Source>, is_other: bo
     forget_warm(state.warmer)
     // In this order, a search under way either sees the new count or has its streams dropped here.
     let _ = state.source_changes.fetch_add(1, .AcqRel)
-    if is_other { for source in changed { forget_offers(state, source) } }
+    if is_other {
+        for source in changed { forget_offers(state, source) }
+        // After the count went up, so that no search under way puts it back.
+        state.source_health.with { mut known => for source in changed { let _ = known.remove(source.id) } }
+    }
 }
 
 /// Removes a source, its files from the library, and every stream it gave. Nothing on a disk is deleted.
@@ -361,10 +415,10 @@ priv struct Pasted {
 }
 
 /// Adds many addons at once. One that can't be added doesn't keep the others out.
-priv fn import_sources(state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
+priv fn import_sources(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
     keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks
 } fails { Refusal, keeno.store.Error } {
-    let body = read_json<ImportRequest>(req)?
+    let body = read_sealed_json<ImportRequest>(config, state, mut store, req)?
     let pasted = match (body.urls, body.raw_text) {
         (.Some(urls), .None) => [Pasted { address: std.Redacted.new(url.clone()) } for url in urls]
         (.None, .Some(text)) => read_pasted(text)?
@@ -411,9 +465,9 @@ priv fn import_sources(state: State, mut store: keeno.store.Store, req: http.Req
             .Err(problem) => { reply.leave_out(i, p, problem, body.skip_utility); continue }
         }
         if !taken.insert(addon_key(p.address.expose())) { reply.skip(i, p, "duplicate"); continue }
-        let config = SourceConfig { manifest_url: .Some(p.address.expose().to_owned()), api_key: .None, path: .None, url: .None }
+        let setting = SourceConfig { manifest_url: .Some(p.address.expose().to_owned()), api_key: .None, path: .None, url: .None }
         added.push(keeno.store.Source {
-            id: new_id("source")?, kind: .StremioAddon, name: name_of(told ?? p.name.clone() ?? "", p), config_json: checked_config(.StremioAddon, config)?
+            id: new_id("source")?, kind: .StremioAddon, name: name_of(told ?? p.name.clone() ?? "", p), config_json: checked_config(.StremioAddon, setting)?
             enabled: true, priority: last.saturating_add(added.len().to_i64() + 1), created_at: now_ms()
         })
     }
@@ -592,8 +646,8 @@ priv fn get_settings(config: Config, mut store: keeno.store.Store) -> http.Respo
 }
 
 /// Checks everything before it stores anything, so that a mistake in one field changes nothing.
-priv fn save_settings(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
-    let changes = read_json<SettingsChanges>(req)?
+priv fn save_settings(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Refusal, keeno.store.Error } {
+    let changes = read_sealed_json<SettingsChanges>(config, state, mut store, req)?
     // An empty text takes the setting away.
     let kept: Vec<(str, Option<std.Redacted<str>>)> = []
     if changes.tmdb_token is .Some(token) { kept.push((TMDB_KEY.clone(), checked_token(token)?)) }

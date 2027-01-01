@@ -1,0 +1,115 @@
+namespace keeno.brain.api
+
+// Discover's Top Rated: TMDb's own list, for a household that has a token. Cinemeta only has a list that it calls by
+// its IMDb rating, which goes by what is new as well, and which Keeno shows as Featured.
+
+/// Longest wait for one of TMDb's replies. A page takes two rounds of them.
+priv const RATED_WAIT_MS: u32 = 5_000
+
+/// Questions to TMDb at a time for one page.
+priv const RATED_AT_ONCE: u64 = 8
+
+priv const NEEDS_TOKEN: str = "Add a TMDb token in Setup for real Top Rated — showing Featured instead."
+
+/// A page of the top rated titles, and what to say about it. Featured stands in where TMDb can't help. `.None`
+/// if nobody answered.
+priv fn find_top_rated(
+    config: Config, known: Catalog, tmdb: Option<keeno.net.tmdb.TmdbConfig>, asker: str, kind: keeno.core.MediaKind, genre: Option<str>, skip: u64, limit: u64
+) -> (Option<DiscoverPage>, Option<str>) needs { keeno.net.HttpsClient, std.sys.Clock, std.tasks.Tasks } {
+    let why = NEEDS_TOKEN
+    if tmdb is .Some(cfg) {
+        if genre is .Some(name) && !keeno.net.tmdb.has_rated_genre(kind, name) {
+            why = "TMDb has no Top Rated for $name — showing Featured instead."
+        } else {
+            match try rated_page(known, cfg, asker, kind, genre, skip, limit) {
+                .Ok(page) => return (.Some(page.clone()), .None)
+                .Err(.Unauthorized) => { why = "TMDb refused the token in Setup — showing Featured instead." }
+                .Err(_) => return (.None, .Some("TMDb didn't answer."))
+            }
+        }
+    }
+    match find_page(config, known, asker, kind, online_name("top_rated"), genre, skip, limit) {
+        .Some(page) => (.Some(page), .Some(why))
+        // That Cinemeta is missing too matters more.
+        .None => (.None, .None)
+    }
+}
+
+/// A page from the cache or else from TMDb.
+priv fn rated_page(
+    known: Catalog, tmdb: keeno.net.tmdb.TmdbConfig, asker: str, kind: keeno.core.MediaKind, genre: Option<str>, skip: u64, limit: u64
+) -> DiscoverPage needs { keeno.net.HttpsClient, std.sys.Clock, std.tasks.Tasks } fails { keeno.net.tmdb.Error } {
+    let key = "${media_kind_name(kind)}/top_rated/${genre ?? ""}/$skip/$limit"
+    if known.kept_page(key, std.sys.Clock.now()) is .Some(page) { return page }
+    let place = known.claim_place(known.browsing, asker)
+    defer leave_place(known.browsing, place)
+    let found = scope {
+        let token = std.tasks.scope_token()
+        let watch = fork { watch_place(known.browsing, place, token) }
+        let found = try fetch_rated(keeno.net.tmdb.TmdbConfig { timeout_ms: RATED_WAIT_MS, ..tmdb.clone() }, kind, genre, skip, limit)
+        token.cancel()
+        let _ = (move watch).join()
+        found
+    }
+    let (page, is_whole) = found?
+    if is_whole { known.keep_page(key, page, std.sys.Clock.now()) }
+    page
+}
+
+/// `limit` titles of TMDb's list after the first `skip`, and whether they came whole. Keeno knows titles by their
+/// IMDb ids, so each is asked for its own, and one that has none is passed over. The page ends before the first
+/// that TMDb didn't get to, and the next one starts there.
+priv fn fetch_rated(tmdb: keeno.net.tmdb.TmdbConfig, kind: keeno.core.MediaKind, genre: Option<str>, skip: u64, limit: u64) -> (DiscoverPage, bool) needs {
+    keeno.net.HttpsClient, std.tasks.Tasks
+} fails { keeno.net.tmdb.Error } {
+    let first = skip / keeno.net.tmdb.RATED_PAGE
+    // Past what TMDb hands out.
+    if first >= keeno.net.tmdb.MAX_RATED_PAGE.to_u64() { return (DiscoverPage { titles: [], has_more: false, consumed: 0 }, true) }
+    let count = (skip + limit - 1) / keeno.net.tmdb.RATED_PAGE - first + 1
+    let pages = std.tasks.for_n_bounded(count, RATED_AT_ONCE, { i => try keeno.net.tmdb.fetch_top_rated(tmdb, kind, (first + i + 1).to_u32(), genre) })
+    let listed: Vec<keeno.net.tmdb.RatedTitle> = []
+    let has_more = true
+    for i in 0..pages.len() {
+        let told = pages.get_cloned(i) ?? break
+        // What came before one that is missing is still good.
+        if told is .Err(why) { if i == 0 { fail why } else { break } }
+        if told is .Ok(page) {
+            listed.append_cloned(page.titles)
+            if first + i + 1 >= page.total_pages.to_u64() { has_more = false; break }
+        }
+    }
+    let past = std.num.min(skip - first * keeno.net.tmdb.RATED_PAGE, listed.len())
+    let wanted = listed.slice(past, std.num.min(past + limit, listed.len()))
+    if past + wanted.len() < listed.len() { has_more = true }
+
+    let ids = std.tasks.for_n_bounded(wanted.len(), RATED_AT_ONCE, { i => try {
+        let title = wanted.get_view(i) ?? fail keeno.net.tmdb.Error.NotFound
+        keeno.net.tmdb.fetch_imdb_id(tmdb, kind, title.tmdb_id)?
+    } })
+    let titles: Vec<keeno.net.cinemeta.CinemetaMeta> = []
+    let seen: Set<str> = []
+    let consumed: u64 = 0
+    for i in 0..wanted.len() {
+        let .Some(t) = wanted.get_view(i) else { break }
+        let told = ids.get_cloned(i) ?? break
+        if told is .Err(why) && !(why is .NotFound | .BadResponse) {
+            if consumed == 0 { fail why }
+            has_more = true
+            break
+        }
+        if told is .Ok(.Some(imdb_id)) && seen.insert(imdb_id.clone()) { titles.push(rated_title(tmdb, t, imdb_id)) }
+        consumed += 1
+    }
+    let is_whole = consumed == std.num.min(limit, wanted.len()) && (wanted.len() == limit || !has_more)
+    (DiscoverPage { titles, has_more, consumed }, is_whole)
+}
+
+/// As if Cinemeta had told it, so that it is shown, opened and given its picture like all the others.
+priv fn rated_title(tmdb: keeno.net.tmdb.TmdbConfig, t: keeno.net.tmdb.RatedTitle, imdb_id: str) -> keeno.net.cinemeta.CinemetaMeta {
+    let poster_url: Option<str> = if t.poster_path is .Some(path) { .Some(tmdb.image_url("w500", path)) } else { .None }
+    let backdrop_url: Option<str> = if t.backdrop_path is .Some(path) { .Some(tmdb.image_url("w1280", path)) } else { .None }
+    keeno.net.cinemeta.CinemetaMeta {
+        imdb_id: imdb_id.clone(), kind: t.kind, title: t.title.clone(), year: t.year, runtime_min: .None, director: .None
+        overview: t.overview.clone(), genres: t.genres.clone(), poster_url, backdrop_url, episodes: []
+    }
+}

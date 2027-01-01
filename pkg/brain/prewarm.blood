@@ -25,6 +25,10 @@ priv const MAX_WARM_STREAMS: u64 = 100
 /// asked: thirty seconds. The source may be back by then, or TorBox may have finished the film.
 priv const PARTIAL_LIST_NS: u64 = 30_000_000_000
 
+/// How long streams stay good for Play when a source failed while they were looked for: as short. What it has
+/// may be better than all of them.
+priv const ERROR_TTL_NS: u64 = PARTIAL_LIST_NS
+
 /// Memory for full lists: 16 MB. One addon alone may send 1,000 streams. The oldest go first.
 priv const MAX_LIST_BYTES: u64 = 16_000_000
 
@@ -59,7 +63,11 @@ priv struct Warm {
     streams: Vec<keeno.net.stremio.ResolvedStream>
     source_errors: Vec<keeno.net.racer.SourceError>
     since_ns: u64
+    lasts_ns: u64 = WARM_NS
 }
+
+/// Whether a source had nothing to say because something went wrong, and not because nobody waited for it.
+priv fn has_failures(errors: Vec<keeno.net.racer.SourceError>) -> bool { errors.any({ e => !(e.failure is .NotNeeded) }) }
 
 /// What every source had to say about one title. Its streams are one text of [[KeptStream]]s, because
 /// thousands of small strings that come and go with lists leave gaps in memory that are never used again.
@@ -83,6 +91,7 @@ priv struct KeptStream {
     binge_group: Option<str>
     file_index: Option<u64>
     must_download: bool
+    size_from_pack: bool = false
 }
 
 priv struct WarmShelf {
@@ -130,7 +139,7 @@ priv fn warm_key(wanted: Wanted, caps: CapsBody) -> str {
 
 /// The streams found for `key`, while they are good.
 priv fn find_warm(warmer: Warmer, key: str, now_ns: u64) -> Option<Warm> {
-    warmer.shelf.with { shelf => shelf.entries.find({ e => e.key == key && e.since_ns + WARM_NS > now_ns }) }
+    warmer.shelf.with { shelf => shelf.entries.find({ e => e.key == key && e.since_ns + e.lasts_ns > now_ns }) }
 }
 
 /// Forgets the titles whose streams `is_stale` says so of.
@@ -260,9 +269,12 @@ priv fn look_once(config: Config, state: State, job: WarmJob, body: ResolveReque
     let now = std.sys.Clock.now()
     state.warmer.shelf.with { mut shelf =>
         if shelf.generation != generation || shelf.era != era { return false }
-        shelf.entries.retain { e => e.key != job.key && e.since_ns + WARM_NS > now }
+        shelf.entries.retain { e => e.key != job.key && e.since_ns + e.lasts_ns > now }
         while shelf.entries.len() >= MAX_WARM { let _ = shelf.entries.try_remove(0) }
-        shelf.entries.push(Warm { key: job.key.clone(), streams, source_errors: found.result.source_errors.clone(), since_ns: found.since_ns })
+        shelf.entries.push(Warm {
+            key: job.key.clone(), streams, source_errors: found.result.source_errors.clone(), since_ns: found.since_ns
+            lasts_ns: if has_failures(found.result.source_errors) { ERROR_TTL_NS } else { WARM_NS }
+        })
         true
     }
 }
@@ -302,7 +314,7 @@ priv fn find_list(warmer: Warmer, key: str, now_ns: u64, thorough: bool = false)
     let kept = std.json.decode<Vec<KeptStream>>(list.streams.expose()) ?? return .None
     let streams = [keeno.net.stremio.ResolvedStream {
         candidate: k.candidate.clone(), url: std.Redacted.new(k.url.clone()), info_hash: k.info_hash.clone(), addon_id: k.addon_id.clone()
-        binge_group: k.binge_group.clone(), file_index: k.file_index, must_download: k.must_download
+        binge_group: k.binge_group.clone(), file_index: k.file_index, must_download: k.must_download, size_from_pack: k.size_from_pack
     } for k in kept]
     .Some(Warm { key: list.key.clone(), streams, source_errors: list.source_errors.clone(), since_ns: list.since_ns })
 }
@@ -313,7 +325,7 @@ priv fn keep_list(warmer: Warmer, era: u64, key: str, result: keeno.net.racer.Ra
     // Files and copies are looked up when they are needed.
     let kept = [KeptStream {
         candidate: s.candidate.clone(), url: s.url.expose().to_owned(), info_hash: s.info_hash.clone(), addon_id: s.addon_id.clone()
-        binge_group: s.binge_group.clone(), file_index: s.file_index, must_download: s.must_download
+        binge_group: s.binge_group.clone(), file_index: s.file_index, must_download: s.must_download, size_from_pack: s.size_from_pack
     } for s in result.streams if !(s.candidate.source_kind is .Local | .CachedLocal)]
     // Whoever finds nothing and looks again wants the sources to be asked again.
     if kept.is_empty() { return }

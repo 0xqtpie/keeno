@@ -10,6 +10,8 @@ pub struct TmdbConfig {
     pub bearer_token: std.Redacted<str>
     pub base_url: str = "https://api.themoviedb.org/3"
     pub image_base_url: str = "https://image.tmdb.org/t/p"
+    /// Longest wait for one reply.
+    pub timeout_ms: u32 = 10_000
 }
 
 /// Why a lookup failed. Nothing here holds a URL or token, so errors are safe to log.
@@ -88,6 +90,34 @@ pub struct SearchHit {
     pub backdrop_path: Option<str>
 }
 
+/// One film or series of [[fetch_top_rated]]. TMDb's lists don't have its IMDb id, which [[fetch_imdb_id]] asks for.
+@derive(std.Eq, std.Show)
+pub struct RatedTitle {
+    pub tmdb_id: u64
+    pub kind: keeno.core.MediaKind
+    pub title: str
+    pub year: Option<u32>
+    pub overview: str
+    /// As Cinemeta calls them, such as `Sci-Fi`. What only TMDb has is left out.
+    pub genres: Vec<str>
+    pub poster_path: Option<str>
+    pub backdrop_path: Option<str>
+}
+
+@derive(std.Eq, std.Show)
+pub struct RatedPage {
+    /// Best first, at most [[RATED_PAGE]].
+    pub titles: Vec<RatedTitle>
+    /// How many pages there are, as far as TMDb hands them out.
+    pub total_pages: u32
+}
+
+/// Titles on a page of [[fetch_top_rated]]. Only the last one has fewer.
+pub const RATED_PAGE: u64 = 20
+
+/// TMDb refuses pages after this one.
+pub const MAX_RATED_PAGE: u32 = 500
+
 /// Aspect ratios films and series are really framed in, narrowest first.
 pub const CINEMA_RATIOS: [f64; 9] = [1.33, 1.37, 1.66, 1.78, 1.85, 2.0, 2.2, 2.39, 2.76]
 
@@ -128,6 +158,67 @@ pub fn find_by_imdb(config: TmdbConfig, kind: keeno.core.MediaKind, imdb_id: str
     let found = get<FindWire>(config, "/find/$imdb_id?external_source=imdb_id")?
     let hits = match kind { .Movie => found.movie_results ?? [], .Series => found.tv_results ?? [] }
     if hits.get_view(0) is .Some(first) { .Some(first.id) } else { .None }
+}
+
+/// TMDb's top rated films or series, the page numbered `page` from 1. With a `genre` that [[has_rated_genre]], the
+/// best of that, by the same measure.
+pub fn fetch_top_rated(config: TmdbConfig, kind: keeno.core.MediaKind, page: u32, genre: Option<str> = .None) -> RatedPage needs { keeno.net.HttpsClient } fails { Error } {
+    if page < 1 || page > MAX_RATED_PAGE { return RatedPage { titles: [], total_pages: MAX_RATED_PAGE } }
+    let part = match kind { .Movie => "movie", .Series => "tv" }
+    let path = match genre {
+        .None => "/$part/top_rated?page=$page"
+        // Its own list takes no genre. This is how TMDb says it makes that.
+        .Some(name) => {
+            let id = genre_id(kind, name) ?? fail .NotFound
+            "/discover/$part?include_adult=false&sort_by=vote_average.desc&vote_count.gte=200&with_genres=$id&page=$page"
+        }
+    }
+    let reply = get<RatedWire>(config, path)?
+    let titles: Vec<RatedTitle> = []
+    for r in reply.results {
+        let .Some(title) = either(r.title, r.name) else { continue }
+        titles.push(RatedTitle {
+            tmdb_id: r.id, kind, title, year: year_of(either(r.release_date, r.first_air_date)), overview: filled(r.overview) ?? ""
+            genres: genre_names(kind, r.genre_ids ?? []), poster_path: filled(r.poster_path), backdrop_path: filled(r.backdrop_path)
+        })
+    }
+    RatedPage { titles, total_pages: std.num.min(reply.total_pages ?? page, MAX_RATED_PAGE) }
+}
+
+/// The IMDb id of a title, or `.None` if TMDb knows none.
+pub fn fetch_imdb_id(config: TmdbConfig, kind: keeno.core.MediaKind, tmdb_id: u64) -> Option<str> needs { keeno.net.HttpsClient } fails { Error } {
+    let part = match kind { .Movie => "movie", .Series => "tv" }
+    let id = filled(get<ExternalIdsWire>(config, "/$part/$tmdb_id/external_ids")?.imdb_id) ?? return .None
+    if keeno.net.cinemeta.is_imdb_id(id) { .Some(id) } else { .None }
+}
+
+/// TMDb's genres by Cinemeta's names for them. For series, TMDb puts some together.
+priv const MOVIE_GENRES: [(u32, str); 17] = [
+    (28, "Action"), (12, "Adventure"), (16, "Animation"), (35, "Comedy"), (80, "Crime"), (99, "Documentary"), (18, "Drama"), (10751, "Family"), (14, "Fantasy")
+    (36, "History"), (27, "Horror"), (9648, "Mystery"), (10749, "Romance"), (878, "Sci-Fi"), (53, "Thriller"), (10752, "War"), (37, "Western")
+]
+priv const SERIES_GENRES: [(u32, str); 15] = [
+    (10759, "Action"), (10759, "Adventure"), (16, "Animation"), (35, "Comedy"), (80, "Crime"), (99, "Documentary"), (18, "Drama"), (10751, "Family"), (9648, "Mystery")
+    (10765, "Sci-Fi"), (10765, "Fantasy"), (10764, "Reality-TV"), (10767, "Talk-Show"), (10768, "War"), (37, "Western")
+]
+
+/// Whether TMDb can tell the best of a genre, by Cinemeta's name for it.
+pub fn has_rated_genre(kind: keeno.core.MediaKind, genre: str) -> bool { genre_id(kind, genre) is .Some(_) }
+
+priv fn genre_id(kind: keeno.core.MediaKind, genre: str) -> Option<u32> {
+    let wanted = genre.trim()
+    match kind {
+        .Movie => { for (id, name) in MOVIE_GENRES { if std.text.eq_ignore_ascii_case(name, wanted) { return .Some(id) } } }
+        .Series => { for (id, name) in SERIES_GENRES { if std.text.eq_ignore_ascii_case(name, wanted) { return .Some(id) } } }
+    }
+    .None
+}
+
+priv fn genre_names(kind: keeno.core.MediaKind, ids: Vec<u32>) -> Vec<str> {
+    match kind {
+        .Movie => [name.clone() for (id, name) in MOVIE_GENRES if ids.contains(id)]
+        .Series => [name.clone() for (id, name) in SERIES_GENRES if ids.contains(id)]
+    }
 }
 
 /// Films and series matching free text, best first. People are left out, and blank text finds
@@ -171,6 +262,7 @@ priv fn get<T: std.Json>(cfg: TmdbConfig, path: str) -> T needs { keeno.net.Http
             keeno.net.Header { name: "Authorization", value: std.Redacted.new("Bearer ${cfg.bearer_token.expose()}") }
             keeno.net.Header { name: "Accept", value: std.Redacted.new("application/json") }
         ]
+        timeout_ms: cfg.timeout_ms
         ..keeno.net.Request.get("${cfg.base_url}$path")
     }
     let reply = try { keeno.net.HttpsClient.send(req)? } catch { error => fail .Network { error } }
@@ -276,6 +368,22 @@ priv struct HitWire {
     priv release_date: Option<str>
     priv first_air_date: Option<str>
     priv overview: Option<str>
+    priv poster_path: Option<str>
+    priv backdrop_path: Option<str>
+}
+
+@derive(std.Json)
+priv struct RatedWire { priv results: Vec<RatedHitWire>, priv total_pages: Option<u32> }
+
+@derive(std.Json)
+priv struct RatedHitWire {
+    priv id: u64
+    priv title: Option<str>
+    priv name: Option<str>
+    priv release_date: Option<str>
+    priv first_air_date: Option<str>
+    priv overview: Option<str>
+    priv genre_ids: Option<Vec<u32>>
     priv poster_path: Option<str>
     priv backdrop_path: Option<str>
 }

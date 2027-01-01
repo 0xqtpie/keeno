@@ -1,0 +1,206 @@
+namespace keeno.brain.api
+
+// What a profile has watched: marking it by hand, taking it off Continue Watching, which episode it is, and how far
+// the household is together.
+
+/// Who reports what nobody plays just now. Phones take whatever else they hear for what the Mac is playing, and
+/// leave out what comes from a `phone-`.
+priv const BY_HAND: str = "phone-by-hand"
+
+// ---------------------------------------------------------------- labels
+
+/// [[progress_view]], and which episode it is about.
+priv fn progress_of(mut store: keeno.store.Store, w: keeno.store.WatchState) -> ProgressView needs { std.sys.Fs } fails { keeno.store.Error } {
+    let view = progress_view(w)
+    if w.episode_id is .Some(id) && store.get_episode(id)? is .Some(e) && e.series_id == w.media_id { name_episode(mut view, e) }
+    view
+}
+
+priv fn name_episode(mut p: ProgressView, e: keeno.store.Episode) {
+    p.episode_code = .Some(episode_code(e.season, e.episode))
+    p.episode_title = filled(e.title)
+}
+
+/// `S07E04`.
+priv fn episode_code(season: i64, episode: i64) -> str { "S${two_digits(season)}E${two_digits(episode)}" }
+
+priv fn two_digits(n: i64) -> str { if n >= 0 && n < 10 { "0$n" } else { "$n" } }
+
+// ---------------------------------------------------------------- what the household watched together
+
+/// How far the Together profiles of one person are, for titles they meet while browsing alone.
+priv struct TogetherNotes {
+    /// For each Together profile, what it has played of each title, latest first.
+    played: Vec<(str, Map<str, Vec<keeno.store.WatchState>>)>
+    today_iso: str
+    /// What was found out so far.
+    notes: Map<str, Option<str>>
+}
+
+/// Empty for a Together profile, whose own progress is shown anyway.
+priv fn together_notes(mut store: keeno.store.Store, viewer: keeno.store.Profile) -> TogetherNotes needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+    let found = TogetherNotes { played: [], today_iso: today_utc_iso(), notes: [] }
+    if viewer.kind == .Together { return found }
+    for p in store.list_profiles()? {
+        if p.kind != .Together || !store.list_together_members(p.id)?.any({ m => m.id == viewer.id }) { continue }
+        let played: Map<str, Vec<keeno.store.WatchState>> = []
+        for w in store.list_watch_history(p.id, HISTORY_LEN)? {
+            // One that was marked as not watched says nothing.
+            if !w.completed && w.position_sec <= 0 { continue }
+            let states = played.remove(w.media_id) ?? []
+            states.push(w.clone())
+            played.insert(w.media_id.clone(), states)
+        }
+        found.played.push((p.id.clone(), played))
+    }
+    found
+}
+
+/// `Together is at S01E04`, `Together is 42 min in` or `Watched Together`, ready to show.
+priv fn note_about(mut found: TogetherNotes, mut store: keeno.store.Store, media_id: str) -> Option<str> needs { std.sys.Fs } fails { keeno.store.Error } {
+    if found.notes.get_cloned(media_id) is .Some(known) { return known }
+    let note: Option<str> = .None
+    for (us, played) in found.played {
+        let states = played.get_cloned(media_id) ?? continue
+        let latest = states.get_cloned(0) ?? continue
+        note = .Some(if latest.episode_id is .None {
+            if latest.completed { "Watched Together" } else { "Together is ${std.num.max(latest.position_sec / 60, 1)} min in" }
+        } else if store.next_up_episode(us, media_id, .Some(found.today_iso.clone()))? is .Some(next) {
+            "Together is at ${episode_code(next.season, next.episode)}"
+        } else { "Watched Together" })
+        break
+    }
+    found.notes.insert(media_id.clone(), note.clone())
+    note
+}
+
+priv fn add_notes(mut found: TogetherNotes, mut store: keeno.store.Store, mut cards: Vec<Card>) needs { std.sys.Fs } fails { keeno.store.Error } {
+    if found.played.is_empty() { return }
+    for c in mut cards { c.together_note = note_about(mut found, mut store, c.id)? }
+}
+
+// ---------------------------------------------------------------- telling everybody
+
+/// Tells every screen how far `profile_id` is, though nobody plays it just now.
+priv fn tell_by_hand(mut store: keeno.store.Store, profile_id: str, media_id: str, episode_id: Option<str>, at: i64) needs { http.SseHub, std.sys.Fs } fails { keeno.store.Error } {
+    let state = store.get_watch_state(profile_id, media_id, episode_id)?
+    let (position_sec, duration_sec, completed): (i64, i64, bool) = if state is .Some(w) { (w.position_sec, w.duration_sec, w.completed) } else { (0, 0, false) }
+    let _ = keeno.brain.sse.publish(.WatchProgress(keeno.brain.sse.WatchProgress {
+        profile_id: profile_id.clone(), media_id: media_id.clone(), episode_id: episode_id.clone(), position_sec, duration_sec, completed, watched_at: at, reporter: BY_HAND
+    }))
+}
+
+/// The same for everybody who is in the Together profile `us`.
+priv fn tell_members(mut store: keeno.store.Store, us: str, media_id: str, episode_id: Option<str>, at: i64) needs { http.SseHub, std.sys.Fs } fails { keeno.store.Error } {
+    for member in store.list_together_members(us)? { tell_by_hand(mut store, member.id, media_id, episode_id, at)? }
+}
+
+// ---------------------------------------------------------------- by hand
+
+/// A film, one episode, or several of one series.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MarkRequest {
+    profile_id: str
+    media_id: str
+    episode_id: Option<str> = .None
+    /// Counts instead of `episode_id` if there are any.
+    episode_ids: Vec<str> = []
+    completed: bool
+}
+
+@derive(Copy, std.Json)
+priv struct MarkReply {
+    /// How many films or episodes were marked, each counted once.
+    updated: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DismissRequest {
+    profile_id: str
+    media_id: str
+    episode_id: Option<str> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct DismissReply { ok: bool }
+
+/// Marks titles as watched or not, whatever a player reported before. What a Together profile has watched, each
+/// of its members has too.
+priv fn mark_watched(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
+    http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+} fails { Refusal, keeno.store.Error } {
+    let body = read_json<MarkRequest>(req)?
+    let profile = store.get_profile(body.profile_id)? ?? fail bad("no such profile")
+    // Somebody may well have seen what nobody has opened here yet.
+    let media = find_or_add_title(config, state, mut store, body.media_id, .None)? ?? fail bad("no such title")
+    let given = body.episode_ids.clone()
+    if given.is_empty() && body.episode_id is .Some(id) { given.push(id.clone()) }
+    if media.kind == .Movie && !given.is_empty() { fail bad("a film has no episodes") }
+    if media.kind == .Series && given.is_empty() { fail bad("say which episodes with `episode_id` or `episode_ids`") }
+    let ids = episodes_of(mut store, media, given)?
+
+    let at = now_ms()
+    let updated = store.transaction({ mut s =>
+        let updated: u64 = 1
+        if ids.is_empty() { let _ = s.mark_watch_state(profile.id, media.id, .None, body.completed, at)? } else {
+            updated = s.mark_episodes_watched(profile.id, media.id, ids, body.completed, at)?
+        }
+        if body.completed && profile.kind == .Together {
+            let marked: Vec<Option<str>> = if ids.is_empty() { [.None] } else { [.Some(id.clone()) for id in ids] }
+            for id in marked {
+                let length: i64 = if s.get_watch_state(profile.id, media.id, id)? is .Some(w) { w.duration_sec } else { 0 }
+                let _ = s.propagate_together_completion(profile.id, media.id, id, length, at)?
+            }
+        }
+        updated
+    })?
+    // Once, however many it was: it only says where to look again.
+    let last: Option<str> = ids.get_cloned(std.num.max(ids.len(), 1) - 1)
+    tell_by_hand(mut store, profile.id, media.id, last, at)?
+    if body.completed && profile.kind == .Together { tell_members(mut store, profile.id, media.id, last, at)? }
+    http.Response.json(200, MarkReply { updated })
+}
+
+/// Takes a title off Continue Watching until it is played again. A series goes as a whole.
+priv fn dismiss_title(mut store: keeno.store.Store, req: http.Request) -> http.Response needs { http.SseHub, std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let body = read_json<DismissRequest>(req)?
+    let profile = store.get_profile(body.profile_id)? ?? fail bad("no such profile")
+    let media = known_title(mut store, body.media_id)? ?? fail bad("no such title")
+    let episode_id: Option<str> = .None
+    if body.episode_id is .Some(id) {
+        if media.kind == .Movie { fail bad("a film has no episodes") }
+        episode_id = episodes_of(mut store, media, [id.clone()])?.get_cloned(0)
+    }
+    let at = now_ms()
+    store.dismiss_watch_state(profile.id, media.id, episode_id, at)?
+    tell_by_hand(mut store, profile.id, media.id, episode_id, at)?
+    http.Response.json(200, DismissReply { ok: true })
+}
+
+/// The ids that the episodes of `series` go by now, in the order `given` and each once. One may also be named
+/// as Cinemeta's would be, such as `imdb:tt0098904:s4e1`, while the library got it from a disk under another id.
+priv fn episodes_of(mut store: keeno.store.Store, series: keeno.store.MediaItem, given: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let ids: Vec<str> = []
+    let taken: Set<str> = []
+    for id in given {
+        let found = store.get_episode(id)?
+        if found is .None && episode_number_in(id) is .Some((title, season, episode)) && known_title(mut store, title)? is .Some(m) && m.id == series.id {
+            found = store.list_episodes(series.id)?.find({ e => e.season == season && e.episode == episode })
+        }
+        let .Some(e) = found else { fail bad("that episode doesn't belong to that series") }
+        if e.series_id != series.id { fail bad("that episode doesn't belong to that series") }
+        if taken.insert(e.id.clone()) { ids.push(e.id.clone()) }
+    }
+    ids
+}
+
+/// The title, season and number in an id such as `imdb:tt0098904:s4e1`.
+priv fn episode_number_in(id: str) -> Option<(str, i64, i64)> {
+    let cut = id.rfind(":s") ?? return .None
+    let numbers = id[cut + 2..].split_once("e") ?? return .None
+    let season = std.num.parse_i64(numbers.before) ?? return .None
+    let episode = std.num.parse_i64(numbers.after) ?? return .None
+    .Some((id[..cut].clone(), season, episode))
+}

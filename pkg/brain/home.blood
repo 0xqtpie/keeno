@@ -37,6 +37,9 @@ priv struct Card {
     /// False for a title that only Cinemeta has so far. Opening it adds it.
     in_library: bool = true
     poster_url: Option<str> = .None
+    /// How far a Together profile of the viewer is with it, ready to show: `Together is at S01E04` or `Watched
+    /// Together`. Null for a Together profile itself.
+    together_note: Option<str> = .None
 }
 
 /// A row of titles, or of channels on the Comfort Channels shelf.
@@ -110,7 +113,7 @@ priv fn get_home(config: Config, state: State, mut store: keeno.store.Store, req
     let watching: Vec<Card> = []
     // One entry for each title. A series whose last episode was finished goes on with the next one.
     for seen in store.list_continue_watching_on(profile.id, SHELF_LEN, .Some(today_utc_iso()))? {
-        if find_title(library, at, seen.media_id) is .Some(m) { watching.push(card(m, .None, .Some(progress_view(seen)))) }
+        if find_title(library, at, seen.media_id) is .Some(m) { watching.push(card(m, .None, .Some(progress_of(mut store, seen)?))) }
     }
     push_shelf(mut shelves, "continue_watching", "Continue Watching", watching)
 
@@ -162,6 +165,9 @@ priv fn get_home(config: Config, state: State, mut store: keeno.store.Store, req
     for c in scored_cards(library, at, best) { if hero.len() < HERO_LEN && chosen.insert(c.id.clone()) { hero.push(c.clone()) } }
     // A small library has little to feature, and one title looked up shouldn't take over Home.
     for c in films { if hero.len() < HERO_LEN && chosen.insert(c.id.clone()) { hero.push(c.clone()) } }
+    let notes = together_notes(mut store, profile)?
+    add_notes(mut notes, mut store, mut hero)?
+    for s in mut shelves { add_notes(mut notes, mut store, mut s.items)? }
     http.Response.json(200, HomeView { profile_id: profile.id.clone(), hero, shelves })
 }
 
@@ -338,6 +344,8 @@ priv struct Dossier {
     next_up_episode_id: Option<str>
     /// How far into that episode it is.
     next_up_position_ms: i64
+    /// The same as in `media`.
+    together_note: Option<str> = .None
 }
 
 /// Progress is included only for `?profile_id=`, so nobody else's viewing spoils anything.
@@ -354,6 +362,7 @@ priv fn get_media(config: Config, state: State, mut store: keeno.store.Store, re
     let watched_episode_ids: Vec<str> = []
     let next_up_episode_id: Option<str> = .None
     let next_up_position_ms: i64 = 0
+    let together_note: Option<str> = .None
     if query_param(req, "profile_id") is .Some(id) {
         let profile = find_profile(mut store, id)?
         states = store.list_watch_states_for_media(profile.id, media.id)?
@@ -362,12 +371,19 @@ priv fn get_media(config: Config, state: State, mut store: keeno.store.Store, re
             for seen in states { if seen.episode_id == Option.Some(next.id.clone()) { next_up_position_ms = seen.position_sec.saturating_mul(1_000) } }
             next_up_episode_id = .Some(next.id)
         }
+        let notes = together_notes(mut store, profile)?
+        together_note = note_about(mut notes, mut store, media.id)?
     }
     let film_progress: Option<ProgressView> = .None
+    let episodes = store.list_episodes(media.id)?
     let by_episode: Map<str, ProgressView> = []
     for seen in states {
         match seen.episode_id {
-            .Some(id) => by_episode.insert(id.clone(), progress_view(seen))
+            .Some(id) => {
+                let view = progress_view(seen)
+                if episodes.find({ e => e.id == id }) is .Some(e) { name_episode(mut view, e) }
+                by_episode.insert(id.clone(), view)
+            }
             .None => { film_progress = .Some(progress_view(seen)) }
         }
     }
@@ -381,18 +397,19 @@ priv fn get_media(config: Config, state: State, mut store: keeno.store.Store, re
         })
     }
     http.Response.json(200, Dossier {
-        media: card(media, .None, film_progress)
+        media: Card { together_note: together_note.clone(), ..card(media, .None, film_progress) }
         imdb_id: media.imdb_id.clone()
         tmdb_id: media.tmdb_id
         cinematographer: media.cinematographer.clone()
         original_language: media.original_language.clone()
         overview: media.overview.clone()
-        episodes: [episode_view(e, by_episode.get_cloned(e.id), today) for e in store.list_episodes(media.id)?]
+        episodes: [episode_view(e, by_episode.get_cloned(e.id), today) for e in episodes]
         local_files: [file_view(f) for f in store.list_local_files_for_media(media.id)? if keeno.brain.scanner.is_offered(folders, f)]
         letterboxd
         watched_episode_ids
         next_up_episode_id
         next_up_position_ms
+        together_note
     })
 }
 
