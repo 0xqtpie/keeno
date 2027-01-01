@@ -6,6 +6,11 @@
 /// phone is done, when nobody has asked for a segment in five minutes, and when the daemon stops.
 /// A helper beside it writes the film's own subtitles to `subs.vtt`, and the film never waits for that.
 ///
+/// If the film's length is known, its playlist is whole from the start, so that Safari shows a film and not a live
+/// stream, and can go anywhere in it. Every segment then holds the same four seconds of the film, whoever made it: one
+/// that isn't there is waited for, or a new `ffmpeg` starts right at it. Otherwise the playlist is `ffmpeg`'s own,
+/// which grows while it works.
+///
 /// `ffmpeg` says that all went well even when the disk was full and it wrote empty files. So nothing is
 /// served before [[HlsManager.read]] has seen that it is whole.
 namespace keeno.brain.hls
@@ -26,6 +31,25 @@ priv const MAX_FILE_NAME: u64 = 18
 pub const INIT: str = "init.mp4"
 
 pub const SUBTITLES: str = "subs.vtt"
+
+/// How much of a film of known length each segment holds, in seconds.
+priv const SEG_SEC: f64 = 4.0
+
+/// Longest film a whole playlist is written for, in seconds. Longer ones are broken files.
+priv const MAX_FILM_SEC: f64 = 1_000_000.0
+
+/// Segments made before the one to begin with. To find a key frame, Apple's player goes back up to this many from where
+/// it is sent, and a seek would only follow at once.
+priv const LEAD: u64 = 4
+
+/// How far beyond what is made a segment is waited for, and not sought.
+priv const NEAR: u64 = 6
+
+/// Requests that may wait for a segment at once, of all phones together. They hold one of the daemon's workers each.
+priv const MAX_WAITING: u64 = 6
+
+/// The subtitles before the place where the film was begun, which are read last.
+priv const EARLIER: str = "earlier.vtt"
 
 /// What `ffprobe` found in the film.
 priv const PROBED: str = "probe.json"
@@ -61,6 +85,8 @@ pub struct Waits {
     pub origin_ns: u64 = 10_000_000_000
     /// Before the subtitles are looked for a second time: half a second. It doubles for the time after.
     pub retry_ns: u64 = 500_000_000
+    /// For a segment that is being made: 15 seconds.
+    pub segment_ns: u64 = 15_000_000_000
 }
 
 /// How often the subtitles are looked for before the session gives up on them.
@@ -89,6 +115,8 @@ priv enum Subtitles {
     Found(u64)
     /// `ffmpeg` is writing them.
     Growing
+    /// Those from where the film was begun are there, and `ffmpeg` is writing the earlier ones.
+    Completing
     Whole
     /// `ffprobe` read the film, and it has none that are text.
     Absent
@@ -96,20 +124,55 @@ priv enum Subtitles {
     Unreadable
 }
 
-/// What a session plays, for the helper that is still to be started.
-priv struct Source { program: str, input: Input, from_sec: f64, tongue: str }
+/// A voice track of a film.
+@derive(std.Eq, std.Json, std.Show)
+pub struct AudioTrack {
+    /// Its number among the voice tracks, from 0.
+    pub index: u64
+    /// As the file has it, such as `eng`. Empty if it doesn't say.
+    pub language: str
+    pub title: str
+    pub channels: u64
+    /// Whether the file says to play this one.
+    pub default: bool
+}
 
-/// One `ffmpeg` and its folder.
+/// What a session plays, and how.
+priv struct Source {
+    program: str
+    input: Input
+    preset: keeno.core.models.AudioPreset
+    from_sec: f64
+    /// The language of the subtitles.
+    tongue: str
+    /// The language of the voices.
+    voice: str
+    /// The voice track somebody chose.
+    audio: Option<u64>
+}
+
+/// A segment on the disk, and the turn of the `ffmpeg` that made it.
+@derive(Copy)
+priv struct Part { turn: u64, bytes: u64 }
+
+/// An `ffmpeg` that was killed because of a seek and may not be gone yet.
+priv linear struct Retired { child: std.sys.IoChild, turn: u64 }
+
+/// One film on one phone, and its folder.
 priv struct Session {
     priv id: str
     priv dir: str
-    priv child: std.sys.IoChild
+    /// The `ffmpeg` that copies the film. None before it is known what to do, or if it couldn't be started again.
+    priv film: Vec<std.sys.IoChild>
+    priv retired: Vec<Retired>
     /// `std.sys.Clock.now()` at the last request.
     priv used_ns: u64
     priv source: Source
     /// Whoever is at work on the subtitles: nobody or one.
     priv helpers: Vec<std.sys.IoChild>
     priv subtitles: Subtitles
+    /// The track they are, once they are being written.
+    priv subtitle_index: u64
     /// How often looking for them went wrong.
     priv failures: u64
     /// When to look again after that.
@@ -117,13 +180,31 @@ priv struct Session {
     priv waits: Waits
     /// Which second of the film is 0 on the session's clock, once that is known.
     priv origin_sec: Option<f64>
-    /// The size of each segment made so far, those removed included.
+    /// The voice tracks, once `ffprobe` has found them.
+    priv tracks: Option<Vec<AudioTrack>>
+    /// The one that is played.
+    priv audio: u64
+    /// How long the film is, and its picture alone, as far as `ffprobe` could tell before the film began.
+    priv length_sec: Option<f64>
+    priv picture_sec: Option<f64>
+    /// Whether the playlist is whole from the start. Everything up to `init_turn` is only for that.
+    priv is_vod: bool
+    /// How many `ffmpeg`s have begun. The last one's turn is one less.
+    priv turns: u64
+    /// The segment the running one began with, and the one it is at.
+    priv began: u64
+    priv made: u64
+    /// The segments that are there.
+    priv parts: Map<u64, Part>
+    /// Whose `init.mp4` is used. They are all the same.
+    priv init_turn: Option<u64>
+    /// The size of each segment made so far, those removed included. Only for a playlist that grows, as is `first`.
     priv sizes: Vec<u64>
     /// The first segment that is still there.
     priv first: u64
     /// What is there of the film, in bytes.
     priv kept_bytes: u64
-    /// The segment a phone got last.
+    /// The segment a phone asked for last.
     priv wanted: u64
     /// Whether `ffmpeg` is held, because the phone is far behind and the session is full.
     priv is_resting: bool
@@ -136,6 +217,8 @@ priv struct Desk {
     priv leaving: Vec<Session>
     /// Sessions about to start, which count towards [[MAX_SESSIONS]].
     priv starting: u64
+    /// Requests that wait for a segment: see [[MAX_WAITING]].
+    priv waiting: u64
     /// Whether the daemon is stopping, so that none may start.
     priv is_closing: bool
 }
@@ -144,12 +227,12 @@ priv struct Desk {
 pub struct HlsManager { priv desk: std.sync.Mutex<Desk> }
 
 pub fn HlsManager.new() -> HlsManager {
-    HlsManager { desk: std.sync.Mutex.new(Desk { sessions: Vec.new_linear<Session>(), leaving: Vec.new_linear<Session>(), starting: 0, is_closing: false }) }
+    HlsManager { desk: std.sync.Mutex.new(Desk { sessions: Vec.new_linear<Session>(), leaving: Vec.new_linear<Session>(), starting: 0, waiting: 0, is_closing: false }) }
 }
 
 pub fn HlsManager.close(move hls: HlsManager) needs { std.sys.Fs, std.sys.Process } {
     let HlsManager { desk } = move hls
-    let Desk { sessions, leaving, starting: _, is_closing: _ } = std.sync.Mutex.into_inner(move desk)
+    let Desk { sessions, leaving, starting: _, waiting: _, is_closing: _ } = std.sync.Mutex.into_inner(move desk)
     end_all(move leaving)
     end_all(move sessions)
 }
@@ -201,13 +284,13 @@ priv fn opened_at(input: Input, from_sec: f64) -> Vec<str> {
     args
 }
 
-priv fn arguments(input: Input, preset: keeno.core.models.AudioPreset, from_sec: f64) -> Vec<str> {
+priv fn arguments(input: Input, preset: keeno.core.models.AudioPreset, from_sec: f64, audio: u64 = 0) -> Vec<str> {
     let args: Vec<str> = ["-hide_banner", "-loglevel", "error"]
     // A minute at once, then half as fast again as it plays, so that there is ever more to skip ahead in.
     args.append_cloned(["-readrate", "1.5", "-readrate_initial_burst", "60"])
     args.append_cloned(opened_at(input, from_sec))
     // `V` leaves out cover art, which also counts as video.
-    args.append_cloned(["-map", "0:V:0", "-map", "0:a:0?", "-sn", "-dn", "-c:v", "copy", "-c:a", "aac", "-ac", "2", "-b:a", "192k"])
+    args.append_cloned(["-map", "0:V:0", "-map", "0:a:$audio?", "-sn", "-dn", "-c:v", "copy", "-c:a", "aac", "-ac", "2", "-b:a", "192k"])
     // Apple plays HEVC only by this name. The muxer ignores it for a film that isn't HEVC.
     args.append_cloned(["-tag:v", "hvc1"])
     let filter = audio_filter(preset)
@@ -216,18 +299,90 @@ priv fn arguments(input: Input, preset: keeno.core.models.AudioPreset, from_sec:
     // `ffmpeg` removes nothing, since it can't know that somebody paused. [[HlsManager.tend]] does.
     args.append_cloned(["-f", "hls", "-hls_time", "4", "-hls_list_size", "0", "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", INIT.clone()])
     args.append_cloned(["-movflags", "+frag_keyframe+empty_moov+default_base_moof"])
-    args.append_cloned(["-hls_flags", "independent_segments+temp_file", "-hls_segment_filename", "seg_%05d.m4s", "index.m3u8"])
+    args.append_cloned(["-hls_flags", "independent_segments+temp_file", "-hls_segment_filename", "seg_%06d.m4s", "index.m3u8"])
     // Only the one that copies the film can say which key frame it found, so it notes the first picture twice.
     if from_sec > 0.0 { args.append_cloned(["-map", "0:V:0", "-c", "copy", "-frames:v", "1", "-flush_packets", "1", "-f", "framecrc", PICTURE.clone()]) }
     args
 }
 
-/// `ffprobe` listing the film's tracks.
+/// What is done to the times of the picture when `ffmpeg` begins inside the film. It has to begin with a key frame, which
+/// may be ten seconds early. All that comes before the segment is squeezed into its first few hundredths of a second, so
+/// that the segment holds its own four seconds and can still be decoded.
+priv const SQUEEZED: str = "setts=pts='if(eq(PTS,NOPTS),NOPTS,if(lt(PTS,0),PTS/500,PTS))':dts='if(eq(DTS,NOPTS),NOPTS,if(lt(DTS,0),DTS/500,DTS))':time_base=1/90000"
+
+/// `ffmpeg` making the segments of a film of known length, from segment `number` on. Whichever it begins with, each
+/// holds the same part of the film, with the film's own times, and `init.mp4` is the same. For that it cuts by time and
+/// not at key frames, which would put segments of a film with few of them ever further behind their numbers.
+priv fn vod_arguments(input: Input, preset: keeno.core.models.AudioPreset, number: u64, audio: u64) -> Vec<str> {
+    let from_sec = number.to_f64() * SEG_SEC
+    let args: Vec<str> = ["-hide_banner", "-loglevel", "error"]
+    // A minute at once, and then fast enough that a phone never waits long for what is [[NEAR]].
+    args.append_cloned(["-readrate", "3", "-readrate_initial_burst", "60"])
+    args.append_cloned(opened_at(input, from_sec))
+    args.append_cloned(["-map", "0:V:0", "-map", "0:a:$audio?", "-sn", "-dn", "-c:v", "copy", "-bsf:v", SQUEEZED.clone(), "-tag:v", "hvc1"])
+    // The sound begins exactly with the segment.
+    let filter = audio_filter(preset)
+    args.append_cloned(["-c:a", "aac", "-ac", "2", "-ar", "48000", "-b:a", "192k", "-af", if filter.is_empty() { "aresample=async=1:first_pts=0" } else { "aresample=async=1:first_pts=0,$filter" }])
+    // A twentieth of a second more, since AAC begins a little before 0, which the segments couldn't say.
+    args.append_cloned(["-output_ts_offset", seconds(from_sec + 0.05), "-avoid_negative_ts", "disabled"])
+    args.append_cloned(["-f", "hls", "-hls_time", "4", "-hls_list_size", "0", "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", INIT.clone()])
+    args.append_cloned(["-hls_segment_options", "movflags=+frag_discont:use_editlist=0:avoid_negative_ts=disabled", "-hls_flags", "split_by_time+temp_file"])
+    args.append_cloned(["-start_number", "$number", "-hls_segment_filename", "seg_%06d.m4s", "made.m3u8"])
+    args
+}
+
+/// Sound that seems to outlast the picture by more than this, in seconds, doesn't: whoever copied the film last left an old
+/// tag in it, and going by that would cut the film short.
+priv const LONGEST_TAIL_SEC: f64 = 60.0
+
+/// How much of a film of `length_sec` is cut into segments: as much as its picture, if that is said to last `picture_sec`.
+priv fn cut_length(length_sec: f64, picture_sec: Option<f64>) -> f64 {
+    let picture = picture_sec ?? return length_sec
+    if picture <= length_sec && length_sec - picture <= LONGEST_TAIL_SEC { picture } else { length_sec }
+}
+
+/// Less than this at the end of a film, in seconds, is no segment of its own: a frame or so, or what rounding left.
+priv const DUST_SEC: f64 = 0.05
+
+/// How many segments a picture of `picture_sec` has. However short the last one is, the end of the film is in it.
+priv fn segment_count(picture_sec: f64) -> u64 { std.num.max(((picture_sec - DUST_SEC) / SEG_SEC).ceil().to_u64(), 1) }
+
+/// The whole playlist of a film of `length_sec` in `count` segments. `ffmpeg` begins a segment only with a picture, so
+/// sound that goes on after the last one is in the last segment. It doesn't say that segments stand alone, since not all
+/// begin with a key frame: Apple's player then looks for one in those before.
+priv fn vod_playlist(length_sec: f64, count: u64) -> str {
+    // Half a millisecond more, since [[seconds]] cuts off what it doesn't show.
+    let last = std.num.max(length_sec - (count - 1).to_f64() * SEG_SEC, DUST_SEC) + 0.0005
+    // No segment may be longer than this says, rounded.
+    let longest = std.num.max(last.ceil().to_u64(), 6)
+    let text = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:$longest\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"$INIT\"\n"
+    for number in 0..count {
+        let sec = if number + 1 < count { SEG_SEC } else { last }
+        text.push("#EXTINF:${seconds(sec)},\n${segment_name(number)}\n")
+    }
+    text.push("#EXT-X-ENDLIST\n")
+    text
+}
+
+/// Whether a whole playlist can be written for a film of that length. Not if it isn't a number.
+priv fn is_film_length(sec: f64) -> bool { sec > SEG_SEC && sec <= MAX_FILM_SEC }
+
+/// `ffprobe` listing the film's tracks, and how long it is.
 priv fn probe_arguments(input: Input) -> Vec<str> {
     let args: Vec<str> = ["-v", "error", "-of", "json", "-o", PROBED.clone()]
-    args.append_cloned(["-show_entries", "stream=index,codec_type,codec_name:stream_tags=language:stream_disposition=forced"])
+    args.append_cloned(["-show_entries", "format=duration:stream=index,codec_type,codec_name,channels,duration:stream_tags=language,title,DURATION:stream_disposition=forced,default,comment,visual_impaired,attached_pic"])
     args.append_cloned(opened(input))
     args
+}
+
+/// `ffmpeg` writing the subtitles that come before second `to_sec`, on the film's own clock.
+priv fn earlier_arguments(input: Input, to_sec: f64, index: u64) -> Vec<str> {
+    let args = subtitle_arguments(input, 0.0, 0.0, index)
+    let _ = args.pop() ?? ""
+    args.push(EARLIER.clone())
+    let all: Vec<str> = ["-t", seconds(to_sec)]
+    all.append_cloned(args)
+    all
 }
 
 /// `ffmpeg` writing track `index` of the subtitles as WebVTT, on a clock that is 0 at second `origin_sec` of the film.
@@ -243,30 +398,91 @@ priv fn subtitle_arguments(input: Input, from_sec: f64, origin_sec: f64, index: 
 }
 
 @derive(std.Json)
-priv struct Probed { streams: Vec<ProbedStream> = [] }
+priv struct Probed { streams: Vec<ProbedStream> = [], format: ProbedFormat = ProbedFormat {} }
 
 @derive(std.Json)
-priv struct ProbedStream { index: u64, codec_type: str = "", codec_name: str = "", disposition: ProbedUse = ProbedUse {}, tags: ProbedTags = ProbedTags {} }
+priv struct ProbedFormat { duration: str = "" }
+
+@derive(std.Json)
+priv struct ProbedStream { index: u64, codec_type: str = "", codec_name: str = "", channels: u64 = 0, duration: str = "", disposition: ProbedUse = ProbedUse {}, tags: ProbedTags = ProbedTags {} }
 
 @derive(Copy, std.Json)
-priv struct ProbedUse { forced: i64 = 0 }
+priv struct ProbedUse { forced: i64 = 0, default: i64 = 0, comment: i64 = 0, visual_impaired: i64 = 0, attached_pic: i64 = 0 }
 
 @derive(std.Json)
-priv struct ProbedTags { language: str = "" }
+priv struct ProbedTags { language: str = "", title: str = "", DURATION: str = "" }
+
+/// How long the film is, in seconds, if that can be told. A stream doesn't say it as a whole, but each track of most
+/// Matroska files does, as `01:42:03.120000000`.
+priv fn length_of(found: Probed) -> Option<f64> {
+    let whole = std.num.parse_f64(found.format.duration.trim()) ?? 0.0
+    if whole > 0.0 && whole <= MAX_FILM_SEC { .Some(whole) } else { picture_length_of(found) }
+}
+
+/// How long the picture alone goes on, in seconds, if that can be told. Sound often outlasts it.
+priv fn picture_length_of(found: Probed) -> Option<f64> {
+    for s in found.streams {
+        // A cover is a picture too, and none that goes on.
+        if s.codec_type != "video" || s.disposition.attached_pic != 0 { continue }
+        let own = std.num.parse_f64(s.duration.trim()) ?? 0.0
+        if own > 0.0 && own <= MAX_FILM_SEC { return .Some(own) }
+        let parts = s.tags.DURATION.split(":")
+        if parts.len() != 3 { continue }
+        let sec: f64 = 0.0
+        for part in parts { sec = sec * 60.0 + (std.num.parse_f64(part.trim()) ?? std.f64.NAN) }
+        if sec > 0.0 && sec <= MAX_FILM_SEC { return .Some(sec) }
+    }
+    .None
+}
+
+/// Codes of three letters that files use beside those in `keeno.core.models.LANGUAGES`.
+priv const OTHER_CODES: [(str, str); 6] = [("fr", "fra"), ("de", "deu"), ("zh", "zho"), ("cs", "ces"), ("nl", "nld"), ("ro", "ron")]
+
+/// Whether a track's language, such as `eng` or `en-US`, is the one by the code `tongue`.
+priv fn speaks(tagged: str, tongue: str) -> bool {
+    let code = std.text.ascii_lower_str(tagged.split("-").get_cloned(0) ?? "")
+    !code.is_empty() && (code == tongue || code == std.text.ascii_lower_str(keeno.core.models.language_label(tongue)) || OTHER_CODES.any({ c => c.0 == tongue && c.1 == code }))
+}
+
+priv fn is_commentary(s: ProbedStream) -> bool {
+    let title = std.text.ascii_lower_str(s.tags.title)
+    s.disposition.comment != 0 || s.disposition.visual_impaired != 0 || ["commentary", "director", "descriptive", "audio description"].any({ word => title.contains(word) })
+}
+
+priv fn audio_tracks(found: Probed) -> Vec<AudioTrack> {
+    let tracks: Vec<AudioTrack> = []
+    for s in found.streams {
+        if s.codec_type != "audio" { continue }
+        tracks.push(AudioTrack { index: tracks.len(), language: s.tags.language.clone(), title: s.tags.title.clone(), channels: s.channels, default: s.disposition.default != 0 })
+    }
+    tracks
+}
+
+/// The number, among the voice tracks, of the one to play: the film's own sound before people who talk about it, then
+/// one in the language `voice`, then the one the file says to play, then the first. 0 if there is none.
+priv fn best_audio(found: Probed, voice: str) -> u64 {
+    let best: u64 = 0
+    let top: u64 = 0
+    let index: u64 = 0
+    for s in found.streams {
+        if s.codec_type != "audio" { continue }
+        let rank = (if is_commentary(s) { 1u64 } else { 5 }) + (if speaks(s.tags.language, voice) { 2 } else { 0 }) + (if s.disposition.default != 0 { 1 } else { 0 })
+        if rank > top { top = rank; best = index }
+        index += 1
+    }
+    best
+}
 
 /// Subtitles that are text. The others are pictures, which WebVTT can't hold.
 priv const TEXT_CODECS: Vec<str> = ["subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"]
 
 /// The number of the track to show, from what `ffprobe` said: one in the language `tongue` if there is one, and one that
 /// holds only the foreign lines last of all. `.None` if the film has none that are text.
-priv fn best_track(probed: Vec<u8>, tongue: str) -> Option<u64> fails { std.json.Bad } {
-    let found = std.json.decode_bytes<Probed>(probed)?
-    let long = std.text.ascii_lower_str(keeno.core.models.language_label(tongue))
+priv fn best_track(found: Probed, tongue: str) -> Option<u64> {
     let best: Option<(u64, u64)> = .None
     for s in found.streams {
         if s.codec_type != "subtitle" || !TEXT_CODECS.contains(s.codec_name) { continue }
-        let speaks = s.tags.language == tongue || s.tags.language == long
-        let rank: u64 = if s.disposition.forced != 0 { 0 } else if speaks { 2 } else { 1 }
+        let rank: u64 = if s.disposition.forced != 0 { 0 } else if speaks(s.tags.language, tongue) { 2 } else { 1 }
         if best is .Some((_, top)) && top >= rank { continue }
         best = .Some((s.index, rank))
     }
@@ -346,8 +562,12 @@ priv fn address_script(address: str, from_sec: f64) -> str {
 priv fn root_of(data_dir: str) -> str { std.path.join(data_dir, "hls") }
 
 /// Starts repackaging `input` with `program`, `from_sec` seconds into it, and returns the session's id. The playlist
-/// appears once the first segment is ready. Of several subtitles, those in the language `tongue` are taken.
-pub fn HlsManager.start(hls: HlsManager, data_dir: str, program: str, input: Input, preset: keeno.core.models.AudioPreset, from_sec: f64 = 0.0, tongue: str = "en", waits: Waits = Waits {}) -> str needs {
+/// appears once the first segment is ready. Of several subtitles, those in the language `tongue` are taken, and of
+/// several voice tracks number `audio`, or else one in the language `voice`.
+pub fn HlsManager.start(
+    hls: HlsManager, data_dir: str, program: str, input: Input, preset: keeno.core.models.AudioPreset, from_sec: f64 = 0.0, tongue: str = "en", waits: Waits = Waits {}
+    voice: str = "en", audio: Option<u64> = .None
+) -> str needs {
     std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
 } fails { Error } {
     let has_room = hls.desk.with { mut d =>
@@ -356,7 +576,8 @@ pub fn HlsManager.start(hls: HlsManager, data_dir: str, program: str, input: Inp
         fits
     }
     if !has_room { fail .Full }
-    match move (try launch(data_dir, preset, Source { program: program.clone(), input: input.clone(), from_sec, tongue: tongue.clone() }, waits)) {
+    let source = Source { program: program.clone(), input: input.clone(), preset, from_sec, tongue: tongue.clone(), voice: voice.clone(), audio }
+    match move (try launch(data_dir, source, waits)) {
         .Ok(session) => {
             let id = session.id.clone()
             let late: Option<Session> = hls.desk.with { mut d =>
@@ -377,28 +598,44 @@ pub fn HlsManager.start(hls: HlsManager, data_dir: str, program: str, input: Inp
     }
 }
 
-priv fn launch(data_dir: str, preset: keeno.core.models.AudioPreset, move source: Source, waits: Waits) -> Session needs {
+priv fn launch(data_dir: str, move source: Source, waits: Waits) -> Session needs {
     std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
 } fails { std.sys.IoError } {
     let random = std.sys.Random.bytes(16) catch { _ => fail std.sys.IoError { path: "", kind: .Denied } }
     let id = std.text.to_hex(random)
     let dir = std.path.join(root_of(data_dir), id)
     std.sys.Fs.make_dir_all(dir)?
-    errdefer remove_quietly(dir)
-    let child = begin(source.program, arguments(source.input, preset, source.from_sec), dir, source)?
-    // From the beginning there is no key frame to look for.
-    let origin_sec: Option<f64> = if source.from_sec > 0.0 { .None } else { .Some(0.0) }
+    let began = std.sys.Clock.now()
+    let audio = source.audio ?? 0
     let session = Session {
-        id, dir, child, used_ns: std.sys.Clock.now(), source, helpers: Vec.new_linear<std.sys.IoChild>(), subtitles: .Sought, failures: 0, retry_at_ns: 0, waits, origin_sec
-        sizes: [], first: 0, kept_bytes: 0, wanted: 0, is_resting: false
+        id, dir, film: Vec.new_linear<std.sys.IoChild>(), retired: Vec.new_linear<Retired>(), used_ns: began, source, helpers: Vec.new_linear<std.sys.IoChild>()
+        subtitles: .Sought, subtitle_index: 0, failures: 0, retry_at_ns: 0, waits, origin_sec: .None, tracks: .None, audio, length_sec: .None, picture_sec: .None
+        is_vod: false, turns: 0, began: 0, made: 0, parts: [], init_turn: .None, sizes: [], first: 0, kept_bytes: 0, wanted: 0, is_resting: false
     }
-    // The film is under way already, whatever becomes of this.
     session.probe()
+    // Only the film itself knows how long it is, and a playlist that is whole from the start can't be mended later. A
+    // file says it at once, and a stream takes longer.
+    session.await_tracks(began + (if session.source.input is .File(_) { waits.probe_ns } else { waits.origin_ns }))
+    session.is_vod = session.length_sec is .Some(sec) && is_film_length(sec)
+    // From the beginning there is no key frame to look for.
+    if session.is_vod || !(session.source.from_sec > 0.0) { session.origin_sec = .Some(0.0) }
+    let started = try { if session.is_vod { session.make_from(session.opening())? } else { session.make_growing()? } }
+    if started is .Err(_) { end(move session); fail std.sys.IoError { path: "", kind: .NotFound } }
+    // The answer is the only one that lists the voices, and the film is being made meanwhile.
+    session.await_tracks(began + waits.probe_ns)
     session
 }
 
+/// Waits until the film's tracks are known, `ffprobe` has failed once, or it is `deadline`.
+priv fn Session.await_tracks(mut s: Session, deadline: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    while s.tracks is .None && s.failures == 0 && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(5))
+        s.step()
+    }
+}
+
 /// Runs `program` in `dir`. If it is to read an address, it gets that by its standard input.
-priv fn begin(program: str, args: Vec<str>, dir: str, source: Source) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn begin(program: str, args: Vec<str>, dir: str, input: Input, from_sec: f64) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     let command = std.sys.command(program)
     command.args = args.clone()
     command.cwd = dir.clone()
@@ -406,21 +643,126 @@ priv fn begin(program: str, args: Vec<str>, dir: str, source: Source) -> std.sys
     command.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
     // Its complaints quote addresses, so nothing keeps them.
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
-        stdin: if source.input is .Address(_) { .Pipe } else { .Null }, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+        stdin: if input is .Address(_) { .Pipe } else { .Null }, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
     })?
-    if source.input is .Address(address) {
-        let sent = try child.write_all(std.bytes.of_str(address_script(address.expose(), source.from_sec)))
+    if input is .Address(address) {
+        let sent = try child.write_all(std.bytes.of_str(address_script(address.expose(), from_sec)))
         if sent is .Err(_) { child.abort(); fail std.sys.IoError { path: "", kind: .BrokenPipe } }
         child.close_stdin()
     }
     child
 }
 
+/// Has `ffmpeg` copy a film of unknown length, with a playlist that grows.
+priv fn Session.make_growing(mut s: Session) needs { std.sys.Process } fails { std.sys.IoError } {
+    s.film.push_linear(begin(s.source.program, arguments(s.source.input, s.source.preset, s.source.from_sec, s.audio), s.dir, s.source.input, s.source.from_sec)?)
+    s.turns += 1
+}
+
+/// How many segments the film has.
+priv fn Session.count(s: Session) -> u64 { segment_count(cut_length(s.length_sec ?? 0.0, s.picture_sec)) }
+
+/// The segment to begin with: see [[LEAD]].
+priv fn Session.opening(s: Session) -> u64 {
+    let at = std.num.min((s.source.from_sec / SEG_SEC).to_u64(), s.count() - 1)
+    if at > LEAD { at - LEAD } else { 0 }
+}
+
+/// Where the `ffmpeg` by that turn writes. Each has a folder of its own, so that one that is being killed can't get in the
+/// way of the next.
+priv fn Session.folder(s: Session, turn: u64) -> str { if turn == 0 { s.dir.clone() } else { std.path.join(s.dir, "$turn") } }
+
+priv fn Session.path_of(s: Session, number: u64, turn: u64) -> str { std.path.join(s.folder(turn), segment_name(number)) }
+
+/// Has a new `ffmpeg` make the segments from `number` on, in place of the one before.
+priv fn Session.make_from(mut s: Session, number: u64) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    s.retire()
+    let turn = s.turns
+    s.turns += 1
+    s.began = number
+    s.made = number
+    s.is_resting = false
+    std.sys.Fs.make_dir_all(s.folder(turn))?
+    s.film.push_linear(begin(s.source.program, vod_arguments(s.source.input, s.source.preset, number, s.audio), s.folder(turn), s.source.input, number.to_f64() * SEG_SEC)?)
+}
+
+/// Kills the running `ffmpeg`, if there is one, and keeps what it has made. Doesn't wait until it is gone, since a drive
+/// that hangs can hold that up.
+priv fn Session.retire(mut s: Session) needs { std.sys.Fs, std.sys.Process } {
+    s.collect()
+    let has_ended = s.ended() is .Some(_)
+    let .Some(child) = s.film.try_remove(0) else { return }
+    let turn = s.turns - 1
+    // Its number may be another process's once it has ended.
+    if has_ended { child.abort(); s.tidy(turn); return }
+    let _ = try std.sys.Process.kill(child.pid().to_u64(), 9)
+    s.retired.push_linear(Retired { child, turn })
+}
+
+/// Lets go of each killed `ffmpeg` that is gone by now, and of what it left unfinished.
+priv fn Session.reap(mut s: Session) needs { std.sys.Fs, std.sys.Process } {
+    let i: u64 = 0
+    while i < s.retired.len_linear() {
+        if (try s.retired[i].child.try_wait()) is .Ok(.None) { i += 1; continue }
+        let .Some(gone) = s.retired.try_remove(i) else { return }
+        let Retired { child, turn } = move gone
+        child.abort()
+        s.tidy(turn)
+    }
+}
+
+/// Removes the segments in the folder of that turn that aren't among those kept: unfinished, or made by others as well.
+/// Its own playlist, which nobody reads, goes too.
+priv fn Session.tidy(mut s: Session, turn: u64) needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list(s.folder(turn)) ?? [] {
+        if !(entry.name.starts_with("seg_") || entry.name.starts_with("made.m3u8")) { continue }
+        if segment_number(entry.name) is .Some(number) && s.parts.get_cloned(number) is .Some(part) && part.turn == turn { continue }
+        let _ = try std.sys.Fs.remove(std.path.join(s.folder(turn), entry.name))
+    }
+}
+
+/// How the running `ffmpeg` ended: well or not. `.None` while it is at work.
+priv fn Session.ended(mut s: Session) -> Option<bool> {
+    if s.film.len_linear() == 0 { return .Some(false) }
+    match try s.film[0].try_wait() {
+        .Ok(.None) => .None
+        .Ok(.Some(exit)) => .Some(exit is .Code { code } && code == 0)
+        .Err(_) => .Some(false)
+    }
+}
+
+/// Takes note of the segments that `ffmpeg` has finished. It gives them their names only then.
+priv fn Session.collect(mut s: Session) needs { std.sys.Fs } {
+    if !s.is_vod || s.turns == 0 { return }
+    let turn = s.turns - 1
+    while s.made < s.count() {
+        let found = std.sys.Fs.stat(s.path_of(s.made, turn)) catch { std.sys.IoError { .. } => return }
+        let _ = s.drop_part(s.made)
+        s.parts.insert(s.made, Part { turn, bytes: found.len })
+        s.kept_bytes += found.len
+        if s.init_turn is .None { s.init_turn = .Some(turn) }
+        s.made += 1
+    }
+}
+
+/// Removes a segment. False if it isn't there or can't be removed.
+priv fn Session.drop_part(mut s: Session, number: u64) -> bool needs { std.sys.Fs } {
+    let .Some(part) = s.parts.get_cloned(number) else { return false }
+    let gone = try std.sys.Fs.remove(s.path_of(number, part.turn))
+    if gone is .Err(_) { return false }
+    let _ = s.parts.remove(number)
+    s.kept_bytes -= part.bytes
+    true
+}
+
+/// Whether the film can start.
+priv fn Session.can_start(s: Session) -> bool needs { std.sys.Fs } { if s.is_vod { s.init_turn is .Some(_) } else { size_of(std.path.join(s.dir, "index.m3u8")) > 0 } }
+
 /// Finds out where the film begins, if `ffmpeg` has said so by now.
-priv fn Session.find_origin(mut s: Session) needs { std.sys.Fs, std.sys.Process } {
-    if s.origin_sec is .Some(_) { return }
+priv fn Session.find_origin(mut s: Session) needs { std.sys.Fs } {
+    if s.origin_sec is .Some(_) || s.turns == 0 { return }
     // Asked before the files are read, so that nothing that counts is written after that.
-    let is_over = !((try s.child.try_wait()) is .Ok(.None))
+    let is_over = s.ended() is .Some(_)
     let has_segment = size_of(std.path.join(s.dir, "index.m3u8")) > 0
     let sound = first_sound(std.sys.Fs.read_text(std.path.join(s.dir, SOUND)) ?? "")
     // A film without sound says nothing of it, which is certain once there is a segment.
@@ -431,9 +773,9 @@ priv fn Session.find_origin(mut s: Session) needs { std.sys.Fs, std.sys.Process 
     }
 }
 
-/// Has `ffprobe` look for the subtitles.
+/// Has `ffprobe` look for the tracks.
 priv fn Session.probe(mut s: Session) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
-    match move (try begin(probe_program(s.source.program), probe_arguments(s.source.input), s.dir, s.source)) {
+    match move (try begin(probe_program(s.source.program), probe_arguments(s.source.input), s.dir, s.source.input, 0.0)) {
         .Ok(probe) => { s.helpers.push_linear(move probe) }
         .Err(_) => { s.look_again() }
     }
@@ -447,28 +789,55 @@ priv fn Session.look_again(mut s: Session) needs { std.sys.Clock } {
 }
 
 /// What `ffprobe` found, now that it is done. Only if all went well does it say that there are no subtitles.
-priv fn Session.hear(mut s: Session, ended: std.sys.Exit) needs { std.sys.Clock, std.sys.Fs } {
+priv fn Session.hear(mut s: Session, ended: std.sys.Exit) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     if !(ended is .Code { code } && code == 0) { s.look_again(); return }
     let probed = std.sys.Fs.read(std.path.join(s.dir, PROBED)) catch { std.sys.IoError { .. } => { s.look_again(); return } }
-    let track = best_track(probed, s.source.tongue) catch { std.json.Bad { .. } => { s.look_again(); return } }
-    s.subtitles = if track is .Some(index) { .Found(index) } else { .Absent }
+    let found = std.json.decode_bytes<Probed>(probed) catch { std.json.Bad { .. } => { s.look_again(); return } }
+    s.subtitles = if best_track(found, s.source.tongue) is .Some(index) { .Found(index) } else { .Absent }
+    s.adopt(found)
+}
+
+/// Goes by what `ffprobe` found. Once the film has begun, its voice and its kind of playlist stay as they are.
+priv fn Session.adopt(mut s: Session, found: Probed) {
+    let tracks = audio_tracks(found)
+    let audio = if s.source.audio is .Some(chosen) && chosen < tracks.len() { chosen } else { best_audio(found, s.source.voice) }
+    s.tracks = .Some(tracks)
+    if s.turns > 0 { return }
+    s.audio = audio
+    s.length_sec = length_of(found)
+    s.picture_sec = picture_length_of(found)
 }
 
 /// Goes on with the subtitles if whoever was at work on them is done. They are written only once it is known where
 /// the film begins, since their clock is the film's.
 priv fn Session.step(mut s: Session) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    s.reap()
+    s.collect()
     s.find_origin()
     if s.helpers.len_linear() > 0 {
         let ended = s.helpers[0].try_wait() catch { std.sys.IoError { .. } => return }
         let .Some(exit) = ended else { return }
         if s.helpers.try_remove(0) is .Some(done) { done.abort() }
-        if s.subtitles == .Sought { s.hear(exit) } else if size_of(std.path.join(s.dir, SUBTITLES)) > 0 { s.subtitles = .Whole } else { s.look_again() }
+        if s.subtitles == .Sought { s.hear(exit) } else { s.hear_writer() }
     } else if s.subtitles == .Sought && std.sys.Clock.now() >= s.retry_at_ns { s.probe() }
     let .Found(index) = s.subtitles else { return }
     let .Some(origin_sec) = s.origin_sec else { return }
-    match move (try begin(s.source.program, subtitle_arguments(s.source.input, s.source.from_sec, origin_sec, index), s.dir, s.source)) {
-        .Ok(writer) => { s.helpers.push_linear(move writer); s.subtitles = .Growing }
+    match move (try begin(s.source.program, subtitle_arguments(s.source.input, s.source.from_sec, origin_sec, index), s.dir, s.source.input, s.source.from_sec)) {
+        .Ok(writer) => { s.helpers.push_linear(move writer); s.subtitles = .Growing; s.subtitle_index = index }
         .Err(_) => { s.look_again() }
+    }
+}
+
+/// Goes on once `ffmpeg` is done with subtitles. Those from where the film was begun come first. If a phone can also go
+/// back from there, the earlier ones follow. Without those, the others are still worth having.
+priv fn Session.hear_writer(mut s: Session) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if s.subtitles == .Completing { s.subtitles = .Whole; return }
+    if size_of(std.path.join(s.dir, SUBTITLES)) == 0 { s.look_again(); return }
+    s.subtitles = .Whole
+    if !s.is_vod || !(s.source.from_sec > 0.0) { return }
+    match move (try begin(s.source.program, earlier_arguments(s.source.input, s.source.from_sec, s.subtitle_index), s.dir, s.source.input, 0.0)) {
+        .Ok(writer) => { s.helpers.push_linear(move writer); s.subtitles = .Completing }
+        .Err(_) => {}
     }
 }
 
@@ -502,17 +871,63 @@ pub fn HlsManager.origin_now(hls: HlsManager, id: str) -> Option<f64> needs { st
 pub fn HlsManager.may_have_subtitles(hls: HlsManager, id: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let began = std.sys.Clock.now()
     while true {
-        let found: Option<(Subtitles, bool, str, u64)> = hls.desk.with { mut d =>
+        let found: Option<(Subtitles, bool, u64)> = hls.desk.with { mut d =>
             let at = position(d.sessions, id) ?? return .None
             d.sessions[at].step()
-            .Some((d.sessions[at].subtitles, d.sessions[at].source.input is .File(_), d.sessions[at].dir.clone(), d.sessions[at].waits.probe_ns))
+            .Some((d.sessions[at].subtitles, !(d.sessions[at].source.input is .File(_)) && d.sessions[at].can_start(), d.sessions[at].waits.probe_ns))
         }
-        let .Some((subtitles, is_file, dir, wait_ns)) = found else { return false }
+        let .Some((subtitles, is_enough, wait_ns)) = found else { return false }
         if subtitles != .Sought { return subtitles != .Absent }
-        if std.sys.Clock.now() >= began + wait_ns || (!is_file && size_of(std.path.join(dir, "index.m3u8")) > 0) { return true }
+        if is_enough || std.sys.Clock.now() >= began + wait_ns { return true }
         std.sys.Clock.sleep(std.time.millis(10))
     }
     false
+}
+
+/// What is known of a session's film.
+pub struct About {
+    /// Whether the playlist is whole from the start.
+    pub is_vod: bool
+    /// How long the film is, in seconds.
+    pub length_sec: Option<f64>
+    /// The voice track that is played. `.None` if the film has none, or if that isn't known yet.
+    pub audio_track: Option<u64>
+    /// Empty while they aren't known.
+    pub audio_tracks: Vec<AudioTrack>
+}
+
+/// What is known of the film. Waits for `ffprobe` as long as that holds nobody up: until the film can start, and for
+/// a file no longer than `probe_ns` of the session's [[Waits]], for a stream no longer than `origin_ns`.
+pub fn HlsManager.about(hls: HlsManager, id: str) -> About needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let unknown = About { is_vod: false, length_sec: .None, audio_track: .None, audio_tracks: [] }
+    let began = std.sys.Clock.now()
+    while true {
+        let now = std.sys.Clock.now()
+        let found: Option<About> = hls.desk.with { mut d =>
+            let at = position(d.sessions, id) ?? return .Some(unknown.clone())
+            d.sessions[at].step()
+            let is_file = d.sessions[at].source.input is .File(_)
+            let wait_ns = if is_file { d.sessions[at].waits.probe_ns } else { d.sessions[at].waits.origin_ns }
+            let is_hopeful = d.sessions[at].tracks is .None && d.sessions[at].subtitles == .Sought && now < began + wait_ns
+            if is_hopeful && (is_file || !d.sessions[at].can_start()) { return .None }
+            let tracks = d.sessions[at].tracks.clone() ?? []
+            .Some(About {
+                is_vod: d.sessions[at].is_vod, length_sec: if d.sessions[at].is_vod { d.sessions[at].length_sec } else { .None }
+                audio_track: if tracks.is_empty() { .None } else { .Some(d.sessions[at].audio) }, audio_tracks: tracks
+            })
+        }
+        if found is .Some(about) { return about.clone() }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    unknown
+}
+
+/// Where in the film a whole playlist should be begun, in seconds. `.None` if the playlist grows.
+pub fn HlsManager.begins_at(hls: HlsManager, id: str) -> Option<str> {
+    hls.desk.with { d =>
+        let at = position(d.sessions, id) ?? return .None
+        if d.sessions[at].is_vod { .Some(seconds(std.num.min(d.sessions[at].source.from_sec, d.sessions[at].length_sec ?? 0.0))) } else { .None }
+    }
 }
 
 /// 0 if there is no such file.
@@ -523,7 +938,7 @@ priv fn size_of(path: str) -> u64 needs { std.sys.Fs } {
 
 priv fn segment_name(number: u64) -> str {
     let name = "seg_"
-    std.text.push_u64_pad_start(mut name, number, 5, std.text.Char('0'))
+    std.text.push_u64_pad_start(mut name, number, 6, std.text.Char('0'))
     "$name.m4s"
 }
 
@@ -535,8 +950,9 @@ pub fn HlsManager.tend(hls: HlsManager, room: u64 = SESSION_BYTES) needs { std.s
 
 priv fn Session.tend(mut s: Session, room: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     s.step()
+    if s.is_vod { s.make_room(room); return }
     // Its number may be another process's by now. And what is there of the film is all there will be.
-    if !((try s.child.try_wait()) is .Ok(.None)) { return }
+    if s.ended() is .Some(_) { return }
     while true {
         let made = std.sys.Fs.stat(std.path.join(s.dir, segment_name(s.sizes.len()))) catch { std.sys.IoError { .. } => break }
         s.sizes.push(made.len)
@@ -548,10 +964,35 @@ priv fn Session.tend(mut s: Session, room: u64) needs { std.sys.Clock, std.sys.F
         s.kept_bytes -= s.sizes[s.first]
         s.first += 1
     }
-    let has_to_rest = s.kept_bytes > room && s.sizes.len() > s.wanted + MADE_AHEAD
-    if has_to_rest == s.is_resting { return }
-    let sent = try std.sys.Process.kill(s.child.pid().to_u64(), if has_to_rest { REST } else { GO_ON })
+    s.rest(s.kept_bytes > room && s.sizes.len() > s.wanted + MADE_AHEAD)
+}
+
+/// Holds `ffmpeg`, or lets it go on. Only while it runs.
+priv fn Session.rest(mut s: Session, has_to_rest: bool) needs { std.sys.Process } {
+    if has_to_rest == s.is_resting || s.film.len_linear() == 0 { return }
+    let sent = try std.sys.Process.kill(s.film[0].pid().to_u64(), if has_to_rest { REST } else { GO_ON })
     if sent is .Ok(_) { s.is_resting = has_to_rest }
+}
+
+/// The same for a film of known length. Whatever is removed can be made again.
+priv fn Session.make_room(mut s: Session, room: u64) needs { std.sys.Fs, std.sys.Process } {
+    while s.kept_bytes > room {
+        let farthest: Option<(u64, u64)> = .None
+        for number in s.parts.keys_view() {
+            let is_behind = number + KEPT_BEHIND < s.wanted
+            // What was made just now ahead of the phone stays, or it would be made again and again.
+            let is_ahead = number > s.wanted + MADE_AHEAD && !(number >= s.began && number < s.made)
+            if !is_behind && !is_ahead { continue }
+            let distance = if is_behind { s.wanted - number } else { number - s.wanted }
+            if farthest is .Some((_, most)) && most >= distance { continue }
+            farthest = .Some((number, distance))
+        }
+        let .Some((number, _)) = farthest else { break }
+        if !s.drop_part(number) { break }
+    }
+    if s.ended() is .Some(_) { return }
+    // Also if it is at work far behind where the phone is now.
+    s.rest(s.kept_bytes > room && (s.made > s.wanted + MADE_AHEAD || s.made + KEPT_BEHIND < s.wanted))
 }
 
 /// What a phone gets when it asks for a file.
@@ -585,7 +1026,98 @@ priv fn segment_number(name: str) -> Option<u64> {
 }
 
 /// A session as [[HlsManager.read]] finds it.
-priv struct Look { dir: str, has_ended: bool, first: u64, subtitles: Subtitles }
+priv struct Look { dir: str, has_ended: bool, first: u64, subtitles: Subtitles, is_vod: bool }
+
+/// What becomes of a request for a segment.
+priv enum Reach {
+    /// It is there, at this path.
+    At(str)
+    /// It is being made.
+    Wait
+    /// `ffmpeg` ended without it, well or not.
+    Never(bool)
+}
+
+/// Sees to it that segment `number` gets made, and by nobody else if it soon will be anyway. `mine` is the turn of the
+/// `ffmpeg` that this request started, if it did.
+priv fn Session.reach(mut s: Session, number: u64, mut mine: Option<u64>) -> Reach needs { std.sys.Fs, std.sys.Process } {
+    s.wanted = number
+    // Asked first, so that nothing is finished after that.
+    let ended = s.ended()
+    s.collect()
+    if s.parts.get_cloned(number) is .Some(part) { return .At(s.path_of(number, part.turn)) }
+    if ended is .None && number >= s.began && number <= s.made + NEAR { s.rest(false); return .Wait }
+    if mine is .Some(turn) {
+        // It began right at the segment, and still it is over without it.
+        if turn + 1 == s.turns { return .Never(ended ?? false) }
+        // Somebody went elsewhere since. That one gets at least its first segment, or two would chase each other forever.
+        if ended is .None && s.made == s.began { return .Wait }
+    }
+    let begun = try s.make_from(number)
+    if begun is .Err(_) { return .Never(false) }
+    mine = .Some(s.turns - 1)
+    .Wait
+}
+
+/// A segment of a film of known length, once it is there. Gives up after `segment_ns` of the session's [[Waits]].
+priv fn HlsManager.wait_for(hls: HlsManager, id: str, number: u64) -> Served needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let began = std.sys.Clock.now()
+    let mine: Option<u64> = .None
+    let is_waiting = false
+    defer { if is_waiting { hls.desk.with { mut d => d.waiting -= 1 } } }
+    while true {
+        let found: Option<(Reach, str, u64)> = hls.desk.with { mut d =>
+            let at = position(d.sessions, id) ?? return .None
+            if number >= d.sessions[at].count() { return .None }
+            let reach = d.sessions[at].reach(number, mut mine)
+            .Some((move reach, d.sessions[at].dir.clone(), d.sessions[at].waits.segment_ns))
+        }
+        let .Some((reach, dir, wait_ns)) = found else { return .Missing }
+        match reach {
+            .At(path) => {
+                // It may have been removed or made anew just now.
+                if (try std.sys.Fs.stat(path)) is .Ok(_) { return read_whole(path) }
+            }
+            .Never(ended_well) => return if !has_room(dir) { .Damaged } else if ended_well { .Missing } else { .Failed }
+            .Wait => {}
+        }
+        if !is_waiting {
+            is_waiting = hls.desk.with { mut d =>
+                let fits = d.waiting < MAX_WAITING
+                if fits { d.waiting += 1 }
+                fits
+            }
+            if !is_waiting { return .NotYet }
+        }
+        if std.sys.Clock.now() >= began + wait_ns { return .NotYet }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    .NotYet
+}
+
+priv fn read_whole(path: str) -> Served needs { std.sys.Fs } {
+    let found = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .NotYet }
+    if found.len > MAX_SEGMENT_BYTES { return .Failed }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .NotYet }
+    if (if path.ends_with(INIT) { is_whole_init(bytes) } else { is_whole_segment(bytes) }) { .Ready(bytes) } else { .Damaged }
+}
+
+/// The playlist or `init.mp4` of a film of known length. Both are there once the first segment is.
+priv fn HlsManager.read_beginning(hls: HlsManager, id: str, name: str, look: Look) -> Served needs { std.sys.Fs } {
+    let is_index = name == "index.m3u8"
+    let found: Option<(str, str, str)> = hls.desk.with { d =>
+        let at = position(d.sessions, id) ?? return .None
+        let turn = d.sessions[at].init_turn ?? return .None
+        let opening = d.sessions[at].opening()
+        let first = if d.sessions[at].parts.get_cloned(opening) is .Some(part) { d.sessions[at].path_of(opening, part.turn) } else { "" }
+        .Some((std.path.join(d.sessions[at].folder(turn), INIT), first, if is_index { vod_playlist(d.sessions[at].length_sec ?? 0.0, d.sessions[at].count()) } else { "" }))
+    }
+    let .Some((init, first, playlist)) = found else { return if !look.has_ended { .NotYet } else if has_room(look.dir) { .Failed } else { .Damaged } }
+    if !is_index { return read_whole(init) }
+    // Says so before a player starts on a film it can't show. One that isn't there may have been removed just now.
+    for path in [init, first] { if (try std.sys.Fs.stat(path)) is .Ok(stat) && stat.len == 0 { return .Damaged } }
+    .Ready(std.bytes.of_str(playlist))
+}
 
 /// Reads one of a session's files and keeps the session going.
 pub fn HlsManager.read(hls: HlsManager, id: str, name: str) -> Served needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
@@ -594,14 +1126,16 @@ pub fn HlsManager.read(hls: HlsManager, id: str, name: str) -> Served needs { st
     let found: Option<Look> = hls.desk.with { mut d =>
         let at = position(d.sessions, id) ?? return .None
         d.sessions[at].used_ns = now
+        // Asked first, so that nothing that counts is made after that.
+        let has_ended = d.sessions[at].ended() is .Some(_)
         d.sessions[at].step()
-        let has_ended = (try d.sessions[at].child.try_wait()) is .Ok(.Some(_))
-        .Some(Look { dir: d.sessions[at].dir.clone(), has_ended, first: d.sessions[at].first, subtitles: d.sessions[at].subtitles })
+        .Some(Look { dir: d.sessions[at].dir.clone(), has_ended, first: d.sessions[at].first, subtitles: d.sessions[at].subtitles, is_vod: d.sessions[at].is_vod })
     }
     let .Some(look) = found else { return .Missing }
     if name == SUBTITLES { return read_subtitles(look) }
+    if look.is_vod { return if segment_number(name) is .Some(number) { hls.wait_for(id, number) } else { hls.read_beginning(id, name, look) } }
     if name == "index.m3u8" { return read_playlist(look) }
-    let served = read_media(look, name)
+    let served = read_media(look, if segment_number(name) is .Some(number) { segment_name(number) } else { name })
     if served is .Ready(_) && segment_number(name) is .Some(number) {
         hls.desk.with { mut d => if position(d.sessions, id) is .Some(at) { d.sessions[at].wanted = number } }
     }
@@ -717,13 +1251,32 @@ priv fn read_subtitles(look: Look) -> Served needs { std.sys.Fs } {
     if look.subtitles is .Sought | .Found(_) { return .NotYet }
     let bytes = std.sys.Fs.read(std.path.join(look.dir, SUBTITLES)) catch { std.sys.IoError { .. } => return .NotYet }
     if bytes.len() > MAX_SEGMENT_BYTES { return .Failed }
-    if look.subtitles == .Whole { return if bytes.is_empty() { .Damaged } else { .Ready(bytes) } }
+    if look.subtitles is .Whole | .Completing {
+        if bytes.is_empty() { return .Damaged }
+        let all = with_earlier(std.sys.Fs.read(std.path.join(look.dir, EARLIER)) ?? [], bytes)
+        return if look.subtitles == .Whole { .Ready(all) } else { .Growing(all) }
+    }
     // The last one may be cut short. An empty line ends each of the others.
     loop (end: u64 = bytes.len()) {
         if end < 2 { return .NotYet }
         if bytes[end - 1] == '\n' && bytes[end - 2] == '\n' { return .Growing(bytes.slice(0, end)) }
         continue(end - 1)
     }
+}
+
+/// Two files of subtitles in one. The second may begin with the last lines of the first.
+priv fn with_earlier(earlier: Vec<u8>, later: Vec<u8>) -> Vec<u8> {
+    let text = std.bytes.to_str(earlier) ?? return later.clone()
+    // The last one may be cut short. An empty line ends each of the others.
+    let end = std.text.rfind(text, "\n\n") catch { std.NotFound { .. } => return later.clone() }
+    let lines = std.bytes.to_str(later) ?? return later.clone()
+    let all: Vec<str> = []
+    let seen: Set<str> = []
+    let whole = text[..end].clone()
+    for cue in whole.split("\n\n") { all.push("$cue"); let _ = seen.insert("$cue") }
+    let rest = lines.trim().clone()
+    for cue in rest.split("\n\n") { if seen.insert("$cue") { all.push("$cue") } }
+    std.bytes.of_str("${std.text.join(all, "\n\n")}\n")
 }
 
 priv fn position(sessions: Vec<Session>, id: str) -> Option<u64> {
@@ -751,7 +1304,7 @@ pub fn HlsManager.end_idle(hls: HlsManager, now_ns: u64) -> u64 needs { std.sys.
         let i: u64 = 0
         while i < d.sessions.len_linear() {
             // Collects an `ffmpeg` that has finished, which would otherwise linger as a zombie.
-            d.sessions[i].child.try_wait() catch { std.sys.IoError { .. } => .None }
+            let _ = d.sessions[i].ended()
             let used = d.sessions[i].used_ns
             if now_ns > used && now_ns - used >= IDLE_NS {
                 let .Some(session) = d.sessions.try_remove(i) else { break }
@@ -796,7 +1349,7 @@ pub fn HlsManager.count(hls: HlsManager) -> u64 { hls.desk.with { d => d.session
 pub fn HlsManager.pids(hls: HlsManager) -> Vec<u32> {
     hls.desk.with { d =>
         let pids: Vec<u32> = []
-        for i in 0..d.sessions.len_linear() { pids.push(d.sessions[i].child.pid()) }
+        for i in 0..d.sessions.len_linear() { if d.sessions[i].film.len_linear() > 0 { pids.push(d.sessions[i].film[0].pid()) } }
         pids
     }
 }
@@ -805,13 +1358,18 @@ priv fn end_all(move sessions: Vec<Session>) needs { std.sys.Fs, std.sys.Process
     sessions.drain_with { move session => end(move session) }
 }
 
-/// Kills `ffmpeg` and its helper, waits until they are gone, and removes their folder.
+/// Kills every `ffmpeg` and helper, waits until they are gone, and removes their folder.
 priv fn end(move session: Session) needs { std.sys.Fs, std.sys.Process } {
-    let Session { dir, child, helpers, .. } = move session
-    // Both before waiting for either, in case one hangs. A helper that ended leaves the list at once.
+    let Session { dir, film, retired, helpers, .. } = move session
+    // The helper before waiting for any, in case one hangs. One that ended leaves the list at once. Those retired were
+    // killed before.
     for i in 0..helpers.len_linear() { let _ = try std.sys.Process.kill(helpers[i].pid().to_u64(), 9) }
-    child.abort()
+    film.drain_with { move child => child.abort() }
     helpers.drain_with { move helper => helper.abort() }
+    retired.drain_with { move gone =>
+        let Retired { child, turn: _ } = move gone
+        child.abort()
+    }
     remove_quietly(dir)
 }
 

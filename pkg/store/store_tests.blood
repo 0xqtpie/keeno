@@ -105,7 +105,7 @@ test "a fresh open creates every table, and opening again keeps the data" {
             let s = Store.open(path)?
             defer Store.close(move s)
             assert s.schema_version()? == SCHEMA_VERSION
-            assert number(mut s, "SELECT count(*) FROM sqlite_schema WHERE type = 'table'")? == 21
+            assert number(mut s, "SELECT count(*) FROM sqlite_schema WHERE type = 'table'")? == 23
             s.upsert_profile(a_profile("you", .Solo, 1))?
             applied_at = number(mut s, "SELECT max(applied_at) FROM schema_migrations")?
             assert applied_at > 1_700_000_000_000
@@ -678,7 +678,7 @@ test "the store counts plays, and a late report never takes one away" {
         let told: fn(i64, i64, i64) -> Progress = { position, at, seq => Progress { reporter: "mac-1", seq, ..a_report("rome", position, false, at) } }
         assert s.record_progress(told(480, 1_000, 8))?.applied && !s.record_progress(told(600, 1_005, 7))?.applied
         assert s.get_watch_state("you", "rome", .None)? is .Some(w) && w.position_sec == 480 && w.last_watched_at == 1_000
-        assert s.record_progress(told(490, 900, 9))?.applied && s.record_progress(told(495, 900, 9))?.applied
+        assert s.record_progress(told(495, 900, 9))?.applied && !s.record_progress(told(490, 1_001, 9))?.applied
         assert s.get_watch_state("you", "rome", .None)? is .Some(w) && w.position_sec == 495 && w.last_watched_at == 1_000
         // Another player has only its clock.
         assert !s.record_progress(Progress { reporter: "mac-2", ..told(5, 999, 99) })?.applied && s.record_progress(a_report("rome", 9, false, 1_000))?.applied
@@ -1703,5 +1703,243 @@ test "a channel's log holds films and episodes in one order" {
         s.upsert_media(MediaItem { tmdb_id: .None, ..a_film("imdb:tt0113277", "Heat", 0) })?
         assert s.merge_media("heat", "imdb:tt0113277")? && s.list_channel_history("c", 2)?[1].film_id == .Some("imdb:tt0113277")
         assert s.delete_channel("c")? && s.count_channel_plays("c")? == 0
+    }
+}
+
+// ---- Progress from several devices, and what is done by hand ----
+
+priv fn said_by(reporter: str, seq: i64, position_sec: i64, at: i64) -> Progress { Progress { reporter: reporter.clone(), seq, ..a_report("heat", position_sec, false, at) } }
+
+/// Where `you` are in `heat`.
+priv fn place_in_heat(mut s: Store) -> i64 needs { std.sys.Fs } fails { Error } { if s.get_watch_state("you", "heat", .None)? is .Some(w) { w.position_sec } else { -1 } }
+
+test "a library from before several players reported keeps its progress, and knows who spoke last" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.path())
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            run_script(mut db, "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)")?
+            for i in 0..7u64 {
+                run_script(mut db, migrations()[i])?
+                run_script(mut db, "INSERT INTO schema_migrations (version, applied_at) VALUES (${i + 1}, 1)")?
+            }
+            run_script(mut db, "INSERT INTO profiles (id, name, kind, avatar_color, created_at) VALUES ('you', 'Name of you', 'solo', '#c8a45c', 1)")?
+            run_script(mut db, "INSERT INTO media_items (id, kind, tmdb_id, title, genres_json, updated_at) VALUES ('heat', 'movie', 949, 'Heat', '[]', 1), ('rome', 'movie', 307, 'Rome, Open City', '[]', 1)")?
+            run_script(mut db, "INSERT INTO watch_state VALUES ('you', 'heat', '', 480, 7200, 0, 1, 1000, 0, 'mac-1', 8), ('you', 'rome', '', 60, 7200, 0, 1, 5, 1, '', 0)")?
+        }
+        // The second open finds nothing left to do.
+        for _ in 0..2 {
+            let s = Store.open(path)?
+            defer Store.close(move s)
+            assert s.schema_version()? == 8 && number(mut s, "SELECT count(*) FROM schema_migrations")? == 8
+            assert s.get_watch_state("you", "heat", .None)? == .Some(WatchState { reporter: "mac-1", report_seq: 8, ..a_watch("heat", 480, false, 1_000) })
+            assert s.get_watch_state("you", "rome", .None)? == .Some(WatchState { interrupted: true, ..a_watch("rome", 60, false, 5) })
+            assert [w.media_id.clone() for w in s.list_continue_watching("you", 5)?] == ["heat", "rome"] && s.list_track_prefs("you")?.is_empty()
+            assert number(mut s, "SELECT count(*) FROM watch_progress_writers")? == 1 && number(mut s, "SELECT last_seq FROM watch_progress_writers WHERE reporter = 'mac-1'")? == 8
+        }
+        let s = Store.open(path)?
+        defer Store.close(move s)
+        assert s.record_progress(said_by("phone", 1, 900, 1_100))?.applied
+        // Taken before the upgrade and before the phone spoke, by a clock that runs ahead.
+        assert !s.record_progress(said_by("mac-1", 7, 400, 2_000))?.applied && place_in_heat(mut s)? == 900
+    }
+}
+
+test "a report that was held up never undoes what another device said later" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        assert s.record_progress(said_by("phone", 1, 300, 100))?.applied && s.record_progress(said_by("mac", 1, 1_500, 200))?.applied
+        // The phone's last words arrive after the Mac's first ones.
+        assert !s.record_progress(said_by("phone", 2, 320, 110))?.applied && place_in_heat(mut s)? == 1_500
+        // So they weren't noted, and what the phone says next counts.
+        assert number(mut s, "SELECT last_seq FROM watch_progress_writers WHERE reporter = 'phone'")? == 1
+        assert s.record_progress(said_by("phone", 3, 1_600, 300))?.applied && place_in_heat(mut s)? == 1_600
+        // The Mac is no longer the one that spoke last, but it is still known what it said.
+        assert s.record_progress(said_by("mac", 5, 1_700, 400))?.applied && s.record_progress(said_by("phone", 4, 1_800, 500))?.applied
+        for seq in [1i64, 4, 5] { assert !s.record_progress(said_by("mac", seq, 10, 9_000))?.applied && place_in_heat(mut s)? == 1_800 }
+        assert s.record_progress(said_by("mac", 6, 1_900, 600))?.applied && place_in_heat(mut s)? == 1_900
+        // Numbers count for one film or episode, one profile and one player.
+        assert s.record_progress(Progress { media_id: "rome", ..said_by("mac", 2, 5, 1) })?.applied && s.record_progress(Progress { profile_id: "partner", ..said_by("mac", 2, 5, 1) })?.applied
+        assert s.record_progress(Progress { media_id: "tng", episode_id: .Some("tng-1-1"), ..said_by("mac", 2, 5, 1) })?.applied && s.record_progress(Progress { media_id: "tng", episode_id: .Some("tng-1-2"), ..said_by("mac", 2, 5, 1) })?.applied
+        // A player without numbers has only its clock, also against itself.
+        assert !s.record_progress(said_by("mac", 0, 7, 599))?.applied && s.record_progress(said_by("old", 0, 2_000, 700))?.applied && !s.record_progress(said_by("old", 0, 8, 699))?.applied
+        assert place_in_heat(mut s)? == 2_000
+        // A refused report leaves no trace.
+        let writers = number(mut s, "SELECT count(*) FROM watch_progress_writers")?
+        assert (try s.record_progress(Progress { media_id: "tng", episode_id: .Some("nope"), ..said_by("mac", 9, 5, 1) })) == .Err(.UnknownEpisode)
+        assert number(mut s, "SELECT count(*) FROM watch_progress_writers")? == writers && !s.db.is_in_transaction()
+    }
+}
+
+test "a film that was taken off Continue Watching comes back when it is played" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        let _ = s.record_progress(said_by("mac", 1, 500, 100))?
+        let _ = s.record_progress(a_report("rome", 60, false, 50))?
+        s.dismiss_watch_state("you", "heat", .None, 200)?
+        assert [w.media_id.clone() for w in s.list_continue_watching("you", 5)?] == ["rome"]
+        // Nothing is forgotten.
+        assert s.get_watch_state("you", "heat", .None)? is .Some(w) && w.dismissed_at == 200 && w.position_sec == 500 && w.last_watched_at == 100
+        assert s.resume_position_sec("you", "heat", .None)? == .Some(500) && s.list_watch_history("you", 5)?.len() == 2
+        // The last words from before don't bring it back, though they count.
+        assert s.record_progress(said_by("mac", 2, 510, 150))?.applied && place_in_heat(mut s)? == 510 && s.list_continue_watching("you", 5)?.len() == 1
+        assert s.record_progress(said_by("mac", 3, 520, 300))?.applied
+        assert [w.media_id.clone() for w in s.list_continue_watching("you", 5)?] == ["heat", "rome"] && s.get_watch_state("you", "heat", .None)? is .Some(w) && w.dismissed_at == 0
+        // Nobody else's list changes, and a title that wasn't played isn't noted.
+        let _ = s.record_progress(Progress { profile_id: "partner", ..a_report("heat", 60, false, 1) })?
+        s.dismiss_watch_state("you", "heat", .None, 400)?
+        s.dismiss_watch_state("partner", "rome", .None, 400)?
+        assert s.list_continue_watching("partner", 5)?.len() == 1 && number(mut s, "SELECT count(*) FROM watch_state")? == 3
+    }
+}
+
+test "a series that was taken off stays away with all its episodes, until one is played" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed_show(mut s)?
+        watch(mut s, "s1e1", 1000, 10)?
+        assert resume_list(mut s)? == ["show s1e2 0"]
+        // An episode that was only offered has no row of its own.
+        s.dismiss_watch_state("you", "show", .Some("s1e2"), 20)?
+        assert resume_list(mut s)?.is_empty() && s.watched_episode_ids("you", "show")? == ["s1e1"]
+        watch(mut s, "s1e2", 300, 30)?
+        assert resume_list(mut s)? == ["show s1e2 300"]
+        s.dismiss_watch_state("you", "show", .Some("s1e2"), 40)?
+        assert resume_list(mut s)?.is_empty() && next_id(mut s, .None)? == "s1e2"
+        // The one that was left unfinished isn't offered again, and what was watched still counts.
+        watch(mut s, "s2e1", 1000, 50)?
+        assert resume_list(mut s)? == ["show s2e2 0"] && s.watched_episode_ids("you", "show")?.len() == 2
+        // An episode of something else takes nothing off.
+        s.dismiss_watch_state("you", "show", .Some("tng-1-1"), 60)?
+        assert resume_list(mut s)?.len() == 1
+    }
+}
+
+test "a film or an episode is marked by hand, whatever was reported" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        // From a clock that ran ahead.
+        let _ = s.record_progress(said_by("mac", 3, 500, 9_000))?
+        let seen = s.mark_watch_state("you", "heat", .None, true, 1_000)?
+        assert seen == a_watch("heat", 7200, true, 1_000) && s.get_watch_state("you", "heat", .None)? == .Some(seen.clone())
+        assert s.list_continue_watching("you", 5)?.is_empty()
+        let unseen = s.mark_watch_state("you", "heat", .None, false, 2_000)?
+        assert unseen == WatchState { dismissed_at: 2_000, ..a_watch("heat", 0, false, 2_000) } && s.get_watch_state("you", "heat", .None)? == .Some(unseen.clone())
+        assert s.list_continue_watching("you", 5)?.is_empty() && s.list_watch_history("you", 5)?.is_empty() && s.resume_position_sec("you", "heat", .None)? is .None
+        // What was said before that, by anybody, changes nothing.
+        assert !s.record_progress(said_by("mac", 4, 600, 1_999))?.applied && !s.record_progress(said_by("phone", 1, 600, 1_999))?.applied && !s.record_progress(said_by("mac", 3, 600, 3_000))?.applied
+        assert s.record_progress(said_by("mac", 5, 700, 3_000))?.applied && s.list_continue_watching("you", 5)?.len() == 1
+        // Plays are never taken away, nor added to one that was counted.
+        let _ = s.record_progress(a_report("heat", 7_200, true, 4_000))?
+        assert s.mark_watch_state("you", "heat", .None, true, 5_000)?.play_count == 2 && s.mark_watch_state("you", "heat", .None, false, 6_000)?.play_count == 2
+        // Also one that was never begun.
+        assert s.mark_watch_state("you", "tng", .Some("tng-1-1"), true, 7)? == WatchState { episode_id: .Some("tng-1-1"), duration_sec: 0, ..a_watch("tng", 0, true, 7) }
+        assert s.watched_episode_ids("you", "tng")? == ["tng-1-1"] && s.next_up_episode("you", "tng", .None)? is .Some(e) && e.id == "tng-1-2"
+        assert (try s.mark_watch_state("you", "tng", .Some("nope"), true, 7)) == .Err(.UnknownEpisode)
+        assert (try s.mark_watch_state("you", "nope", .None, true, 7)) == .Err(.Constraint { kind: .ForeignKey }) && !s.db.is_in_transaction()
+    }
+}
+
+test "several episodes are marked together or not at all" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed_show(mut s)?
+        watch(mut s, "s1e2", 300, 5)?
+        assert s.mark_episodes_watched("you", "show", ["s1e1", "s1e2", "s2e1", "s1e1"], true, 10)? == 3
+        assert s.watched_episode_ids("you", "show")?.len() == 3 && resume_list(mut s)? == ["show s2e2 0"]
+        for bad in ["nope", "", "tng-1-1"] {
+            assert (try s.mark_episodes_watched("you", "show", ["s1e1", "s2e1", bad.clone()], false, 20)) == .Err(.UnknownEpisode)
+            assert !s.db.is_in_transaction() && s.watched_episode_ids("you", "show")?.len() == 3
+        }
+        assert s.mark_episodes_watched("you", "show", [], true, 20)? == 0
+        assert s.mark_episodes_watched("you", "show", ["s1e2", "s2e1"], false, 30)? == 2
+        assert s.watched_episode_ids("you", "show")? == ["s1e1"] && resume_list(mut s)? == ["show s1e2 0"]
+        assert s.mark_episodes_watched("you", "show", ["s1e1"], false, 40)? == 1 && resume_list(mut s)?.is_empty() && next_id(mut s, .None)? == "s1e1"
+    }
+}
+
+test "what was watched together is watched by each, and nobody loses anything" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        // Before anybody is linked, and for a profile that isn't a Together one.
+        assert s.propagate_together_completion("us", "heat", .None, 7_200, 100)? == 0 && s.propagate_together_completion("you", "heat", .None, 7_200, 100)? == 0
+        s.add_together_member("us", "you")?
+        s.add_together_member("us", "partner")?
+        s.upsert_watch_state(WatchState { play_count: 3, ..a_watch("heat", 500, false, 50) })?
+        for _ in 0..2 {
+            // Told twice, it is one play.
+            assert s.propagate_together_completion("us", "heat", .None, 7_200, 100)? == 2
+            assert s.get_watch_state("you", "heat", .None)? == .Some(WatchState { play_count: 4, ..a_watch("heat", 7_200, true, 100) })
+            assert s.get_watch_state("partner", "heat", .None)? == .Some(WatchState { profile_id: "partner", ..a_watch("heat", 7_200, true, 100) })
+        }
+        assert s.get_watch_state("us", "heat", .None)? is .None
+        // One has begun it again since, and the other finished it again.
+        s.upsert_watch_state(WatchState { play_count: 4, ..a_watch("heat", 60, false, 300) })?
+        s.upsert_watch_state(WatchState { profile_id: "partner", play_count: 2, ..a_watch("heat", 7_100, true, 300) })?
+        assert s.propagate_together_completion("us", "heat", .None, 7_200, 200)? == 0
+        assert s.get_watch_state("you", "heat", .None)? == .Some(WatchState { play_count: 4, ..a_watch("heat", 60, false, 300) })
+        assert s.get_watch_state("partner", "heat", .None)? == .Some(WatchState { profile_id: "partner", play_count: 2, ..a_watch("heat", 7_100, true, 300) })
+        // Without a length the one that is known stays.
+        assert s.propagate_together_completion("us", "heat", .None, 0, 400)? == 2 && s.get_watch_state("you", "heat", .None)? is .Some(w) && w.duration_sec == 7_200 && w.completed
+        // Episodes too, for all or for nobody.
+        assert s.propagate_together_completion("us", "tng", .Some("tng-1-1"), 2_700, 500)? == 2 && s.watched_episode_ids("partner", "tng")? == ["tng-1-1"]
+        assert (try s.propagate_together_completion("us", "tng", .Some("nope"), 2_700, 500)) == .Err(.UnknownEpisode) && !s.db.is_in_transaction()
+    }
+}
+
+test "a profile's choice of tracks is kept for each series and in general" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        assert s.get_track_pref("you", "tng")? is .None && s.list_track_prefs("you")?.is_empty()
+        let dubbed = TrackPref { profile_id: "you", series_id: "tng", audio_lang: "ja", sub_lang: "en", sub_sdh: true, sub_forced: true, sub_scale: 1.25, updated_at: 5 }
+        s.set_track_pref(dubbed)?
+        s.set_track_pref(TrackPref { profile_id: "you", series_id: "", sub_off: true, updated_at: 9 })?
+        assert s.get_track_pref("you", "tng")? == .Some(dubbed.clone())
+        assert s.get_track_pref("you", "")? == .Some(TrackPref { profile_id: "you", series_id: "", audio_lang: "", sub_lang: "", sub_off: true, sub_sdh: false, sub_forced: false, sub_scale: 1.0, updated_at: 9 })
+        assert [t.series_id.clone() for t in s.list_track_prefs("you")?] == ["", "tng"] && s.get_track_pref("partner", "tng")? is .None
+        let plain = TrackPref { audio_lang: "en", sub_sdh: false, sub_forced: false, sub_scale: 0.8, updated_at: 10, ..dubbed }
+        s.set_track_pref(plain)?
+        assert s.list_track_prefs("you")?.len() == 2 && s.list_track_prefs("you")?[0] == plain
+        assert (try s.set_track_pref(TrackPref { profile_id: "nobody", series_id: "tng", updated_at: 1 })) == breaks(.ForeignKey)
+        run_script(mut s.db, "DELETE FROM profiles WHERE id = 'you'")?
+        assert number(mut s, "SELECT count(*) FROM track_prefs")? == 0
+    }
+}
+
+test "two rows of one series take along who reported what, what was taken off, and the tracks" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        s.upsert_media(MediaItem { tmdb_id: .None, imdb_id: .Some("tt0092455"), ..a_series("imdb:tt0092455", "Star Trek", 1) })?
+        s.upsert_episode(an_episode("c-1-1", "imdb:tt0092455", 1, 1))?
+        let told: fn(i64, i64, i64) -> Progress = { seq, position, at => Progress { media_id: "tng", episode_id: .Some("tng-1-1"), reporter: "mac", seq, ..a_report("tng", position, false, at) } }
+        assert s.record_progress(told(8, 800, 100))?.applied
+        s.dismiss_watch_state("you", "tng", .Some("tng-1-1"), 150)?
+        s.set_track_pref(TrackPref { profile_id: "you", series_id: "tng", audio_lang: "ja", updated_at: 5 })?
+        s.set_track_pref(TrackPref { profile_id: "partner", series_id: "tng", audio_lang: "ja", updated_at: 5 })?
+        s.set_track_pref(TrackPref { profile_id: "partner", series_id: "imdb:tt0092455", audio_lang: "en", updated_at: 6 })?
+        assert s.merge_media("tng", "imdb:tt0092455")?
+        let moved: fn(Progress) -> Progress = { p => Progress { media_id: "imdb:tt0092455", episode_id: .Some("c-1-1"), ..p.clone() } }
+        assert s.list_continue_watching("you", 5)?.is_empty() && !s.record_progress(moved(told(7, 10, 900)))?.applied
+        assert s.record_progress(moved(told(9, 900, 901)))?.applied && s.list_continue_watching("you", 5)?.len() == 1
+        assert s.get_track_pref("you", "imdb:tt0092455")? is .Some(t) && t.audio_lang == "ja" && t.updated_at == 5
+        assert s.get_track_pref("partner", "imdb:tt0092455")? is .Some(t) && t.audio_lang == "en"
+        assert number(mut s, "SELECT count(*) FROM track_prefs")? == 2 && number(mut s, "SELECT count(*) FROM watch_progress_writers")? == 1
     }
 }

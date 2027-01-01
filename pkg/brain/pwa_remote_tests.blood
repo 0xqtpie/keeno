@@ -188,7 +188,7 @@ test "an order without an answer is never sent again by itself, and the page say
         // To send a film may take a while.
         assert remote(r#"
             arrive(); throws = () => 'hang';
-            const film = document.getElementById('shelf').children[0].children[0]; film.click();
+            const play = document.getElementById('shelf').children[0].children[1]; play.click();
             for (let i = 0; i < 19; i++) { pass(1000); line().say('beat'); }
             check('waits', [orders()[0].body.media_id, orders()[0].signal.aborted], ['film', false]);
             pass(1000); check('gives up', [orders().length, orders()[0].signal.aborted], [1, true]);
@@ -241,7 +241,7 @@ test "Home that belongs to another profile never lands on this one" {
             lag.ana = 2000; line().fail(); pass(1300); line().open(); pass(500);
             choose(1); pass(0); check('switched', shelf(), 'Film of ben');
             pass(3000); check('stays', shelf(), 'Film of ben');
-            document.getElementById('shelf').children[0].children[0].click();
+            document.getElementById('shelf').children[0].children[1].click();
             const sent = orders()[0].body; check('sent', [sent.media_id, sent.profile_id], ['film-ben', 'ben']);
             // What was dropped doesn't count as caught up.
             const before = asksFor('/home').length; line().say('beat'); pass(0);
@@ -452,7 +452,7 @@ test "the bar takes the film to where the finger lets go, and back if no Mac is 
             throws = () => [200, { command: 'seek', listeners: 1, player_listeners: 0 }];
             finger('pointerdown', 200); finger('pointerup', 200); check('nobody heard', [text('now-at'), text('toast')], ['33:20', 'Open Keeno on the Mac first. Nothing there is listening.']);
             throws = () => [200, { command: 'seek', listeners: 2, player_listeners: 1 }];
-            bar.on.keydown({ key: 'ArrowRight', preventDefault() {} }); pass(0); check('by keyboard', orders()[3].body, { target: 'mac', profile_id: 'ana', action: 'seek_to', value: 2010 });
+            bar.on.keydown({ key: 'ArrowRight', preventDefault() {} }); pass(0); check('by keyboard', orders()[3].body, { profile_id: 'ana', action: 'seek_to', value: 2010 });
         "#)? == "ok"
     }
 }
@@ -535,7 +535,7 @@ test "a series opens on the episode that is next, and its episodes go to the Mac
         "#)? == "ok"
         // From a list that doesn't know the episode, its own page says.
         assert house(r#"
-            open(); press('shelf', 1); check('looked up', [sent('/throw')[0].media_id, sent('/throw')[0].episode_id], ['show', 's1e2']);
+            open(); at('shelf').children[1].children[1].click(); pass(0); check('looked up', [sent('/throw')[0].media_id, sent('/throw')[0].episode_id], ['show', 's1e2']);
         "#)? == "ok"
     }
 }
@@ -690,5 +690,143 @@ test "a match that can't go to the Mac stays, and says why until it was read" {
             players = 1; go('reveal-play'); check('sent', [both(), text('toast'), sent('/throw')[1].media_id], [[true, false], 'Sent two to the Mac.', 'two']);
             pass(3900); check('still there to read', at('toast').hidden, false);
         "#)? == "ok"
+    }
+}
+
+test "a tap on a row of the shelf opens the title, and only its buttons start anything" {
+    provide { std.sys.Host } {
+        assert house(r#"
+            open(); const row = at('shelf').children[0], showed = () => [text('film-title'), text('film-from')];
+            check('two buttons, named', row.children.slice(1).map(b => [b.textContent, b.getAttribute('aria-label')]), [['Play', 'Play Film on the Mac'], ['Here', 'Watch Film here']]);
+            press('shelf', 0); pass(5000); check('opens it', showed(), ['Film', 'Remote']);
+            check('and nothing else', [sent('/throw'), sent('/hls/start'), sent('/resolve')], [[], [], []]);
+            press('shelf', 1); pass(5000); check('a series too', [text('film-title'), text('film-episode'), sent('/throw').length], ['Show', 'S1 E2 · Part 2', 0]);
+            row.children[1].click(); pass(0); check('Play is for the Mac', sent('/throw').map(b => b.media_id), ['film']);
+            press('found', 0); check('from a search', showed(), ['Film', 'Search']); press('library', 0); check('from Watch', showed(), ['Film', 'Watch']);
+        "#)? == "ok"
+    }
+}
+
+test "every place that is told says when it was noted, and one that didn't arrive is told again as it was" {
+    provide { std.sys.Host } {
+        let setup = r#"
+            let answers = () => [200, {}], isBack = false; const before = net; net = (path, options, times) => path.endsWith('/watch/progress') ? answers(JSON.parse(options.body), times) : before(path, options, times);
+            open(); press('found', 0); press('ways', 0); pass(100); const video = at('video'), told = () => sent('/watch/progress'), pending = () => JSON.parse(localStorage.getItem('keeno.unsaved') || '[]').length;
+            const pause = second => { video.currentTime = second; video.paused = true; video.on.pause(); pass(0); };
+        "#
+        // A pause in a dead spot. Nothing else would be told after it, as the film stands still.
+        for failure in ["'fail'", "[503, { error: 'busy' }]", "[401, { error: 'pairing_required' }]", "'hang'"] {
+            assert house(r#"
+                SETUP
+                answers = () => FAILURE; pause(700); const at700 = clockMs; check('when', [told().length, told()[0].watched_at, told()[0].seq], [1, at700, 1]);
+                pass(20000); check('kept', pending(), 1); answers = () => [200, {}]; heardBy.online(); pass(0);
+                check('the same once more', [told().length, JSON.stringify(told()[1]) === JSON.stringify(told()[0]), told()[1].watched_at], [2, true, at700]);
+                heardBy.online(); line().say('beat'); pass(60000); check('and then no more', [told().length, pending()], [2, 0]);
+            "#.replace("SETUP", setup).replace("FAILURE", failure))? == "ok"
+        }
+        // A daemon that was restarted is heard to beat, or the film is stopped. Both times it is told before the session ends.
+        for way in ["line().say('beat'); pass(0)", "go('stop')", "heardBy.pagehide({ persisted: false }); pass(0)", "heardBy.pagehide({ persisted: true }); pass(0)"] {
+            assert house(r#"
+                SETUP
+                answers = () => 'fail'; pause(700); const first = told()[0]; pass(3000); answers = () => [200, {}];
+                WAY; check('again', [told().length, told()[1]], [2, first]); check('outlives the page', asksFor('/watch/progress').every(a => a.keepalive), true);
+            "#.replace("SETUP", setup).replace("WAY", way))? == "ok"
+        }
+        // A later place of the same film takes the place of the one that was lost. Another film's goes along with the next that arrives.
+        assert house(r#"
+            SETUP
+            answers = () => 'fail'; pause(700); pause(710); check('the last', pending(), 1);
+            go('stop'); pass(1000); answers = body => body.media_id === 'film' && body.position_sec === 710 && !isBack ? 'fail' : [200, {}];
+            press('found', 1); press('ways', 0); pass(100); isBack = true; const from = told().length; pause(50);
+            check('both', told().slice(from).map(b => [b.media_id, b.position_sec, b.seq]), [['show', 50, 1], ['film', 710, 2]]); check('all told', pending(), 0);
+        "#.replace("SETUP", setup))? == "ok"
+        // What is refused once is refused for ever.
+        assert house(r#"
+            SETUP
+            answers = () => [400, { error: 'no such title' }]; pause(700); heardBy.online(); pass(60000); check('given up', [told().length, pending()], [1, 0]);
+        "#.replace("SETUP", setup))? == "ok"
+        // The page was closed before it arrived, and somebody opens it again.
+        assert browse("$HOUSE\nconst lost = { profile_id: 'ana', media_id: 'film', position_sec: 700, duration_sec: 6000, reporter: 'phone-1.1', seq: 4, watched_at: 5 }; kept.set('keeno.unsaved', JSON.stringify([lost]));", r#"
+            open(); check('told now', [sent('/watch/progress'), localStorage.getItem('keeno.unsaved')], [[lost], '[]']);
+        "#)? == "ok"
+    }
+}
+
+test "a playlist of the whole film goes by the film's own clock, and the next episode follows at its end" {
+    provide { std.sys.Host } {
+        for vod in ["true", "undefined"] {
+            assert house(r#"
+                const before = net; net = (path, options, times) => { const answer = before(path, options, times); if (path.endsWith('/hls/start')) Object.assign(answer[1], { vod: VOD, duration_sec: 2700 }); return answer; };
+                [begins, origin] = [120, 0]; open(); press('found', 1); press('ways', 0); pass(100); const video = at('video'), told = () => sent('/watch/progress').at(-1);
+                check('says from where', [text('watch-note'), at('restart').hidden], ['From 2:00', false]);
+                video.currentTime = 0; video.duration = 2700; video.on.loadedmetadata(); check('sent there', video.currentTime, 120);
+                video.currentTime = 125; video.paused = false; pass(15000); check('exactly there', [told().position_sec, told().duration_sec], [125, 2700]);
+                // Back before the place it began at, where an error isn't one of a film that hasn't begun.
+                video.on.timeupdate(); video.currentTime = 60; video.on.pause(); check('back', told().position_sec, 60);
+                video.setAttribute('src', 'x'); video.on.error(); pass(5000); check('not sent on again', [video.currentTime, text('watch-note').startsWith('It stopped')], [60, true]);
+                video.currentTime = 2600; video.on.timeupdate(); check('not yet', at('coming').hidden !== false || !text('coming-code'), true);
+                video.currentTime = 2690; video.on.timeupdate(); check('offered', text('coming-code'), 'Up next · S02E01');
+                video.currentTime = 2700; video.on.pause(); video.on.ended(); pass(0); check('watched', [told().position_sec, told().duration_sec, told().completed], [2700, 2700, true]);
+            "#.replace("VOD", vod))? == "ok"
+        }
+        // A header left over from the other kind changes nothing.
+        assert house(r#"
+            const before = net; net = (path, options, times) => { const answer = before(path, options, times); if (path.endsWith('/hls/start')) answer[1].vod = true; return answer; };
+            playlist = () => [200, {}, 0, { 'X-Keeno-Origin-Sec': '118' }]; [begins, origin] = [120, null]; open(); press('found', 0); press('ways', 0); pass(100);
+            at('video').currentTime = 0; at('video').on.loadedmetadata(); check('from 0', at('video').currentTime, 120);
+        "#)? == "ok"
+    }
+}
+
+test "a film with several voices lets you choose, and goes on with the other one from the same place" {
+    provide { std.sys.Host } {
+        let setup = r#"
+            const track = (index, language, channels, more) => ({ index, language, title: '', channels, default: index === 0, ...more });
+            let voices = [track(0, 'eng', 6), track(1, 'ja', 2), track(2, 'eng', 2, { title: 'Commentary' })], made = 0;
+            const before = net; net = (path, options, times) => { const answer = before(path, options, times); if (path.endsWith('/hls/start')) { const asked = JSON.parse(options.body); Object.assign(answer[1], { session_id: 'h' + ++made, audio_tracks: voices, audio_track: asked.audio_track ?? 0 }); } return answer; };
+            const chips = () => at('here-tracks').children.map(b => b.textContent + (b.getAttribute('aria-pressed') === 'true' ? '*' : '')), starts = () => sent('/hls/start');
+            const play = () => { press('found', 0); press('ways', 0); pass(100); }, video = at('video'); open();
+        "#
+        assert house(r#"
+            SETUP
+            play(); check('there', [at('tracks').hidden, chips()], [false, ['ENG 5.1*', 'JPN 2.0', 'ENG 2.0']]); check('not asked for', 'audio_track' in starts()[0], false);
+            video.currentTime = 95; at('here-tracks').children[1].click(); pass(100);
+            check('goes on', [starts()[1].audio_track, starts()[1].start_sec, starts()[1].local_file_id, chips()], [1, 95, 'file', ['ENG 5.1', 'JPN 2.0*', 'ENG 2.0']]);
+            check('the old one is ended first', asked.filter(a => a.path.includes('/hls/') && a.method !== 'GET').map(a => a.method + ' ' + a.path.split('/').pop()), ['POST start', 'DELETE h1', 'POST start']);
+            at('here-tracks').children[1].click(); pass(100); check('the one that plays', starts().length, 2);
+            go('restart'); pass(100); check('kept', [starts()[2].audio_track, starts()[2].start_sec], [1, 0]);
+            go('stop'); play(); check('not for the next film', 'audio_track' in starts()[3], false);
+            voices = [track(0, 'eng', 6), track(1, 'eng', 6, { title: 'Commentary' }), track(2, 'und', 2), track(3, '', 0, { title: 'Live' })]; go('stop'); play();
+            check('told apart', chips(), ['ENG 5.1 · Track 1*', 'ENG 5.1 · Commentary', 'Track 3 2.0', 'Live']);
+        "#.replace("SETUP", setup))? == "ok"
+        for none in ["undefined", "null", "[]", "[track(0, 'eng', 6)]"] {
+            assert house("$setup\nvoices = $none; play(); check('no choice', [at('tracks').hidden, chips()], [true, []]);")? == "ok"
+        }
+    }
+}
+
+test "a source that failed is named, and not passed off as having nothing" {
+    provide { std.sys.Host } {
+        let setup = r#"
+            let streams = [], errors = [], named = () => [200, { sources: [{ id: 'a1', name: 'Torrentio' }, { id: 'b2', name: 'Comet' }] }], lag = 0;
+            const before = net; net = (path, options, times) => path.endsWith('/streams/resolve') ? [200, { streams, source_errors: errors }, JSON.parse(options.body).fast === false ? lag : 0] : path.endsWith('/sources') ? named() : before(path, options, times);
+            const good = { token: 'good', summary: 'good', title: '', source: 'stremio_addon', playable: true, instant: false, auto_start: true, watch_here_ready: true, width: 1920, height: 1080, languages: ['en'] };
+            const look = () => { press('found', 0); press('ways', 1); pass(5000); return [text('ways-fault'), text('ways-note')]; }; open();
+        "#
+        assert house(r#"
+            SETUP
+            check('nothing failed', look(), ['', 'No stream that a phone can play is ready.']); check('nobody asks for names', asksFor('/sources').length, 0);
+            errors = [{ source_id: 'a1', reason: 'not_needed' }, { source_id: 'b2', reason: 'missing_episode' }]; check('nor is that a fault', look()[0], '');
+            errors = [{ source_id: 'a1', reason: 'torbox_check_failed' }, { source_id: 'b2', reason: 'torbox_check_failed' }]; check('TorBox', look(), ['TorBox check failed. Search again to ask once more.', '']);
+            errors = [{ source_id: 'a1', reason: 'timed_out' }, { source_id: 'b2', reason: 'refused' }]; check('by name', look(), ["Torrentio timed out. Comet refused to answer. Check it in Keeno on the Mac.", '']);
+            check('asked for once', asksFor('/sources').length, 1);
+            streams = [good]; check('also if there is something', look(), ['Torrentio timed out. Comet refused to answer.', '']); check('a plain link is offered', at('ways').children.map(words), ['good\u00a0Watch']);
+            press('found', 1); check('not on another page', text('ways-fault'), '');
+        "#.replace("SETUP", setup))? == "ok"
+        for answer in ["[500, {}]", "'hang'", "[200, { sources: [] }]"] {
+            assert house("$setup\nnamed = () => $answer; errors = [{ source_id: 'a1', reason: 'timed_out' }]; check('without a name', look()[0], 'A source timed out. Search again to ask once more.');")? == "ok"
+        }
+        // Above rows that are there already, it would push them away.
+        assert house("$setup\nlag = 2000; streams = [good]; errors = [{ source_id: 'a1', reason: 'timed_out' }]; check('below', look(), ['', 'Torrentio timed out.']);")? == "ok"
     }
 }

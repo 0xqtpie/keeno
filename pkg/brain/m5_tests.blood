@@ -484,30 +484,315 @@ priv fn playlist_of(server: http.TestServer, path: str) -> str needs { http.Exch
     "too late"
 }
 
-test "a stream known only by its torrent's hash isn't offered for watching here" {
+/// Starts a film TorBox holds, of which an addon named only the torrent. Returns what `ffmpeg` is then given to open.
+priv fn start_a_torrent(dir: str, state: State) -> str needs { Services } fails { http.RouteConflict, std.NotFound, std.Malformed, std.json.Bad, std.sys.IoError, std.sys.Nonzero } {
+    let tools = std.path.join(dir, "tools")
+    let config = Config { ffmpeg: tools_that(tools, "cat > '$dir/given'; exit 1", "exit 1")?, ..config_for(dir) }
+    provide { keeno.brain.server.ApiWorker(config, state) } {
+        provide { keeno.brain.server.ApiExchange } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            assert post(server, "/api/v1/sources", "{\"kind\":\"stremio_addon\",\"name\":\"Addon\",\"config\":{\"manifest_url\":\"$ADDON_URL\"}}").status == 201
+            assert post(server, "/api/v1/sources", "{\"kind\":\"torbox\",\"name\":\"TorBox\",\"config\":{\"api_key\":\"$TORBOX_KEY\"}}").status == 201
+            let streams = post(server, "/api/v1/streams/resolve", "{\"media_id\":\"heat\",\"fast\":false}").json<ResolveReply>()?.streams
+            let ready = ["${s.source} ${s.instant} ${s.watch_here_ready}" for s in streams]
+            ready.sort_unstable()
+            // A link of its own plays without any badge, and a torrent only if TorBox has it.
+            assert ready == ["local true true", "stremio_addon false false", "stremio_addon false true", "torbox true true"]
+            let other = streams.find({ s => !s.watch_here_ready }) ?? fail std.NotFound {}
+            assert is_error(post(server, "/api/v1/hls/start", "{\"stream_token\":\"${other.token}\"}"), 409) && state.hls.count() == 0
+            let torrent = streams.find({ s => s.source == "torbox" }) ?? fail std.NotFound {}
+            let made = post(server, "/api/v1/hls/start", "{\"stream_token\":\"${torrent.token}\"}")
+            assert made.status == 201 && !made.body_text()?.contains("store.test")
+            let session = made.json<HlsReply>()?
+            // Nobody could look into the film, and what the catalog says of its length is no reason to promise that much.
+            assert !session.vod && session.duration_sec is .None && session.origin_sec == .Some(0.0) && session.audio_tracks.is_empty()
+            // What is playing stays, however many others are looked for.
+            assert state.offers.with({ offers => offers.find({ o => o.token == torrent.token }) is .Some(o) && o.active && o.link is .Some(_) })
+            let deadline = std.sys.Clock.now() + 10_000_000_000
+            while std.sys.Clock.now() < deadline {
+                let given: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, "given"))
+                if given is .Some(text) && !text.is_empty() { return text }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            "nothing"
+        }
+    }
+}
+
+test "a torrent that TorBox holds can be watched here, and one that it lacks can't" {
+    let other = "b".repeat(40)
     let replies: Vec<keeno.net.Canned> = [
-        page("https://addon.test/s3cret-config/stream/movie/tt0113277.json", "{\"streams\":[{\"name\":\"1080p WEB-DL x264\",\"url\":\"https://cdn.test/heat\"},{\"name\":\"2160p REMUX x265\",\"infoHash\":\"$HASH\"}]}")
-        page("https://api.torbox.app/v1/api/torrents/checkcached?hash=$HASH&format=list", "{\"success\":true,\"data\":[{\"hash\":\"$HASH\"}]}")
+        page(HEAT_STREAMS, "{\"streams\":[{\"name\":\"1080p WEB-DL x264\",\"url\":\"$CDN\"},{\"name\":\"2160p REMUX x265\",\"infoHash\":\"$HASH\"},{\"name\":\"720p WEB-DL x264\",\"infoHash\":\"$other\"}]}")
+        page("https://api.torbox.app/v1/api/torrents/checkcached?hash=$HASH,$other&format=list", "{\"success\":true,\"data\":[{\"hash\":\"$HASH\"}]}")
+        page("https://api.torbox.app/v1/api/torrents/checkcached?hash=$other&format=list", "{\"success\":true,\"data\":[]}")
+        page("https://api.torbox.app/v1/api/torrents/mylist", "{\"success\":true,\"data\":[{\"id\":7,\"name\":\"Heat\",\"hash\":\"$HASH\",\"size\":9,\"download_finished\":true,\"download_present\":true,\"files\":[{\"id\":1,\"name\":\"Heat/Heat.mkv\",\"size\":9}]}]}")
+        page("https://api.torbox.app/v1/api/torrents/requestdl?token=$TORBOX_KEY&torrent_id=7&file_id=1", "{\"success\":true,\"data\":\"https://store.test/heat.mkv\"}")
     ]
     provide { Bench, keeno.net.FakeHttps(replies), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
         let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
         defer std.r#test.TempDir.close_quiet(move temp)
         seed_films(temp.path(), 1)?
-        provide { Api(config_for(temp.path())) } {
-            provide { keeno.brain.server.ApiExchange } {
-                let server = http.TestServer.new(keeno.brain.server.http_config())?
-                assert post(server, "/api/v1/sources", "{\"kind\":\"stremio_addon\",\"name\":\"Addon\",\"config\":{\"manifest_url\":\"$ADDON_URL\"}}").status == 201
-                assert post(server, "/api/v1/sources", "{\"kind\":\"torbox\",\"name\":\"TorBox\",\"config\":{\"api_key\":\"$TORBOX_KEY\"}}").status == 201
-                let streams = post(server, "/api/v1/streams/resolve", "{\"media_id\":\"heat\",\"fast\":false}").json<ResolveReply>()?.streams
-                let ready = ["${s.source} ${s.watch_here_ready}" for s in streams]
-                ready.sort_unstable()
-                assert ready == ["local true", "stremio_addon true", "torbox false"]
-                // TorBox has it cached, so without the flag a phone would offer it.
-                for s in streams { if s.source == "torbox" {
-                    assert s.instant && is_error(post(server, "/api/v1/hls/start", "{\"stream_token\":\"${s.token}\"}"), 409)
-                } }
+        let state = State.new()
+        defer State.close(move state)
+        assert start_a_torrent(temp.path(), state)?.contains("file 'https://store.test/heat.mkv'")
+    }
+}
+
+priv fn title_named(id: str) -> TitleRef { TitleRef { media_id: .Some(id.clone()), episode_id: .None, season: .None, episode: .None } }
+
+priv fn numbered(n: u64) -> keeno.net.stremio.ResolvedStream { keeno.net.stremio.ResolvedStream { url: std.Redacted.new("https://cdn.test/film$n"), addon_id: "addon", ..an_offer().stream } }
+
+/// Whether stream `n` of a title can be started.
+priv fn is_known(config: Config, state: State, id: str, n: u64) -> bool { (try { find_offer(state, stream_token(config, title_named(id), numbered(n)), 9)? }) is .Ok(_) }
+
+test "the best of thousands of streams can be played, and what plays already goes on" {
+    provide { Bench } {
+        let state = State.new()
+        defer State.close(move state)
+        let config = config_for("/nowhere")
+        assert remember_offers(config, state, title_named("playing"), [numbered(0), numbered(0), numbered(1)], 0, 5).len() == 2
+        renew_offer(state, stream_token(config, title_named("playing"), numbered(0)), 5)
+        // Found again while it plays, it still counts as playing.
+        let _ = remember_offers(config, state, title_named("playing"), [numbered(0), numbered(1)], 0, 5)
+        let many = [numbered(n) for n in 0..2_500]
+        // Whoever asked is told of those that can be started, from the best to the last, and of no others.
+        let told = remember_offers(config, state, title_named("heat"), many, 0, 5)
+        assert told.len() == MAX_OFFERS_PER_TITLE && told.all({ s => (try { find_offer(state, stream_token(config, title_named("heat"), s), 9)? }) is .Ok(_) })
+        for n in 0..5 { assert is_known(config, state, "heat", n) }
+        assert is_known(config, state, "playing", 0) && is_known(config, state, "heat", MAX_OFFERS_PER_TITLE - 1) && !is_known(config, state, "heat", MAX_OFFERS_PER_TITLE)
+        // Of more titles than there is room for, the first to go is the one that was looked for first.
+        for id in ["mood", "ran", "ikiru", "stalker"] {
+            let _ = remember_offers(config, state, title_named(id), many, 0, 5)
+            for n in 0..5 { assert is_known(config, state, id, n) }
+            assert is_known(config, state, "playing", 0) && state.offers.with({ offers => offers.len() }) <= MAX_OFFERS
+        }
+        assert !is_known(config, state, "playing", 1) && !is_known(config, state, "heat", 0) && is_known(config, state, "mood", MAX_OFFERS_PER_TITLE - 1)
+    }
+}
+
+test "a search that a source edit overtook advertises none of its streams" {
+    provide { Bench } {
+        let state = State.new()
+        defer State.close(move state)
+        let config = config_for("/nowhere")
+        assert remember_offers(config, state, title_named("mood"), [numbered(0)], 0, 5).len() == 1
+        let many = [numbered(n) for n in 0..2_500]
+        let _ = state.source_changes.fetch_add(1, .AcqRel)
+        assert remember_offers(config, state, title_named("heat"), many, 0, 5).is_empty()
+        assert !is_known(config, state, "heat", 0) && is_known(config, state, "mood", 0) && state.offers.with({ offers => offers.len() }) == 1
+        // Asked again, with the sources as they are now.
+        assert remember_offers(config, state, title_named("heat"), many, 1, 5).len() == MAX_OFFERS_PER_TITLE && is_known(config, state, "heat", 0)
+    }
+}
+
+/// Looks for a film that three addons have 2,500 streams of, while another stream of it plays. Returns how many it was told
+/// of, once each of those was found to be known.
+priv fn offered_of_thousands(config: Config, state: State) -> u64 needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad } {
+    provide { keeno.brain.server.ApiWorker(config, state) } {
+        provide { keeno.brain.server.ApiExchange } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            for n in 0..3 { assert post(server, "/api/v1/sources", "{\"kind\":\"stremio_addon\",\"name\":\"Addon $n\",\"config\":{\"manifest_url\":\"https://many$n.test/manifest.json\"}}").status == 201 }
+            let _ = remember_offers(config, state, title_named("heat"), [numbered(9_999)], state.source_changes.load(.Acquire), std.sys.Clock.now())
+            let playing = stream_token(config, title_named("heat"), numbered(9_999))
+            renew_offer(state, playing, std.sys.Clock.now())
+            let streams = post(server, "/api/v1/streams/resolve", "{\"media_id\":\"heat\",\"fast\":false}").json<ResolveReply>()?.streams
+            for token in [s.token.clone() for s in streams] { assert (try { find_offer(state, token, std.sys.Clock.now())? }) is .Ok(_) }
+            assert (try { find_offer(state, playing, std.sys.Clock.now())? }) is .Ok(Offer { active: true, .. })
+            streams.len()
+        }
+    }
+}
+
+test "of thousands of streams only those that can be started are offered" {
+    let replies: Vec<keeno.net.Canned> = []
+    for n in 0..3 {
+        let all = std.text.join(["{\"name\":\"1080p WEB-DL x264\",\"url\":\"https://cdn.test/$n/film$k\"}" for k in 0..(if n == 2 { 500u64 } else { 1_000 })], ",")
+        replies.push(page("https://many$n.test/stream/movie/tt0113277.json", "{\"streams\":[$all]}"))
+    }
+    provide { Bench, keeno.net.FakeHttps(replies), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        let state = State.new()
+        defer State.close(move state)
+        assert offered_of_thousands(config_for(temp.path()), state)? == MAX_OFFERS_PER_TITLE
+    }
+}
+
+/// Starts a film of eighty seconds that the catalog thinks is a minute long, and that nobody could measure. Returns how many
+/// seconds its playlist has in the end, all of whose segments were there.
+priv fn watch_past_the_catalog(dir: str, state: State) -> f64 needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad, std.sys.IoError, std.sys.Nonzero } {
+    let config = Config { ffmpeg: tools_that(std.path.join(dir, "tools"), "", timeless_probe())?, ..config_for(dir) }
+    provide { keeno.brain.server.ApiWorker(config, state) } {
+        provide { keeno.brain.server.ApiExchange } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            let made = post(server, "/api/v1/hls/start", "{\"media_id\":\"heat\"}")
+            assert made.status == 201 && made.body_text()?.contains("\"vod\":false,\"duration_sec\":null")
+            let session = made.json<HlsReply>()?
+            let playlist = ""
+            let deadline = std.sys.Clock.now() + 20_000_000_000
+            while !playlist.contains("#EXT-X-ENDLIST") && std.sys.Clock.now() < deadline { playlist = playlist_of(server, session.playlist)?; std.sys.Clock.sleep(std.time.millis(20)) }
+            assert !playlist.contains("PLAYLIST-TYPE:VOD") && playlist.contains("#EXT-X-ENDLIST")
+            let sec: f64 = 0.0
+            for l in playlist.lines() {
+                if (try l.strip_prefix("#EXTINF:")) is .Ok(rest) { sec += std.num.parse_f64(rest.strip_suffix(",") ?? "") ?? 0.0 }
+                if l.ends_with(".m4s") { assert server.get("/api/v1/hls/${session.session_id}/$l").status == 200 }
+            }
+            sec
+        }
+    }
+}
+
+test "a film that is longer than the catalog says plays to its own end" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_films(temp.path(), 80)?
+        {
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            let heat = store.get_media("heat")? ?? fail std.NotFound {}
+            store.upsert_media(keeno.store.MediaItem { runtime_min: .Some(1), ..heat })?
+        }
+        let state = State.new()
+        defer State.close(move state)
+        let sec = watch_past_the_catalog(temp.path(), state)?
+        assert sec > 79.8 && sec < 80.3
+    }
+}
+
+/// The body of an answer, whatever bytes it is of. Empty unless it is a 200.
+priv fn bytes_from(port: u16, target: str) -> Vec<u8> needs { std.sys.Net } {
+    let seen = std.bytes.Bytes.new()
+    let _ = try {
+        let fd = connect(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, "GET $target HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+        while std.sys.Net.recv_upto(fd, mut seen, 65_536)? > 0 {}
+    }
+    let all = seen.view_of().to_vec()
+    if !std.text.from_utf8_lossy(all).starts_with("HTTP/1.1 200") { return [] }
+    for i in 0..all.len() { if i + 4 <= all.len() && all[i] == 13 && all[i + 1] == 10 && all[i + 2] == 13 && all[i + 3] == 10 { return all.slice(i + 4, all.len()) } }
+    []
+}
+
+/// Watches a film from a plain link, which is this daemon's own `path`: near the end, and then from the beginning.
+/// Returns where the picture of each segment begins, in seconds.
+priv fn watch_from_a_link(port: u16, dir: str) -> Vec<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process } fails { std.Malformed, std.json.Bad, std.sys.IoError, std.sys.Nonzero } {
+    let added = ask(port, "POST", "/api/v1/sources", "{\"kind\":\"stremio_addon\",\"name\":\"Addon\",\"config\":{\"manifest_url\":\"$ADDON_URL\"}}")
+    if !added.starts_with("HTTP/1.1 201") { return ["no addon: $added"] }
+    let found = ask(port, "POST", "/api/v1/streams/resolve", "{\"media_id\":\"heat\",\"fast\":false}")
+    let body = found.split_once("\r\n\r\n") ?? return ["no streams: $found"]
+    let streams = std.json.decode<ResolveReply>(body.after)?.streams
+    let link = streams.find({ s => s.source == "stremio_addon" }) ?? return ["no link"]
+    if !link.watch_here_ready || link.instant { return ["not as a link without a badge"] }
+    let made = ask(port, "POST", "/api/v1/hls/start", "{\"stream_token\":\"${link.token}\",\"start_sec\":20}")
+    let answer = made.split_once("\r\n\r\n") ?? return ["no session: $made"]
+    if !made.starts_with("HTTP/1.1 201") { return [made] }
+    let session = std.json.decode<HlsReply>(answer.after)?
+    // Found in the film itself, over HTTP.
+    if !session.vod || !(session.duration_sec is .Some(sec) && sec >= 600.0 && sec < 600.2) || session.audio_tracks.len() != 1 || session.origin_sec != .Some(0.0) { return [answer.after.clone()] }
+    if !ask_until(port, session.playlist, "\nseg_000149.m4s\n#EXT-X-ENDLIST\n", true) { return ["no playlist"] }
+    if !ask_until(port, session.playlist, "#EXT-X-START:TIME-OFFSET=20.000,PRECISE=YES\n", true) { return ["begins elsewhere"] }
+    let begins: Vec<str> = []
+    for number in ["000005", "000140", "000000"] {
+        let base = "/api/v1/hls/${session.session_id}"
+        let film = bytes_from(port, "$base/init.mp4")
+        film.append_move(bytes_from(port, "$base/seg_$number.m4s"))
+        let path = std.path.join(dir, "fetched.mp4")
+        std.sys.Fs.write(path, film)?
+        let cmd = std.sys.command("/opt/homebrew/bin/ffprobe")
+        cmd.args = ["-v", "error", "-select_streams", "v", "-show_entries", "packet=pts_time", "-of", "csv=p=0", path]
+        let said = std.bytes.to_str(std.sys.Process.run(cmd)?.stdout)?
+        begins.push(said.lines().get_cloned(0) ?? "nothing")
+    }
+    let _ = ask(port, "DELETE", "/api/v1/hls/${session.session_id}", "")
+    begins
+}
+
+test "a plain link without a cache badge plays anywhere in the film" {
+    provide { Bench } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_films(temp.path(), 600)?
+        // The daemon itself is the host the film comes from. The token only depends on the file and the daemon's key.
+        let path = ""
+        provide { keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+            provide { Api(config_for(temp.path())) } {
+                provide { keeno.brain.server.ApiExchange } {
+                    let server = http.TestServer.new(keeno.brain.server.http_config())?
+                    path = quoted_after(post(server, "/api/v1/streams/resolve", "{\"media_id\":\"heat\"}").body_text()?, "\"play_path\":\"")
+                }
             }
         }
+        let signals = std.sys.Signals.open([])?
+        defer { signals.close() ?? () }
+        let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
+        let port = bound.port()
+        let dir = temp.path().clone()
+        let replies: Vec<keeno.net.Canned> = [page(HEAT_STREAMS, "{\"streams\":[{\"name\":\"1080p WEB-DL x264\",\"url\":\"http://127.0.0.1:$port$path\"}]}")]
+        provide { keeno.net.FakeHttps(replies), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+            let begins: Vec<str> = scope {
+                let token = std.tasks.scope_token()
+                let client = fork {
+                    let result: Option<Vec<str>> = try watch_from_a_link(port, dir)
+                    std.tasks.CancelToken.cancel(token)
+                    result ?? ["a program failed"]
+                }
+                let _ = try (move bound).serve(config_for(temp.path()), signals)
+                match std.tasks.Task.join(move client) { .Ok(begins) => begins, .Err(_) => Vec.new() }
+            }
+            // A twentieth of a second later than in the film.
+            assert begins.len() == 3
+            for i in 0..3 { let sec = std.num.parse_f64(begins[i])?; let from = [20.0f64, 560.0, 0.0][i]; assert sec >= from && sec < from + 0.16 }
+        }
+    }
+}
+
+/// Starts a film with two voices, the first of them Russian. Returns which one plays for each request.
+priv fn choose_voices(dir: str, state: State) -> Vec<str> needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad } {
+    provide { keeno.brain.server.ApiWorker(config_for(dir), state) } {
+        provide { keeno.brain.server.ApiExchange } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            for odd in ["-1", "100", "\"1\"", "0.5"] { assert is_error(post(server, "/api/v1/hls/start", "{\"media_id\":\"heat\",\"audio_track\":$odd}"), 400) }
+            let played: Vec<str> = []
+            for what in ["", ",\"audio_track\":0", ",\"audio_track\":1", ",\"audio_track\":9", ",\"profile_id\":\"rus\"", ",\"profile_id\":\"any\"", ",\"profile_id\":\"rus\",\"audio_track\":1"] {
+                let session = post(server, "/api/v1/hls/start", "{\"media_id\":\"heat\"$what}").json<HlsReply>()?
+                assert session.vod && session.duration_sec is .Some(sec) && sec >= 8.0 && sec < 8.2
+                assert ["${t.index} ${t.language} ${t.title} ${t.channels} ${t.default}" for t in session.audio_tracks] == ["0 rus Dub 1 true", "1 eng  1 false"]
+                assert playlist_of(server, session.playlist)?.ends_with("\nseg_000001.m4s\n#EXT-X-ENDLIST\n") && server.get(session.playlist).header("x-keeno-origin-sec") == .Some("0")
+                assert server.get("/api/v1/hls/${session.session_id}/seg_000001.m4s").status == 200 && is_error(server.get("/api/v1/hls/${session.session_id}/seg_000002.m4s"), 404)
+                played.push("${session.audio_track ?? 99}")
+                assert server.call(http.TestReq.delete("/api/v1/hls/${session.session_id}")).status == 204
+            }
+            played
+        }
+    }
+}
+
+test "a phone hears the language of whoever watches, and can pick another" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_films(temp.path(), 1)?
+        let cmd = std.sys.command(FFMPEG)
+        cmd.args = [
+            "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10:duration=8", "-f", "lavfi", "-i", "sine=frequency=440:duration=8"
+            "-map", "0", "-map", "1", "-map", "1", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-disposition:a:0", "default", "-disposition:a:1", "0"
+            "-metadata:s:a:0", "language=rus", "-metadata:s:a:0", "title=Dub", "-metadata:s:a:1", "language=eng", "-y", temp.join("films/it's a clip.mkv")?
+        ]
+        let _ = std.sys.Process.run(cmd)?
+        {
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            for (id, audio_pref) in [("rus", "ru"), ("any", "original")] {
+                store.upsert_profile(keeno.store.Profile { id: id.clone(), name: id.clone(), kind: .Solo, letterboxd_handle: .None, avatar_color: "#c8a45c", created_at: 1, audio_pref: audio_pref.clone() })?
+            }
+        }
+        let state = State.new()
+        defer State.close(move state)
+        // By itself it is the language the film was made in.
+        assert choose_voices(temp.path(), state)? == ["1", "0", "1", "1", "0", "1", "1"]
     }
 }
 
@@ -531,8 +816,8 @@ priv fn stream_a_film(dir: str, state: State) needs { Services } fails { http.Ro
                 let session = made.json<HlsReply>()?
                 assert session.audio_preset == preset && session.playlist == "/api/v1/hls/${session.session_id}/index.m3u8"
                 let playlist = playlist_of(server, session.playlist)?
-                assert playlist.starts_with("#EXTM3U\n") && playlist.contains("seg_00000.m4s")
-                let part = server.get("/api/v1/hls/${session.session_id}/seg_00000.m4s")
+                assert playlist.starts_with("#EXTM3U\n") && playlist.contains("seg_000000.m4s")
+                let part = server.get("/api/v1/hls/${session.session_id}/seg_000000.m4s")
                 assert part.status == 200 && (part.header("content-type") ?? "") == "video/iso.segment"
                 assert std.text.from_utf8_lossy(part.body.slice(4, 8)) == "styp"
                 let init = server.get("/api/v1/hls/${session.session_id}/init.mp4")
@@ -622,14 +907,12 @@ priv fn go_on_in_bed(dir: str, state: State) needs { Services } fails { http.Rou
                 assert made.status == 201
                 let session = made.json<HlsReply>()?
                 assert session.start_sec == expected
-                // The key frames are five seconds apart.
-                assert session.origin_sec == .Some(if expected > 40.0 { 40.0 } else if expected == 7.5 { 5.0 } else { 0.0 })
-                assert playlist_of(server, session.playlist)?.contains("seg_00000.m4s")
+                // The session's clock is the film's, wherever it was begun.
+                assert session.origin_sec == .Some(0.0) && session.vod && session.duration_sec is .Some(sec) && sec >= 90.0 && sec < 90.2
+                assert playlist_of(server, session.playlist)?.contains("seg_000000.m4s")
                 let url = "/api/v1/hls/${session.session_id}/subs.vtt"
                 assert session.subtitle_url == .Some(url.clone())
-                // On the session's clock, which starts at the key frame before the place.
-                let cue = if expected > 40.0 { "00:05.000 --> 00:07.000" } else if expected == 7.5 { "00:40.000 --> 00:42.000" } else { "00:45.000 --> 00:47.000" }
-                assert subtitles_of(server, url)? == "WEBVTT\n\n$cue\nSecond\n"
+                assert subtitles_of(server, url)? == "WEBVTT\n\n00:45.000 --> 00:47.000\nSecond\n"
                 assert server.call(http.TestReq.delete("/api/v1/hls/${session.session_id}")).status == 204
             }
             for (what, status) in [
@@ -679,7 +962,7 @@ priv fn subtitles_found_late(dir: str, state: State) -> str needs { Services } f
             let url = session.subtitle_url.clone() ?? return "said to have none"
             if url != "/api/v1/hls/${session.session_id}/subs.vtt" { return url }
             // The film doesn't wait, and until it is known the answer is to ask again.
-            if !playlist_of(server, session.playlist)?.contains("seg_00000.m4s") { return "no film" }
+            if !playlist_of(server, session.playlist)?.contains("seg_000000.m4s") { return "no film" }
             for _ in 0..3 { if !is_error(server.get(url), 503) { return "not pending" } }
             std.sys.Fs.write(std.path.join(tools, "go"), [])?
             subtitles_of(server, url)?
@@ -700,21 +983,25 @@ test "subtitles that are found after the film has started are still shown, and o
     }
 }
 
-/// Starts a film 41 s in whose `ffmpeg` says nothing until after the answer. Returns what the playlist then says of
+/// Has `ffprobe` keep to itself how long a film is.
+priv fn timeless_probe() -> str { r#"/opt/homebrew/bin/ffprobe "$@" && exec /usr/bin/sed -E -i '' 's/("(duration|DURATION)": )"[^"]*"/\1"N\/A"/' probe.json"#}
+
+/// Starts a film of unknown length 41 s in whose `ffmpeg` says nothing until after the answer. Returns what the playlist then says of
 /// where it begins.
 priv fn origin_found_late(dir: str, state: State) -> str needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad, std.sys.IoError, std.sys.Nonzero } {
     let tools = std.path.join(dir, "tools")
-    let config = Config { ffmpeg: tools_that(tools, until_go(tools), "")?, hls_waits: keeno.brain.hls.Waits { origin_ns: 50_000_000 }, ..config_for(dir) }
+    let config = Config { ffmpeg: tools_that(tools, until_go(tools), timeless_probe())?, hls_waits: keeno.brain.hls.Waits { origin_ns: 50_000_000 }, ..config_for(dir) }
     provide { keeno.brain.server.ApiWorker(config, state) } {
         provide { keeno.brain.server.ApiExchange } {
             let server = http.TestServer.new(keeno.brain.server.http_config())?
             let made = post(server, "/api/v1/hls/start", "{\"media_id\":\"heat\",\"start_sec\":41}")
             if !made.body_text()?.contains("\"origin_sec\":null") { return "said to be known" }
             let session = made.json<HlsReply>()?
+            if session.vod || session.duration_sec is .Some(_) { return "said to have a length" }
             let early = server.get(session.playlist)
             if !is_error(early, 503) || early.header("x-keeno-origin-sec") is .Some(_) { return "not pending" }
             std.sys.Fs.write(std.path.join(tools, "go"), [])?
-            if !playlist_of(server, session.playlist)?.contains("seg_00000.m4s") { return "no film" }
+            if !playlist_of(server, session.playlist)?.contains("seg_000000.m4s") { return "no film" }
             // The subtitles, too, run on the clock that was found late.
             let vtt = subtitles_of(server, session.subtitle_url ?? "")?
             if vtt != "WEBVTT\n\n00:05.000 --> 00:07.000\nSecond\n" { return vtt }
@@ -728,6 +1015,11 @@ test "a film that takes too long to say where it begins says so with its playlis
         let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
         defer std.r#test.TempDir.close_quiet(move temp)
         seed_places(temp.path())?
+        {
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            store.upsert_media(keeno.store.MediaItem { runtime_min: .None, ..film("heat", "Heat") })?
+        }
         let state = State.new()
         defer State.close(move state)
         assert std.num.parse_f64(origin_found_late(temp.path(), state)?)? == 40.0
@@ -758,7 +1050,7 @@ priv fn subtitle_answers(dir: str, tools: str, state: State, before_film: str, b
                 std.sys.Clock.sleep(std.time.millis(10))
             }
             // The film itself plays all along.
-            if !playlist_of(server, session.playlist)?.contains("seg_00000.m4s") { return ["no film"] }
+            if !playlist_of(server, session.playlist)?.contains("seg_000000.m4s") { return ["no film"] }
             answers.retain { a => a != "200 partial" }
             answers
         }
@@ -812,21 +1104,21 @@ priv fn watch_on_a_full_disk(dir: str, state: State) needs { Services } fails { 
             let server = http.TestServer.new(keeno.brain.server.http_config())?
             let session = post(server, "/api/v1/hls/start", "{\"media_id\":\"heat\"}").json<HlsReply>()?
             let base = "/api/v1/hls/${session.session_id}"
-            assert playlist_of(server, session.playlist)?.contains("seg_00000.m4s") && session.subtitle_url is .None
+            assert playlist_of(server, session.playlist)?.contains("seg_000000.m4s") && session.subtitle_url is .None
             assert is_error(server.get("$base/subs.vtt"), 404)
-            let part = std.path.join(std.path.join(std.path.join(dir, "hls"), session.session_id), "seg_00000.m4s")
+            let part = std.path.join(std.path.join(std.path.join(dir, "hls"), session.session_id), "seg_000000.m4s")
             let whole = std.sys.Fs.read(part)?
             // What `ffmpeg` leaves on a full disk: nothing, or only the beginning. That may end right before the film
             // itself, where each box that is there is whole.
             let film_at = std.text.find(std.text.from_utf8_lossy([if b < 128 { b } else { '.' } for b in whole]), "mdat")? - 4
             for left in [0u64, 1, film_at, film_at + 4, film_at + 8, film_at + 100, whole.len() / 2, whole.len() - 1] {
                 std.sys.Fs.write(part, whole.slice(0, left))?
-                assert is_error(server.get("$base/seg_00000.m4s"), 507)
+                assert is_error(server.get("$base/seg_000000.m4s"), 507)
             }
             std.sys.Fs.write(part, [])?
             assert is_error(server.get(session.playlist), 507)
             std.sys.Fs.write(part, whole)?
-            assert server.get("$base/seg_00000.m4s").status == 200 && server.get(session.playlist).status == 200
+            assert server.get("$base/seg_000000.m4s").status == 200 && server.get(session.playlist).status == 200
         }
     }
 }
@@ -843,10 +1135,10 @@ test "a part of a film that a full disk cut short is never sent as if it were wh
 }
 
 test "a paired phone's token is also on what every segment needs" {
-    let playlist = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.0,\nseg_00000.m4s\n"
+    let playlist = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.0,\nseg_000000.m4s\n"
     let token = "0a".repeat(32)
     let signed = std.bytes.to_str(from_the_start(std.bytes.of_str(playlist), token)) ?? ""
-    assert signed.ends_with("#EXT-X-MAP:URI=\"init.mp4?token=$token\"\n#EXTINF:4.0,\nseg_00000.m4s?token=$token\n")
+    assert signed.ends_with("#EXT-X-MAP:URI=\"init.mp4?token=$token\"\n#EXTINF:4.0,\nseg_000000.m4s?token=$token\n")
 }
 
 /// Asks for a session's playlist until it is there or `ffmpeg` gave up. Gives up after ten seconds.
@@ -875,7 +1167,7 @@ test "a list of other files that calls itself a film isn't followed" {
         for (name, expected) in [("other.mkv", "ready"), ("fake.mkv", "failed")] {
             let id = hls.start(temp.path(), FFMPEG, .File(temp.join(name)?), .Flat)?
             assert outcome_of(hls, id) == expected
-            assert std.sys.Fs.exists(temp.join("hls/$id/seg_00000.m4s")?)? == (expected == "ready")
+            assert std.sys.Fs.exists(temp.join("hls/$id/seg_000000.m4s")?)? == (expected == "ready")
             assert hls.stop(id)
         }
     }
@@ -930,7 +1222,7 @@ priv fn fill_up(dir: str, state: State) needs { Services } fails { http.RouteCon
             let ids: Vec<str> = []
             for _i in 0..keeno.brain.hls.MAX_SESSIONS { ids.push(post(server, "/api/v1/hls/start", "{\"media_id\":\"heat\"}").json<HlsReply>()?.session_id.clone()) }
             assert is_error(post(server, "/api/v1/hls/start", "{\"media_id\":\"heat\"}"), 503)
-            assert !playlist_of(server, "/api/v1/hls/${ids[0]}/index.m3u8")?.contains("#EXT-X-ENDLIST")
+            assert playlist_of(server, "/api/v1/hls/${ids[0]}/index.m3u8")?.contains("#EXT-X-ENDLIST")
             let pids = state.hls.pids()
             assert pids.len() == 4 && pids.all({ pid => is_there(pid) })
 
@@ -1088,13 +1380,14 @@ priv fn watch_long(port: u16, dir: str) -> str needs { std.sys.Clock, std.sys.Fs
     let made = ask(port, "POST", "/api/v1/hls/start", "{\"media_id\":\"heat\"}")
     let id = quoted_after(made, "\"session_id\":\"")
     if id.is_empty() { return "no session: $made" }
-    if !ask_until(port, "/api/v1/hls/$id/index.m3u8", "seg_00000.m4s", true) { return "no playlist" }
+    if !ask_until(port, "/api/v1/hls/$id/index.m3u8", "seg_000000.m4s", true) { return "no playlist" }
+    if bytes_from(port, "/api/v1/hls/$id/seg_000001.m4s").is_empty() { return "no segment" }
     // What is in it, and then one box that says to be as long.
     let large = std.bytes.of_str("\u{0}\u{0}\u{0}\u{c}moof1234\u{1}1-\u{0}mdat")
     large.append_move(Vec.filled(19_999_992, 65))
-    let written = try std.sys.Fs.write(std.path.join(dir, "hls/$id/seg_99999.m4s"), large)
+    let written = try std.sys.Fs.write(std.path.join(dir, "hls/$id/seg_000001.m4s"), large)
     if written is .Err(_) { return "can't write" }
-    let part = ask(port, "GET", "/api/v1/hls/$id/seg_99999.m4s", "")
+    let part = ask(port, "GET", "/api/v1/hls/$id/seg_000001.m4s", "")
     if !part.starts_with("HTTP/1.1 200") || part.len() < 20_000_000 { return "the segment is cut: ${part.len()} bytes" }
     "ok"
 }
@@ -1145,7 +1438,7 @@ priv layer DeadDrive: std.sys.Fs needs { std.sys.Clock, std.sys.Fs } {
 /// Watches a film on a phone and plays it on a Mac until the drive hangs, then has this process quit.
 priv fn quit_while_it_hangs(port: u16) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Process } {
     let id = quoted_after(ask(port, "POST", "/api/v1/hls/start", "{\"media_id\":\"heat\"}"), "\"session_id\":\"")
-    if !ask_until(port, "/api/v1/hls/$id/index.m3u8", "seg_00000.m4s", true) { std.os.exit(3) }
+    if !ask_until(port, "/api/v1/hls/$id/index.m3u8", "seg_000000.m4s", true) { std.os.exit(3) }
     let path = quoted_after(ask(port, "POST", "/api/v1/streams/resolve", "{\"media_id\":\"heat\"}"), "\"play_path\":\"")
     let seen = std.bytes.Bytes.new()
     try {

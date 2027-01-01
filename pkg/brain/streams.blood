@@ -93,6 +93,8 @@ priv struct StreamView {
     /// The same for every episode of one release, if the addon says so. Send it along when asking for the
     /// next episode.
     binge_group: Option<str>
+    /// Whether `size_bytes` is that of several episodes together, and so says nothing about this one.
+    size_from_pack: bool = false
 }
 
 @derive(std.Json)
@@ -157,12 +159,12 @@ priv fn resolve_streams(config: Config, state: State, mut store: keeno.store.Sto
         drop_warm(state.warmer, { e => e.key == key })
     }
     let Found { result, title, files, problems } = find_streams(config, state, mut store, body, wanted)?
-    remember_offers(config, state, title, result.streams, edits, std.sys.Clock.now())
+    let offers = remember_offers(config, state, title, result.streams, edits, std.sys.Clock.now())
     for e in result.source_errors {
         problems.push(SourceProblem { source_id: e.addon_id.clone(), reason: source_failure(e.failure) })
     }
     let caps = client_caps(body.client_caps, wanted.language)
-    http.Response.json(200, ResolveReply { streams: [stream_view(config, title, s, files, caps) for s in result.streams], source_errors: problems })
+    http.Response.json(200, ResolveReply { streams: [stream_view(config, title, s, files, caps) for s in offers], source_errors: problems })
 }
 
 priv fn client_caps(c: CapsBody, language: keeno.core.models.Language) -> keeno.core.models.ClientCaps {
@@ -192,6 +194,7 @@ priv fn find_streams(config: Config, state: State, mut store: keeno.store.Store,
     keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
 } fails { keeno.store.Error } {
     let era = list_era(state.warmer)
+    let edits = state.source_changes.load(.Acquire)
     let title = title_wanted(mut store, body, wanted)?
     let files = playable_files(mut store, body, wanted, title.episode_id)?
     let sources = stream_sources(mut store)?
@@ -218,6 +221,7 @@ priv fn find_streams(config: Config, state: State, mut store: keeno.store.Store,
     } else {
         state.races.race_sources(sources.addons, sources.torbox, local, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, caps, era, runtime_min, body.patient)
     }
+    note_health(state, sources, result, edits)
     // What a source said a moment ago still stands if it doesn't answer now.
     if !body.fast && !result.source_errors.is_empty() && find_warm(state.warmer, quick_key, now) is .Some(w) {
         let missed = [s.clone() for s in w.streams if result.source_errors.any({ e => e.addon_id == s.addon_id }) && !result.streams.any({ r => r.addon_id == s.addon_id })]
@@ -537,6 +541,7 @@ priv fn stream_view(config: Config, title: TitleRef, s: keeno.net.stremio.Resolv
         has_embedded_subs: c.has_embedded_subs
         is_direct_play: c.is_direct_play
         binge_group: s.binge_group.clone()
+        size_from_pack: s.size_from_pack
     }
 }
 

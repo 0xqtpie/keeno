@@ -1,0 +1,244 @@
+/// What a household watched, told late, by hand and together; the tracks it wants; and a channel looked at before it
+/// plays.
+namespace keeno.brain.api
+
+/// `seed_couple`, with Together's second and third episode of Seinfeld still ahead.
+priv fn couple(dir: str) needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+    seed_couple(dir)?
+    let store = keeno.store.Store.open(keeno.store.db_path(dir))?
+    defer keeno.store.Store.close(move store)
+    store.upsert_media(keeno.store.MediaItem { kind: .Series, imdb_id: .Some("tt0098904"), ..film("seinfeld", "Seinfeld") })?
+}
+
+/// A progress report, answered.
+priv fn told(server: http.TestServer, who: str, what: str, at: i64, position: i64, more: str = "") -> ProgressReply needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    post(server, "/api/v1/watch/progress", "{\"profile_id\":\"$who\",$what,\"position_sec\":$position,\"duration_sec\":1000,\"watched_at\":$at$more}").json<ProgressReply>()?
+}
+
+priv fn seen_by(server: http.TestServer, who: str, id: str) -> Dossier needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    server.get("/api/v1/media/$id?profile_id=$who").json<Dossier>()?
+}
+
+priv fn watching(server: http.TestServer, who: str) -> Vec<Card> needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    shelf_of(server.get("/api/v1/home?profile_id=$who").json<HomeView>()?, "continue_watching")
+}
+
+test "a report that arrives late never takes anybody back, whoever sent it" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m11")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        couple(temp.path())?
+        assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let heat = "\"media_id\":\"heat\""
+                assert told(server, "ada", heat, 5_000, 600, ",\"reporter\":\"mac-1\",\"seq\":7")?.applied && events().len() == 1
+                // The phone was asleep, and only now gets rid of what it had.
+                let late = told(server, "ada", heat, 4_000, 100, ",\"reporter\":\"phone-a\",\"seq\":90")?
+                assert !late.applied && late.progress.position_sec == 600 && late.progress.reporter == "mac-1"
+                // Sent again, or overtaken, by the same Mac. Its clock counts for nothing.
+                for seq in [7u64, 6] { assert !told(server, "ada", heat, 9_000, 50, ",\"reporter\":\"mac-1\",\"seq\":$seq")?.applied }
+                assert events().is_empty() && seen_by(server, "ada", "heat")?.media.progress is .Some(p) && p.position_sec == 600
+                let next = told(server, "ada", heat, 6_000, 700, ",\"reporter\":\"phone-a\",\"seq\":91,\"device_id\":\"phone-a\"")?
+                assert next.applied && next.progress.position_sec == 700 && next.progress.episode_code is .None
+            }
+        }
+    }
+}
+
+test "what Together watched to the end, both have watched, once" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m11")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        couple(temp.path())?
+        assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let first = "\"media_id\":\"seinfeld\",\"episode_id\":\"sf-1\""
+                assert told(server, "us", first, 1_000, 500, ",\"reporter\":\"mac-1\",\"seq\":1")?.applied
+                assert seen_by(server, "ada", "seinfeld")?.watched_episode_ids.is_empty() && events().len() == 1
+
+                let done = told(server, "us", first, 2_000, 950, ",\"reporter\":\"mac-1\",\"seq\":2")?
+                assert done.applied && done.progress.completed && done.progress.episode_code == .Some("S04E01") && done.progress.episode_title == .Some("Episode 1")
+                let heard = events()
+                assert heard.len() == 3 && heard[0].contains("\"us\"") && heard[1].contains("\"ada\"") && heard[2].contains("\"bob\"")
+                // No phone may take the other two for what the Mac plays.
+                assert heard[1].contains("\"reporter\":\"phone-") && heard[2].contains("\"reporter\":\"phone-")
+                // The credits run on.
+                assert told(server, "us", first, 3_000, 990, ",\"reporter\":\"mac-1\",\"seq\":3")?.applied && events().len() == 1
+                for who in ["us", "ada", "bob"] {
+                    let d = seen_by(server, who, "seinfeld")?
+                    assert d.watched_episode_ids == ["sf-1"] && d.next_up_episode_id == .Some("sf-2")
+                    assert d.episodes[0].progress is .Some(p) && p.play_count == 1 && p.episode_code == .Some("S04E01")
+                }
+
+                // One alone is nobody else's business.
+                assert told(server, "ada", "\"media_id\":\"seinfeld\",\"episode_id\":\"sf-2\"", 4_000, 1_000)?.applied
+                assert seen_by(server, "bob", "seinfeld")?.watched_episode_ids == ["sf-1"] && seen_by(server, "us", "seinfeld")?.watched_episode_ids == ["sf-1"]
+
+                // Ada is ahead, and is told where the two of them are.
+                let ada = watching(server, "ada")?
+                assert ada.len() == 1 && ada[0].together_note == .Some("Together is at S04E02")
+                assert ada[0].progress is .Some(p) && p.episode_id == .Some("sf-3") && p.episode_code == .Some("S04E03") && p.episode_title == .Some("Episode 3")
+                let dossier = seen_by(server, "ada", "seinfeld")?
+                assert dossier.together_note == .Some("Together is at S04E02") && dossier.media.together_note == dossier.together_note
+                assert watching(server, "us")?[0].together_note is .None && seen_by(server, "us", "seinfeld")?.together_note is .None
+
+                // Films have no episodes to name.
+                assert told(server, "us", "\"media_id\":\"ran\"", 5_000, 600)?.applied && seen_by(server, "bob", "ran")?.together_note == .Some("Together is 10 min in")
+                assert told(server, "us", "\"media_id\":\"ran\"", 6_000, 1_000)?.applied && seen_by(server, "bob", "ran")?.together_note == .Some("Watched Together")
+                let found = server.get("/api/v1/discover?profile_id=bob").json<DiscoverReply>()?
+                assert found.items.any({ c => c.id == "ran" && c.together_note == .Some("Watched Together") }) && found.items.any({ c => c.id == "mood" && c.together_note is .None })
+            }
+        }
+    }
+}
+
+test "titles are marked as watched by hand, one or many, and not watched again" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m11")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        couple(temp.path())?
+        assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let mark = "/api/v1/watch/mark"
+                assert post(server, mark, "{\"profile_id\":\"ada\",\"media_id\":\"heat\",\"completed\":true}").json<MarkReply>()?.updated == 1
+                assert seen_by(server, "ada", "heat")?.media.progress is .Some(p) && p.completed && p.play_count == 1
+                let heard = events()
+                assert heard.len() == 1 && heard[0].starts_with("watch_progress {\"profile_id\":\"ada\",\"media_id\":\"heat\",\"episode_id\":null") && heard[0].contains("\"completed\":true")
+                assert heard[0].contains("\"reporter\":\"phone-")
+                // A report from before that is still on its way changes nothing.
+                assert !told(server, "ada", "\"media_id\":\"heat\"", 5_000, 10)?.applied
+
+                // Cinemeta's names for episodes do as well, and each counts once.
+                let season = "{\"profile_id\":\"us\",\"media_id\":\"imdb:tt0098904\",\"episode_ids\":[\"sf-1\",\"imdb:tt0098904:s4e1\",\"imdb:tt0098904:s4e2\"],\"completed\":true}"
+                assert post(server, mark, season).json<MarkReply>()?.updated == 2
+                // Us, Ada and Bob.
+                assert events().len() == 3
+                for who in ["us", "ada", "bob"] { assert seen_by(server, who, "seinfeld")?.watched_episode_ids == ["sf-1", "sf-2"] }
+                // Taking it back is for one alone.
+                assert post(server, mark, "{\"profile_id\":\"us\",\"media_id\":\"seinfeld\",\"episode_id\":\"sf-2\",\"completed\":false}").json<MarkReply>()?.updated == 1
+                assert events().len() == 1 && seen_by(server, "us", "seinfeld")?.watched_episode_ids == ["sf-1"] && seen_by(server, "bob", "seinfeld")?.watched_episode_ids == ["sf-1", "sf-2"]
+
+                for wrong in [
+                    "{\"profile_id\":\"nobody\",\"media_id\":\"heat\",\"completed\":true}", "{\"profile_id\":\"ada\",\"media_id\":\"nothing\",\"completed\":true}"
+                    "{\"profile_id\":\"ada\",\"media_id\":\"seinfeld\",\"completed\":true}", "{\"profile_id\":\"ada\",\"media_id\":\"heat\",\"episode_id\":\"sf-1\",\"completed\":true}"
+                    "{\"profile_id\":\"ada\",\"media_id\":\"seinfeld\",\"episode_ids\":[\"sf-3\",\"sf-9\"],\"completed\":true}", "{\"profile_id\":\"ada\",\"media_id\":\"seinfeld\",\"episode_id\":\"\",\"completed\":true}"
+                    "{\"profile_id\":\"ada\",\"media_id\":\"seinfeld\",\"episode_id\":\"imdb:tt0113277:s4e1\",\"completed\":true}", "{\"profile_id\":\"ada\",\"media_id\":\"seinfeld\",\"episode_id\":\"x:s99999999999999999999e1\",\"completed\":true}"
+                    "{\"profile_id\":\"ada\",\"media_id\":\"heat\"}", "{\"profile_id\":\"ada\",\"media_id\":\"heat\",\"completed\":true,\"more\":1}"
+                ] { assert is_error(post(server, mark, wrong), 400) }
+                assert events().is_empty() && seen_by(server, "ada", "seinfeld")?.watched_episode_ids == ["sf-1", "sf-2"]
+            }
+        }
+    }
+}
+
+test "a title leaves Continue Watching until it is played again" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m11")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        couple(temp.path())?
+        assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let dismiss = "/api/v1/watch/dismiss"
+                let _ = told(server, "ada", "\"media_id\":\"heat\"", 1_000, 300)?
+                let _ = told(server, "ada", "\"media_id\":\"seinfeld\",\"episode_id\":\"sf-1\"", 2_000, 1_000)?
+                let _ = events()
+                assert ids_of(watching(server, "ada")?) == ["seinfeld", "heat"]
+                assert post(server, dismiss, "{\"profile_id\":\"ada\",\"media_id\":\"heat\"}").json<DismissReply>()?.ok
+                let heard = events()
+                assert heard.len() == 1 && heard[0].contains("\"position_sec\":300") && heard[0].contains("\"reporter\":\"phone-")
+                // The episode it offers was never begun.
+                assert post(server, dismiss, "{\"profile_id\":\"ada\",\"media_id\":\"seinfeld\",\"episode_id\":\"sf-2\"}").json<DismissReply>()?.ok && events().len() == 1
+                assert watching(server, "ada")?.is_empty()
+                assert seen_by(server, "ada", "heat")?.media.progress is .Some(p) && p.position_sec == 300
+                assert post(server, "/api/v1/watch/progress", "{\"profile_id\":\"ada\",\"media_id\":\"heat\",\"position_sec\":320,\"duration_sec\":1000}").status == 200
+                assert ids_of(watching(server, "ada")?) == ["heat"]
+                for wrong in [
+                    "{\"profile_id\":\"nobody\",\"media_id\":\"heat\"}", "{\"profile_id\":\"ada\",\"media_id\":\"nothing\"}", "{\"profile_id\":\"ada\",\"media_id\":\"heat\",\"episode_id\":\"sf-1\"}"
+                    "{\"profile_id\":\"ada\",\"media_id\":\"seinfeld\",\"episode_id\":\"sf-9\"}", "{\"media_id\":\"heat\"}"
+                ] { assert is_error(post(server, dismiss, wrong), 400) }
+            }
+        }
+    }
+}
+
+test "a profile keeps the tracks it chose, for a series and in general" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m11")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        couple(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let prefs = "/api/v1/profiles/ada/track-prefs"
+                assert server.get(prefs).body_text()? == "{\"prefs\":[]}"
+                let general = post(server, prefs, "{}").json<TrackPrefView>()?
+                assert general.series_id == "" && general.audio_lang == "" && !general.sub_off && general.sub_scale == 1.0 && general.updated_at > 0
+                let chosen = "{\"series_id\":\"imdb:tt0098904\",\"audio_lang\":\"ja\",\"sub_lang\":\"pt-BR\",\"sub_off\":true,\"sub_sdh\":true,\"sub_forced\":true,\"sub_scale\":1.25}"
+                let seinfeld = post(server, prefs, chosen).json<TrackPrefView>()?
+                assert seinfeld.series_id == "seinfeld" && seinfeld.audio_lang == "ja" && seinfeld.sub_lang == "pt-BR" && seinfeld.sub_off && seinfeld.sub_sdh && seinfeld.sub_forced && seinfeld.sub_scale == 1.25
+                // The next one takes its place as a whole.
+                assert post(server, prefs, "{\"series_id\":\"seinfeld\",\"audio_lang\":\"en\",\"sub_scale\":2.5}").status == 200
+                let kept = server.get(prefs).json<TrackPrefList>()?.prefs
+                assert kept.len() == 2 && kept.find({ p => p.series_id == "seinfeld" }) is .Some(p) && p.audio_lang == "en" && p.sub_lang == "" && !p.sub_off && p.sub_scale == 2.5
+                assert server.get("/api/v1/profiles/bob/track-prefs").json<TrackPrefList>()?.prefs.is_empty()
+                for wrong in [
+                    "{\"sub_scale\":0.4}", "{\"sub_scale\":2.6}", "{\"sub_scale\":1e999}", "{\"sub_scale\":-1}", "{\"sub_scale\":null}", "{\"series_id\":\"nothing\"}"
+                    "{\"audio_lang\":\"a b\"}", "{\"sub_lang\":\"${"x".repeat(17)}\"}", "{\"size\":1}"
+                ] { assert is_error(post(server, prefs, wrong), 400) }
+                assert is_error(server.get("/api/v1/profiles/nobody/track-prefs"), 404) && is_error(post(server, "/api/v1/profiles/nobody/track-prefs", "{}"), 404)
+            }
+        }
+    }
+}
+
+test "a look at a channel plays nothing, and shows what Play then plays" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m11")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_channel(temp.path())?
+        let diner = keeno.store.Channel {
+            id: "diner", profile_id: "ada", name: "Diner", shows_json: "[{\"series_id\":\"seinfeld\",\"weight\":1}]", season_filters_json: "[]", audio_preset: .Flat, sleep_min: .None, created_at: 1
+        }
+        {
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            store.upsert_media(keeno.store.MediaItem { kind: .Series, ..film("empty", "Empty") })?
+            store.upsert_channel(diner)?
+            store.upsert_channel(keeno.store.Channel { id: "bare", shows_json: "[{\"series_id\":\"empty\",\"weight\":1}]", ..diner.clone() })?
+        }
+        assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let (preview, next) = ("/api/v1/channels/diner/preview", "/api/v1/channels/diner/next")
+                for _ in 0..3 {
+                    let peek = server.get(preview).json<NextReply>()?
+                    assert peek.channel_id == "diner" && peek.upcoming.len() == 2
+                    for _ in 0..3 { assert server.get(preview).body_text()? == std.json.encode(peek) }
+                    assert server.get("$preview?count=1").json<NextReply>()?.upcoming.is_empty()
+                    assert events().is_empty()
+                    let played = post(server, next, "{\"count\":3}").json<NextReply>()?
+                    assert played.next.episode_id == peek.next.episode_id && [p.episode_id.clone() for p in played.upcoming] == [p.episode_id.clone() for p in peek.upcoming]
+                    assert events().len() == 1
+                }
+                for wrong in ["0", "21", "-1", "x"] { assert is_error(server.get("$preview?count=$wrong"), 400) }
+                assert server.get("$preview?count=20").json<NextReply>()?.upcoming.len() == 19
+                assert is_error(server.get("/api/v1/channels/nothing/preview"), 404)
+                // Its series has no episodes yet.
+                assert is_error(server.get("/api/v1/channels/bare/preview"), 422)
+            }
+        }
+        // However often somebody looked.
+        let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+        defer keeno.store.Store.close(move store)
+        assert store.count_channel_plays("diner")? == 3
+    }
+}

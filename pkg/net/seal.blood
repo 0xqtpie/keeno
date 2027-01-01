@@ -1,0 +1,147 @@
+/// Seals a secret, such as an addon's address, for the way from a paired Mac to the brain. At home they talk
+/// plain `http://`, where anybody on the network can read along, the device's token included.
+///
+/// The brain makes one [[SealKeypair]], keeps the private key to itself and gives the public key away. Whoever
+/// has the public key can seal, and only the brain can open. Somebody who only listens learns nothing but the
+/// length. What this doesn't do:
+///
+/// - Say who sealed something. That is for the device's token to say, and anybody who listens can take that.
+/// - Tell a wrong public key. Somebody who can change what is sent could hand out their own, so a Mac has to
+///   remember the one it got when it was paired, and never take another without asking.
+/// - Notice that something is sent a second time, so what it asks for must be harmless to repeat.
+/// - Protect what was recorded before, should the brain's private key ever get out.
+///
+/// Uses X25519 (RFC 7748), HKDF-SHA-256 (RFC 5869) and ChaCha20-Poly1305 (RFC 8439) from `std.crypto`, which is
+/// unaudited. The tests compare it with OpenSSL.
+namespace keeno.net.seal
+
+/// Why a text wasn't opened. Says nothing about what is in it.
+@derive(Copy, std.Eq, std.Show)
+pub enum Error {
+    /// Not a text that [[seal_box]] makes, or not a key.
+    InvalidFormat
+    /// Sealed for another key or for another purpose, or changed on the way.
+    AuthFailed
+}
+
+/// Both keys are 32 bytes in unpadded base64url. Both are "" if the system had no random bytes.
+@derive(std.Show)
+pub struct SealKeypair {
+    /// Never leaves the brain, and never prints.
+    pub private_key: std.Redacted<str>
+    pub public_key: str
+}
+
+priv const VERSION: str = "v2"
+/// Keeps this key apart from any other that is ever made from the same secret.
+priv const KEY_PURPOSE: str = "keeno-lan-box-v2"
+priv const KEY_LEN: u64 = 32
+priv const NONCE_LEN: u64 = 12
+priv const TAG_LEN: u64 = 16
+
+/// A fresh pair of keys. Check that they aren't "" before keeping them.
+pub fn generate_keypair() -> SealKeypair needs { std.sys.Random } {
+    let private: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut private)
+    if !fill_random(mut private) { return SealKeypair { private_key: std.Redacted.new(""), public_key: "" } }
+    SealKeypair { private_key: std.Redacted.new(encode(private)), public_key: encode(std.crypto.x25519_public(private)) }
+}
+
+/// The public key that belongs to a private one from [[generate_keypair]].
+pub fn public_key_of(private_key: str) -> str fails { Error } {
+    let private: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut private)
+    decode_exact(private_key, mut private)?
+    encode(std.crypto.x25519_public(private))
+}
+
+/// `plaintext` for the eyes of whoever has the private key to `recipient_public_key`, as
+/// `v2:<throwaway public key>:<nonce>:<ciphertext and tag>` in unpadded base64url. [[open_box]] wants the same
+/// `aad`, which says what it is for, such as `POST /api/v1/sources`. Every call gives another text, and not even
+/// its sender can open it again.
+///
+/// "" if it can't be sealed: the key isn't one, or is one of the few that anybody could open, or the system has
+/// no random bytes. Don't send the secret in another way then. "" itself never opens.
+pub fn seal_box(recipient_public_key: str, aad: str, plaintext: str) -> str needs { std.sys.Random } {
+    let recipient: [u8; 32] = [0; 32]
+    decode_exact(recipient_public_key, mut recipient) catch { Error.InvalidFormat | Error.AuthFailed => return "" }
+    let private: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut private)
+    let nonce: [u8; 12] = [0; 12]
+    if !fill_random(mut private) || !fill_random(mut nonce) { return "" }
+
+    let sender = std.crypto.x25519_public(private)
+    let key: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut key)
+    if !agree(private, recipient, sender, recipient, mut key) { return "" }
+    let sealed = std.bytes.Bytes.with_capacity(plaintext.len() + TAG_LEN)
+    std.crypto.chacha20_poly1305_seal(key, nonce, std.bytes.of_str(aad), std.bytes.of_str(plaintext), mut sealed) catch {
+        std.crypto.AeadSealError.InputTooLong => return ""
+    }
+    "$VERSION:${encode(sender)}:${encode(nonce)}:${encode(sealed.view_of())}"
+}
+
+/// What [[seal_box]] sealed for this key with the same `aad`. Any other text fails, whatever is in it.
+pub fn open_box(recipient_private_key: str, aad: str, sealed: str) -> str fails { Error } {
+    let parts = sealed.split(":")
+    if parts.len() != 4 || parts.get_cloned(0) != .Some(VERSION) { fail .InvalidFormat }
+    let sender: [u8; 32] = [0; 32]
+    decode_exact(parts.get_cloned(1) ?? "", mut sender)?
+    let nonce: [u8; 12] = [0; 12]
+    decode_exact(parts.get_cloned(2) ?? "", mut nonce)?
+    let body = decode(parts.get_cloned(3) ?? "")?
+    if body.len() < TAG_LEN { fail .InvalidFormat }
+
+    let private: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut private)
+    decode_exact(recipient_private_key, mut private)?
+    let key: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut key)
+    if !agree(private, sender, sender, std.crypto.x25519_public(private), mut key) { fail .AuthFailed }
+    let plain = std.bytes.Bytes.with_capacity(body.len() - TAG_LEN)
+    std.crypto.chacha20_poly1305_open(key, nonce, std.bytes.of_str(aad), body, mut plain) catch {
+        std.crypto.AeadOpenError.BadTag => fail .AuthFailed
+        std.crypto.AeadOpenError.InputTooLong => fail .InvalidFormat
+    }
+    plain.to_str() catch { std.Malformed { .. } => fail .InvalidFormat }
+}
+
+/// Writes the key that both sides come to. It depends on both public keys, so that neither can be swapped for
+/// another name of the same one. False for a `peer` of small order, with which everybody comes to the same.
+priv fn agree(private: [u8; 32], peer: [u8; 32], sender: [u8; 32], recipient: [u8; 32], mut key: [u8]) -> bool {
+    let shared: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut shared)
+    std.crypto.x25519_shared_into(private, peer, mut shared) catch { std.crypto.X25519Error.LowOrderPoint => return false }
+    let both = std.bytes.Bytes.with_capacity(2 * KEY_LEN)
+    both.push_bytes(sender)
+    both.push_bytes(recipient)
+    let secret: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut secret)
+    std.crypto.hkdf_sha256_extract_into(both.view_of(), shared, mut secret)
+    std.crypto.hkdf_sha256_expand_into(secret, std.bytes.of_str(KEY_PURPOSE), mut key) catch { std.crypto.HkdfError.OutputTooLong => return false }
+    true
+}
+
+/// False if the system can't give as many random bytes as `out` holds.
+priv fn fill_random(mut out: [u8]) -> bool needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(out.len()) catch { std.os.Errno { .. } => return false }
+    defer bytes.zeroize()
+    if bytes.len() != out.len() { return false }
+    let _ = std.slice.copy_bytes(mut out, bytes)
+    true
+}
+
+priv fn encode(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+/// Strict, so that no two texts stand for the same bytes.
+priv fn decode(text: str) -> Vec<u8> fails { Error } {
+    std.enc.base64_decode_vec_with(std.bytes.of_str(text), .UrlNoPad, .Strict) catch { std.Malformed { .. } => fail .InvalidFormat }
+}
+
+/// [[decode]] into `out`, which has to be filled exactly.
+priv fn decode_exact(text: str, mut out: [u8]) fails { Error } {
+    let bytes = decode(text)?
+    defer bytes.zeroize()
+    if bytes.len() != out.len() { fail .InvalidFormat }
+    let _ = std.slice.copy_bytes(mut out, bytes)
+}

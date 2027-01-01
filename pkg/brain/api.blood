@@ -33,6 +33,8 @@ pub struct Config {
     pub trusts_this_machine: bool = true
     /// The commit this was built from, for telling two builds apart.
     pub build_commit: str = "unknown"
+    /// The address it listens on, as `--host` names it. Decides what other machines at home are told: see [[lan_host]].
+    pub bind_host: str = "127.0.0.1"
 }
 
 /// What requests running at the same time share. Make one for the whole daemon. Not marked `linear`,
@@ -65,6 +67,12 @@ pub struct State {
     priv catalog: Catalog
     /// Paired devices, and those that ask to be.
     pub pairing: keeno.brain.pairing.Desk
+    /// The Macs that listen for orders.
+    pub players: keeno.brain.players.Players
+    /// The key that opens sealed requests, once it was needed.
+    priv seal_key: std.sync.Mutex<Option<std.Redacted<str>>>
+    /// What each source last said when it was asked for streams, by its id.
+    priv source_health: std.sync.Mutex<Map<str, SourceHealthView>>
 }
 
 pub fn State.new() -> State {
@@ -74,13 +82,14 @@ pub fn State.new() -> State {
         matches: keeno.brain.matchmaker.MatchHub.new(), hls: keeno.brain.hls.HlsManager.new()
         offers: std.sync.Mutex.new<Vec<Offer>>([]), playlists: std.sync.Mutex.new<Vec<Playlist>>([])
         warmer: Warmer.new(), copier: keeno.brain.ssd_cache.Copier.new(), readers: keeno.brain.media.Readers.new()
-        catalog: Catalog.new(), pairing: keeno.brain.pairing.Desk.new()
+        catalog: Catalog.new(), pairing: keeno.brain.pairing.Desk.new(), players: keeno.brain.players.Players.new()
+        seal_key: std.sync.Mutex.new<Option<std.Redacted<str>>>(.None), source_health: std.sync.Mutex.new<Map<str, SourceHealthView>>([])
     }
 }
 
 /// Also ends every film being watched on a phone.
 pub fn State.close(move state: State) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
-    let State { syncing: _, advancing, races, source_changes: _, matches, hls, offers, playlists, warmer, copier, readers, catalog, pairing } = move state
+    let State { syncing: _, advancing, races, source_changes: _, matches, hls, offers, playlists, warmer, copier, readers, catalog, pairing, players, seal_key, source_health } = move state
     hls.close()
     readers.close()
     copier.close()
@@ -88,6 +97,9 @@ pub fn State.close(move state: State) needs { std.sys.Fs, std.sys.Net, std.sys.P
     matches.close()
     catalog.close()
     pairing.close()
+    players.close()
+    let _ = std.sync.Mutex.into_inner(move seal_key)
+    let _ = std.sync.Mutex.into_inner(move source_health)
     std.sync.Mutex.into_inner(move offers)
     std.sync.Mutex.into_inner(move playlists)
     std.sync.Mutex.into_inner(move advancing)
@@ -126,13 +138,15 @@ pub enum Route {
     ListLiveChannels, Throw, CreateRoom, GetRoom, Swipe, MatchSocket, StartHls, HlsFile, StopHls, Pwa
     PlayStream, PrewarmStreams, ListCache, AddToCache, DeleteCached, DeleteChannel, Library, Search, Discover, Skips
     AskToPair, PairStatus, ApproveDevice, DenyDevice, ListDevices, RevokeDevice, GetSettings, SaveSettings, MeasureAspect
+    MarkWatched, DismissTitle, ListTrackPrefs, SaveTrackPref, PreviewChannel, MatchGenres
 }
 
 /// Whether a route only looks things up, so that it can do without the slower open that writing needs.
-/// SQLite refuses a write from any of these. `Media`, `Throw` and `Skips` write through a store of their own.
+/// SQLite refuses a write from any of these. `Health`, `Media`, `Throw` and `Skips` write through a store of their own.
 priv fn Route.only_reads(route: Route) -> bool {
     route is .Health | .ListProfiles | .Home | .Search | .Discover | .Media | .Library | .ListChannels | .ListSources | .ListCache
         | .ListLiveChannels | .PrewarmStreams | .Throw | .CreateRoom | .Skips | .ListDevices | .GetSettings
+        | .ListTrackPrefs | .PreviewChannel | .MatchGenres
 }
 
 /// Every route with its method and path. A route's id is its position here.
@@ -143,6 +157,8 @@ pub fn routes() -> Vec<(http.Method, str, Route)> {
         (.Post, "/api/v1/profiles", .CreateProfile)
         (.Patch, "/api/v1/profiles/{id}", .UpdateProfile)
         (.Post, "/api/v1/profiles/{id}/members", .AddMember)
+        (.Get, "/api/v1/profiles/{id}/track-prefs", .ListTrackPrefs)
+        (.Post, "/api/v1/profiles/{id}/track-prefs", .SaveTrackPref)
         (.Get, "/api/v1/home", .Home)
         (.Get, "/api/v1/search", .Search)
         (.Get, "/api/v1/discover", .Discover)
@@ -158,25 +174,32 @@ pub fn routes() -> Vec<(http.Method, str, Route)> {
         (.Post, "/api/v1/cache/{id}/delete", .DeleteCached)
         (.Get, "/api/v1/library", .Library)
         (.Post, "/api/v1/watch/progress", .WatchProgress)
+        (.Post, "/api/v1/watch/mark", .MarkWatched)
+        (.Post, "/api/v1/watch/dismiss", .DismissTitle)
         (.Get, "/api/v1/channels", .ListChannels)
         (.Post, "/api/v1/channels", .CreateChannel)
         (.Post, "/api/v1/channels/{id}/next", .NextEpisode)
+        (.Get, "/api/v1/channels/{id}/preview", .PreviewChannel)
         (.Delete, "/api/v1/channels/{id}", .DeleteChannel)
         (.Post, "/api/v1/channels/{id}/delete", .DeleteChannel)
         (.Get, "/api/v1/sources", .ListSources)
         (.Post, "/api/v1/sources", .SaveSource)
         (.Post, "/api/v1/sources/sync", .SyncSources)
         (.Post, "/api/v1/sources/import", .ImportSources)
+        (.Patch, "/api/v1/sources/{id}", .SaveSource)
+        (.Post, "/api/v1/sources/{id}/update", .SaveSource)
         (.Delete, "/api/v1/sources/{id}", .DeleteSource)
         (.Post, "/api/v1/sources/{id}/delete", .DeleteSource)
         (.Get, "/api/v1/settings", .GetSettings)
         (.Put, "/api/v1/settings", .SaveSettings)
         (.Post, "/api/v1/settings", .SaveSettings)
+        (.Patch, "/api/v1/settings", .SaveSettings)
         (.Get, "/api/v1/art/{media_id}/{variant}", .Art)
         (.Get, "/api/v1/events", .Events)
         (.Get, "/api/v1/live/channels", .ListLiveChannels)
         (.Post, "/api/v1/remote/throw", .Throw)
         (.Post, "/api/v1/match/rooms", .CreateRoom)
+        (.Get, "/api/v1/match/genres", .MatchGenres)
         (.Get, "/api/v1/match/{room_id}", .GetRoom)
         (.Post, "/api/v1/match/{room_id}/swipe", .Swipe)
         (.Get, "/api/v1/match/{room_id}/ws", .MatchSocket)
@@ -236,7 +259,7 @@ priv fn answer(config: Config, state: State, route: Route, req: http.Request) ->
     defer keeno.store.Store.close(move store)
     try {
         match route {
-            .Health => get_health(config, mut store)?
+            .Health => get_health(config, state, mut store)?
             .ListProfiles => list_profiles(mut store)?
             .CreateProfile => create_profile(mut store, req)?
             .UpdateProfile => update_profile(mut store, req)?
@@ -253,21 +276,27 @@ priv fn answer(config: Config, state: State, route: Route, req: http.Request) ->
             .DeleteCached => delete_cached(config, state, mut store, req)?
             .Library => get_library(config, mut store, req)?
             .DeleteChannel => delete_channel(mut store, req)?
-            .WatchProgress => save_progress(mut store, req)?
+            .WatchProgress => save_progress(state, mut store, req)?
+            .MarkWatched => mark_watched(config, state, mut store, req)?
+            .DismissTitle => dismiss_title(mut store, req)?
+            .ListTrackPrefs => list_track_prefs(mut store, req)?
+            .SaveTrackPref => save_track_pref(mut store, req)?
             .ListChannels => list_channels(mut store, req)?
             .CreateChannel => save_channel(config, state, mut store, req)?
             .NextEpisode => next_episode(state, mut store, req)?
-            .ListSources => list_sources(mut store)?
-            .SaveSource => save_source(state, mut store, req)?
+            .PreviewChannel => preview_channel(mut store, req)?
+            .ListSources => list_sources(state, mut store)?
+            .SaveSource => save_source(config, state, mut store, req)?
             .DeleteSource => delete_source(state, mut store, req)?
-            .ImportSources => import_sources(state, mut store, req)?
+            .ImportSources => import_sources(config, state, mut store, req)?
             .SyncSources => sync_sources(config, state, mut store, req)?
             .GetSettings => get_settings(config, mut store)?
             .SaveSettings => save_settings(config, state, mut store, req)?
             .MeasureAspect => measure_aspect(mut store, req)?
             .ListLiveChannels => list_live_channels(config, state, mut store)?
             .Throw => throw_to_player(config, state, mut store, req)?
-            .CreateRoom => create_room(state, mut store, req)?
+            .CreateRoom => create_room(config, state, mut store, req)?
+            .MatchGenres => match_genres(config, state, mut store, req)?
             .StartHls => start_hls(config, state, mut store, req)?
             .ApproveDevice => approve_device(state, mut store, req)?
             .ListDevices => list_devices(state, mut store)?
@@ -299,12 +328,20 @@ priv fn store_reply(error: keeno.store.Error) -> http.Response needs { std.sys.S
 /// The JSON body. Asking for its content type keeps other websites out: a browser won't send
 /// `application/json` across origins without a preflight, which Keeno never grants.
 priv fn read_json<T: std.Json>(req: http.Request) -> T fails { Refusal } {
+    check_is_json(req)?
+    decode_body<T>(req.body_bytes())?
+}
+
+priv fn check_is_json(req: http.Request) fails { Refusal } {
     let given = req.header("content-type") ?? ""
     let media_type = given[..given.find(";") ?? given.len()].trim()
     if !std.text.eq_ignore_ascii_case(media_type, "application/json") {
         fail Refusal { status: 415, message: "send the body as application/json" }
     }
-    std.json.decode_bytes<T>(req.body_bytes()) catch {
+}
+
+priv fn decode_body<T: std.Json>(body: [u8]) -> T fails { Refusal } {
+    std.json.decode_bytes<T>(body) catch {
         std.json.Bad { field, expected, .. } => fail bad(match field {
             .Some(name) => "the body is not valid: `$name` should be $expected"
             .None => "the body is not valid: expected $expected"
@@ -377,9 +414,16 @@ priv struct Health {
     ssd_cache_bytes: i64
     /// A commit, or `unknown`.
     build_commit: str = "unknown"
+    /// What to seal a request's secrets with, as 43 characters of base64url. Null if the brain has no key now.
+    seal_public_key: Option<str> = .None
+    /// Where other machines at home reach the brain, such as `192.168.0.199`. Null if they can't: it listens only to
+    /// this machine, or is on no network.
+    lan_host: Option<str> = .None
 }
 
-priv fn get_health(config: Config, mut store: keeno.store.Store) -> http.Response needs { std.sys.Clock, std.sys.Fs } fails { keeno.store.Error } {
+priv fn get_health(config: Config, state: State, mut store: keeno.store.Store) -> http.Response needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random
+} fails { keeno.store.Error } {
     let now = std.sys.Clock.now()
     let up_ns = if now > config.started_ns { now - config.started_ns } else { 0 }
     http.Response.json(200, Health {
@@ -388,6 +432,8 @@ priv fn get_health(config: Config, mut store: keeno.store.Store) -> http.Respons
         uptime_sec: up_ns / 1_000_000_000
         ssd_cache_bytes: store.total_cache_bytes()?
         build_commit: config.build_commit.clone()
+        seal_public_key: seal_public_key(config, state, mut store)?
+        lan_host: lan_host(config.bind_host)
     })
 }
 
@@ -550,6 +596,9 @@ priv struct ProgressReport {
     /// lower number than the last one from the same player is out of date, however late it arrives.
     reporter: str = ""
     seq: i64 = 0
+    /// The name a Mac listens under, as in `/api/v1/events?device_id=`. Orders that name no player go to the
+    /// one that was used last.
+    device_id: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -569,12 +618,20 @@ priv struct ProgressView {
     last_watched_at: i64
     /// Who said so last: `phone-..` for a phone that plays by itself, and anything else for a Mac. "" if it didn't say.
     reporter: str
+    /// The name that Mac listens under, for an order that is meant for it alone. Null if it didn't say, or not since
+    /// the daemon started.
+    device_id: Option<str> = .None
+    /// Which episode it is, such as `S07E04`, and what that is called. Null for a film.
+    episode_code: Option<str> = .None
+    episode_title: Option<str> = .None
 }
 
-priv fn progress_view(w: keeno.store.WatchState) -> ProgressView {
+/// Without the episode's name, which [[progress_of]] adds.
+priv fn progress_view(state: State, w: keeno.store.WatchState) -> ProgressView {
     ProgressView {
         episode_id: w.episode_id.clone(), position_sec: w.position_sec, duration_sec: w.duration_sec
         completed: w.completed, play_count: w.play_count, last_watched_at: w.last_watched_at, reporter: w.reporter.clone()
+        device_id: state.players.device_of_run(w.reporter)
     }
 }
 
@@ -584,7 +641,9 @@ priv const MAX_SECONDS: i64 = 1_000_000
 /// Past this share of the running time only the credits are left.
 priv const COMPLETED_PCT: i64 = 90
 
-priv fn save_progress(mut store: keeno.store.Store, req: http.Request) -> http.Response needs { http.SseHub, std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
+/// Whatever arrives late, or twice, moves nothing: the store takes a report only if it is newer than what it has,
+/// whoever sent that. What a Together profile watched to the end, each of its members has too.
+priv fn save_progress(state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { http.SseHub, std.sys.Clock, std.sys.Fs } fails { Refusal, keeno.store.Error } {
     let report = read_json<ProgressReport>(req)?
     if report.position_sec < 0 || report.duration_sec < 0 || report.position_sec > MAX_SECONDS || report.duration_sec > MAX_SECONDS {
         fail bad("a position and duration run from 0 to $MAX_SECONDS seconds")
@@ -596,7 +655,7 @@ priv fn save_progress(mut store: keeno.store.Store, req: http.Request) -> http.R
     // A clock that runs ahead would otherwise lock every other device out of this title.
     at = std.num.min(at, now)
 
-    if store.get_profile(report.profile_id)? is .None { fail bad("no such profile") }
+    let profile = store.get_profile(report.profile_id)? ?? fail bad("no such profile")
     let media = known_title(mut store, report.media_id)? ?? fail bad("no such title")
     if media.kind == .Series && report.episode_id is .None { fail bad("say which episode with `episode_id`") }
     if media.kind == .Movie && report.episode_id is .Some(_) { fail bad("a film has no episodes") }
@@ -604,7 +663,7 @@ priv fn save_progress(mut store: keeno.store.Store, req: http.Request) -> http.R
     if report.episode_id is .Some(id) && id.is_empty() { fail bad("`episode_id` is empty") }
 
     let reached_end = report.duration_sec > 0 && report.position_sec * 100 >= report.duration_sec * COMPLETED_PCT
-    let recorded = store.record_progress(keeno.store.Progress {
+    let progress = keeno.store.Progress {
         profile_id: report.profile_id.clone()
         media_id: media.id.clone()
         episode_id: known_episode(mut store, report.episode_id)?
@@ -615,16 +674,29 @@ priv fn save_progress(mut store: keeno.store.Store, req: http.Request) -> http.R
         interrupted: report.interrupted
         reporter: report.reporter.clone()
         seq: report.seq
+    }
+    let (recorded, was_shared) = store.transaction({ mut s =>
+        let plays: i64 = if s.get_watch_state(progress.profile_id, progress.media_id, progress.episode_id)? is .Some(w) { w.play_count } else { 0 }
+        let recorded = s.record_progress(progress)?
+        // Once for each time it is watched, and not with every report from its credits.
+        if profile.kind != .Together || recorded.state.play_count <= plays { return (recorded, false) }
+        (recorded, s.propagate_together_completion(profile.id, media.id, progress.episode_id, report.duration_sec, at)? > 0)
     })?
     let now_stored = recorded.state
+    let named: Option<str> = if report.device_id is .Some(id) && keeno.brain.sse.is_player_name(id) { .Some(id.clone()) } else { .None }
+    if !report.reporter.starts_with("phone-") {
+        if named is .Some(id) && !report.reporter.is_empty() { state.players.note_run(report.reporter, id) }
+        if report.device_id is .Some(id) { state.players.use(id) } else { state.players.use_reporter(report.reporter) }
+    }
     if recorded.applied {
         keeno.brain.sse.publish(.WatchProgress(keeno.brain.sse.WatchProgress {
             profile_id: now_stored.profile_id.clone(), media_id: now_stored.media_id.clone(), episode_id: now_stored.episode_id.clone()
             position_sec: now_stored.position_sec, duration_sec: now_stored.duration_sec, completed: now_stored.completed, watched_at: at
-            reporter: report.reporter.clone()
+            reporter: report.reporter.clone(), device_id: named ?? ""
         }))
     }
-    http.Response.json(200, ProgressReply { applied: recorded.applied, progress: progress_view(now_stored) })
+    if was_shared { tell_members(mut store, profile.id, media.id, now_stored.episode_id, at)? }
+    http.Response.json(200, ProgressReply { applied: recorded.applied, progress: progress_of(state, mut store, now_stored)? })
 }
 
 // ---------------------------------------------------------------- the shape of the picture

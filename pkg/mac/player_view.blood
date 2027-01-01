@@ -208,6 +208,21 @@ pub struct Screen {
     pub reported: bool = false
     /// The next episode is being looked for, and this one is over.
     pub moving_on: bool = false
+    /// Every source is being asked anew for this film, which broke off. `gave_up` once none had anything.
+    pub resolving: bool = false
+    pub gave_up: bool = false
+    /// The server doesn't know this version any more, or doesn't let it out: there is no point in asking again.
+    pub gone: bool = false
+    /// `RETRY` went on with this version, which hasn't shown a picture since.
+    priv replayed: bool = false
+    /// The tracks that were picked for this film or the one before it, and whether the file has yet to say
+    /// which of its own those are.
+    pub choice: TrackChoice = TrackChoice {}
+    voice_due: bool = false
+    lines_due: bool = false
+    /// Cues for the app: the viewer picked a track, or another sound.
+    pub chose: bool = false
+    pub chose_audio: bool = false
     /// The parts to skip: what the brain knows, what the file's own chapters say, and both together.
     pub told_segments: Vec<keeno.net.skip.SkipSegment> = []
     pub own_segments: Vec<keeno.net.skip.SkipSegment> = []
@@ -446,7 +461,7 @@ pub fn Screen.update(mut s: Screen, msg: Msg, mut c: ui.Cmds<Msg>) -> () needs {
 
 /// What Esc closes. False if that was the film itself.
 priv fn Screen.escape(mut s: Screen) -> bool needs { keeno.player.Mpv } {
-    if s.moving_on { s.left = true; return true }
+    if s.moving_on || s.resolving { s.left = true; return true }
     if s.picker { s.picker = false; return false }
     if s.count.is_some() { s.cancel_count(); return false }
     if s.play.fullscreen && !s.leaving_fullscreen { s.leaving_fullscreen = true; s.switch_fullscreen(); return false }
@@ -484,6 +499,7 @@ fn Screen.sound(mut s: Screen) -> () needs { keeno.player.Mpv } {
 
 priv fn Screen.delay_subtitles(mut s: Screen, to_ms: i64) -> () needs { keeno.player.Mpv } {
     s.sub_delay_ms = std.num.clamp(to_ms, 0 - LONGEST_DELAY_MS, LONGEST_DELAY_MS)
+    s.chose = true
     if s.player is .Some(p) { let r = try p.set_sub_delay(s.sub_delay_ms.to_f64() / 1000.0); s.note(r) }
     s.say(if s.sub_delay_ms == 0 { "SUB DELAY OFF" } else { "SUB DELAY ${delay_text(s.sub_delay_ms)}" })
 }
@@ -598,14 +614,20 @@ fn fault_line(began: bool, tried: u64, e: Option<keeno.player.Failure>) -> str {
 
 /// What went wrong, and what is left to do about it.
 fn Screen.weigh_failure(mut s: Screen) {
+    // What failed is being replaced.
+    if s.resolving { return }
     if s.play.last_error is .None { s.fault = ""; return }
     s.count = .None
     if !s.began && s.has_version { s.wants_version = true } else { s.fault = fault_line(s.began, s.tries, s.play.last_error) }
 }
 
-priv fn Screen.retry(mut s: Screen) -> () needs { keeno.player.Mpv } {
-    // The player goes on where the stream broke off. One that never began has nothing to go on from.
-    if s.began && s.player is .Some(p) { let r = try p.play(); s.note(r) } else { s.wants_replay = true }
+fn Screen.retry(mut s: Screen) -> () needs { keeno.player.Mpv } {
+    if s.resolving { return }
+    s.gave_up = false
+    s.gone = s.play.last_error is .Some(e) && (match e.http_status { 401 | 403 | 404 | 410 => true, _ => false })
+    // The player goes on where the stream broke off. One that never began has nothing to go on from, and one
+    // that broke off again at once isn't asked a third time.
+    if s.began && !s.gone && !s.replayed && s.player is .Some(p) { s.replayed = true; let r = try p.play(); s.note(r) } else { s.wants_replay = true }
 }
 
 /// Shows why a request failed.
@@ -615,6 +637,7 @@ priv fn Screen.note(mut s: Screen, r: Result<(), keeno.player.Error>) -> () need
 
 priv fn Screen.hear(mut s: Screen, to: keeno.core.models.AudioPreset) -> () needs { keeno.player.Mpv } {
     s.audio = to
+    s.chose_audio = true
     if s.player is .Some(p) { let r = try p.set_audio_preset(to); s.note(r) }
 }
 
@@ -660,12 +683,18 @@ priv fn Screen.cycle_subtitles(mut s: Screen) -> () needs { keeno.player.Mpv } {
 
 priv fn Screen.size_subtitles(mut s: Screen, scale: f64) -> () needs { keeno.player.Mpv } {
     s.sub_scale = scale
+    s.chose = true
     if s.player is .Some(p) { let r = try p.set_sub_scale(scale); s.note(r) }
 }
 
 /// Shows a subtitle track, or none. Turning them off only hides them: without its track selected the
 /// player would stop reading it, and stall the film to catch up when it comes back.
 priv fn Screen.pick_subtitles(mut s: Screen, id: i64) -> () needs { keeno.player.Mpv } {
+    s.chose_lines(id)
+    s.show_lines(id)
+}
+
+fn Screen.show_lines(mut s: Screen, id: i64) -> () needs { keeno.player.Mpv } {
     s.sub_visible = id != 0
     let other = id != 0 && id != s.sub_now()
     if other { s.asked_sub = .Some(id) }
@@ -676,6 +705,11 @@ priv fn Screen.pick_subtitles(mut s: Screen, id: i64) -> () needs { keeno.player
 }
 
 priv fn Screen.pick_audio(mut s: Screen, id: i64) -> () needs { keeno.player.Mpv } {
+    s.chose_voice(id)
+    s.turn_to_voice(id)
+}
+
+fn Screen.turn_to_voice(mut s: Screen, id: i64) -> () needs { keeno.player.Mpv } {
     if id == s.audio_now() { return }
     s.asked_audio = .Some(id)
     if s.player is .Some(p) { let r = try p.set_audio_track(id); s.note(r) }
@@ -770,7 +804,7 @@ priv fn Screen.read_events(mut s: Screen) -> () needs { keeno.player.Mpv, std.sy
         let .Some(e) = event else { break }
         match e {
             .FileLoaded => { s.problem = ""; show = true }
-            .PlaybackRestart => { s.seeking_to = .None; s.count_held = true; s.began = true; s.version_note = "" }
+            .PlaybackRestart => { s.seeking_to = .None; s.count_held = true; s.began = true; s.replayed = false; s.version_note = "" }
             // `refresh` finds out why.
             .EndFile { reason: .Failed, .. } => show = true
             .RequestFailed { error } => { s.problem = error.message(); s.seeking_to = .None; s.asked_audio = .None; s.asked_sub = .None; show = true }
@@ -833,6 +867,7 @@ fn Screen.refresh(mut s: Screen) -> () needs { keeno.player.Mpv, std.sys.Clock }
         s.codec = ""
         for t in tracks { if t.kind is .Video && t.selected { s.codec = t.codec.clone() ?? "" } }
         s.tracks = [t.clone() for t in tracks if !(t.kind is .Video)]
+        s.find_tracks()
     }
     if s.asked_audio == .Some(s.play.audio_track) { s.asked_audio = .None }
     if s.asked_sub == .Some(s.play.sub_track) { s.asked_sub = .None }

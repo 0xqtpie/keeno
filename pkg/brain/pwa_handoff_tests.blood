@@ -47,7 +47,7 @@ test "Watch here is there for whatever has a name on the Mac, and not for nothin
     }
 }
 
-test "one tap pauses the Mac and goes on here with that very episode, from where the Mac is now" {
+test "one tap goes on here with that very episode, from where the Mac is now, and then pauses the Mac" {
     provide { std.sys.Host } {
         assert relay(r#"
             open(); mac(); pass(12000); let loads = 0; video.load = () => { loads++; };
@@ -55,11 +55,11 @@ test "one tap pauses the Mac and goes on here with that very episode, from where
             check('within the tap', loads, 1); drainMicrotasks();
             check('says what it does', [text('watch-title'), text('watch-lead'), text('watch-note'), at('player').hidden], ['Show', 'S1 E2 · Part 2', 'Looking for a stream', false]);
             pass(800);
-            check('the Mac', sent('/remote/throw'), [{ target: 'mac', action: 'pause' }]);
+            check('the Mac', sent('/remote/throw'), [{ action: 'pause' }]);
             check('asks', searches(), [{ media_id: 'show', client_caps: { max_width: 1920, max_height: 1080, supports_hevc: true, supports_av1: false }, episode_id: 's1e2', profile_id: 'ana', fast: true }]);
             // Twelve seconds after its last report, and not what the daemon has kept.
             check('here', starts(), [{ stream_token: 'a', start_sec: 1012, episode_id: 's1e2', profile_id: 'ana' }]);
-            const posts = asked.filter(a => a.method === 'POST').map(a => a.path.split('/').pop()); check('in order', posts, ['throw', 'resolve', 'start']);
+            const posts = asked.filter(a => a.method === 'POST').map(a => a.path.split('/').pop()); check('in order', posts, ['resolve', 'start', 'throw']);
             check('plays', [video.src, text('watch-note')], ['/api/v1/hls/h1/index.m3u8', 'From 16:52']);
         "#)? == "ok"
         // A film has no episode, and a Mac that can't be reached is no reason not to.
@@ -121,7 +121,7 @@ test "the best version that a phone can start is taken, and without one the remo
         assert relay(r#"
             versions = () => [200, { streams: [version('hash', { watch_here_ready: false })] }]; watching();
             const idle = () => [at('player').hidden, text('watch-title'), starts().length, video.src || ''];
-            check('says so', [text('toast'), at('toast').hidden], ['No stream that a phone can play is ready. The Mac is paused, press play to go on there.', false]);
+            check('the Mac goes on', orders(), []); check('says so', [text('toast'), at('toast').hidden], ['No stream that a phone can play is ready. The Mac plays on.', false]);
             check('and leaves nothing broken', idle(), [true, 'Watch here', 0, '']);
             order('pause'); go('here'); pass(100); check('it was paused before', text('toast'), 'No stream that a phone can play is ready.');
             versions = () => [503, { error: 'busy' }]; go('here'); pass(100); check('or why not', [text('toast'), idle()], ['Busy.', [true, 'Watch here', 0, '']]);
@@ -151,17 +151,132 @@ test "somebody who goes elsewhere while a stream is looked for isn't brought bac
     }
 }
 
-test "a row of the shelf plays on the Mac or here" {
+test "a row of the shelf plays here for whoever it belongs to, whatever the Mac plays" {
     provide { std.sys.Host } {
         assert relay(r#"
-            const here = nth => { at('shelf').children[nth].children[1].click(); pass(100); }; open();
-            check('named', at('shelf').children[0].children[1].getAttribute('aria-label'), 'Watch Film here');
+            const here = nth => { at('shelf').children[nth].children[2].click(); pass(100); }; open();
             here(0); check('a film', [starts()[0].stream_token, orders()], ['for film', []]);
             here(1); check('a series at its next episode', [starts()[1].episode_id, text('watch-lead')], ['s1e2', 'S1 E2 · Part 2']);
-            press('shelf', 0); check('the row itself is for the Mac', sent('/remote/throw').map(b => b.media_id), ['film']);
-            // What the Mac plays goes on where it is, and any other title leaves it alone.
-            mac({ episode_id: 's1e1' }); pass(5000); here(0); check('left alone', orders(), ['throw']);
-            here(1); check('taken', [orders(), starts()[3].episode_id, starts()[3].start_sec], [['throw', 'pause'], 's1e1', 1005]);
+            // Bob watches another episode on the Mac. Ana goes on with hers, where she stopped, and he isn't disturbed.
+            mac({ profile_id: 'bob', episode_id: 's2e1' }); pass(5000); here(1);
+            check('hers', [starts()[2].episode_id, starts()[2].profile_id, Object.keys(starts()[2]).includes('start_sec'), orders()], ['s1e2', 'ana', false, []]);
+            // Nor if it is the very same one, or the Mac hasn't been heard yet.
+            mac({ episode_id: 's1e2' }); here(1); check('the same', [starts()[3].episode_id, orders()], ['s1e2', []]);
+            check('what Now Playing has is another matter', (mac({ profile_id: 'bob', episode_id: 's2e1' }), go('here'), pass(100), [starts()[4].episode_id, starts()[4].start_sec, orders()]), ['s2e1', 1000, ['pause']]);
+        "#)? == "ok"
+        assert relay(r#"
+            show2.progress = { episode_id: 's1e1', position_sec: 500, duration_sec: 3000, last_watched_at: 5 }; open(); mac({ profile_id: 'bob', episode_id: 's2e1' });
+            const here = () => { at('shelf').children[1].children[2].click(); pass(100); };
+            here(); check('the one of the row', [starts()[0].episode_id, searches()[0].episode_id, searches()[0].profile_id], ['s1e1', 's1e1', 'ana']);
+            // Ana's shelf is still there for a moment after Bob was chosen.
+            const before = net; net = (path, options, times) => { const answer = before(path, options, times); if (path.includes('/home')) answer[2] = 2000; return answer; };
+            become(1); here(); check('not hers for Bob', [starts()[1].profile_id, starts()[1].episode_id], ['bob', 's1e2']);
+        "#)? == "ok"
+    }
+}
+
+test "the Mac plays on until the film plays here, and for good if it never does" {
+    provide { std.sys.Host } {
+        let late = "playlist = times => times < 20 ? [503, {}] : [200, {}];"
+        assert relay(r#"
+            LATE watching(); pass(1000); check('getting ready', [starts().length, orders()], [1, []]); pass(2000); check('now', orders(), ['pause']);
+            video.on.playing(); pass(60000); check('once', orders(), ['pause']);
+        "#.replace("LATE", late))? == "ok"
+        // Somebody started something else there meanwhile, or nobody wants it here any more.
+        for (way, title) in [("mac({ profile_id: 'bob', media_id: 'film', episode_id: null })", "1"), ("go('open-live')", "0"), ("go('stop')", "0")] {
+            assert relay("$late watching(); pass(1000); $way; pass(5000); check('left alone', [orders(), video.src ? 1 : 0], [[], $title]);")? == "ok"
+        }
+        // Safari asks for a tap first.
+        assert relay(r#"
+            at('tap').hidden = true; video.play = () => Promise.reject(Object.assign(new Error('no'), { name: 'NotAllowedError' })); watching(); check('waits', [at('tap').hidden, orders()], [false, []]);
+            video.play = () => Promise.resolve(); go('tap'); check('now', orders(), ['pause']);
+        "#)? == "ok"
+        // No version can be played, and the remote is back.
+        assert relay(r#"
+            playlist = () => [422, {}]; watching(); pass(1000);
+            check('says so', [text('toast'), orders(), at('player').hidden, video.src || '', closed()], ['That film can not be watched here. The Mac plays on.', [], true, '', ['h1']]);
+        "#)? == "ok"
+    }
+}
+
+test "if nothing can be played here the slow sources are waited for, and a plain link will do" {
+    provide { std.sys.Host } {
+        assert relay(r#"
+            versions = asks => [200, { streams: asks.patient ? [version('plain', { instant: false })] : [version('hash', { watch_here_ready: false }), version('later', { instant: false, auto_start: false })] }];
+            watching(); check('asks', searches().map(a => [a.fast, a.patient === true]), [[true, false], [false, true]]); check('takes it', [starts()[0].stream_token, orders()], ['plain', ['pause']]);
+        "#)? == "ok"
+        assert relay(r#"
+            versions = () => [200, { streams: [], source_errors: [{ source_id: 'a1', reason: 'torbox_check_failed' }] }]; watching();
+            check('why not', [text('toast'), searches().length, orders()], ['TorBox check failed. The Mac plays on.', 2, []]);
+            versions = () => [200, { streams: [version('a')] }]; mac({ episode_id: 's1e1' }); go('here'); pass(100);
+            versions = () => [200, { streams: [], source_errors: [{ source_id: 'a1', reason: 'torbox_check_failed' }] }]; ends(); pass(10100); check('nor the next one', text('coming-note'), 'TorBox check failed.');
+        "#)? == "ok"
+    }
+}
+
+test "a version that is dead is followed by the next one, three in all" {
+    provide { std.sys.Host } {
+        let setup = r#"
+            versions = asks => [200, { streams: (asks.fast ? ['a', 'b'] : ['a', 'b', 'c', 'd']).map(name => version(name)) }]; let refuse = () => null, broken = () => null; const before = net;
+            net = (path, options, times) => path.endsWith('/hls/start') && refuse(JSON.parse(options.body)) || path.endsWith('/index.m3u8') && broken(path) || before(path, options, times);
+            const tried = () => starts().map(b => b.stream_token), dead = status => [status, { error: 'dead' }];
+        "#
+        for status in ["404", "502", "503", "504"] {
+            assert relay("$setup\nrefuse = b => b.stream_token === 'a' && dead($status); watching(); check('the other', [tried(), starts()[1].start_sec, video.src, orders(), searches().length], [['a', 'b'], 1000, '/api/v1/hls/h1/index.m3u8', ['pause'], 1]);")? == "ok"
+        }
+        for status in ["404", "422", "502", "504"] {
+            assert relay("$setup\nbroken = path => path.includes('/h1/') && dead($status); watching(); check('the other', [tried(), video.src, closed(), orders()], [['a', 'b'], '/api/v1/hls/h2/index.m3u8', ['h1'], ['pause']]);")? == "ok"
+        }
+        // Once the quick answer is used up, everybody is asked, and nothing is tried twice.
+        assert relay(r#"
+            SETUP
+            refuse = () => dead(502); watching(); check('three', [tried(), searches().map(a => a.fast), orders(), text('toast')], [['a', 'b', 'c'], [true, false], [], 'Dead. The Mac plays on.']);
+        "#.replace("SETUP", setup))? == "ok"
+        // A request that was wrong is wrong for every version, and a version that somebody chose isn't swapped for another.
+        assert relay("$setup\nrefuse = () => dead(400); watching(); check('once', [tried(), orders()], [['a'], []]);")? == "ok"
+        assert relay(r#"
+            SETUP
+            refuse = () => dead(502); open(); press('found', 1); press('ways', 0); pass(100); press('ways', 0); pass(5000); check('as chosen', [tried(), text('toast')], [['a'], 'Dead.']);
+        "#.replace("SETUP", setup))? == "ok"
+        // The playlist is there from the start, but nothing it names.
+        assert relay(r#"
+            SETUP
+            video.play = () => new Promise(() => {}); watching(); video.setAttribute('src', video.src); video.currentTime = 0;
+            for (let i = 0; i < 4; i++) { video.on.error(); pass(1000); } check('the other', [tried(), video.src, closed(), orders()], [['a', 'b'], '/api/v1/hls/h2/index.m3u8', ['h1'], []]);
+            video.on.playing(); check('and then the Mac', orders(), ['pause']);
+        "#.replace("SETUP", setup))? == "ok"
+        // The next episode is found in the same way.
+        assert relay("$setup\nwatching('s1e1'); refuse = b => b.stream_token === 'a' && dead(502); ends(); pass(10200); check('the next', starts().slice(1).map(b => [b.stream_token, b.episode_id]), [['a', 's1e2'], ['b', 's1e2']]);")? == "ok"
+        // Somebody who leaves while the next one is looked for isn't brought back.
+        assert relay("$setup\nversions = asks => [200, { streams: asks.fast ? [version('a')] : [version('b')] }, asks.fast ? 0 : 3000]; refuse = () => dead(502); watching(); go('open-live'); refuse = () => null; pass(10000); check('left', [tried(), video.src || ''], [['a'], '']);")? == "ok"
+    }
+}
+
+test "a daemon that says nothing holds nobody up for more than 40 s, nor anybody who leaves" {
+    provide { std.sys.Host } {
+        // To the start, and to the playlist, while there is no other version.
+        for silent in ["path.endsWith('/hls/start')", "path.endsWith('/index.m3u8')"] {
+            assert relay(r#"
+                const before = net; net = (path, options, times) => SILENT ? 'hang' : before(path, options, times); watching(); pass(41000);
+                check('gives up', [text('watch-title'), at('player').hidden, orders(), text('toast') !== ''], ['Watch here', true, [], true]);
+            "#.replace("SILENT", silent))? == "ok"
+        }
+        // A slow one keeps its 40 s if there is no other, and half of it if there is.
+        assert relay("const from = clockMs; playlist = () => clockMs - from < 35000 ? [503, {}] : [200, {}]; watching(); pass(34000); check('not yet', video.src || '', ''); pass(1500); check('plays', [video.src, starts().length], ['/api/v1/hls/h1/index.m3u8', 1]);")? == "ok"
+        assert relay(r#"
+            versions = () => [200, { streams: [version('a'), version('b')] }]; const before = net; net = (path, options, times) => path.includes('/h1/') ? [503, {}] : before(path, options, times);
+            watching(); pass(19000); check('waits', starts().length, 1); pass(2000); check('the other', [starts()[1].stream_token, video.src], ['b', '/api/v1/hls/h2/index.m3u8']);
+        "#)? == "ok"
+        // A session that is there only after nobody waits for it any more is ended.
+        assert relay(r#"
+            versions = () => [200, { streams: [version('a'), version('b')] }]; const before = net; net = (path, options, times) => { const answer = before(path, options, times); if (path.endsWith('/hls/start') && made === 1) answer[2] = 25000; return answer; };
+            watching(); pass(21000); check('the other', video.src, '/api/v1/hls/h2/index.m3u8'); pass(6000); check('ended', [closed(), video.src], [['h1'], '/api/v1/hls/h2/index.m3u8']);
+        "#)? == "ok"
+        // Nor does the end of a session that never comes.
+        assert relay(r#"
+            const before = net; net = (path, options, times) => options.method === 'DELETE' ? 'hang' : before(path, options, times); watching(); go('stop'); check('left', [at('player').hidden, video.src || ''], [true, '']);
+            go('here'); pass(3200); check('and something else starts', starts().length, 2); go('restart'); check('not yet', starts().length, 2); pass(3100); check('within 3 s', starts().length, 3);
+            check('cut off', asked.filter(a => a.method === 'DELETE').every(a => a.signal.aborted), true);
         "#)? == "ok"
     }
 }
@@ -460,5 +575,142 @@ test "nothing starts to play on a screen that somebody left before it did" {
             let plays = 0; video.play = () => { plays++; return Promise.resolve(); }; watching('s1e1', { position_sec: 0 }); video.setAttribute('src', video.src); video.currentTime = 0;
             video.on.error(); pass(1000); check('again', [plays, video.src, closed()], [2, '/api/v1/hls/h1/index.m3u8', []]);
         "#)? == "ok"
+    }
+}
+
+test "only the Mac that the film was taken from is paused, and only if that is still what it plays" {
+    provide { std.sys.Host } {
+        let bob = "mac({ profile_id: 'bob', episode_id: 's2e1', reporter: 'mac-2', device_id: 'mac-b' })"
+        let paused = "[{ action: 'pause', target: 'mac-a' }]"
+        for (meanwhile, orders) in [
+            ("mac({ position_sec: 1020, device_id: 'mac-a' })", paused.clone()), ("pass(0)", paused.clone())
+            // Somebody else's Mac has spoken last, whatever it plays.
+            (bob.clone(), "[]"), ("mac({ profile_id: 'bob', reporter: 'mac-2', device_id: 'mac-b' })", "[]"), ("mac({ reporter: 'mac-2', device_id: 'mac-b' })", "[]")
+            // The same Mac goes on with another episode, and the other one was given something.
+            ("mac({ episode_id: 's2e1', device_id: 'mac-a' })", "[]"), ("line().say('remote_command', { command: 'throw', profile_id: 'bob', media_id: 'show', episode_id: 's1e2', title: 'Show', target: 'mac-b' })", "[]")
+            // Ana's spoke again after Bob's.
+            ("$bob; mac({ position_sec: 1020, device_id: 'mac-a' })", paused)
+        ] {
+            assert relay(r#"
+                playlist = times => times < 20 ? [503, {}] : [200, {}]; open(); mac({ device_id: 'mac-a' }); go('here'); pass(1000);
+                check('getting ready', [starts().length, orders()], [1, []]); MEANWHILE; pass(5000);
+                check('plays here', [video.src, starts()[0].episode_id, starts()[0].profile_id], ['/api/v1/hls/h1/index.m3u8', 's1e2', 'ana']); check('the Mac', sent('/remote/throw'), ORDERS);
+            "#.replace("MEANWHILE", meanwhile).replace("ORDERS", orders))? == "ok"
+        }
+        // The order that started it says where it plays, unless it was for every Mac there is.
+        for (target, order) in [("mac-a", "{ action: 'pause', target: 'mac-a' }"), ("mac", "{ action: 'pause' }")] {
+            assert relay("open(); line().say('remote_command', { command: 'throw', profile_id: 'ana', media_id: 'show', episode_id: 's1e2', title: 'Show', target: '$target' }); pass(0); go('here'); pass(100); check('the Mac', sent('/remote/throw'), [$order]);")? == "ok"
+        }
+    }
+}
+
+test "the 40 s begin with the tap, whichever request says nothing" {
+    provide { std.sys.Host } {
+        let silent: fn(str) -> str = { part => "const before = net; net = (path, options, times) => path.includes('$part') ? 'hang' : before(path, options, times); const cut = part => asksFor(part).filter(a => !a.signal || !a.signal.aborted).length;" }
+        assert relay(r#"
+            SILENT open(); mac(); go('here'); pass(39000); check('still looks', [text('watch-note'), at('player').hidden], ['Looking for a stream', false]);
+            pass(1100); check('gives up', [at('player').hidden, text('toast'), starts().length, orders(), cut('/streams/resolve')], [true, 'The film took too long to get ready. The Mac plays on.', 0, [], 0]);
+            pass(120000); check('for good', [searches().length, starts().length, video.src || ''], [1, 0, '']);
+        "#.replace("SILENT", silent("/streams/resolve")))? == "ok"
+        // Which episodes there are holds nobody up who has one already.
+        assert relay(r#"
+            SILENT open(); mac(); go('here'); pass(300); check('plays', [video.src, starts()[0].episode_id, orders()], ['/api/v1/hls/h1/index.m3u8', 's1e2', ['pause']]);
+            const mine = asksFor('/media/show?profile_id=ana'); pass(40100); check('and is cut off', [mine.length, mine.every(a => a.signal.aborted), video.src], [1, true, '/api/v1/hls/h1/index.m3u8']);
+        "#.replace("SILENT", silent("/media/show")))? == "ok"
+        // Without one there is nothing to look for, and that ends as well.
+        assert relay(r#"
+            SILENT open(); at('shelf').children[1].children[2].click(); pass(39000); check('waits', [at('player').hidden, searches().length], [false, 0]);
+            pass(1100); check('gives up', [at('player').hidden, text('toast'), asksFor('/media/show?profile_id=ana').every(a => a.signal.aborted)], [true, 'The film took too long to get ready.', true]);
+        "#.replace("SILENT", silent("/media/show")))? == "ok"
+        // What the search took is missing later: it is 40 s in all.
+        assert relay(r#"
+            versions = () => [200, { streams: [version('a')] }, 30000]; playlist = () => [503, {}]; open(); mac(); go('here'); pass(39000); check('tries', [starts().length, at('player').hidden], [1, false]);
+            pass(1500); check('in all', [at('player').hidden, orders(), closed()], [true, [], ['h1']]);
+        "#)? == "ok"
+        // So does the search for the next episode.
+        assert relay(r#"
+            watching('s1e1'); versions = () => 'hang'; ends(); pass(10100); check('looks', text('coming-in'), 'Looking'); pass(40000);
+            check('says so', [text('coming-note'), at('coming-play').disabled, starts().length, asksFor('/resolve').at(-1).signal.aborted], ['The film took too long to get ready.', false, 1, true]);
+        "#)? == "ok"
+    }
+}
+
+test "what the title's own page says late still names the episode and leads to the next one" {
+    provide { std.sys.Host } {
+        assert relay(r#"
+            const before = net; net = (path, options, times) => { const answer = before(path, options, times); if (path.includes('/media/show')) answer[2] = 3000; return answer; };
+            parts = parts.map(e => ({ ...e, runtime_min: 25 })); open(); mac({ duration_sec: 0, position_sec: 0 }); go('here'); pass(300);
+            check('plays', [video.src, text('watch-lead').includes('Part 2')], ['/api/v1/hls/h1/index.m3u8', false]); pass(3000); check('named', text('watch-lead'), 'S1 E2 · Part 2');
+            video.currentTime = 600; pass(15000); check('as long as it is', [noted().position_sec, noted().duration_sec], [600, 1500]); ends(1500); check('the next one', card()[0], 'Up next · S02E01');
+        "#)? == "ok"
+    }
+}
+
+test "a shelf that is still somebody else's gives nobody their episode" {
+    provide { std.sys.Host } {
+        // Ana stopped in the first episode, and the second is next for Bob. His Home takes two seconds.
+        let setup = r#"
+            show2.progress = { episode_id: 's1e1', position_sec: 500, duration_sec: 3000, last_watched_at: 5 }; let pages = 0;
+            const before = net; net = (path, options, times) => { const answer = before(path, options, times); if (path.includes('/home?profile_id=bob')) answer[2] = 2000; if (path.includes('/media/show')) answer[2] = pages; return answer; };
+            open(); const play = () => { at('shelf').children[1].children[1].click(); pass(0); }, thrown = () => sent('/remote/throw').map(b => [b.profile_id, b.episode_id]);
+        "#
+        assert relay("$setup play(); check('her own', thrown(), [['ana', 's1e1']]); become(1); play(); pass(100); check('not hers for Bob', thrown(), [['ana', 's1e1'], ['bob', 's1e2']]);")? == "ok"
+        // The one it was pressed for isn't there any more when the answer comes.
+        assert relay("$setup pages = 1000; become(1); play(); become(0); pass(5000); check('nothing', thrown(), []);")? == "ok"
+        // Nor does the row, or what Search has on its shelves, open at hers.
+        for row in ["at('shelf').children[1].children[0].click()", "press('found', 1)"] {
+            assert relay("$setup become(1); $row; pass(100); check('at his', text('film-episode'), 'S1 E2 · Part 2'); go('film-play'); check('and plays that', thrown(), [['bob', 's1e2']]);")? == "ok"
+        }
+    }
+}
+
+test "a page that was just opened pauses the Mac that Home names, and never just any" {
+    provide { std.sys.Host } {
+        // Ana's Mac said so 9 s ago. Bob's was used since, so an order without a name would go to his.
+        let setup = "saved = { position_sec: 900, duration_sec: 6000, episode_id: null, last_watched_at: clockMs - 9000, reporter: 'run-a', device_id: DEVICE }; open(); line().say('beat', { players: MACS }); pass(0); check('not heard', text('now-label'), 'Last watched');"
+        for (device, macs, orders) in [
+            ("'mac-ana'", "2", "[{ action: 'pause', target: 'mac-ana' }]"), ("'mac-ana'", "1", "[{ action: 'pause', target: 'mac-ana' }]")
+            // A daemon that has just started doesn't know. With one Mac there is no doubt which it is.
+            ("null", "2", "[]"), ("null", "1", "[{ action: 'pause' }]")
+        ] {
+            assert relay("$setup go('here'); pass(100); check('plays here', [starts().length, video.src], [1, '/api/v1/hls/h1/index.m3u8']); check('the Mac', sent('/remote/throw'), ORDERS);"
+                .replace("DEVICE", device).replace("MACS", macs).replace("ORDERS", orders))? == "ok"
+        }
+    }
+}
+
+test "the search for another version is cut off with the 40 s, and has a limit of its own later" {
+    provide { std.sys.Host } {
+        // The quick answer has one that never gets ready, and the full one never comes.
+        assert relay(r#"
+            versions = asks => asks.fast ? [200, { streams: [version('a')] }] : 'hang'; playlist = () => [503, {}]; open(); mac(); go('here');
+            pass(39900); const full = asksFor('/resolve')[1]; check('still looks', [searches().map(a => a.fast), full.signal.aborted, at('player').hidden], [[true, false], false, false]);
+            pass(200); check('cut off', [full.signal.aborted, at('player').hidden, text('toast'), orders(), closed()], [true, true, 'The film took too long to get ready. The Mac plays on.', [], ['h1']]);
+            pass(120000); check('for good', [searches().length, starts().length], [2, 1]);
+        "#)? == "ok"
+        // It waited for a tap for minutes, and then couldn't be played: the search goes on all the same.
+        assert relay(r#"
+            versions = asks => [200, { streams: [version(asks.fast ? 'a' : 'b')] }]; video.play = () => new Promise(() => {}); watching(); pass(120000);
+            video.setAttribute('src', video.src); video.currentTime = 0; for (let i = 0; i < 4; i++) { video.on.error(); pass(1000); }
+            check('the other', [starts().map(b => b.stream_token), asksFor('/resolve')[1].signal.aborted], [['a', 'b'], false]);
+        "#)? == "ok"
+    }
+}
+
+test "what a source is called is no reason to wait longer than the 40 s" {
+    provide { std.sys.Host } {
+        let setup = r#"
+            const empty = asks => asks.fast ? [200, { streams: [] }] : [200, { streams: [], source_errors: [{ source_id: 'a1', reason: 'timed_out' }] }, 39500];
+            const before = net; net = (path, options, times) => path.endsWith('/sources') ? 'hang' : before(path, options, times);
+        "#
+        assert relay(r#"
+            SETUP versions = empty; open(); mac(); go('here'); pass(39900); check('asks for the name', [asksFor('/sources').length, at('player').hidden], [1, false]);
+            pass(200); check('does without', [asksFor('/sources')[0].signal.aborted, at('player').hidden, text('toast'), orders()], [true, true, 'A source timed out. The Mac plays on.', []]);
+        "#.replace("SETUP", setup))? == "ok"
+        // Nor for the next episode, which is looked for after a count of 10 s.
+        assert relay(r#"
+            SETUP watching('s1e1'); versions = empty; ends(); pass(49900); check('looks', text('coming-in'), 'Looking');
+            pass(200); check('says so', [text('coming-note'), at('coming-play').disabled, asksFor('/sources')[0].signal.aborted], ['A source timed out.', false, true]);
+        "#.replace("SETUP", setup))? == "ok"
     }
 }

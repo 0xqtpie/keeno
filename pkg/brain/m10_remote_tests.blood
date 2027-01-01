@@ -191,15 +191,68 @@ test "a place in a film says who told it, so that no phone takes another one for
                     // Home says so too, for a phone that catches up.
                     assert server.get("/api/v1/home?profile_id=$who").body_text()?.contains("\"last_watched_at\":$n,\"reporter\":\"$reporter\"")
                 }
+                // And on which Mac, if it has a name that an order could use.
+                for (n, name, told) in [(3i64, "mac-a", "\"device_id\":\"mac-a\""), (4, "no name", "")] {
+                    assert post(server, "/api/v1/watch/progress", "{\"profile_id\":\"$who\",\"media_id\":\"heat\",\"position_sec\":${n * 60},\"duration_sec\":10200,\"watched_at\":$n,\"reporter\":\"mac-1\",\"seq\":$n,\"device_id\":\"$name\"}").status == 200
+                    let heard = events()
+                    assert heard.len() == 1 && heard[0].contains("\"device_id\"") == !told.is_empty() && heard[0].contains(told)
+                }
                 // Also of the next episode, which nobody has started: a phone finished the one before.
                 assert post(server, "/api/v1/watch/progress", "{\"profile_id\":\"$who\",\"media_id\":\"seinfeld\",\"episode_id\":\"sf-1\",\"position_sec\":1190,\"duration_sec\":1200,\"watched_at\":9,\"reporter\":\"phone-c3\",\"seq\":1}").status == 200
                 let next = server.get("/api/v1/home?profile_id=$who").body_text()?
                 assert next.contains("\"episode_id\":\"sf-2\",\"position_sec\":0,\"duration_sec\":0,\"completed\":false,\"play_count\":0,\"last_watched_at\":9,\"reporter\":\"phone-c3\"")
                 let _ = events()
                 // One that gives no name looks as it always did.
-                assert post(server, "/api/v1/watch/progress", "{\"profile_id\":\"$who\",\"media_id\":\"heat\",\"position_sec\":180,\"duration_sec\":10200,\"watched_at\":3}").status == 200
+                assert post(server, "/api/v1/watch/progress", "{\"profile_id\":\"$who\",\"media_id\":\"heat\",\"position_sec\":180,\"duration_sec\":10200,\"watched_at\":13}").status == 200
                 assert !events()[0].contains("reporter")
             }
         }
+    }
+}
+
+/// The Mac that Home, a title's page and the grid name for what `who` watches of the series, which should be the same one.
+priv fn mac_of(server: http.TestServer, who: str) -> Option<str> needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    let home = watching(server, who)?.find({ c => c.id == "seinfeld" }) ?? return .Some("not on Home")
+    let named = (home.progress ?? return .Some("no progress")).device_id
+    let page = seen_by(server, who, "seinfeld")?.episodes.find({ e => e.id == "sf-2" }) ?? return .Some("no such episode")
+    if (page.progress ?? return .Some("no progress on its page")).device_id != named { return .Some("another one on its page") }
+    named
+}
+
+/// Ada watches on her Mac, and then Bob on his.
+priv fn two_at_once(config: Config, state: State) needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad } {
+    provide { ApiOver(config, state) } {
+        provide { keeno.brain.server.ApiExchange } {
+            let server = http.TestServer.new(keeno.brain.server.http_config())?
+            state.players.join(http.ConnId { slot: 4, gen: 1 }, "mac-ana")
+            state.players.join(http.ConnId { slot: 5, gen: 1 }, "mac-bob")
+            let second = "\"media_id\":\"seinfeld\",\"episode_id\":\"sf-2\""
+            let reply = told(server, "ada", second, 1_000, 300, ",\"reporter\":\"run-a\",\"seq\":1,\"device_id\":\"mac-ana\"")?
+            assert reply.applied && reply.progress.device_id == .Some("mac-ana")
+            let _ = told(server, "bob", second, 2_000, 400, ",\"reporter\":\"run-b\",\"seq\":1,\"device_id\":\"mac-bob\"")?
+            assert mac_of(server, "ada")? == .Some("mac-ana") && mac_of(server, "bob")? == .Some("mac-bob")
+            assert server.get("/api/v1/home?profile_id=ada").body_text()?.contains("\"device_id\":\"mac-ana\"")
+            let _ = events()
+            // An order without a name is Bob's by now, and the one that Ada's phone sends isn't.
+            assert order(server, "") == "mac-bob" && order(server, ",\"target\":\"mac-ana\"") == "mac-ana"
+            // A phone that went on since is no Mac, whatever it calls itself.
+            let _ = told(server, "ada", second, 3_000, 500, ",\"reporter\":\"phone-a\",\"seq\":1,\"device_id\":\"mac-ana\"")?
+            assert mac_of(server, "ada")? is .None
+            // Nor is a name that no order could use.
+            let _ = told(server, "ada", second, 4_000, 600, ",\"reporter\":\"run-c\",\"seq\":1,\"device_id\":\"no name\"")?
+            assert mac_of(server, "ada")? is .None
+        }
+    }
+}
+
+test "Home says on which Mac somebody watches, though another one was used since" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m10")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        couple(temp.path())?
+        assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+        let state = State.new()
+        defer State.close(move state)
+        two_at_once(config_for(temp.path()), state)?
     }
 }

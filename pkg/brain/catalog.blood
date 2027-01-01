@@ -160,12 +160,17 @@ fn asker_of(req: http.Request) -> str { req.header("X-Keeno-App") ?? query_param
 /// [[Catalog.ask]] starts.
 fn Catalog.take_place(catalog: Catalog, asking: std.sync.Mutex<Vec<Asking>>, asker: str) -> Option<u64> needs { std.sys.Clock } {
     if catalog.is_missed(ONLINE, std.sys.Clock.now()) { return .None }
+    .Some(catalog.claim_place(asking, asker))
+}
+
+/// [[Catalog.take_place]] for what somebody else than Cinemeta is asked, whatever that does.
+fn Catalog.claim_place(catalog: Catalog, asking: std.sync.Mutex<Vec<Asking>>, asker: str) -> u64 {
     let number = catalog.asked.fetch_add(1, .Relaxed)
     asking.with { mut all =>
         if all.len() >= MAX_ASKING { let _ = all.try_remove(giving_way(all, asker)) }
         all.push(Asking { asker: asker.clone(), number })
     }
-    .Some(number)
+    number
 }
 
 /// The position of the one that gives way to a new one of `asker`: their own oldest, which they no
@@ -268,11 +273,24 @@ priv fn refresh_popular(config: Config, state: State) needs { http.SseHub, keeno
     }
 }
 
+/// What was popular when Cinemeta was last asked, and if it never answered, what is popular now. Waits for that as
+/// long as somebody who pressed a button would.
+priv fn popular_now(config: Config, state: State, films: bool, series: bool) -> PopularTitles needs { keeno.net.HttpsClient, std.sys.Clock, std.tasks.Tasks } {
+    let known = popular_titles(config, state)
+    if !config.enable_cinemeta || ((!films || !known.films.is_empty()) && (!series || !known.series.is_empty())) { return known }
+    scope {
+        let asked = fork { films && known.films.is_empty() && refresh_list(config, state, .Movie, config.cinemeta.timeout_ms) }
+        let _ = series && known.series.is_empty() && refresh_list(config, state, .Series, config.cinemeta.timeout_ms)
+        let _ = (move asked).join_ok()
+    }
+    popular_titles(config, state)
+}
+
 /// Asks for one list if it is due. Returns whether it changed.
-priv fn refresh_list(config: Config, state: State, kind: keeno.core.MediaKind) -> bool needs { keeno.net.HttpsClient, std.sys.Clock } {
+priv fn refresh_list(config: Config, state: State, kind: keeno.core.MediaKind, timeout_ms: u32 = QUIET_WAIT_MS) -> bool needs { keeno.net.HttpsClient, std.sys.Clock } {
     let until = state.catalog.popular.with { p => match kind { .Movie => p.films.until_ns, .Series => p.series.until_ns } }
     if until > std.sys.Clock.now() { return false }
-    let titles = keeno.net.cinemeta.fetch_catalog(keeno.net.cinemeta.CinemetaConfig { timeout_ms: QUIET_WAIT_MS, ..config.cinemeta.clone() }, kind, "top") ?? []
+    let titles = keeno.net.cinemeta.fetch_catalog(keeno.net.cinemeta.CinemetaConfig { timeout_ms, ..config.cinemeta.clone() }, kind, "top") ?? []
     state.catalog.remember(titles)
     let now = std.sys.Clock.now()
     state.catalog.popular.with { mut p =>

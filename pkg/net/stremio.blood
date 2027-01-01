@@ -64,6 +64,9 @@ pub struct ResolvedStream {
     pub file_index: Option<u64> = .None
     /// The addon says that a debrid service has to fetch it first.
     pub must_download: bool = false
+    /// `candidate.size_bytes` was read from text that describes several episodes, such as `S01 Complete
+    /// 45 GB`, so it says nothing about the one to play. Only ever true for an episode of a series.
+    pub size_from_pack: bool = false
 }
 
 /// Whether it can be played without anybody having picked it: at once, or from a link that nothing is
@@ -112,7 +115,7 @@ pub fn fetch_streams(
     let index: u64 = 0
     let it = entries.elems()
     while index < MAX_STREAMS && it.next(entries) is .Some(entry) {
-        match move read_stream(entry, addon.id, index) {
+        match move read_stream(entry, addon.id, index, kind) {
             .Some(stream) => streams.push(stream)
             .None => {}
         }
@@ -213,7 +216,7 @@ priv fn serves_streams(manifest: std.json.DocNode) -> bool {
 }
 
 /// One entry of `streams`, or `.None` if Keeno can't play it.
-priv fn read_stream(entry: std.json.DocNode, addon_id: str, index: u64) -> Option<ResolvedStream> {
+priv fn read_stream(entry: std.json.DocNode, addon_id: str, index: u64, kind: keeno.core.MediaKind) -> Option<ResolvedStream> {
     // libmpv also opens local files and devices, so an addon may only name web addresses.
     let given = text_field(entry, "url")
     let url = if is_web_url(given) { given } else { "" }
@@ -249,6 +252,8 @@ priv fn read_stream(entry: std.json.DocNode, addon_id: str, index: u64) -> Optio
         .Unsaid => is_debrid_file(url)
     }
     if !binge_group.is_empty() { candidate.binge_group = .Some(binge_group.clone()) }
+    // `videoSize` is that of the file itself, whatever the text says.
+    let size_from_pack = kind == .Series && video_size == 0 && candidate.size_bytes > 0 && names_several_episodes([filename, badge, details])
     if video_size > 0 { candidate.size_bytes = video_size }
     .Some(ResolvedStream {
         candidate
@@ -258,6 +263,7 @@ priv fn read_stream(entry: std.json.DocNode, addon_id: str, index: u64) -> Optio
         binge_group: if binge_group.is_empty() { .None } else { .Some(binge_group) }
         file_index
         must_download: claim == .Uncached
+        size_from_pack
     })
 }
 
@@ -587,6 +593,60 @@ priv fn is_episode(word: str) -> bool {
         return (parts.before.len() == 1 || parts.before.len() == 2) && (parts.after.len() == 2 || parts.after.len() == 3) && are_digits(parts.before) && are_digits(parts.after)
     }
     word.len() >= 3 && word.starts_with("s") && std.text.is_ascii_digit(word.byte(1)) && std.bytes.of_str(word[1..]).all({ b => std.text.is_ascii_digit(b) || b == 'e' })
+}
+
+/// `s1` or `s01`.
+priv fn is_season(word: str) -> bool { (word.len() == 2 || word.len() == 3) && word.starts_with("s") && are_digits(word[1..]) }
+
+/// `e05`, `ep05`, or the number in `episode 5`. `next` is the word after it.
+priv fn starts_episode(word: str, next: str) -> bool {
+    if ["e", "ep", "eps", "episode"].any({ name => word == name }) { return !next.is_empty() && are_digits(next) }
+    let number = word.strip_prefix("ep") ?? (word.strip_prefix("e") ?? "")
+    !number.is_empty() && are_digits(number)
+}
+
+/// Whether `texts` describe a season, several of them or a run of episodes, rather than one episode. What
+/// says so has to stand in a line of its own or next to a season's number, because shows are called
+/// `The Bad Batch` too. In doubt the answer is yes: an unknown size does less harm than a wrong one.
+priv fn names_several_episodes(texts: Vec<str>) -> bool {
+    let names_one = false
+    let may_be_pack = false
+    for text in texts {
+        for line in text.lines() {
+            let lower = std.text.ascii_lower_str(line)
+            let words: Vec<str> = [word.clone() for word in release_words([line.clone()]).split(" ") if !word.is_empty()]
+            let has_one = false
+            let is_complete = false
+            for i in 0..words.len() {
+                let word = words.get_cloned(i) ?? ""
+                let next = words.get_cloned(i + 1) ?? ""
+                let after_next = words.get_cloned(i + 2) ?? ""
+                if is_season(word) {
+                    // `S01 E05` is one episode, and `S01` or `S01-S04` are many.
+                    if !starts_episode(next, after_next) { return true }
+                    has_one = true
+                } else if word == "season" || word == "seasons" {
+                    if next == "pack" { return true }
+                    if next.is_empty() || !are_digits(next) { continue }
+                    if !starts_episode(after_next, words.get_cloned(i + 3) ?? "") { return true }
+                    has_one = true
+                } else if is_episode(word) {
+                    // `S01E01E02`, `S01E01-E10`, `S01E01-S01E10` and `S01E01-10`.
+                    let runs_on = word.starts_with("s") && word.split("e").len() > 2
+                    let is_range = starts_episode(next, "") || (is_episode(next) && next != word) || (next.len() == 2 && are_digits(next) && lower.contains("$word-$next"))
+                    if runs_on || is_range { return true }
+                    has_one = true
+                } else if word == "complete" {
+                    is_complete = true
+                } else if word == "pack" || word == "batch" {
+                    may_be_pack = true
+                }
+            }
+            if is_complete && !has_one { return true }
+            names_one = names_one || has_one
+        }
+    }
+    may_be_pack && !names_one
 }
 
 priv fn first_line(text: str) -> str {

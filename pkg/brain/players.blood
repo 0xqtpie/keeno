@@ -1,0 +1,95 @@
+/// Which Macs listen to the event feed, and which of them somebody used last.
+///
+/// Every player hears every order, so an order that is meant for one has to say so. A Mac gives its name with
+/// `?device_id=` when it starts to listen. One that doesn't isn't counted here, and then orders go out as they
+/// always did, for whichever is there.
+namespace keeno.brain.players
+
+/// One connection of a player that gave its name. The one with the highest `used` was used last.
+priv struct Seat { conn: http.ConnId, device_id: str, used: u64 }
+
+/// One run of a player, by what it calls itself when it says how far it is, and the Mac it is on.
+priv struct Run { reporter: str, device_id: str }
+
+/// `runs` has the one that was heard of last at its end.
+priv struct Seats { all: Vec<Seat>, uses: u64, runs: Vec<Run> }
+
+/// Runs remembered at once. Each start of the app on a Mac is one.
+priv const MAX_RUNS: u64 = 64
+
+/// Has to be closed.
+pub struct Players { priv seats: std.sync.Mutex<Seats> }
+
+pub fn Players.new() -> Players { Players { seats: std.sync.Mutex.new(Seats { all: [], uses: 0, runs: [] }) } }
+
+pub fn Players.close(move players: Players) {
+    let Players { seats } = move players
+    let _ = std.sync.Mutex.into_inner(move seats)
+}
+
+/// The player `device_id` listens on `conn` from now on. That counts as being used.
+pub fn Players.join(players: Players, conn: http.ConnId, device_id: str) {
+    players.seats.with { mut seats =>
+        // Slots are used again, and a connection that is gone can't be meant any more.
+        seats.all.retain { s => s.conn.slot != conn.slot }
+        seats.uses += 1
+        seats.all.push(Seat { conn, device_id: device_id.clone(), used: seats.uses })
+    }
+}
+
+/// `conn` has ended. If it was the player used last, the one used before that is next in line.
+pub fn Players.leave(players: Players, conn: http.ConnId) { players.seats.with { mut seats => seats.all.retain { s => s.conn != conn } } }
+
+/// Somebody plays something on `device_id`, or gave it an order. Nothing happens if it doesn't listen.
+pub fn Players.use(players: Players, device_id: str) {
+    players.seats.with { mut seats =>
+        seats.uses += 1
+        let now = seats.uses
+        for s in mut seats.all { if s.device_id == device_id { s.used = now } }
+    }
+}
+
+/// The same for the player that calls itself `reporter` in what it says about its progress: by its name, or
+/// by that and a number for the run, such as `mac-3f9c.1700000000000`.
+pub fn Players.use_reporter(players: Players, reporter: str) {
+    let named: Option<str> = players.seats.with { seats =>
+        let best: Option<str> = .None
+        for s in seats.all {
+            if reporter != s.device_id && !reporter.starts_with("${s.device_id}.") && !reporter.starts_with("${s.device_id}-") { continue }
+            // `mac-1` also starts `mac-1-2`, which may be another one.
+            if s.device_id.len() > (best ?? "").len() { best = .Some(s.device_id.clone()) }
+        }
+        best
+    }
+    if named is .Some(device_id) { players.use(device_id) }
+}
+
+/// The run `reporter` is on the Mac `device_id`, whether that listens or not. Forgotten when the daemon ends, but a
+/// Mac that plays says it again within 20 s.
+pub fn Players.note_run(players: Players, reporter: str, device_id: str) {
+    players.seats.with { mut seats =>
+        seats.runs.retain { r => r.reporter != reporter }
+        let excess = if seats.runs.len() >= MAX_RUNS { seats.runs.len() + 1 - MAX_RUNS } else { 0 }
+        seats.runs.retain { _ =>
+            if excess == 0 { return true }
+            excess -= 1
+            false
+        }
+        seats.runs.push(Run { reporter: reporter.clone(), device_id: device_id.clone() })
+    }
+}
+
+/// The Mac that the run `reporter` is on, if it has said so.
+pub fn Players.device_of_run(players: Players, reporter: str) -> Option<str> {
+    players.seats.with { seats => if seats.runs.find({ r => r.reporter == reporter }) is .Some(r) { .Some(r.device_id.clone()) } else { .None } }
+}
+
+/// The player that was used last among those that listen and gave their name.
+pub fn Players.active(players: Players) -> Option<str> {
+    players.seats.with { seats =>
+        let latest: u64 = 0
+        let found: Option<str> = .None
+        for s in seats.all { if s.used > latest { latest = s.used; found = .Some(s.device_id.clone()) } }
+        found
+    }
+}

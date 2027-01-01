@@ -1,0 +1,188 @@
+namespace keeno.net.seal
+
+const AAD: str = "POST /api/v1/sources"
+const ADDRESS: str = "https://addon.test/configured/manifest.json — ä"
+
+/// RFC 7748, section 6.1. Here Bob is the brain, and Alice's key is the one that is thrown away.
+const ALICE: str = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"
+const ALICE_PUBLIC: str = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+const BOB: str = "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"
+const BOB_PUBLIC: str = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+
+/// Node's `diffieHellman`, `hkdfSync` and `chacha20-poly1305`, which are OpenSSL's, with the nonce 00 01 .. 0b.
+const BY_OPENSSL: str = "v2:hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo:AAECAwQFBgcICQoL:nEaunT0HapBLRoLwqad0nQ0qrCLxsRoJQWozyeIgBD1u8Pi5KhCLhiDyBpsPIWVxMuKBokgT5PZtXiH6pUKpoyo1"
+const EMPTY_BY_OPENSSL: str = "v2:hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo:AAECAwQFBgcICQoL:GNzIwlnsu0XFa1TXeqaaVQ"
+
+/// Every point of small order that 32 bytes can name, from https://cr.yp.to/ecdh.html, with p and its neighbors.
+const SMALL_ORDER: [str; 7] = [
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "0100000000000000000000000000000000000000000000000000000000000000"
+    "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"
+    "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+]
+
+/// A key or point that the sources write in hex, as the module wants it.
+priv fn key_text(hex: str) -> str { encode(std.enc.hex_decode_vec(hex) ?? []) }
+
+priv fn key_bytes(hex: str) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut out, std.enc.hex_decode_vec(hex) ?? [])
+    out
+}
+
+priv fn opened(private_key: str, aad: str, sealed: str) -> Result<str, Error> { try open_box(private_key, aad, sealed) }
+
+/// Alice's key, and the nonce of the samples.
+priv layer AsAlice: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { if n == 32 { key_bytes(ALICE).to_vec() } else { [i.to_u8() for i in 0..n] } }
+}
+
+/// A system that answers with too little.
+priv layer Short: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { [1, 2, 3] }
+}
+
+/// One that has a key's worth, but nothing for the nonce.
+priv layer NoNonce: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { if n == 32 { key_bytes(ALICE).to_vec() } else { [] } }
+}
+
+test "X25519 is RFC 7748's" {
+    // Section 5.2. The second point has its top bit set, which doesn't count.
+    for (scalar, point, want) in [
+        ("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4", "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c", "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
+        ("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d", "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493", "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957")
+    ] {
+        assert std.enc.hex_str(std.crypto.x25519_shared(key_bytes(scalar), key_bytes(point))?) == want
+    }
+    // Section 6.1.
+    assert public_key_of(key_text(ALICE))? == key_text(ALICE_PUBLIC) && public_key_of(key_text(BOB))? == key_text(BOB_PUBLIC)
+    for (mine, theirs) in [(ALICE, BOB_PUBLIC), (BOB, ALICE_PUBLIC)] {
+        assert std.enc.hex_str(std.crypto.x25519_shared(key_bytes(mine), key_bytes(theirs))?) == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+    }
+}
+
+test "the cipher is RFC 8439's" {
+    // Section 2.8.2.
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32u64 { key[i] = (128 + i).to_u8() }
+    let nonce: [u8; 12] = [0x07, 0, 0, 0, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47]
+    let plain = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    let out = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_seal(key, nonce, std.enc.hex_decode_vec("50515253c0c1c2c3c4c5c6c7")?, std.bytes.of_str(plain), mut out)?
+    assert std.enc.hex_str(out.view_of()) == "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691"
+}
+
+test "what OpenSSL seals is opened, and the same is made of it" {
+    provide { AsAlice } {
+        assert seal_box(key_text(BOB_PUBLIC), AAD, ADDRESS) == BY_OPENSSL
+        assert seal_box(key_text(BOB_PUBLIC), "", "") == EMPTY_BY_OPENSSL
+    }
+    assert opened(key_text(BOB), AAD, BY_OPENSSL) == .Ok(ADDRESS)
+    assert opened(key_text(BOB), "", EMPTY_BY_OPENSSL) == .Ok("")
+}
+
+test "every pair of keys is new, belongs together, and hides its private half" {
+    provide { std.sys.Random.Live } {
+        let seen: Set<str> = []
+        for _ in 0..20 {
+            let pair = generate_keypair()
+            assert pair.public_key.len() == 43 && pair.private_key.expose().len() == 43
+            assert public_key_of(pair.private_key.expose())? == pair.public_key
+            assert seen.insert(pair.public_key.clone()) && !"$pair".contains(pair.private_key.expose()) && "$pair".contains(pair.public_key)
+        }
+    }
+}
+
+test "every length comes back as it was, and no two sealed texts are alike" {
+    provide { std.sys.Random.Live } {
+        let brain = generate_keypair()
+        for text in ["", "x", "{\"a\":1}", "二〇二六年 🎬", "a:b:c", std.text.repeat("0123456789abcdef", 16), std.text.repeat("K", 1_000_000)] {
+            let sealed = seal_box(brain.public_key, AAD, text)
+            assert sealed.starts_with("v2:") && (text.len() < 8 || !sealed.contains(text))
+            assert opened(brain.private_key.expose(), AAD, sealed) == .Ok(text.clone())
+        }
+        // Neither the throwaway key nor the nonce is used twice.
+        let seen: Set<str> = []
+        for _ in 0..50 { for part in seal_box(brain.public_key, AAD, ADDRESS).split(":") { if part != "v2" { assert seen.insert(part.clone()) } } }
+    }
+}
+
+test "only the right private key and the same purpose open it" {
+    provide { std.sys.Random.Live } {
+        for _ in 0..5 { assert opened(generate_keypair().private_key.expose(), AAD, BY_OPENSSL) == .Err(Error.AuthFailed) }
+    }
+    // Whoever listens knows the public keys, and even the sender's own key doesn't open it.
+    for key in [BOB_PUBLIC, ALICE_PUBLIC, ALICE] { assert opened(key_text(key), AAD, BY_OPENSSL) == .Err(Error.AuthFailed) }
+    for aad in ["", "POST /api/v1/source", "POST /api/v1/sources/", "PUT /api/v1/sources"] { assert opened(key_text(BOB), aad, BY_OPENSSL) == .Err(Error.AuthFailed) }
+}
+
+test "one flipped bit of the throwaway key, the nonce, the text or the tag is refused as a forgery" {
+    let parts = BY_OPENSSL.split(":")
+    for part in 1..4u64 {
+        let bytes = decode(parts[part])?
+        // The top bit of the key too, which X25519 itself ignores.
+        for i in 0..bytes.len() * 8 {
+            let other = bytes.clone()
+            other[i / 8] ^= 1 << (i % 8).to_u8()
+            let forged = parts.clone()
+            forged[part] = encode(other)
+            assert opened(key_text(BOB), AAD, std.text.join(forged, ":")) == .Err(Error.AuthFailed)
+        }
+    }
+}
+
+test "one changed character anywhere, or an end that is missing, is noticed" {
+    let key = key_text(BOB)
+    for at in 0..BY_OPENSSL.len() {
+        for other in ["A", "_", ":", "="] {
+            if BY_OPENSSL[at..at + 1] == other { continue }
+            assert opened(key, AAD, "${BY_OPENSSL[..at]}$other${BY_OPENSSL[at + 1..]}").is_err()
+        }
+        assert opened(key, AAD, BY_OPENSSL[..at].clone()).is_err()
+    }
+}
+
+test "a key that anybody could open is refused on both sides" {
+    let parts = BY_OPENSSL.split(":")
+    provide { std.sys.Random.Live } {
+        for point in SMALL_ORDER {
+            // With the top bit set it is the same point.
+            let twin = key_bytes(point)
+            twin[31] |= 128
+            for name in [key_text(point), encode(twin)] {
+                assert seal_box(name, AAD, ADDRESS) == ""
+                assert opened(key_text(BOB), AAD, "v2:$name:${parts[2]}:${parts[3]}") == .Err(Error.AuthFailed)
+            }
+        }
+    }
+}
+
+test "what isn't a sealed text or a key is refused, never trapped on" {
+    let key = key_text(BOB)
+    let parts = BY_OPENSSL.split(":")
+    let (sender, nonce, body) = (parts[1].clone(), parts[2].clone(), parts[3].clone())
+    let odd: Vec<str> = [
+        "", ":", ":::", "::::", "v2", "v2:::", "v1:$nonce:$body", "v1:$sender:$nonce:$body", "V2:$sender:$nonce:$body", "v2:$nonce:$sender:$body", "v2:$sender:$nonce", " $BY_OPENSSL", "$BY_OPENSSL\n", "$BY_OPENSSL:"
+        "v2:$sender:$nonce:", "v2:$sender:$nonce:AAAA", "v2:$sender:$nonce:AAAAAAAAAAAAAAAAAAAA", "v2:$sender:$nonce:$body==", "v2:$sender=:$nonce:$body", "v2:${sender}AAAA:$nonce:$body", "v2:$sender:ä:$body", "v2:🎬:$nonce:$body"
+        "https://addon.test/manifest.json", "{\"url\":1}"
+    ]
+    for text in odd { assert opened(key, AAD, text) == .Err(Error.InvalidFormat) }
+    provide { std.sys.Random.Live } {
+        for bad in ["", "AAAA", "$key=", "$key\n", "${key}AAAA", "🎬", BOB] {
+            assert opened(bad, AAD, BY_OPENSSL) == .Err(Error.InvalidFormat) && (try public_key_of(bad)) == .Err(Error.InvalidFormat)
+            assert seal_box(bad, AAD, ADDRESS) == ""
+        }
+    }
+}
+
+test "without random bytes there are no keys, and nothing is sealed" {
+    provide { Short } {
+        let pair = generate_keypair()
+        assert pair.public_key == "" && pair.private_key.expose() == "" && seal_box(key_text(BOB_PUBLIC), AAD, ADDRESS) == ""
+    }
+    provide { NoNonce } { assert seal_box(key_text(BOB_PUBLIC), AAD, ADDRESS) == "" }
+}

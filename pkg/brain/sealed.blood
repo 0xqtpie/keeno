@@ -1,0 +1,115 @@
+namespace keeno.brain.api
+
+// Secrets on their way from a Mac to the brain over plain `http://`: a request's body may come as
+// `{"sealed": "v2:.."}`, made by [[keeno.net.seal.seal_box]] for the key that `/api/v1/health` shows. And where
+// on the network the brain is, for whoever sets a second Mac up.
+
+/// What the store calls the brain's private key. It never leaves the daemon: no reply, error or log line has it.
+priv const SEAL_KEY: str = "seal_private_key"
+
+/// The brain's private key, made the first time anybody asks. `.None` if the library can't be written to now, or
+/// the system has no random bytes.
+priv fn seal_key(config: Config, state: State, mut store: keeno.store.Store) -> Option<std.Redacted<str>> needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random
+} fails { keeno.store.Error } {
+    state.seal_key.with { mut kept =>
+        if kept is .None {
+            kept = match store.get_setting(SEAL_KEY)? {
+                .Some(key) => if is_seal_key(key) { .Some(key) } else { make_seal_key(config) }
+                .None => make_seal_key(config)
+            }
+        }
+        kept.clone()
+    }
+}
+
+priv fn is_seal_key(key: std.Redacted<str>) -> bool { (try keeno.net.seal.public_key_of(key.expose())) is .Ok(_) }
+
+/// Stores a new key, unless another daemon has just done so. Writes through a store of its own, since `/health`
+/// only reads.
+priv fn make_seal_key(config: Config) -> Option<std.Redacted<str>> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let made = try {
+        let store = keeno.store.Store.open(keeno.store.db_path(config.data_dir))?
+        defer keeno.store.Store.close(move store)
+        store.transaction({ mut s =>
+            if s.get_setting(SEAL_KEY)? is .Some(key) && is_seal_key(key) { return key.clone() }
+            let pair = keeno.net.seal.generate_keypair()
+            if !pair.public_key.is_empty() { s.set_setting(SEAL_KEY, pair.private_key, now_ms())? }
+            pair.private_key.clone()
+        })?
+    }
+    match made {
+        .Ok(key) => if is_seal_key(key) { .Some(key.clone()) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+/// What to seal with, for everybody to know.
+priv fn seal_public_key(config: Config, state: State, mut store: keeno.store.Store) -> Option<str> needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random
+} fails { keeno.store.Error } {
+    let key = seal_key(config, state, mut store)? ?? return .None
+    match try keeno.net.seal.public_key_of(key.expose()) { .Ok(public) => .Some(public.clone()), .Err(_) => .None }
+}
+
+/// [[read_json]], also of a body that was sealed for this route. Whatever is wrong with the seal, the answer is
+/// the same, so that it teaches nothing.
+priv fn read_sealed_json<T: std.Json>(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> T needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random
+} fails { Refusal, keeno.store.Error } {
+    check_is_json(req)?
+    let sealed = sealed_in(req.body_bytes())? ?? return decode_body<T>(req.body_bytes())?
+    let key = seal_key(config, state, mut store)? ?? fail Refusal { status: 503, message: "sealed requests can't be opened now, try again" }
+    let method = match req.method() { .Patch => "PATCH", .Put => "PUT", _ => "POST" }
+    let path = std.bytes.to_str(req.path()) ?? ""
+    let text = keeno.net.seal.open_box(key.expose(), "$method $path", sealed) catch { _ => fail bad("sealed request could not be opened") }
+    decode_body<T>(std.bytes.of_str(text))?
+}
+
+/// What is under `sealed` in a body that has it. Nothing else may be in there: it would be out in the open, and
+/// whoever sent it should know.
+priv fn sealed_in(body: [u8]) -> Option<str> fails { Refusal } {
+    let text = std.bytes.to_str(body) catch { std.Malformed { .. } => return .None }
+    if !text.contains("\"sealed\"") { return .None }
+    // One that can't be read is refused like any other.
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let given = root.get("sealed") ?? return .None
+    if root.len() != 1 { fail bad("nothing may stand beside `sealed`") }
+    .Some(given.as_str() ?? fail bad("sealed request could not be opened"))
+}
+
+// ---------------------------------------------------------------- where the brain is
+
+/// The address other machines at home reach the brain at, such as `192.168.0.199`, if it listens on `bind_host`.
+/// `.None` if they can't: it listens only to this machine, or is on no network. If it listens on every address, this
+/// asks the system which there are, and nobody else.
+priv fn lan_host(bind_host: str) -> Option<str> needs { std.sys.Net } {
+    // `localhost` is no address either.
+    if bind_host != "::" {
+        let addr = std.sys.Ipv4Addr.parse(bind_host) ?? return .None
+        let first = addr.octets()[0]
+        if first == 127 { return .None }
+        if addr != std.sys.Ipv4Addr.UNSPECIFIED { return .Some(addr.text()) }
+    }
+    match try std.sys.Net.local_addrs() {
+        .Ok(addrs) => best_lan_address(addrs)
+        .Err(_) => .None
+    }
+}
+
+/// The first private address, by how common its range is at home. Then any other, such as one that a VPN gave.
+/// Never this machine's own, nor one it gave itself because nobody else did.
+priv fn best_lan_address(addrs: Vec<std.sys.Ipv4Addr>) -> Option<str> {
+    let best: Option<str> = .None
+    let best_rank: u64 = std.u64.MAX
+    for a in addrs {
+        let parts = a.octets()
+        let (first, second) = (parts[0], parts[1])
+        if first == 0 || first == 127 || first >= 224 || (first == 169 && second == 254) { continue }
+        let rank: u64 = if first == 192 && second == 168 { 0 } else if first == 10 { 1 } else if first == 172 && second >= 16 && second < 32 { 2 } else { 3 }
+        if rank < best_rank { best_rank = rank; best = .Some(a.text()) }
+    }
+    best
+}
