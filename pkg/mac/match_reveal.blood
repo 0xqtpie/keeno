@@ -11,9 +11,12 @@ fn AppState.matched(s: AppState) -> Option<FilmCard> {
 }
 
 fn AppState.heard_match(mut s: AppState, room_id: str, f: FilmCard, mut c: ui.Cmds<AppMsg>) {
+    // Told twice, while the brain is asked who starts it.
+    if s.match_night.asking.is_some() && s.shows_match_of(room_id) { return }
     s.match_night.found = .Some(f.clone())
     s.match_night.found_room = room_id.clone()
     s.match_night.left = 0
+    s.match_night.asking = .None
     s.reveal_gen += 1
     if !(s.tab is .Match) { s.tell("You both want ${f.title}. Match Night has it.", mut c); return }
     s.match_night.left = REVEAL_S
@@ -29,14 +32,44 @@ fn AppState.reveal_tick(mut s: AppState, gen: u64, mut c: ui.Cmds<AppMsg>) {
     update(mut s, .PlayMatch, mut c)
 }
 
-/// `PLAY`, by hand or as the time is up. The phones in the room count to the same film, so the brain has to know who was first.
+/// `PLAY`, by hand or as the time is up. The phones in the room count to the same film, and so may another Mac, so the brain
+/// says who was first. Until it has, nothing begins here.
 fn AppState.play_match(mut s: AppState, mut c: ui.Cmds<AppMsg>) {
     s.match_night.left = 0
     let .Some(f) = s.match_night.found.clone() else { return }
     let room_id = s.match_night.found_room.clone()
-    if !room_id.is_empty() && s.brain is .Online { s.started_room = room_id.clone(); s.ask(.StartMatch { room_id, profile_id: s.who() }) }
+    // What this Mac has started before is its own to start again.
+    if !room_id.is_empty() && s.brain is .Online && fold(room_id) != fold(s.started_room) {
+        if s.match_night.asking.is_some() { return }
+        s.match_night.asking = .Some(s.play_gen)
+        s.ask(.StartMatch { room_id, profile_id: s.who(), gen: s.reveal_gen })
+        return
+    }
+    s.begin_match(f, mut c)
+}
+
+fn AppState.begin_match(mut s: AppState, f: FilmCard, mut c: ui.Cmds<AppMsg>) {
     // It was found on somebody's evening, maybe not this one's.
     s.play_title(s.find(f.id) ?? f.for_anybody(), s.preset, mut c)
+}
+
+/// The brain has said whether this Mac is the one that starts `media_id`. An answer about a film that is no longer on show
+/// starts nothing, and neither does one that comes after something else was played.
+fn AppState.heard_start(mut s: AppState, room_id: str, media_id: str, is_new: bool, gen: u64, mut c: ui.Cmds<AppMsg>) {
+    let .Some(play_gen) = s.match_night.asking else { return }
+    let .Some(f) = s.match_night.found.clone() else { return }
+    if gen != s.reveal_gen || f.id != media_id || !s.shows_match_of(room_id) { return }
+    s.match_night.asking = .None
+    if !is_new { s.drop_match(); return }
+    s.started_room = room_id.clone()
+    if s.play_gen == play_gen { s.begin_match(f, mut c) }
+}
+
+/// Nobody knows who starts the film. It stays on show, and `PLAY` asks again.
+fn AppState.start_unheard(mut s: AppState, reason: str, gen: u64, mut c: ui.Cmds<AppMsg>) {
+    if s.match_night.asking.is_none() || gen != s.reveal_gen { return }
+    s.match_night.asking = .None
+    s.tell(reason, mut c)
 }
 
 /// `NOT TONIGHT`: back to the rules, for another deck. Nor does any phone start it then.
@@ -54,7 +87,8 @@ fn AppState.drop_match(mut s: AppState) {
 /// Whether the film on show is the one of that room.
 fn AppState.shows_match_of(s: AppState, room_id: str) -> bool { s.match_night.found.is_some() && !room_id.is_empty() && fold(s.match_night.found_room) == fold(room_id) }
 
-/// Somebody else has started `media_id`. If this screen counts to the same, it is too late for that.
+/// Somebody has started `media_id`. If this screen counts to the same, it is too late for that. Once the brain is asked there
+/// is no count left, and its answer decides: the news may be of this Mac's own start, and come before that.
 fn AppState.stop_count(mut s: AppState, media_id: str) {
     if s.match_night.found is .Some(f) && f.id == media_id && s.match_night.left > 0 { s.match_night.left = 0; s.reveal_gen += 1 }
 }

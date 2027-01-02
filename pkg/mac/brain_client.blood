@@ -60,7 +60,8 @@ pub enum BrainAsk {
     /// `gen` is `AppState.wish_gen`.
     Wish { profile_id: str, media_id: str, on: bool, gen: u64 = 0 }
     /// This Mac starts what that Match Night room agreed on, or nobody is to. Either way no phone does it any more.
-    StartMatch { room_id: str, profile_id: str }
+    /// `gen` is `AppState.reveal_gen`.
+    StartMatch { room_id: str, profile_id: str, gen: u64 = 0 }
     CancelMatch { room_id: str }
     /// Takes a title out of the library, for everybody. Files stay where they are.
     Forget { media_id: str }
@@ -147,7 +148,9 @@ pub enum BrainReply {
     Library { profile_id: str, films: Vec<FilmCard>, offset: u64 = 0, total: u64 = 0, more: bool = false, next: u64 = 0 }
     /// `in_watchlist` is what the brain made of it.
     Wished { profile_id: str, media_id: str, gen: u64, in_watchlist: bool }
-    /// The brain knows what became of a room's film.
+    /// What the brain made of `StartMatch`. `is_new` says that this Mac was first, so that it is the one to play the film.
+    MatchStart { room_id: str, media_id: str, is_new: bool, gen: u64 }
+    /// The brain knows that nobody is to start a room's film.
     MatchDecided
     Forgotten
     OutsideLines { lines: Vec<OutsideTrack>, gen: u64 }
@@ -457,6 +460,9 @@ priv struct WishedWire { in_watchlist: Option<bool> }
 priv struct MatchStartWire { profile_id: str }
 
 @derive(std.Json)
+priv struct MatchFateWire { room_id: str, media_id: str, is_new: bool }
+
+@derive(std.Json)
 priv struct ForgetWire { media_id: str }
 
 @derive(std.Json)
@@ -717,7 +723,7 @@ fn BrainAsk.is_far(a: BrainAsk) -> bool { a is .OutsideLines { .. } | .ReadyLine
 
 /// The request's `gen`, 0 for a kind that has none.
 fn BrainAsk.gen_of(a: BrainAsk) -> u64 {
-    match a { .Profiles { gen } => gen, .Media { gen, .. } => gen, .Streams { gen, .. } => gen, .Search { gen, .. } => gen, .SearchAll { gen, .. } => gen, .Discover { gen, .. } => gen, .Next { gen, .. } => gen, .Cache { gen, .. } => gen, .CheckCache { gen, .. } => gen, .OpenRoom { gen, .. } => gen, .Setup { gen, .. } => gen, .Series { gen, .. } => gen, .Skips { gen, .. } => gen, .Enrol { gen, .. } => gen, .CheckEnrol { gen, .. } => gen, .Sources { gen, .. } => gen, .MixSearch { gen, .. } => gen, .Preview { gen, .. } => gen, .OutsideLines { gen, .. } => gen, .ReadyLines { gen, .. } => gen, .Versions { gen, .. } => gen, .Wish { gen, .. } => gen, _ => 0 }
+    match a { .Profiles { gen } => gen, .Media { gen, .. } => gen, .Streams { gen, .. } => gen, .Search { gen, .. } => gen, .SearchAll { gen, .. } => gen, .Discover { gen, .. } => gen, .Next { gen, .. } => gen, .Cache { gen, .. } => gen, .CheckCache { gen, .. } => gen, .OpenRoom { gen, .. } => gen, .Setup { gen, .. } => gen, .Series { gen, .. } => gen, .Skips { gen, .. } => gen, .Enrol { gen, .. } => gen, .CheckEnrol { gen, .. } => gen, .Sources { gen, .. } => gen, .MixSearch { gen, .. } => gen, .Preview { gen, .. } => gen, .OutsideLines { gen, .. } => gen, .ReadyLines { gen, .. } => gen, .Versions { gen, .. } => gen, .Wish { gen, .. } => gen, .StartMatch { gen, .. } => gen, _ => 0 }
 }
 
 /// Asks the brain at `base`. A failure is an answer too.
@@ -857,9 +863,10 @@ priv fn answer(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsClie
             let w = std.json.decode_bytes<WishedWire>(said) ?? fail BrainError.Garbled
             .Wished { profile_id: profile_id.clone(), media_id: media_id.clone(), gen, in_watchlist: w.in_watchlist ?? on }
         }
-        .StartMatch { room_id, profile_id } => {
-            let _ = post(base, "match/${escaped(room_id)}/start", std.json.encode(MatchStartWire { profile_id: profile_id.clone() }), ANSWER_MS)?
-            .MatchDecided
+        .StartMatch { room_id, profile_id, gen } => {
+            let said = post(base, "match/${escaped(room_id)}/start", std.json.encode(MatchStartWire { profile_id: profile_id.clone() }), ANSWER_MS)?
+            let w = std.json.decode_bytes<MatchFateWire>(said) ?? fail BrainError.Garbled
+            .MatchStart { room_id: w.room_id.clone(), media_id: w.media_id.clone(), is_new: w.is_new, gen }
         }
         .CancelMatch { room_id } => {
             let _ = post(base, "match/${escaped(room_id)}/cancel", "{}", ANSWER_MS)?
@@ -1415,6 +1422,7 @@ fn AppState.heard(mut s: AppState, move reply: BrainReply, mut c: ui.Cmds<AppMsg
         }
         .Library { profile_id, films, offset, total, more, next } => s.heard_library(profile_id, films, offset, total, more, next)
         .Wished { profile_id, media_id, gen, in_watchlist } => s.heard_wish(profile_id, media_id, gen, in_watchlist)
+        .MatchStart { room_id, media_id, is_new, gen } => s.heard_start(room_id, media_id, is_new, gen, mut c)
         .MatchDecided => {}
         .Forgotten => s.see_synced()
         .Devices { devices } => { s.devices = devices; s.devices_known = true }
@@ -1700,7 +1708,8 @@ fn AppState.heard_failure(mut s: AppState, topic: Topic, reason: str, gen: u64, 
         // Without a list of its own, everything Home mentions is the library. And without the first versions
         // the whole list is still to come.
         .Library => { for i in 0..s.homes.len() { s.homes[i].paging = false } }
-        .FirstStreams | .Progress | .CheckCache | .Skips | .Aspect | .Health | .Ticks | .TrackPrefs | .KeepTracks | .Genres | .OutsideLines | .Versions | .Match => {}
+        .FirstStreams | .Progress | .CheckCache | .Skips | .Aspect | .Health | .Ticks | .TrackPrefs | .KeepTracks | .Genres | .OutsideLines | .Versions => {}
+        .Match => s.start_unheard(reason, gen, mut c)
         .Preview => s.preview_failed(gen)
         // What was shown at once didn't happen, so the truth comes back with a new Home.
         .Mark | .Dismiss => { s.see_progress(s.who(), if s.dossier is .Some(d) { d.film.id } else { "" }); s.tell(reason, mut c) }

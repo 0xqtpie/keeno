@@ -238,6 +238,38 @@ test "a recap in the opening seconds reaches the phones at once, and is no place
     }
 }
 
+@target(os: "macos")
+test "a recap that goes on after a pause tells the phones at once, so that they can skip it again" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let a = watching(5.0)
+        tell_app(mut a, .Brain { reply: .Skips { segments: [part_of(.Recap, 0, 25_000)], gen: (a.playing ?? fail std.NotFound {}).gen } })
+        let _ = questions_of(mut a.state)
+        look(mut a) { mut s => s.play.paused = true; s.just_paused = true }
+        film_says(mut a, .News)
+        let stopped = questions_of(mut a.state)
+        assert stopped.len() == 1 && stopped[0] is .Progress { position_sec: 5, paused: .Some(true), transient: true, .. }
+        // While it stands there is nothing more to say.
+        film_says(mut a, .News)
+        assert questions_of(mut a.state).is_empty()
+        look(mut a) { mut s => s.play.paused = false }
+        film_says(mut a, .News)
+        let told = questions_of(mut a.state)
+        assert told.len() == 1 && told[0] is .Progress { position_sec: 5, skip_label: "SKIP RECAP", volume: 100, paused: .Some(false), transient: true, .. }
+        let (_, sent) = trade(told[0], [canned("watch/progress", 200, "{}")])
+        assert sent[0].contains("\"in_intro\":true") && sent[0].contains("\"paused\":false")
+        film_says(mut a, .News)
+        assert questions_of(mut a.state).is_empty()
+        // Later on the usual reports say it.
+        let b = watching(100.0)
+        look(mut b) { mut s => s.play.paused = true; s.just_paused = true }
+        film_says(mut b, .News)
+        let _ = questions_of(mut b.state)
+        look(mut b) { mut s => s.play.paused = false }
+        film_says(mut b, .News)
+        assert questions_of(mut b.state).is_empty()
+    }
+}
+
 test "what is only for phones says so, and never reaches a brain that would store it" {
     let place = BrainAsk.Progress { profile_id: "p2", media_id: "m", episode_id: .None, position_sec: 5, duration_sec: 1320, seq: 7, volume: 65, skip_label: "SKIP RECAP", paused: .Some(false), transient: true }
     let (reply, sent) = trade(place, [canned("watch/progress", 200, "{}")])
@@ -416,6 +448,8 @@ test "a match takes the whole screen and begins after ten seconds, unless somebo
     for _ in 0..9 { send(mut s, [.RevealTick { gen: s.reveal_gen }]) }
     assert s.match_night.left == 1 && s.pending_play.is_none()
     send(mut s, [.RevealTick { gen: s.reveal_gen }])
+    assert s.match_night.left == 0 && s.pending_play.is_none()
+    send(mut s, [decision(s, true)])
     assert s.pending_play is .Some(p) && p.media_id == "m"
     // Not tonight, and not behind somebody's back either.
     for say_no in [true, false] {
@@ -426,6 +460,12 @@ test "a match takes the whole screen and begins after ten seconds, unless somebo
         assert n.pending_play.is_none()
     }
 }
+
+/// What the brain answers the Mac that wants to start the film of room `kx`.
+priv fn decision(s: AppState, is_new: bool) -> AppMsg { .Brain { reply: .MatchStart { room_id: "KX", media_id: "m", is_new, gen: s.reveal_gen } } }
+
+/// How often a Mac set out to play the film of room `kx` since it was last asked.
+priv fn plays(mut s: AppState) -> u64 { [q.topic() for q in asked(mut s) if q is .Streams { media_id: "m", quick: true, .. }].len() }
 
 /// A Mac that counts down to the film of room `kx`, which a brain opened for two phones.
 priv fn counting() -> AppState {
@@ -439,8 +479,11 @@ priv fn counting() -> AppState {
 test "the brain hears who starts a match and who says no to it, so that no phone does either again" {
     let starts: fn(Vec<BrainAsk>) -> u64 = { all => [q.clone() for q in all if q is .StartMatch { room_id: "kx", .. }].len() }
     let early = counting()
-    send(mut early, [.PlayMatch])
-    assert starts(asked(mut early)) == 1 && early.pending_play is .Some(p) && p.media_id == "m"
+    // However often it is pressed, the brain is asked once.
+    send(mut early, [.PlayMatch, .PlayMatch])
+    assert starts(asked(mut early)) == 1 && early.pending_play.is_none()
+    send(mut early, [decision(early, true)])
+    assert early.pending_play is .Some(p) && p.media_id == "m"
     let gen = early.play_gen
     // The phone was first by a hair: its order is for what has begun here already.
     send(mut early, [.Feed { event: .Started { media_id: "m" } }, .Feed { event: .ThrowTitle { media_id: "m", episode_id: .None, title: "", profile_id: "p2", room_id: "KX" } }])
@@ -469,12 +512,65 @@ test "the brain hears who starts a match and who says no to it, so that no phone
     }
 }
 
+test "two Macs count down to the same match, and only the one that was first plays it" {
+    // The news of the start goes to both Macs, and may get to either before its own answer does.
+    for news_first in [true, false] {
+        let a = counting()
+        let b = counting()
+        let news = AppMsg.Feed { event: .Started { media_id: "m" } }
+        for _ in 0..10 { send(mut a, [.RevealTick { gen: a.reveal_gen }]); send(mut b, [.RevealTick { gen: b.reveal_gen }]) }
+        for s in [a.clone(), b.clone()] { assert s.match_night.asking.is_some() && s.pending_play.is_none() }
+        assert plays(mut a) == 0 && plays(mut b) == 0
+        if news_first { send(mut a, [news.clone()]); send(mut b, [news.clone()]) }
+        send(mut a, [decision(a, true)])
+        send(mut b, [decision(b, false)])
+        if !news_first { send(mut a, [news.clone()]); send(mut b, [news.clone()]) }
+        assert (plays(mut a), plays(mut b)) == (1, 0)
+        assert a.pending_play is .Some(p) && p.media_id == "m" && b.pending_play.is_none() && b.match_night.found.is_none() && b.match_night.left == 0
+        for _ in 0..12 { send(mut b, [.RevealTick { gen: b.reveal_gen }]) }
+        assert plays(mut b) == 0
+    }
+    // A Mac that still counts hears of the start, and never asks.
+    let c = counting()
+    send(mut c, [.Feed { event: .Started { media_id: "m" } }])
+    assert c.match_night.left == 0 && c.match_night.asking.is_none() && asked(mut c).is_empty()
+}
+
+test "a late word on who starts a match plays nothing that was given up, replaced or overtaken" {
+    for how in [AppMsg.NotTonight, AppMsg.Feed { event: .MatchCancelled { room_id: "kx" } }, AppMsg.CloseRoom, AppMsg.Feed { event: .Matched { room_id: "kx", media_id: "first", title: "Film first" } }] {
+        let s = counting()
+        send(mut s, [.PlayMatch])
+        let late = decision(s, true)
+        // A film found anew in the same room waits for its own answer, as it would in another room.
+        if how is .Feed { event: .Matched { .. } } { send(mut s, [.CloseRoom]) }
+        send(mut s, [how.clone(), late])
+        assert s.pending_play.is_none() && plays(mut s) == 0
+    }
+    // An answer about another room or another film is none.
+    let s = counting()
+    send(mut s, [.PlayMatch])
+    for (room_id, media_id) in [("other", "m"), ("kx", "first")] { send(mut s, [.Brain { reply: .MatchStart { room_id: room_id.clone(), media_id: media_id.clone(), is_new: true, gen: s.reveal_gen } }]) }
+    assert s.pending_play.is_none() && s.match_night.asking.is_some()
+    // Something else was played meanwhile.
+    send(mut s, [.PlayFilm { id: "first" }, decision(s, true)])
+    assert s.pending_play is .Some(p) && p.media_id == "first" && plays(mut s) == 0
+    // The brain didn't answer: nothing plays, and PLAY asks again.
+    let lost = counting()
+    send(mut lost, [.PlayMatch, .Brain { reply: .Failed { topic: .Match, reason: "No answer.", gen: lost.reveal_gen, away: true } }])
+    assert lost.pending_play.is_none() && lost.notice == "No answer." && lost.match_night.found.is_some()
+    let _ = asked(mut lost)
+    send(mut lost, [.PlayMatch])
+    assert asked(mut lost).any({ q => q is .StartMatch { room_id: "kx", .. } })
+}
+
 test "what the feed says of a match is understood, and the brain is asked at the room's own address" {
     assert feed_event("match_cancelled", "{\"room_id\":\"KX\",\"media_id\":\"m\"}") == .Some(.MatchCancelled { room_id: "KX" }) && feed_event("match_cancelled", "{}").is_none()
     assert feed_event("now_playing", "{\"profile_id\":\"p\",\"media_id\":\"m\",\"episode_id\":null,\"channel_id\":null}") == .Some(.Started { media_id: "m" }) && feed_event("now_playing", "{\"media_id\":\"\"}").is_none()
     assert feed_event("remote_command", "{\"command\":\"throw\",\"media_id\":\"m\",\"room_id\":\"KX\"}") is .Some(.ThrowTitle { room_id: "KX", .. })
-    let (begun, start) = trade(.StartMatch { room_id: "KX", profile_id: "p2" }, [canned("match/KX/start", 200, "{}")])
-    assert begun is .MatchDecided && start == ["POST /api/v1/match/KX/start {\"profile_id\":\"p2\"}"]
+    let (begun, start) = trade(.StartMatch { room_id: "KX", profile_id: "p2", gen: 3 }, [canned("match/KX/start", 200, "{\"room_id\":\"KX\",\"media_id\":\"m\",\"status\":\"started\",\"is_new\":false}")])
+    assert begun is .MatchStart { room_id: "KX", media_id: "m", is_new: false, gen: 3 } && start == ["POST /api/v1/match/KX/start {\"profile_id\":\"p2\"}"]
+    let (unclear, _) = trade(.StartMatch { room_id: "KX", profile_id: "p2", gen: 3 }, [canned("match/KX/start", 200, "{}")])
+    assert unclear is .Failed { topic: .Match, gen: 3, .. }
     let (ended, cancel) = trade(.CancelMatch { room_id: "KX" }, [canned("match/KX/cancel", 200, "{}")])
     assert ended is .MatchDecided && cancel == ["POST /api/v1/match/KX/cancel {}"]
 }
