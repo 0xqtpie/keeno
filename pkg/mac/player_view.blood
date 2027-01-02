@@ -95,6 +95,14 @@ pub enum Msg {
     ReadoutGone
     /// Jumps over the intro, recap or credits that are on.
     SkipSegment
+    /// The pointer is over the timeline, at this fraction of the film and this far into the window, or has left it.
+    HoverLine { at: f32, x: f32 }
+    LeaveLine
+    /// Subtitles that the file didn't bring along, by their place in `Screen.outside`.
+    PickOutside { ix: u64 }
+    /// Another version of the film, from the same place on.
+    PickVersion { ix: u64 }
+    TrySmaller
     /// The film is where something starts or stops being shown over it.
     Edge
     /// Plays the next episode now.
@@ -255,6 +263,33 @@ pub struct Screen {
     priv leaving_fullscreen: bool = false
     /// A device that asks to be paired.
     pub pair: Option<PairAsk> = .None
+    /// What the app has to say while the film fills the window.
+    pub notice: str = ""
+    /// A picture of what comes next.
+    pub next_art: Option<ui.ImageId> = .None
+    /// Where the pointer is on the timeline.
+    pub hover: Option<f32> = .None
+    pub hover_x: f32 = 0.0
+    /// Subtitles from elsewhere, those of them that were loaded, and the one that is being.
+    pub outside: Vec<OutsideTrack> = []
+    outside_loaded: Vec<LoadedLines> = []
+    outside_due: Option<u64> = .None
+    /// One that the brain is getting first.
+    outside_asked: Option<u64> = .None
+    /// The version that plays, and those to choose from. `versions_known` once the brain has named them all.
+    pub version: Option<StreamOption> = .None
+    pub versions: Vec<StreamOption> = []
+    pub versions_known: bool = false
+    /// How often the film stopped to load by itself.
+    pub stalls: u32 = 0
+    /// More cues for the app: to load subtitles, to ask for all versions, to go over to one, and that the film
+    /// came to its end.
+    pub wants_outside: Option<u64> = .None
+    pub wants_versions: bool = false
+    pub wants_pick: Option<u64> = .None
+    pub just_ended: bool = false
+    /// Where the credits began that the next episode was announced in, in milliseconds.
+    priv credits_from: Option<i64> = .None
     /// Tracks asked for that the player hasn't confirmed yet.
     priv asked_audio: Option<i64> = .None
     priv asked_sub: Option<i64> = .None
@@ -341,8 +376,11 @@ fn Screen.merge_segments(mut s: Screen) {
 pub fn Screen.ticking(s: Screen) -> bool { s.osd && !s.mini && !s.play.paused && s.play.time_pos.is_some() }
 
 /// The app's window. No smaller than the smallest page, where the rail's ends would meet.
-fn main_window() -> ui.app.WindowSpec {
-    ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size { w: 1280.0, h: 800.0 }, min: .Some(MIN_PAGE) } }
+/// How large the window is when it opens.
+const FIRST_SIZE: ui.Size = ui.Size { w: 1280.0, h: 800.0 }
+
+fn main_window(opens: ui.Size = FIRST_SIZE) -> ui.app.WindowSpec {
+    ui.app.WindowSpec { kind: .Standard { initial_size: opens, min: .Some(MIN_PAGE) } }
 }
 
 /// Declares the window and the timers this state needs: none without controls on screen.
@@ -381,7 +419,10 @@ pub fn Screen.on(mut s: Screen, msg: Msg) -> () needs { keeno.player.Mpv, std.sy
     match msg {
         .Tick => { s.refresh(); return }
         .News => { s.read_events(); return }
-        .HideOsd => { s.osd = false; s.fading = true; return }
+        .HideOsd => { s.osd = false; s.fading = true; s.hover = .None; return }
+        .LeaveLine => { s.hover = .None; return }
+        .PickVersion { ix } => { if !s.plays(ix) { s.wants_pick = .Some(ix) }; return }
+        .TrySmaller => { s.wants_pick = s.smaller(); return }
         .Sweep => { s.fading = false; return }
         .Leave => { s.left = true; return }
         .Edge => { s.refresh(); return }
@@ -441,7 +482,9 @@ pub fn Screen.on(mut s: Screen, msg: Msg) -> () needs { keeno.player.Mpv, std.sy
             .NightMode => .Flat
         })
         .CycleSubtitles => s.cycle_subtitles()
-        .TogglePicker => s.picker = !s.picker
+        .TogglePicker => { s.picker = !s.picker; if s.picker && !s.versions_known { s.wants_versions = true } }
+        .HoverLine { at, x } => { s.hover = .Some(ui.clamp01(at)); s.hover_x = x }
+        .PickOutside { ix } => s.pick_outside(ix)
         .PickAudio { id } => s.pick_audio(id)
         .PickSubtitles { id } => s.pick_subtitles(id)
         .Release { at_ns } => s.click(at_ns)
@@ -474,7 +517,7 @@ priv fn Screen.switch_fullscreen(mut s: Screen) -> () needs { keeno.player.Mpv }
 }
 
 /// Puts `text` in the corner for a moment.
-priv fn Screen.say(mut s: Screen, text: str) {
+fn Screen.say(mut s: Screen, text: str) {
     s.readout = text.clone()
     s.readout_fresh = true
 }
@@ -534,6 +577,19 @@ priv fn Screen.cancel_count(mut s: Screen) {
     s.count_off = true
 }
 
+/// The credits the film is in, if an episode comes after them.
+priv fn Screen.credits_now(s: Screen) -> Option<keeno.net.skip.SkipSegment> {
+    if s.next.is_none() || s.sleep is .Episode { return .None }
+    let at = (s.position() * 1000.0).to_i64()
+    for x in s.segments { if x.kind is .Credits && x.start_ms <= at && at < x.end_ms { return .Some(x.clone()) } }
+    .None
+}
+
+/// Whether the film is over with nothing to follow by itself, so that the room can say so.
+fn Screen.at_end(s: Screen) -> bool {
+    s.embedded && !s.mini && !s.channel && !s.moving_on && !s.resolving && s.fault.is_empty() && s.count.is_none() && !s.wants_next && !(s.sleep is .Episode) && s.finished() && !s.play.seeking
+}
+
 /// Announces the next episode, or lets the sound go, once the film is at its last seconds.
 fn Screen.near_end(mut s: Screen) -> () needs { keeno.player.Mpv } {
     let .Some(length) = s.play.duration else { return }
@@ -541,6 +597,18 @@ fn Screen.near_end(mut s: Screen) -> () needs { keeno.player.Mpv } {
     let at = s.position()
     let left = length - at
     if s.sleep is .Episode && s.fade_step > 0 { s.follow_fade(left) }
+    // Back from the credits into the story, which ends as it would have.
+    if s.credits_from is .Some(was) && (at * 1000.0).to_i64() < was {
+        if s.count_asked { s.count = .None; s.count_asked = false }
+        s.credits_from = .None
+    }
+    if s.credits_from.is_none() && s.count.is_none() && !s.count_off && s.counts() && s.drag.is_none() && s.credits_now() is .Some(x) {
+        s.credits_from = .Some(x.start_ms)
+        s.count = .Some(COUNT_S)
+        s.count_asked = true
+        s.count_held = false
+        return
+    }
     // Back into the film: nothing ends for now.
     if left > COUNT_S.to_f64() + 2.0 {
         if s.count.is_some() && !s.count_asked { s.count = .None }
@@ -645,8 +713,7 @@ priv fn Screen.play_pause(mut s: Screen) -> () needs { keeno.player.Mpv } {
     if !s.fault.is_empty() { s.retry(); return }
     let .Some(p) = s.player else { return }
     // A finished film waits on its last frame: play means play it again.
-    s.count_off = false
-    if s.play.ended { let r = try p.seek_abs(0.0); s.note(r); let r2 = try p.play(); s.note(r2); return }
+    if s.play.ended { s.count_off = false; let r = try p.seek_abs(0.0); s.note(r); let r2 = try p.play(); s.note(r2); return }
     let r = try p.toggle_pause()
     s.note(r)
 }
@@ -674,7 +741,12 @@ priv fn Screen.skip(mut s: Screen, seconds: f64) -> () needs { keeno.player.Mpv 
 
 /// Off, then the script's own size, then two larger ones.
 priv fn Screen.cycle_subtitles(mut s: Screen) -> () needs { keeno.player.Mpv } {
-    let .Some(first) = s.tracks_of(.Subtitle).get_cloned(0) else { return }
+    let .Some(first) = s.tracks_of(.Subtitle).get_cloned(0) else {
+        // The file has none. The brain names the likeliest first.
+        if s.outside_due.is_some() || s.outside_asked.is_some() { return }
+        if s.outside.is_empty() { s.say("NO SUBTITLES") } else { s.size_subtitles(1.0); s.pick_outside(s.choice.outside_in(s.outside) ?? 0) }
+        return
+    }
     if !s.subs_on() {
         s.size_subtitles(1.0)
         s.pick_subtitles(if s.sub_now() == 0 { first.id } else { s.sub_now() })
@@ -696,6 +768,7 @@ priv fn Screen.pick_subtitles(mut s: Screen, id: i64) -> () needs { keeno.player
 
 fn Screen.show_lines(mut s: Screen, id: i64) -> () needs { keeno.player.Mpv } {
     s.sub_visible = id != 0
+    s.outside_asked = .None
     let other = id != 0 && id != s.sub_now()
     if other { s.asked_sub = .Some(id) }
     let .Some(p) = s.player else { return }
@@ -803,11 +876,11 @@ priv fn Screen.read_events(mut s: Screen) -> () needs { keeno.player.Mpv, std.sy
         let event = (try p.next_event()).ok() ?? .None
         let .Some(e) = event else { break }
         match e {
-            .FileLoaded => { s.problem = ""; show = true }
+            .FileLoaded => { s.problem = ""; s.lose_outside(); show = true }
             .PlaybackRestart => { s.seeking_to = .None; s.count_held = true; s.began = true; s.replayed = false; s.version_note = "" }
             // `refresh` finds out why.
             .EndFile { reason: .Failed, .. } => show = true
-            .RequestFailed { error } => { s.problem = error.message(); s.seeking_to = .None; s.asked_audio = .None; s.asked_sub = .None; show = true }
+            .RequestFailed { error } => { s.problem = if s.outside_due.is_some() { "THESE SUBTITLES DIDN’T LOAD" } else { error.message() }; s.outside_due = .None; s.seeking_to = .None; s.asked_audio = .None; s.asked_sub = .None; show = true }
             .PipReturned | .PipClosed => { if s.after_pip(e) { show = true } }
             .NearlyOver => s.nearly_over = true
             _ => {}
@@ -815,7 +888,7 @@ priv fn Screen.read_events(mut s: Screen) -> () needs { keeno.player.Mpv, std.sy
     }
     s.refresh()
     // A film that failed is being tried again.
-    if s.waits() && !waited { s.problem = "" }
+    if s.waits() && !waited { s.problem = ""; s.note_stall() }
     // `BUFFERING` has to go from the screen, as the controls do after their fade.
     if waited && !s.waits() && !s.osd { s.fading = true }
     if (s.resume_at > 0.0 || s.resume_sec > 0.0) && s.play.duration is .Some(length) && length > 0.0 {
@@ -828,6 +901,7 @@ priv fn Screen.read_events(mut s: Screen) -> () needs { keeno.player.Mpv, std.sy
         let r = try p.resume_from(to)
         s.note(r)
     }
+    if s.finished() && !had_ended { s.just_ended = true; s.picker = false }
     if show || (s.finished() && !had_ended) { s.stir() }
 }
 
@@ -866,9 +940,13 @@ fn Screen.refresh(mut s: Screen) -> () needs { keeno.player.Mpv, std.sys.Clock }
         let tracks: Vec<keeno.player.Track> = (try p.list_tracks()).ok() ?? []
         s.codec = ""
         for t in tracks { if t.kind is .Video && t.selected { s.codec = t.codec.clone() ?? "" } }
+        let had = [t.id for t in s.tracks if t.kind is .Subtitle]
         s.tracks = [t.clone() for t in tracks if !(t.kind is .Video)]
+        s.name_outside(had)
         s.find_tracks()
     }
+    // Only a film that runs can take subtitles from elsewhere.
+    if s.lines_due && s.began && !s.outside.is_empty() { s.find_tracks() }
     if s.asked_audio == .Some(s.play.audio_track) { s.asked_audio = .None }
     if s.asked_sub == .Some(s.play.sub_track) { s.asked_sub = .None }
     s.ends = ends_at((s.play.duration ?? 0.0) - s.position())
@@ -911,8 +989,8 @@ priv fn Screen.arrange(mut s: Screen) -> () needs { keeno.player.Mpv } {
         let r = try p.set_frame(want, was_small != small)
         s.note(r)
     }
-    let bar = in_points(osd_bar(s.window.w.to_f64(), s.window.h.to_f64()), s.scale)
-    let frost: Option<keeno.player.VideoFrame> = if s.osd && !s.mini { .Some(bar) } else { .None }
+    let bar = in_points(osd_bar(s.window.w.to_f64(), s.window.h.to_f64(), s.ramp().bar.to_f64()), s.scale)
+    let frost: Option<keeno.player.VideoFrame> = if s.osd && !s.mini && !s.at_end() { .Some(bar) } else { .None }
     if s.frosted != frost {
         s.frosted = frost
         let r = try p.set_frost(bar, frost.is_some())

@@ -76,7 +76,14 @@ pub fn preview_screen(mini: bool) -> Screen {
 /// One of the player's previews.
 pub fn preview_osd(view: OsdView) -> Screen {
     let s = preview_screen(view is .Mini)
-    if view is .Tracks { s.picker = true }
+    if view is .Tracks {
+        s.picker = true
+        let version: fn(str, str, u32, u64, bool) -> StreamOption = { resolution, hdr, kbps, size, instant => StreamOption { token: "sample-$kbps", resolution: resolution.clone(), hdr: hdr.clone(), source: "TorBox", instant, bitrate_kbps: kbps, size_bytes: size, languages: ["ja"] } }
+        s.versions = [version("4K", "DV", 61_000, 56_000_000_000, true), version("4K", "HDR10", 24_000, 22_000_000_000, true), version("1080P", "", 9_000, 8_300_000_000, true)]
+        s.version = s.versions.get_cloned(0)
+        s.versions_known = true
+        s.outside = [OutsideTrack { lang: "en", source: "OpenSubs", url: "/1.vtt" }, OutsideTrack { lang: "en", source: "OpenSubs", sdh: true, url: "/2.vtt" }, OutsideTrack { lang: "de", source: "OpenSubs", url: "/3.vtt" }]
+    }
     if view is .Hold { s.osd = false; s.holding_2x = true }
     if view is .Waiting { s.play.buffering = true }
     // No film is in its intro and at its end at once. A preview can be, to show every plate.
@@ -123,6 +130,17 @@ priv fn dress_for_series(mut s: Screen) {
     s.pair = .Some(PairAsk { request_id: "sample", code: "482913", name: "iPhone" })
 }
 
+/// A film that is over.
+fn preview_ended() -> Screen {
+    let s = preview_screen(false)
+    s.embedded = true
+    s.began = true
+    s.play.time_pos = s.play.duration
+    s.play.ended = true
+    s.play.ended_cleanly = true
+    s
+}
+
 /// A film in its floating window, for the browsing screens beside it.
 fn preview_floating() -> Screen {
     let s = preview_screen(true)
@@ -138,7 +156,8 @@ usage: keeno-mac [--brain URL] [--art-dir DIR]
        keeno-mac --play FILE_OR_URL
        keeno-mac --preview-home | --preview-dossier | --preview-channels | --preview-library
                  | --preview-match | --preview-search | --preview-setup | --preview-discover
-                 | --preview-search-grid | --preview-offline | --preview-pip | --preview-pair [--film ID] [--art-dir DIR]
+                 | --preview-search-grid | --preview-offline | --preview-pip | --preview-pair | --preview-reveal
+                 | --preview-end [--film ID] [--art-dir DIR] [--window 1280x800]
        keeno-mac --preview-osd | --preview-osd-tracks | --preview-osd-waiting | --preview-hold | --preview-miniplayer
                  | --preview-osd-m9 | --preview-osd-next | --preview-osd-fault
        any preview, or with --brain: [--headless-render PNG --frames 3]
@@ -178,7 +197,7 @@ pub fn read_args(args: Vec<str>) -> (Start, Option<str>) {
     while i < args.len() {
         let arg = args.get_cloned(i) ?? ""
         if arg == "--help" || arg == "-h" { return (.Help, .None) }
-        let takes = arg == "--play" || arg == "--brain" || arg == "--art-dir" || arg == "--film" || arg == "--headless-render" || arg == "--frames"
+        let takes = arg == "--play" || arg == "--brain" || arg == "--art-dir" || arg == "--film" || arg == "--headless-render" || arg == "--frames" || arg == "--window"
         let value = args.get_cloned(i + 1) ?? ""
         if takes && value.is_empty() { return (.Usage, .None) }
         match arg {
@@ -195,7 +214,7 @@ pub fn read_args(args: Vec<str>) -> (Start, Option<str>) {
             "--preview-osd-m9" => { start = .Osd { view: .Night }; chosen = true }
             "--preview-osd-next" => { start = .Osd { view: .Next }; chosen = true }
             "--preview-osd-fault" => { start = .Osd { view: .Fault }; chosen = true }
-            "--preview-home" | "--preview-dossier" | "--preview-channels" | "--preview-library" | "--preview-match" | "--preview-search" | "--preview-setup" | "--preview-discover" | "--preview-search-grid" | "--preview-offline" | "--preview-pip" | "--preview-pair" => {
+            "--preview-home" | "--preview-dossier" | "--preview-channels" | "--preview-library" | "--preview-match" | "--preview-search" | "--preview-setup" | "--preview-discover" | "--preview-search-grid" | "--preview-offline" | "--preview-pip" | "--preview-pair" | "--preview-reveal" | "--preview-end" => {
                 start = .Sample { screen: arg["--preview-".len()..].clone(), film: "" }
                 chosen = true
             }
@@ -206,6 +225,18 @@ pub fn read_args(args: Vec<str>) -> (Start, Option<str>) {
     if !chosen { start = if headless && url.is_none() { .Sample { screen: "home", film: "" } } else { .Live { url } } }
     if start is .Sample { screen, .. } { let named = screen.clone(); start = .Sample { screen: named, film } }
     (start, art)
+}
+
+/// The size a preview opens in, `--window 1920x1080`.
+fn window_arg(args: Vec<str>) -> ui.Size {
+    for i in 1..args.len() {
+        if args[i - 1] != "--window" { continue }
+        let .Some(cross) = std.text.find_byte_from(args[i], 0, { b => b == 'x' }) else { break }
+        let w = (try std.text.parse_u64(args[i][..cross])).ok() ?? 0
+        let h = (try std.text.parse_u64(args[i][cross + 1..])).ok() ?? 0
+        if w >= 320 && w <= 8192 && h >= 240 && h <= 8192 { return ui.Size { w: w.to_f32(), h: h.to_f32() } }
+    }
+    FIRST_SIZE
 }
 
 /// The sample library, opened on one screen.
@@ -219,6 +250,12 @@ pub fn sample_screen(screen: str, film: str) -> AppState {
             update(mut s, .OpenFilm { id: if film.is_empty() { "itmfl" } else { film.clone() } }, mut c)
             // A series shows the episode it is at, with its versions.
             if s.dossier.clone() is .Some(d) {
+                // One that is only announced, and what the one under way is about.
+                if d.film.series && d.episodes.get_cloned(d.episodes.len() - std.num.min(d.episodes.len(), 1)) is .Some(last) {
+                    let told = [if d.film.episode.starts_with(e.code()) { EpisodeItem { overview: "Everybody finds out a little more than they wanted to, and the evening ends later than planned.", air_date: "2006-01-12", ..e.clone() } } else { e.clone() } for e in d.episodes]
+                    told.push(EpisodeItem { id: "announced", season: last.season, episode: last.episode + 1, title: "To Be Announced", aired: false, air_date: "2027-02-11" })
+                    s.dossier = .Some(DossierState { episodes: told, ..d.clone() })
+                }
                 for e in d.episodes { if !d.film.episode.is_empty() && d.film.episode.starts_with(e.code()) { update(mut s, .PickEpisode { id: e.id.clone() }, mut c) } }
             }
         }
@@ -229,6 +266,11 @@ pub fn sample_screen(screen: str, film: str) -> AppState {
             s.brain_url = "http://192.168.1.20:7878"
             s.tab = .Match
             update(mut s, .StartMatch, mut c)
+        }
+        "reveal" => {
+            s.tab = .Match
+            let found = s.find(if film.is_empty() { "drive-my-car" } else { film.clone() })
+            if found is .Some(f) { s.heard_match(f, mut c); s.match_night.left = 6 }
         }
         "search" => { update(mut s, .OpenSearch, mut c); update(mut s, .SearchType { text: "deakins" }, mut c) }
         "discover" => update(mut s, .Go { tab: .Discover }, mut c)
@@ -243,6 +285,9 @@ pub fn sample_screen(screen: str, film: str) -> AppState {
             s.update.commit = "88bd808f65c89a3b"
             s.update.brain_commit = "562dc5ba38a3a65f"
             update(mut s, .OpenSetup, mut c)
+            s.devices = [PairedDevice { id: "a", name: "Kitchen iPad", seen_ms: (s.now_sec - 3_600) * 1000 }, PairedDevice { id: "b", name: "iPhone", seen_ms: (s.now_sec - 400_000) * 1000 }]
+            s.revoking = "b"
+            s.brain_url = "http://192.168.1.20:7878"
             s.sources.told = sample_sources().told
             for (field, text) in [
                 (SetupField.BrainUrl, "http://127.0.0.1:7878"), (.YourName, "You"), (.YourHandle, "nightowl"), (.TheirName, "Partner"), (.TheirHandle, "slowcinema")
@@ -267,14 +312,15 @@ fn device_name_of(hostname: str) -> str {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, ImageIO, ui.WindowHost, keeno.player.Mpv, std.tasks.Tasks = std.tasks.PoolTasks, keeno.net.Live } {
+    provide { std.sys.Host, std.os.Libc, ImageIO, NowPlaying, ui.WindowHost, keeno.player.Mpv, std.tasks.Tasks = std.tasks.PoolTasks, keeno.net.Live } {
         let (start, art) = read_args(std.os.args())
+        let opens = window_arg(std.os.args())
         match start {
             .Help => { let said = try std.sys.Stdio.write_out("$USAGE\n"); if said.is_ok() { 0 } else { 1 } }
             .Usage => { std.sys.Stdio.eprintln(USAGE); 2 }
             .Play { film } => play_film(film)
-            .Osd { view } => ui.app.run(keeno.core.brand(), 1280.0, 800.0, preview_osd(view), draw_player, { mut _s, move _m, mut _c => {} })
-            .Sample { screen, film } => show_sample(sample_screen(screen, film), if screen == "pip" { .Some(preview_floating()) } else { .None }, art)
+            .Osd { view } => ui.app.run(keeno.core.brand(), opens.w, opens.h, preview_osd(view), draw_player, { mut _s, move _m, mut _c => {} })
+            .Sample { screen, film } => show_sample(sample_screen(screen, film), if screen == "pip" { .Some(preview_floating()) } else if screen == "end" { .Some(preview_ended()) } else { .None }, art, opens)
             .Live { url } => {
                 let client = client_file()
                 let brain = first_brain(url, std.sys.Env.var_non_empty("KEENO_BRAIN_URL"), remembered_brain(client))

@@ -1,0 +1,51 @@
+/// Media keys, AirPods and Control Center: what plays is said to macOS, and what is pressed there comes back.
+/// Nothing polls for it. A press makes a descriptor readable that the window's loop sleeps on, and only while a film
+/// is up; while it runs, macOS counts the seconds by itself.
+namespace keeno.mac
+
+/// `c/keeno_now_playing.h`. Before `open`, as in tests and headless renders, nothing else does anything.
+pub shareable extern service NowPlaying {
+    fn open() -> i32 = "keeno_now_open"
+    fn take() -> i32 = "keeno_now_take"
+    fn show(title: [u8], artist: [u8], duration: f64, elapsed: f64, rate: f64, follows: u32) -> i32 = "keeno_now_show"
+    fn clear() -> i32 = "keeno_now_clear"
+    fn close() -> i32 = "keeno_now_close"
+}
+
+/// What macOS is told of the film. `elapsed` is where it was at `read_at`.
+@derive(std.Eq, std.Show)
+struct NowShown { title: str, artist: str = "", duration: f64 = 0.0, elapsed: f64 = 0.0, rate: f64 = 0.0, follows: bool = false, read_at: u64 = 0 }
+
+/// The film that is up. One that is over, broke off or makes way for the next is still there, and stands still.
+fn App.airing(a: App) -> Option<NowShown> {
+    let .Some(f) = a.film else { return .None }
+    let .Some(on) = a.playing else { return .None }
+    .Some(NowShown {
+        title: f.title.clone(), artist: if on.series != f.title { on.series.clone() } else { "" }, duration: f.play.duration ?? 0.0, elapsed: f.play.time_pos ?? 0.0
+        rate: if f.runs() { f.play.speed } else { 0.0 }, follows: f.next.is_some() || f.channel, read_at: f.read_at
+    })
+}
+
+/// Whether `later` says nothing that macOS wouldn't know from `a`.
+fn NowShown.foretells(a: NowShown, later: NowShown) -> bool {
+    let since = if later.read_at > a.read_at { (later.read_at - a.read_at).to_f64() / 1e9 } else { 0.0 }
+    a.title == later.title && a.artist == later.artist && a.duration == later.duration && a.rate == later.rate && a.follows == later.follows && std.f64.abs(a.elapsed + since * a.rate - later.elapsed) < 2.0
+}
+
+/// Tells macOS of the film if there is news. `told` is what it heard last.
+fn App.announce(a: App, mut told: Option<NowShown>) -> () needs { NowPlaying } {
+    match (told, a.airing()) {
+        (.None, .None) => {}
+        (.Some(_), .None) => { let _ = NowPlaying.clear(); told = .None }
+        (was, .Some(now)) => {
+            if was is .Some(x) && x.foretells(now) { return }
+            let _ = NowPlaying.show(std.bytes.of_str(now.title), std.bytes.of_str(now.artist), now.duration, now.elapsed, now.rate, if now.follows { 1 } else { 0 })
+            told = .Some(now.clone())
+        }
+    }
+}
+
+/// What a press asks of the film: the same as it would from a phone.
+fn media_key(code: i32) -> Option<FeedEvent> {
+    match code { 1 => .Some(.Play), 2 => .Some(.Pause), 3 => .Some(.TogglePause), 4 => .Some(.Next), 5 => .Some(.SeekBy { seconds: 10.0 }), 6 => .Some(.SeekBy { seconds: -10.0 }), _ => .None }
+}
