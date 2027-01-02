@@ -858,19 +858,44 @@ test "the Mac's sound and subtitles are at hand on the remote, and quick presses
         assert remote(r#"
             arrive(); const bodies = () => orders().map(o => { const { profile_id, ...rest } = o.body; return rest; });
             go('mute'); go('cc'); pass(0); check('by name', bodies(), [{ action: 'mute' }, { action: 'subtitles' }]); check('for whom', orders()[0].body.profile_id, 'ana');
-            // Nobody has said how loud it is.
-            go('louder'); pass(0); check('from the middle', bodies()[2], { action: 'volume', volume: 55 }); go('quieter'); pass(0); check('back', bodies()[3].volume, 50);
-            // Another phone did, and the Mac.
-            line().say('remote_command', { command: 'volume', volume: 20 }); go('quieter'); pass(0); check('goes by that', bodies()[4].volume, 15);
-            line().say('watch_progress', { media_id: 'film', episode_id: null, position_sec: 3000, duration_sec: 8000, completed: false, watched_at: 50, volume: 97 }); go('louder'); pass(0); check('no louder than it gets', bodies()[5].volume, 100);
-            line().say('remote_command', { command: 'volume', volume: 3 }); go('quieter'); pass(0); check('nor quieter', bodies()[6].volume, 0);
-            // One after the other, and only the last of those that waited.
-            line().say('remote_command', { command: 'volume', volume: 40 }); throws = () => [200, { command: 'volume', listeners: 2, player_listeners: 1 }, 300];
-            for (let i = 0; i < 5; i++) go('louder'); check('one on its way', bodies().slice(7).map(b => b.volume), [45]); pass(5000); check('and the last', bodies().slice(7).map(b => b.volume), [45, 65]);
-            throws = () => [200, { command: 'volume', listeners: 1, player_listeners: 0 }]; go('louder'); pass(0); check('nobody there', [bodies().length, text('toast')], [10, 'Open Keeno on the Mac first. Nothing there is listening.']);
-            go('louder'); pass(0); check('so it is as it was', bodies()[10].volume, 70);
-            throws = () => [400, { error: 'no such action' }]; go('louder'); pass(0); check('an older daemon', text('toast'), 'No such action.');
-            throws = () => [200, { command: 'volume', listeners: 2, player_listeners: 1 }]; go('louder'); pass(0); check('and it still works', bodies().at(-1).volume, 70);
+            // By how much, whether anybody has said how loud it is or not: a guess could be far louder than it was.
+            go('quieter'); pass(0); check('a step down', bodies()[2], { action: 'volume', volume_delta: -5 }); go('louder'); pass(0); check('and up', bodies()[3], { action: 'volume', volume_delta: 5 });
+            line().say('remote_command', { command: 'volume', volume: 20 }); go('quieter'); pass(0); check('the same after that', bodies()[4], { action: 'volume', volume_delta: -5 });
+            const steps = from => bodies().slice(from).map(b => b.volume_delta);
+            // One after the other, and those that waited together. Up and down again is nothing.
+            throws = () => [200, { command: 'volume', listeners: 2, player_listeners: 1 }, 300];
+            for (let i = 0; i < 5; i++) go('louder'); check('one on its way', steps(5), [5]); pass(5000); check('and the others', steps(5), [5, 20]);
+            go('louder'); go('louder'); go('quieter'); pass(5000); check('no more than that', steps(7), [5]);
+            throws = () => [200, { command: 'volume', listeners: 1, player_listeners: 0 }]; go('louder'); pass(0); check('nobody there', [bodies().length, text('toast')], [9, 'Open Keeno on the Mac first. Nothing there is listening.']);
+            go('louder'); pass(0); check('only the new one', steps(9), [5]);
+            throws = () => [400, { error: 'no such action' }]; go('louder'); pass(0); check('refused', text('toast'), 'No such action.');
+            throws = () => [200, { command: 'volume', listeners: 2, player_listeners: 1 }]; go('louder'); pass(0); check('and it still works', steps(0).at(-1), 5);
+        "#)? == "ok"
+    }
+}
+
+test "a phone that was just opened turns the Mac down by a step, however loud that is" {
+    provide { std.sys.Host } {
+        assert remote(r#"
+            pass(0); go('quieter'); pass(0); check('asked for', orders().map(o => [o.body.action, o.body.volume_delta, 'volume' in o.body]), [['volume', -5, false]]);
+        "#)? == "ok"
+    }
+}
+
+test "a film whose sound is changed still plays, and can still be skipped ahead" {
+    provide { std.sys.Host } {
+        assert browse("$REMOTE\n$MAC", r#"
+            arrive(); const seen = () => [text('now-label'), document.getElementById('skip').hidden ? null : text('skip')], on = { in_intro: true, skip_label: 'SKIP INTRO' };
+            report(1000, { ...on, volume: 40, paused: false }); check('plays', seen(), ['Now playing', 'SKIP INTRO']);
+            pass(5000); report(1005, { ...on, volume: 45, paused: false }); check('louder', seen(), ['Now playing', 'SKIP INTRO']);
+            // The same place again, as when somebody presses twice within a second.
+            report(1005, { ...on, volume: 50, paused: false }); check('and louder', seen(), ['Now playing', 'SKIP INTRO']);
+            for (let i = 0; i < 15; i++) { pass(1000); check('all the while', seen(), ['Now playing', 'SKIP INTRO']); }
+            report(1020, { ...on, volume: 50, paused: false }); check('20 s in', seen(), ['Now playing', 'SKIP INTRO']);
+            // It stands still when it says so, also at a place nobody has heard of.
+            pass(20000); report(1040, { ...on, paused: true }); check('paused', seen(), ['Paused', null]);
+            report(1040, { ...on, paused: false }); check('goes on', seen(), ['Now playing', 'SKIP INTRO']);
+            report(8000, { completed: true, paused: false }); check('over', seen()[0], 'Paused');
         "#)? == "ok"
     }
 }
@@ -957,6 +982,30 @@ test "a match takes on the colors of its film and starts on the Mac after ten se
         assert room("zoe", "players = 0; enter(); match(); pass(60000); check('stays', [thrown(), curtain()], [['two'], '']);")? == "ok"
         // A phone that slept through the count starts nothing.
         assert room("zoe", "enter(); match(); pass(3000); clockMs += 3600000; for (const timer of timers.values()) timer.at = Math.max(timer.at, clockMs); pass(60000); check('asleep', [thrown(), curtain()], [[], '']);")? == "ok"
+    }
+}
+
+test "a film that somebody starts or turns down at the Mac is started by no phone" {
+    provide { std.sys.Host } {
+        for partner in ["zoe", "ann"] {
+            assert room(partner, r#"
+                enter(); match(); pass(4000); check('counts', curtain(), 'Plays on the Mac in 6 s');
+                line().say('now_playing', { profile_id: 'ana', media_id: 'two', episode_id: null, channel_id: null }); pass(0); check('gone', [curtain(), text('now-label')], [null, 'Now playing']);
+                pass(60000); check('nothing is sent', thrown(), []);
+            "#)? == "ok"
+            assert room(partner, r#"
+                enter(); match(); pass(4000);
+                line().say('match_cancelled', { room_id: 'OTHERS', media_id: 'two' }); check('another room', curtain(), 'Plays on the Mac in 6 s');
+                line().say('now_playing', { profile_id: 'ana', media_id: 'one', episode_id: null }); check('another film', curtain(), 'Plays on the Mac in 6 s');
+                line().say('match_cancelled', { room_id: 'ABCDEF', media_id: 'two' }); check('back in the lobby', [curtain(), at('room').hidden, text('toast')], [null, true, 'Not tonight, somebody said at the Mac.']);
+                pass(60000); check('nothing is sent', thrown(), []);
+            "#)? == "ok"
+        }
+        // One that heard nothing of it asks for the room's film, and the daemon says no.
+        assert room("zoe", r#"
+            const before = net; net = (path, options, times) => path.endsWith('/throw') ? [409, { error: 'somebody said not tonight' }] : before(path, options, times);
+            enter(); match(); pass(60000); check('asked once', [sent('/throw').map(b => b.room_id), curtain(), text('toast')], [['ABCDEF'], null, 'Somebody said not tonight.']);
+        "#)? == "ok"
     }
 }
 

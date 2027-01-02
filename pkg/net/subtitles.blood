@@ -1,7 +1,8 @@
 /// Subtitles from Stremio addons such as OpenSubtitles v3, and their conversion to WebVTT.
 ///
 /// An addon's answer and the files it links to are untrusted. Only `https://` addresses are ever asked,
-/// and no error here repeats one.
+/// and no error here repeats one. A file is fetched only from a host that [[is_subtitle_url]] allows, also
+/// if an address leads on to another, so no addon can have the brain ask something on the home network.
 namespace keeno.net.subtitles
 
 /// The public OpenSubtitles addon. It needs no key.
@@ -19,7 +20,7 @@ const MAX_TRACKS: u64 = 1_000
 /// Why there are no subtitles. Never holds an address, so errors are safe to log.
 @derive(Copy, std.Eq, std.Show)
 pub enum Error {
-    /// The address of the addon or the file is not `https://`.
+    /// The address of the addon isn't `https://`, or that of the file is none to fetch subtitles from.
     BadUrl
     /// Not an IMDb id.
     BadId
@@ -84,14 +85,73 @@ pub fn rank_subtitles(tracks: Vec<SubtitleTrack>, pref_lang: str, prefer_sdh: bo
     ranked
 }
 
-/// A subtitle file as WebVTT, for a player whose clock is 0 at second `offset_sec` of the film. See [[srt_to_vtt]].
-pub fn fetch_subtitle_vtt(url: str, offset_sec: f64 = 0.0, timeout_ms: u32 = 8_000) -> str needs { keeno.net.HttpsClient } fails { Error } {
-    if !is_secure(url) { fail .BadUrl }
+/// A subtitle file as WebVTT, for a player whose clock is 0 at second `offset_sec` of the film. See [[to_vtt]].
+/// `addon_base_url` is the addon that linked to it, whose own host may have it too.
+pub fn fetch_subtitle_vtt(url: str, offset_sec: f64 = 0.0, timeout_ms: u32 = 8_000, addon_base_url: str = "") -> str needs { keeno.net.HttpsClient } fails { Error } {
     // Old files in another encoding lose their accents, but can still be read.
-    let text = std.text.from_utf8_lossy(fetch(url, timeout_ms, MAX_SUBTITLE_BYTES)?)
+    let text = std.text.from_utf8_lossy(fetch_file(url, addon_base_url, timeout_ms)?)
     // A page that says sorry is not a subtitle file, whatever its status.
-    if !text.contains("-->") { fail .BadResponse }
-    srt_to_vtt(text, offset_sec)
+    if !text.contains("-->") && !is_ass(text) { fail .BadResponse }
+    to_vtt(text, offset_sec)
+}
+
+// ---------------------------------------------------------------- where files may come from
+
+/// The hosts of OpenSubtitles and of Stremio's own addons. Those below them count too, such as `subs5.strem.io`.
+priv const FILE_HOSTS: [str; 3] = ["strem.io", "opensubtitles.org", "opensubtitles.com"]
+
+/// Names that only a home network, or the machine itself, gives a meaning to.
+priv const HOME_NAMES: str = " local localhost localdomain internal intranet lan home corp private arpa "
+
+/// Longest address of a file.
+priv const MAX_URL: u64 = 4_096
+
+/// Redirects followed for one file.
+priv const MAX_REDIRECTS: u64 = 5
+
+/// Whether a subtitle file may be fetched from `url`: by `https://`, from a public host by its name, and only from
+/// one of [[FILE_HOSTS]] or from the addon that linked to it. Check every redirect with it too.
+pub fn is_subtitle_url(url: str, addon_base_url: str = "") -> bool {
+    let .Some((host, port)) = public_host(url) else { return false }
+    if port == "443" && FILE_HOSTS.any({ known => is_within(host, known) }) { return true }
+    public_host(addon_base_url.trim()) is .Some((own, own_port)) && is_within(host, own) && port == own_port
+}
+
+/// Whether `host` is `known` or below it. `evilstrem.io` isn't below `strem.io`.
+priv fn is_within(host: str, known: str) -> bool { host == known || host.ends_with(".$known") }
+
+/// The host of an `https://` address and its port, if the host has a public name. Any number is turned away, however
+/// it is written, as is an address that holds a user's name.
+priv fn public_host(url: str) -> Option<(str, str)> {
+    let rest = url.strip_prefix("https://") ?? return .None
+    if url.len() > MAX_URL || std.bytes.of_str(url).any({ b => b <= 32 || b == 127 || b == '\\' }) { return .None }
+    let end = rest.skip_bytes(0, { b => b != '/' && b != '?' && b != '#' })
+    let authority = std.text.ascii_lower_str(rest[..end].clone())
+    let halves = authority.split_once(":") ?? std.text.Pair { before: authority.clone(), after: "443" }
+    if halves.after.len() > 5 || !is_digits(halves.after) { return .None }
+    let labels = halves.before.split(".")
+    if halves.before.len() > 253 || labels.len() < 2 { return .None }
+    for label in labels { if label.is_empty() || !std.bytes.of_str(label).all({ b => std.text.is_ascii_alnum(b) || b == '-' }) { return .None } }
+    let last = labels.get_cloned(labels.len() - 1)?
+    // No number ends in a word: neither `127.0.0.1` nor `0x7f.1`.
+    if !std.text.is_ascii_alpha(std.bytes.of_str(last).get_cloned(0) ?? 0) { return .None }
+    if HOME_NAMES.contains(" $last ") { return .None }
+    .Some((halves.before, halves.after))
+}
+
+/// Goes from redirect to redirect by itself, since each could lead anywhere.
+priv fn fetch_file(url: str, addon_base_url: str, timeout_ms: u32) -> Vec<u8> needs { keeno.net.HttpsClient } fails { Error } {
+    let address = url.clone()
+    for _ in 0..MAX_REDIRECTS + 1 {
+        if !is_subtitle_url(address, addon_base_url) { fail .BadUrl }
+        let response = send(keeno.net.Request { timeout_ms, max_bytes: MAX_SUBTITLE_BYTES, follow_redirects: false, ..keeno.net.Request.get(address) })?
+        if response.status is 301 | 302 | 303 | 307 | 308 {
+            address = response.location ?? fail .BadResponse
+            continue
+        }
+        return body_of(response, MAX_SUBTITLE_BYTES)?
+    }
+    fail .BadResponse
 }
 
 // ---------------------------------------------------------------- requests
@@ -119,15 +179,22 @@ priv fn list_url(base_url: str, kind: keeno.core.MediaKind, imdb_id: str, season
 }
 
 priv fn fetch(url: str, timeout_ms: u32, max_bytes: u64) -> Vec<u8> needs { keeno.net.HttpsClient } fails { Error } {
-    let response = keeno.net.HttpsClient.send(keeno.net.Request { timeout_ms, max_bytes, ..keeno.net.Request.get(url) }) catch {
+    body_of(send(keeno.net.Request { timeout_ms, max_bytes, ..keeno.net.Request.get(url) })?, max_bytes)?
+}
+
+priv fn send(request: keeno.net.Request) -> keeno.net.Response needs { keeno.net.HttpsClient } fails { Error } {
+    keeno.net.HttpsClient.send(request) catch {
         keeno.net.HttpsError.Unreachable => fail .Unreachable
         keeno.net.HttpsError.TimedOut => fail .TimedOut
         keeno.net.HttpsError.InvalidUrl | keeno.net.HttpsError.InvalidHeader => fail .BadUrl
         keeno.net.HttpsError.BodyTooLarge => fail .TooLarge
     }
+}
+
+priv fn body_of(response: keeno.net.Response, max_bytes: u64) -> Vec<u8> fails { Error } {
     if response.status != 200 { fail .Status { code: response.status } }
     if response.body.len() > max_bytes { fail .TooLarge }
-    response.body
+    response.body.clone()
 }
 
 // ---------------------------------------------------------------- tracks
@@ -221,15 +288,128 @@ priv fn sdh_place(track: SubtitleTrack, prefer_sdh: bool) -> u8 { if track.sdh =
 
 // ---------------------------------------------------------------- WebVTT
 
+/// A subtitle file of any kind that addons link to, as WebVTT: SRT, ASS, SSA, or WebVTT itself. `offset_sec` is as in
+/// [[srt_to_vtt]].
+pub fn to_vtt(raw: str, offset_sec: f64 = 0.0) -> str { if is_ass(raw) { ass_to_vtt(raw, offset_sec) } else { srt_to_vtt(raw, offset_sec) } }
+
+/// The text with plain line ends, and without the mark some files begin with.
+priv fn plain(raw: str) -> str { (raw.strip_prefix("\u{feff}") ?? raw.clone()).replace("\r\n", "\n").replace("\r", "\n") }
+
+/// Also turns away what isn't a number. Ten days are longer than any film.
+priv fn shift_of(offset_sec: f64) -> u64 { if offset_sec > 0.0 { (std.num.min(offset_sec, 864_000.0) * 1_000.0 + 0.5).to_u64() } else { 0 } }
+
 /// SRT as WebVTT, and WebVTT as it is. With an `offset_sec` above 0, every cue comes that much earlier: one that
 /// would end before the start is left out, and one that would begin before it begins with it.
 pub fn srt_to_vtt(raw: str, offset_sec: f64 = 0.0) -> str {
-    let text = (raw.strip_prefix("\u{feff}") ?? raw.clone()).replace("\r\n", "\n").replace("\r", "\n")
-    // Also turns away what isn't a number. Ten days are longer than any film.
-    let shift_ms = if offset_sec > 0.0 { (std.num.min(offset_sec, 864_000.0) * 1_000.0 + 0.5).to_u64() } else { 0 }
-    let is_vtt = text == "WEBVTT" || text.starts_with("WEBVTT\n") || text.starts_with("WEBVTT ") || text.starts_with("WEBVTT\t")
-    if !is_vtt { return read_srt(text, shift_ms) }
+    let text = plain(raw)
+    let shift_ms = shift_of(offset_sec)
+    if !is_vtt(text) { return read_srt(text, shift_ms) }
     if shift_ms == 0 { text } else { shift_vtt(text, shift_ms) }
+}
+
+priv fn is_vtt(text: str) -> bool { text == "WEBVTT" || text.starts_with("WEBVTT\n") || text.starts_with("WEBVTT ") || text.starts_with("WEBVTT\t") }
+
+/// Whether a file is ASS or the older SSA: lines of dialogue, in a section of their own or at least without SRT's arrows.
+priv fn is_ass(raw: str) -> bool {
+    let text = plain(raw)
+    if is_vtt(text) { return false }
+    let (has_lines, has_section) = (false, false)
+    for line in text.split("\n") {
+        if after_word(line, "dialogue:") is .Some(_) { has_lines = true }
+        if after_word(line, "[script info]") is .Some(_) || after_word(line, "[events]") is .Some(_) { has_section = true }
+    }
+    has_lines && (has_section || !text.contains("-->"))
+}
+
+/// What follows `word`, which is in lowercase, in a line that begins with it in any case.
+priv fn after_word(line: str, word: str) -> Option<str> {
+    let said = line.trim()
+    if !std.text.ascii_lower_str(said).starts_with(word) { return .None }
+    .Some(said[word.len()..].clone())
+}
+
+/// Which columns of a line of dialogue hold its times and its text, and how many there are.
+@derive(Copy)
+priv struct AssColumns { start: u64 = 1, end: u64 = 2, text: u64 = 9, count: u64 = 10 }
+
+/// As a `Format:` line says. One that leaves out any of the three says nothing.
+priv fn ass_columns(format: str) -> AssColumns {
+    let names = format.split(",").map({ name => std.text.ascii_lower_str(name.trim()) })
+    let (.Some(start), .Some(end), .Some(text)) = (names.find_index({ n => n == "start" }), names.find_index({ n => n == "end" }), names.find_index({ n => n == "text" })) else { return AssColumns {} }
+    AssColumns { start, end, text, count: names.len() }
+}
+
+/// ASS and SSA as WebVTT. Of how a line looks and where it is nothing stays, and drawings are left out. `offset_sec` is as
+/// in [[srt_to_vtt]].
+pub fn ass_to_vtt(raw: str, offset_sec: f64 = 0.0) -> str {
+    let shift_ms = shift_of(offset_sec)
+    let columns = AssColumns {}
+    // Styles have a `Format:` of their own.
+    let is_events = true
+    let cues: Vec<(Timing, Vec<str>)> = []
+    for line in plain(raw).split("\n") {
+        if line.trim().starts_with("[") { is_events = after_word(line, "[events]") is .Some(_); continue }
+        if !is_events { continue }
+        if after_word(line, "format:") is .Some(format) { columns = ass_columns(format); continue }
+        if after_word(line, "dialogue:") is .Some(rest) && read_dialogue(rest, columns) is .Some(cue) { cues.push(cue) }
+    }
+    // Files list their lines in any order, such as all signs after all speech. WebVTT goes by the time.
+    cues.sort_by { a, b => a.0.start_ms.cmp(b.0.start_ms) }
+    let out = "WEBVTT\n"
+    for i in 0..cues.len() {
+        let .Some((timing, lines)) = cues.get_cloned(i) else { break }
+        // The same words twice, one for the letters and one for their shadow.
+        if i > 0 && cues.get_cloned(i - 1) is .Some((before, same)) && before.start_ms == timing.start_ms && before.end_ms == timing.end_ms && same == lines { continue }
+        push_srt_cue(mut out, .Some(timing), lines, shift_ms)
+    }
+    out
+}
+
+/// What comes after `Dialogue:`. The last column is the rest of the line, commas and all.
+priv fn read_dialogue(rest: str, columns: AssColumns) -> Option<(Timing, Vec<str>)> {
+    let (start, end, text) = ("", "", "")
+    let left = rest.clone()
+    for i in 0..columns.count {
+        let field = left.clone()
+        if i + 1 < columns.count {
+            let cut = left.split_once(",") ?? return .None
+            field = cut.before.clone()
+            left = cut.after.clone()
+        }
+        if i == columns.start { start = field.trim() } else if i == columns.end { end = field.trim() } else if i == columns.text { text = field }
+    }
+    let lines: Vec<str> = []
+    for line in ass_text(text).split("\n") { if !line.trim_view().is_empty() { lines.push(line.trim()) } }
+    .Some((Timing { start_ms: read_time(start)?, end_ms: read_time(end)?, settings: "" }, lines))
+}
+
+/// What a line of dialogue says, without anything in braces. `\N` and `\n` begin a new line, and `\h` is a space. Nothing in
+/// it is a tag to WebVTT.
+priv fn ass_text(text: str) -> str {
+    let said = ""
+    let kept: u64 = 0
+    // From `{\p1}` to `{\p0}` there are coordinates.
+    let is_drawing = false
+    loop {
+        let start = text.find_from("{", kept) catch { NotFound { .. } => break }
+        let end = text.find_from("}", start) catch { NotFound { .. } => break }
+        if !is_drawing { said.push(text[kept..start]) }
+        is_drawing = draws(text[start..end].clone()) ?? is_drawing
+        kept = end + 1
+    }
+    if !is_drawing { said.push(text[kept..]) }
+    said.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+/// Whether what comes after these tags is a drawing. `.None` if they don't say. `\pos` and `\pbo` are others.
+priv fn draws(tags: str) -> Option<bool> {
+    let told: Option<bool> = .None
+    for tag in tags.split("\\") {
+        let scale = tag.strip_prefix("p") ?? continue
+        let digits = scale[..scale.skip_bytes(0, { b => std.text.is_ascii_digit(b) })].clone()
+        if !digits.is_empty() { told = .Some(std.bytes.of_str(digits).any({ b => b != '0' })) }
+    }
+    told
 }
 
 /// When a cue is shown, in milliseconds, and what its line says after that.

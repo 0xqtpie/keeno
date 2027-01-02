@@ -57,7 +57,11 @@ pub enum BrainAsk {
     /// Everything the brain knows of, where Home shows only a part: one page, from `offset` on.
     Library { profile_id: str, offset: u64 = 0 }
     /// Puts a title on somebody's watchlist, or takes it off.
-    Wish { profile_id: str, media_id: str, on: bool }
+    /// `gen` is `AppState.wish_gen`.
+    Wish { profile_id: str, media_id: str, on: bool, gen: u64 = 0 }
+    /// This Mac starts what that Match Night room agreed on, or nobody is to. Either way no phone does it any more.
+    StartMatch { room_id: str, profile_id: str }
+    CancelMatch { room_id: str }
     /// Takes a title out of the library, for everybody. Files stay where they are.
     Forget { media_id: str }
     /// Subtitles for what plays that no file brought along. `gen` is `Playable.gen`, as for `Versions`: every
@@ -80,8 +84,9 @@ pub enum BrainAsk {
     /// `reporter` is this run of the app, and `seq` grows with each report it takes: the brain drops one that
     /// was overtaken. `at_ms` is when it was taken, in Unix milliseconds, 0 if unknown. A second try says the same.
     /// `volume` is in percent, 0 while muted and below that if unknown, and `skip_label` what can be skipped there, such as
-    /// `SKIP INTRO`.
-    Progress { profile_id: str, media_id: str, episode_id: Option<str>, position_sec: i64, duration_sec: i64, interrupted: bool = false, reporter: str = "", device_id: str = "", seq: i64 = 0, at_ms: i64 = 0, volume: i64 = -1, skip_label: str = "" }
+    /// `SKIP INTRO`. `paused` says whether the film stands still. One that is `transient` is for phones to hear, and no
+    /// place to go on from.
+    Progress { profile_id: str, media_id: str, episode_id: Option<str>, position_sec: i64, duration_sec: i64, interrupted: bool = false, reporter: str = "", device_id: str = "", seq: i64 = 0, at_ms: i64 = 0, volume: i64 = -1, skip_label: str = "", paused: Option<bool> = .None, transient: bool = false }
     /// `gen` is `AppState.look_gen`, as for `Profiles`: this also finds out who lives there.
     /// `seal` here and below is the brain's pinned key, as for `send_sealed`.
     Setup { form: SetupState, gen: u64, seal: str = "" }
@@ -100,7 +105,7 @@ pub enum BrainAsk {
 
 /// `Resolve` is `BrainAsk.Streams` for playing, and `Streams` the same for a dossier.
 @derive(Copy, std.Eq, std.Show)
-pub enum Topic { Profiles, Home, Channels, Media, Streams, FirstStreams, Resolve, Search, SearchAll, Discover, Next, SaveChannel, DeleteChannel, Library, Cache, CheckCache, OpenRoom, Progress, Setup, Sync, Series, Skips, Pair, Enrol, CheckEnrol, Sources, Aspect, MixSearch, Health, Preview, Ticks, Mark, Dismiss, TrackPrefs, KeepTracks, Genres, Wish, Forget, OutsideLines, Versions, Devices }
+pub enum Topic { Profiles, Home, Channels, Media, Streams, FirstStreams, Resolve, Search, SearchAll, Discover, Next, SaveChannel, DeleteChannel, Library, Cache, CheckCache, OpenRoom, Progress, Setup, Sync, Series, Skips, Pair, Enrol, CheckEnrol, Sources, Aspect, MixSearch, Health, Preview, Ticks, Mark, Dismiss, TrackPrefs, KeepTracks, Genres, Wish, Forget, OutsideLines, Versions, Devices, Match }
 
 /// What one person's Letterboxd says about a title.
 pub struct Rating { pub profile_id: str, pub half_stars: u8, pub wants: bool }
@@ -140,7 +145,10 @@ pub enum BrainReply {
     ChannelGone { channel_id: str }
     /// The page that starts at `offset`. `total` is how many titles there are, 0 from a brain that sends all at once.
     Library { profile_id: str, films: Vec<FilmCard>, offset: u64 = 0, total: u64 = 0, more: bool = false, next: u64 = 0 }
-    Wished { profile_id: str }
+    /// `in_watchlist` is what the brain made of it.
+    Wished { profile_id: str, media_id: str, gen: u64, in_watchlist: bool }
+    /// The brain knows what became of a room's film.
+    MatchDecided
     Forgotten
     OutsideLines { lines: Vec<OutsideTrack>, gen: u64 }
     LinesReady { ix: u64, good: bool, gen: u64 }
@@ -416,6 +424,10 @@ priv struct ProgressReportWire {
     in_intro: bool
     @std.Json(omit_empty)
     skip_label: Option<str>
+    @std.Json(omit_empty)
+    paused: Option<bool>
+    @std.Json(omit_empty)
+    transient: Option<bool>
 }
 
 @derive(std.Json)
@@ -437,6 +449,12 @@ priv struct PlainReportWire {
 
 @derive(std.Json)
 priv struct WishWire { profile_id: str, media_id: str, in_watchlist: bool }
+
+@derive(std.Json, Copy)
+priv struct WishedWire { in_watchlist: Option<bool> }
+
+@derive(std.Json)
+priv struct MatchStartWire { profile_id: str }
 
 @derive(std.Json)
 priv struct ForgetWire { media_id: str }
@@ -678,6 +696,7 @@ pub fn BrainAsk.topic(a: BrainAsk) -> Topic {
         .Sources { .. } => .Sources, .Aspect { .. } => .Aspect, .MixSearch { .. } => .MixSearch, .Health => .Health
         .Preview { .. } => .Preview, .Ticks { .. } => .Ticks, .Mark { .. } => .Mark, .Dismiss { .. } => .Dismiss, .TrackPrefs { .. } => .TrackPrefs, .KeepTracks { .. } => .KeepTracks, .Genres { .. } => .Genres
         .Wish { .. } => .Wish, .Forget { .. } => .Forget, .OutsideLines { .. } | .ReadyLines { .. } => .OutsideLines, .Versions { .. } => .Versions, .Devices { .. } => .Devices
+        .StartMatch { .. } | .CancelMatch { .. } => .Match
     }
 }
 
@@ -698,7 +717,7 @@ fn BrainAsk.is_far(a: BrainAsk) -> bool { a is .OutsideLines { .. } | .ReadyLine
 
 /// The request's `gen`, 0 for a kind that has none.
 fn BrainAsk.gen_of(a: BrainAsk) -> u64 {
-    match a { .Profiles { gen } => gen, .Media { gen, .. } => gen, .Streams { gen, .. } => gen, .Search { gen, .. } => gen, .SearchAll { gen, .. } => gen, .Discover { gen, .. } => gen, .Next { gen, .. } => gen, .Cache { gen, .. } => gen, .CheckCache { gen, .. } => gen, .OpenRoom { gen, .. } => gen, .Setup { gen, .. } => gen, .Series { gen, .. } => gen, .Skips { gen, .. } => gen, .Enrol { gen, .. } => gen, .CheckEnrol { gen, .. } => gen, .Sources { gen, .. } => gen, .MixSearch { gen, .. } => gen, .Preview { gen, .. } => gen, .OutsideLines { gen, .. } => gen, .ReadyLines { gen, .. } => gen, .Versions { gen, .. } => gen, _ => 0 }
+    match a { .Profiles { gen } => gen, .Media { gen, .. } => gen, .Streams { gen, .. } => gen, .Search { gen, .. } => gen, .SearchAll { gen, .. } => gen, .Discover { gen, .. } => gen, .Next { gen, .. } => gen, .Cache { gen, .. } => gen, .CheckCache { gen, .. } => gen, .OpenRoom { gen, .. } => gen, .Setup { gen, .. } => gen, .Series { gen, .. } => gen, .Skips { gen, .. } => gen, .Enrol { gen, .. } => gen, .CheckEnrol { gen, .. } => gen, .Sources { gen, .. } => gen, .MixSearch { gen, .. } => gen, .Preview { gen, .. } => gen, .OutsideLines { gen, .. } => gen, .ReadyLines { gen, .. } => gen, .Versions { gen, .. } => gen, .Wish { gen, .. } => gen, _ => 0 }
 }
 
 /// Asks the brain at `base`. A failure is an answer too.
@@ -833,9 +852,18 @@ priv fn answer(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsClie
             let w = std.json.decode_bytes<LibraryWire>(get(base, "library?profile_id=${escaped(profile_id)}&limit=$LIBRARY_PAGE&offset=$offset&kind=all")?) ?? fail BrainError.Garbled
             .Library { profile_id: profile_id.clone(), films: [listed_film(x) for x in w.items], offset, total: w.total, more: w.has_more && w.next_offset > offset, next: w.next_offset }
         }
-        .Wish { profile_id, media_id, on } => {
-            let _ = post(base, "watchlist", std.json.encode(WishWire { profile_id: profile_id.clone(), media_id: media_id.clone(), in_watchlist: on }), ANSWER_MS)?
-            .Wished { profile_id: profile_id.clone() }
+        .Wish { profile_id, media_id, on, gen } => {
+            let said = post(base, "watchlist", std.json.encode(WishWire { profile_id: profile_id.clone(), media_id: media_id.clone(), in_watchlist: on }), ANSWER_MS)?
+            let w = std.json.decode_bytes<WishedWire>(said) ?? fail BrainError.Garbled
+            .Wished { profile_id: profile_id.clone(), media_id: media_id.clone(), gen, in_watchlist: w.in_watchlist ?? on }
+        }
+        .StartMatch { room_id, profile_id } => {
+            let _ = post(base, "match/${escaped(room_id)}/start", std.json.encode(MatchStartWire { profile_id: profile_id.clone() }), ANSWER_MS)?
+            .MatchDecided
+        }
+        .CancelMatch { room_id } => {
+            let _ = post(base, "match/${escaped(room_id)}/cancel", "{}", ANSWER_MS)?
+            .MatchDecided
         }
         .Forget { media_id } => {
             let _ = post(base, "library/remove", std.json.encode(ForgetWire { media_id: media_id.clone() }), ANSWER_MS)?
@@ -913,10 +941,12 @@ priv fn answer(base: str, a: BrainAsk) -> BrainReply needs { keeno.net.HttpsClie
 
 /// Stores how far a title was watched, as a `Progress` says. Anything else stores nothing.
 fn note_place(base: str, place: BrainAsk) -> () needs { keeno.net.HttpsClient } fails { BrainError } {
-    let .Progress { profile_id, media_id, episode_id, position_sec, duration_sec, interrupted, reporter, device_id, seq, at_ms, volume, skip_label } = place else { return }
-    let report = ProgressReportWire { profile_id: profile_id.clone(), media_id: media_id.clone(), episode_id: episode_id.clone(), position_sec, duration_sec, interrupted, reporter: reporter.clone(), device_id: if is_device_id(device_id) { .Some(device_id.clone()) } else { .None }, seq, watched_at: if at_ms > 0 { .Some(at_ms) } else { .None }, volume: if volume >= 0 && volume <= 100 { .Some(volume) } else { .None }, in_intro: skip_label == segment_label(.Intro) || skip_label == segment_label(.Recap), skip_label: known_id(skip_label) }
+    let .Progress { profile_id, media_id, episode_id, position_sec, duration_sec, interrupted, reporter, device_id, seq, at_ms, volume, skip_label, paused, transient } = place else { return }
+    let report = ProgressReportWire { profile_id: profile_id.clone(), media_id: media_id.clone(), episode_id: episode_id.clone(), position_sec, duration_sec, interrupted, reporter: reporter.clone(), device_id: if is_device_id(device_id) { .Some(device_id.clone()) } else { .None }, seq, watched_at: if at_ms > 0 { .Some(at_ms) } else { .None }, volume: if volume >= 0 && volume <= 100 { .Some(volume) } else { .None }, in_intro: skip_label == segment_label(.Intro) || skip_label == segment_label(.Recap), skip_label: known_id(skip_label), paused, transient: if transient { .Some(true) } else { .None } }
     let heard = try post(base, "watch/progress", std.json.encode(report), ANSWER_MS)
     if heard is .Err(.Refused { .. }) {
+        // Without that word an older brain would take the opening seconds for a place to go on from.
+        if transient { return }
         // A brain from before phones had a volume takes no report that speaks of one.
         let _ = post(base, "watch/progress", std.json.encode(PlainReportWire { profile_id: profile_id.clone(), media_id: media_id.clone(), episode_id: episode_id.clone(), position_sec, duration_sec, interrupted, reporter: reporter.clone(), device_id: report.device_id.clone(), seq, watched_at: report.watched_at }), ANSWER_MS)?
         return
@@ -1384,7 +1414,8 @@ fn AppState.heard(mut s: AppState, move reply: BrainReply, mut c: ui.Cmds<AppMsg
             }
         }
         .Library { profile_id, films, offset, total, more, next } => s.heard_library(profile_id, films, offset, total, more, next)
-        .Wished { profile_id } => { s.ask(.Home { profile_id: profile_id.clone() }); s.ask(.Library { profile_id }) }
+        .Wished { profile_id, media_id, gen, in_watchlist } => s.heard_wish(profile_id, media_id, gen, in_watchlist)
+        .MatchDecided => {}
         .Forgotten => s.see_synced()
         .Devices { devices } => { s.devices = devices; s.devices_known = true }
         // For the film that plays, if it still does. The running app takes these.
@@ -1669,13 +1700,13 @@ fn AppState.heard_failure(mut s: AppState, topic: Topic, reason: str, gen: u64, 
         // Without a list of its own, everything Home mentions is the library. And without the first versions
         // the whole list is still to come.
         .Library => { for i in 0..s.homes.len() { s.homes[i].paging = false } }
-        .FirstStreams | .Progress | .CheckCache | .Skips | .Aspect | .Health | .Ticks | .TrackPrefs | .KeepTracks | .Genres | .OutsideLines | .Versions => {}
+        .FirstStreams | .Progress | .CheckCache | .Skips | .Aspect | .Health | .Ticks | .TrackPrefs | .KeepTracks | .Genres | .OutsideLines | .Versions | .Match => {}
         .Preview => s.preview_failed(gen)
         // What was shown at once didn't happen, so the truth comes back with a new Home.
         .Mark | .Dismiss => { s.see_progress(s.who(), if s.dossier is .Some(d) { d.film.id } else { "" }); s.tell(reason, mut c) }
         // The list as it was says nothing wrong, and REVOKE can be pressed again.
         .Devices => { if s.setup.is_some() { s.sources.problem = reason.clone() } else { s.tell(reason, mut c) } }
-        .Wish => { s.take_back_wish(); s.tell(reason, mut c) }
+        .Wish => { s.take_back_wish(gen); s.tell(reason, mut c) }
         .Forget => { s.see_synced(); s.tell(reason, mut c) }
         .Sources => s.sources_failed(reason, gen)
         .MixSearch => { if gen == s.mix.gen { s.mix.searching = false; s.mix.asked = ""; s.mix.note = "The online catalog can’t be reached. These are your own titles." } }

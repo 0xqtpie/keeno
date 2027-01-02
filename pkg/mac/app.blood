@@ -184,6 +184,8 @@ priv fn App.hear(mut a: App, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) -> () nee
                 next.told_segments = segments
                 next.merge_segments()
                 a.film = .Some(next)
+                // The film may be in one of them already.
+                a.tell_skip()
             }
         }
         .Brain { reply: .Series { film, episodes, next_up, next_up_ms, gen } } => {
@@ -232,7 +234,7 @@ fn App.take_cues(mut a: App, mut c: ui.Cmds<AppMsg>) -> () needs { keeno.player.
         let report = a.stamped(place)
         a.paused_at = .Some(Checkpoint { report: report.clone() })
         a.state.note_progress(report)
-    }
+    } else if was.just_paused { a.note_place(a.progress(0.0, true)) }
     if was.slept {
         // They fell asleep a while before the sound went, unless they had paused it themselves.
         if a.stands_still() { a.note_last(a.progress()) } else { a.note_place(a.progress(SLEEP_REWIND_S)) }
@@ -355,7 +357,8 @@ fn App.stands_still(a: App) -> bool {
 fn App.last_word(mut a: App, place: Option<BrainAsk>) -> Option<BrainAsk> needs { std.sys.Clock } {
     let now = place ?? return .None
     if a.film is .Some(f) && f.play.paused && a.paused_at is .Some(at) && at.holds(now) { return if at.kept { .None } else { .Some(at.report.clone()) } }
-    .Some(a.stamped(now))
+    // Whatever it did there, it does so no longer.
+    .Some(a.stamped(now, true))
 }
 
 /// How many reports may follow from one snapshot. At one every 20 s that is most of a year.
@@ -367,13 +370,14 @@ const TICKS_PER_REV: u64 = 1_000_000
 fn seq_of(rev: u64, tick: u64 = 0) -> i64 { (rev * TICKS_PER_REV + std.num.min(tick, TICKS_PER_REV - 1)).to_i64() }
 
 /// A report of progress with its number, which keeps the brain from putting an earlier one in its place,
-/// however late that arrives. No two have the same number.
-fn App.stamped(mut a: App, report: BrainAsk) -> BrainAsk needs { std.sys.Clock } {
-    let .Progress { profile_id, media_id, episode_id, position_sec, duration_sec, interrupted, volume, skip_label, .. } = report else { return report.clone() }
+/// however late that arrives. No two have the same number. `is_over` is for the last one of a film that is closed, which
+/// doesn't play on.
+fn App.stamped(mut a: App, report: BrainAsk, is_over: bool = false) -> BrainAsk needs { std.sys.Clock } {
+    let .Progress { profile_id, media_id, episode_id, position_sec, duration_sec, interrupted, volume, skip_label, paused, transient, .. } = report else { return report.clone() }
     a.snapshot_rev += 1
     .Progress {
         profile_id: profile_id.clone(), media_id: media_id.clone(), episode_id: episode_id.clone(), position_sec, duration_sec, interrupted
-        reporter: a.reporter.clone(), device_id: a.device_id.clone(), seq: seq_of(a.snapshot_rev), at_ms: std.sys.Clock.wall().ns / 1_000_000, volume, skip_label: skip_label.clone()
+        reporter: a.reporter.clone(), device_id: a.device_id.clone(), seq: seq_of(a.snapshot_rev), at_ms: std.sys.Clock.wall().ns / 1_000_000, volume, skip_label: skip_label.clone(), paused: if is_over { .Some(true) } else { paused }, transient
     }
 }
 
@@ -393,6 +397,7 @@ fn App.order(mut a: App, event: FeedEvent, mut c: ui.Cmds<AppMsg>) -> () needs {
         .SeekTo { seconds } => .Some(.SeekTo { seconds })
         .Audio { to } => .Some(.Audio { to })
         .Volume { percent } => .Some(.VolumeTo { percent })
+        .VolumeBy { percent } => .Some(.Volume { by: percent })
         .Mute => .Some(.ToggleMute)
         .Subtitles => .Some(.CycleSubtitles)
         .SkipIntro => .Some(.SkipSegment)
@@ -401,7 +406,7 @@ fn App.order(mut a: App, event: FeedEvent, mut c: ui.Cmds<AppMsg>) -> () needs {
     if film is .Some(msg) {
         a.update(.Player { msg }, mut c)
         // The phone shows what it asked for. Of a film that stands still nothing may be said anew.
-        if event is .Volume { .. } | .Mute && a.film is .Some(f) && f.runs() && f.began { a.note_place(a.progress()) }
+        if event is .Volume { .. } | .VolumeBy { .. } | .Mute && a.film is .Some(f) && f.runs() && f.began { a.note_place(a.progress(0.0, true)) }
         return
     }
     if event is .Next {
@@ -740,8 +745,8 @@ fn Beat.report(b: Beat, now: u64, at_ms: i64 = 0, tick: u64 = 1) -> bool needs {
     if !b.runs { return true }
     let play = b.play.clone()
     play.time_pos = .Some(b.place(now))
-    let .Some(.Progress { profile_id, media_id, episode_id, position_sec, duration_sec, interrupted, volume, skip_label, .. }) = place_of(b.on, play, 0.0, b.volume, skip_at(b.segments, play.time_pos ?? 0.0)) else { return true }
-    let place = BrainAsk.Progress { profile_id, media_id, episode_id, position_sec, duration_sec, interrupted, reporter: b.reporter.clone(), device_id: b.device_id.clone(), seq: seq_of(b.rev, tick), at_ms, volume, skip_label }
+    let .Some(.Progress { profile_id, media_id, episode_id, position_sec, duration_sec, interrupted, volume, skip_label, paused, .. }) = place_of(b.on, play, 0.0, b.volume, skip_at(b.segments, play.time_pos ?? 0.0)) else { return true }
+    let place = BrainAsk.Progress { profile_id, media_id, episode_id, position_sec, duration_sec, interrupted, reporter: b.reporter.clone(), device_id: b.device_id.clone(), seq: seq_of(b.rev, tick), at_ms, volume, skip_label, paused }
     !((try note_place(b.base, place)) is .Err(.Busy { .. }))
 }
 
@@ -1079,11 +1084,12 @@ fn App.last_progress(mut a: App) -> Option<BrainAsk> needs { keeno.player.Mpv, s
     a.progress()
 }
 
-/// Where the film stands, or `back` seconds before that, for the brain to remember.
-fn App.progress(a: App, back: f64 = 0.0) -> Option<BrainAsk> {
+/// Where the film stands, or `back` seconds before that, for the brain to remember. `for_phones` is for what only they have to
+/// know, such as how loud it is: then there is something to say of the opening seconds as well.
+fn App.progress(a: App, back: f64 = 0.0, for_phones: bool = false) -> Option<BrainAsk> {
     let .Some(on) = a.playing else { return .None }
     let .Some(f) = a.film else { return .None }
-    place_of(on, f.play, back, f.loudness(), f.skip_name())
+    place_of(on, f.play, back, f.loudness(), f.skip_name(), for_phones)
 }
 
 /// The part of a film that can be skipped at `at` seconds, as a phone shows it, or nothing.
@@ -1103,25 +1109,32 @@ priv fn App.tell_skip(mut a: App) -> () needs { std.sys.Clock } {
     let .Some(f) = a.film else { return }
     let now = f.skip_name()
     if now == a.told_skip || !f.runs() || !f.began { return }
+    // How long it is may not be known yet.
+    let .Some(place) = a.progress(0.0, true) else { return }
     a.told_skip = now
-    a.note_place(a.progress())
+    a.note_place(.Some(place))
 }
 
 /// How far `on` is. Only a film that really came to its end counts as seen to the end: one whose stream
-/// broke off is where it stopped, and so is one that was put to sleep: near its end neither was seen.
-fn place_of(on: Playable, play: keeno.player.Playback, back: f64 = 0.0, volume: i64 = -1, skip_label: str = "") -> Option<BrainAsk> {
+/// broke off is where it stopped, and so is one that was put to sleep: near its end neither was seen. Nobody goes on from
+/// the first half minute, so of that there is a report only `for_phones`, which the brain doesn't store.
+fn place_of(on: Playable, play: keeno.player.Playback, back: f64 = 0.0, volume: i64 = -1, skip_label: str = "", for_phones: bool = false) -> Option<BrainAsk> {
     let length = play.duration ?? return .None
     if on.profile_id.is_empty() || !(length >= 1.0 && length < 1e6) { return .None }
     let reached = if play.ended && play.ended_cleanly && play.last_error.is_none() { length } else { std.num.clamp(play.time_pos ?? 0.0, 0.0, length) }
-    if reached < 30.0 { return .None }
+    let is_opening = reached < 30.0
+    if is_opening && !for_phones { return .None }
     let place = std.num.max(reached - back, 0.0)
     let interrupted = play.last_error.is_some() || (play.ended && !play.ended_cleanly) || back > 0.0
-    .Some(.Progress { profile_id: on.profile_id.clone(), media_id: on.media_id.clone(), episode_id: on.episode_id.clone(), position_sec: place.to_i64(), duration_sec: length.to_i64(), interrupted, volume, skip_label: skip_label.clone() })
+    .Some(.Progress { profile_id: on.profile_id.clone(), media_id: on.media_id.clone(), episode_id: on.episode_id.clone(), position_sec: place.to_i64(), duration_sec: length.to_i64(), interrupted, volume, skip_label: skip_label.clone(), paused: .Some(play.paused || play.ended || back > 0.0), transient: is_opening })
 }
 
 /// Closes the film and tells the brain how far it got.
 fn App.stop(mut a: App) -> () needs { keeno.player.Mpv, std.sys.Clock } {
-    a.note_last(a.last_progress())
+    let last = a.last_progress()
+    a.note_last(last)
+    // A phone that was offered to skip the recap would offer that for ever.
+    if last.is_none() && !a.told_skip.is_empty() && a.progress(0.0, true) is .Some(place) && place is .Progress { transient: true, .. } { a.state.note_progress(a.stamped(place, true)) }
     a.paused_at = .None
     if a.film is .Some(f) {
         a.volume = f.volume

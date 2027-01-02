@@ -142,7 +142,7 @@ pub enum Route {
     PlayStream, PrewarmStreams, ListCache, AddToCache, DeleteCached, DeleteChannel, Library, Search, Discover, Skips
     AskToPair, PairStatus, ApproveDevice, DenyDevice, ListDevices, RevokeDevice, GetSettings, SaveSettings, MeasureAspect
     MarkWatched, DismissTitle, ListTrackPrefs, SaveTrackPref, PreviewChannel, MatchGenres
-    Subtitles, SubtitleFile, SetWatchlist, RemoveFromLibrary
+    Subtitles, SubtitleFile, SetWatchlist, RemoveFromLibrary, StartMatch, CancelMatch
 }
 
 /// Whether a route only looks things up, so that it can do without the slower open that writing needs.
@@ -210,6 +210,8 @@ pub fn routes() -> Vec<(http.Method, str, Route)> {
         (.Get, "/api/v1/match/genres", .MatchGenres)
         (.Get, "/api/v1/match/{room_id}", .GetRoom)
         (.Post, "/api/v1/match/{room_id}/swipe", .Swipe)
+        (.Post, "/api/v1/match/{room_id}/start", .StartMatch)
+        (.Post, "/api/v1/match/{room_id}/cancel", .CancelMatch)
         (.Get, "/api/v1/match/{room_id}/ws", .MatchSocket)
         (.Post, "/api/v1/hls/start", .StartHls)
         (.Get, "/api/v1/hls/{session_id}/{file}", .HlsFile)
@@ -252,6 +254,8 @@ priv fn answer_without_library(config: Config, state: State, route: Route, req: 
             .StopHls => stop_hls(state, req)?
             .GetRoom => get_room(state, req)?
             .Swipe => swipe_film(state, req)?
+            .StartMatch => start_match(state, req)?
+            .CancelMatch => cancel_match(state, req)?
             .AskToPair => ask_to_pair(state, req)?
             .PairStatus => pair_status(state, req)?
             .DenyDevice => deny_device(state, req)?
@@ -313,7 +317,7 @@ priv fn answer(config: Config, state: State, route: Route, req: http.Request) ->
             .ApproveDevice => approve_device(state, mut store, req)?
             .ListDevices => list_devices(state, mut store)?
             .RevokeDevice => revoke_device(state, mut store, req)?
-            .Art | .Events | .GetRoom | .Swipe | .MatchSocket | .HlsFile | .StopHls | .Pwa | .PlayStream | .AskToPair | .PairStatus | .DenyDevice | .SubtitleFile => error_reply(404, "not found")
+            .Art | .Events | .GetRoom | .Swipe | .StartMatch | .CancelMatch | .MatchSocket | .HlsFile | .StopHls | .Pwa | .PlayStream | .AskToPair | .PairStatus | .DenyDevice | .SubtitleFile => error_reply(404, "not found")
         }
     } catch {
         Refusal { status, message } => error_reply(status, message)
@@ -611,11 +615,16 @@ priv struct ProgressReport {
     /// The name a Mac listens under, as in `/api/v1/events?device_id=`. Orders that name no player go to the
     /// one that was used last.
     device_id: Option<str> = .None
-    /// How loud the player is, from 0 to 100, for remotes to show. Nothing of this or the next two is stored.
+    /// How loud the player is, from 0 to 100, for remotes to show. Nothing of this or the next four is stored.
     volume: Option<i64> = .None
     /// Whether it is at something that can be skipped now, and what the button for that says.
     in_intro: bool = false
     skip_label: Option<str> = .None
+    /// Whether the film stands still. Left out by players from before remotes asked.
+    paused: Option<bool> = .None
+    /// Only for remotes to hear: nothing is stored, and no title gets onto Continue Watching by it. A player says so in the opening
+    /// seconds of a film, which are no place to go on from.
+    transient: bool = false
 }
 
 /// Longest label of a button that is passed on, in bytes.
@@ -687,6 +696,8 @@ priv fn save_progress(state: State, mut store: keeno.store.Store, req: http.Requ
     // The store keeps "" for "no episode", so it must not arrive as an episode's id.
     if report.episode_id is .Some(id) && id.is_empty() { fail bad("`episode_id` is empty") }
 
+    if report.transient { return tell_remotes(state, mut store, report, volume, skip_label, at)? }
+
     let reached_end = report.duration_sec > 0 && report.position_sec * 100 >= report.duration_sec * COMPLETED_PCT
     let progress = keeno.store.Progress {
         profile_id: report.profile_id.clone()
@@ -708,23 +719,45 @@ priv fn save_progress(state: State, mut store: keeno.store.Store, req: http.Requ
         (recorded, s.propagate_together_completion(profile.id, media.id, progress.episode_id, report.duration_sec, at)? > 0)
     })?
     let now_stored = recorded.state
+    let named = heard_from(state, report)
+    // The same report again is as good as new for what isn't stored. An older one isn't.
+    let is_last_again = report.seq > 0 && !report.reporter.is_empty() && now_stored.reporter == report.reporter && now_stored.report_seq == report.seq
+    if recorded.applied || (is_last_again && (volume is .Some(_) || report.in_intro || skip_label is .Some(_) || report.paused is .Some(_))) {
+        keeno.brain.sse.publish(.WatchProgress(keeno.brain.sse.WatchProgress {
+            profile_id: now_stored.profile_id.clone(), media_id: now_stored.media_id.clone(), episode_id: now_stored.episode_id.clone()
+            position_sec: now_stored.position_sec, duration_sec: now_stored.duration_sec, completed: now_stored.completed, watched_at: at
+            reporter: report.reporter.clone(), device_id: named ?? ""
+            volume, in_intro: report.in_intro, skip_label, paused: report.paused
+        }))
+    }
+    if was_shared { tell_members(mut store, profile.id, media.id, now_stored.episode_id, at)? }
+    http.Response.json(200, ProgressReply { applied: recorded.applied, progress: progress_of(state, mut store, now_stored)? })
+}
+
+/// Notes which player a report is from. Returns the name it listens under, if it said one.
+priv fn heard_from(state: State, report: ProgressReport) -> Option<str> {
     let named: Option<str> = if report.device_id is .Some(id) && keeno.brain.sse.is_player_name(id) { .Some(id.clone()) } else { .None }
     if !report.reporter.starts_with("phone-") {
         if named is .Some(id) && !report.reporter.is_empty() { state.players.note_run(report.reporter, id) }
         if report.device_id is .Some(id) { state.players.use(id) } else { state.players.use_reporter(report.reporter) }
     }
-    // The same report again is as good as new for what isn't stored. An older one isn't.
-    let is_last_again = report.seq > 0 && !report.reporter.is_empty() && now_stored.reporter == report.reporter && now_stored.report_seq == report.seq
-    if recorded.applied || (is_last_again && (volume is .Some(_) || report.in_intro || skip_label is .Some(_))) {
-        keeno.brain.sse.publish(.WatchProgress(keeno.brain.sse.WatchProgress {
-            profile_id: now_stored.profile_id.clone(), media_id: now_stored.media_id.clone(), episode_id: now_stored.episode_id.clone()
-            position_sec: now_stored.position_sec, duration_sec: now_stored.duration_sec, completed: now_stored.completed, watched_at: at
-            reporter: report.reporter.clone(), device_id: named ?? ""
-            volume, in_intro: report.in_intro, skip_label
-        }))
-    }
-    if was_shared { tell_members(mut store, profile.id, media.id, now_stored.episode_id, at)? }
-    http.Response.json(200, ProgressReply { applied: recorded.applied, progress: progress_of(state, mut store, now_stored)? })
+    named
+}
+
+/// Passes a report on and stores nothing. The answer says what is stored, which for most is nothing at all.
+priv fn tell_remotes(state: State, mut store: keeno.store.Store, report: ProgressReport, volume: Option<i64>, skip_label: Option<str>, at: i64) -> http.Response needs { http.SseHub, std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let media = known_title(mut store, report.media_id)? ?? fail bad("no such title")
+    let episode_id = known_episode(mut store, report.episode_id)?
+    let named = heard_from(state, report)
+    keeno.brain.sse.publish(.WatchProgress(keeno.brain.sse.WatchProgress {
+        profile_id: report.profile_id.clone(), media_id: media.id.clone(), episode_id: episode_id.clone()
+        position_sec: report.position_sec, duration_sec: report.duration_sec, completed: false, watched_at: at
+        reporter: report.reporter.clone(), device_id: named ?? ""
+        volume, in_intro: report.in_intro, skip_label: skip_label.clone(), paused: report.paused
+    }))
+    let stored = store.get_watch_state(report.profile_id, media.id, episode_id)?
+    let nothing = ProgressView { episode_id, position_sec: 0, duration_sec: 0, completed: false, play_count: 0, last_watched_at: 0, reporter: "" }
+    http.Response.json(200, ProgressReply { applied: false, progress: if stored is .Some(w) { progress_of(state, mut store, w)? } else { nothing } })
 }
 
 /// What a skip button says, cut to what fits on one. `.None` for nothing.

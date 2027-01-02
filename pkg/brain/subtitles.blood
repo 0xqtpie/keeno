@@ -29,10 +29,13 @@ priv const SUBTITLE_WAIT_MS: u32 = 6_000
 /// Addons asked, the most important first. All are asked at the same time, so the slowest sets the pace.
 priv const MAX_SUBTITLE_ADDONS: u64 = 15
 
+/// A file that clients were offered, and the addon that links to it. Either address may say whose it is.
+priv struct SubtitleLink { url: std.Redacted<str>, addon: std.Redacted<str> }
+
 /// Subtitles that clients were offered. Has to be closed.
 pub struct Subtitles {
-    /// Addresses by token, in at most one cache. An addon's may say whose it is.
-    priv links: std.sync.Mutex<Vec<cache.Cache<str, std.Redacted<str>>>>
+    /// By token, in at most one cache.
+    priv links: std.sync.Mutex<Vec<cache.Cache<str, SubtitleLink>>>
     /// Whole files as WebVTT by token, in at most one cache.
     priv files: std.sync.Mutex<Vec<cache.Cache<str, str>>>
 }
@@ -47,9 +50,9 @@ pub fn Subtitles.close(move subtitles: Subtitles) {
     let _ = std.sync.Mutex.into_inner(move files)
 }
 
-priv fn new_links() -> Vec<cache.Cache<str, std.Redacted<str>>> {
-    let links: Vec<cache.Cache<str, std.Redacted<str>>> = []
-    links.push(cache.Cache.new<str, std.Redacted<str>>(cache.Config { max_entries: MAX_TOKENS, ttl_ns: TOKEN_NS }) catch { cache.Error.InvalidConfig => return links })
+priv fn new_links() -> Vec<cache.Cache<str, SubtitleLink>> {
+    let links: Vec<cache.Cache<str, SubtitleLink>> = []
+    links.push(cache.Cache.new<str, SubtitleLink>(cache.Config { max_entries: MAX_TOKENS, ttl_ns: TOKEN_NS }) catch { cache.Error.InvalidConfig => return links })
     links
 }
 
@@ -60,14 +63,14 @@ priv fn new_files() -> Vec<cache.Cache<str, str>> {
 }
 
 /// Remembers an address under a token, which is the same each time it is offered.
-fn Subtitles.offer(subtitles: Subtitles, token_key: [u8; 32], url: str, now_ns: u64) -> str {
-    let digest = std.hash.blake3_keyed(token_key, std.bytes.of_str("subtitles\n$url"))
+fn Subtitles.offer(subtitles: Subtitles, token_key: [u8; 32], url: str, addon: std.Redacted<str>, now_ns: u64) -> str {
+    let digest = std.hash.blake3_keyed(token_key, std.bytes.of_str("subtitles\n${addon.expose()}\n$url"))
     let token = "sub_${std.text.to_hex(digest[..16].to_vec())}"
-    subtitles.links.with { mut links => for kept in mut links { let _ = kept.put_at(token.clone(), std.Redacted.new(url.clone()), now_ns) } }
+    subtitles.links.with { mut links => for kept in mut links { let _ = kept.put_at(token.clone(), SubtitleLink { url: std.Redacted.new(url.clone()), addon: addon.clone() }, now_ns) } }
     token
 }
 
-priv fn Subtitles.address(subtitles: Subtitles, token: str, now_ns: u64) -> Option<std.Redacted<str>> {
+priv fn Subtitles.link(subtitles: Subtitles, token: str, now_ns: u64) -> Option<SubtitleLink> {
     subtitles.links.with { mut links =>
         for kept in mut links { return kept.get_at(token, now_ns) }
         .None
@@ -139,7 +142,17 @@ priv fn find_subtitles(config: Config, state: State, mut store: keeno.store.Stor
         keeno.net.subtitles.fetch_addon_subtitles(source.address.expose(), source.name, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, SUBTITLE_WAIT_MS)?
     } })
     let found: Vec<keeno.net.subtitles.SubtitleTrack> = []
-    for answer in answers { if answer is .Ok(tracks) { found.append_cloned(tracks) } }
+    // The addon each file is from. One that lies anywhere else can't be fetched, so nobody is offered it.
+    let addon_of: Map<str, std.Redacted<str>> = []
+    for i in 0..answers.len() {
+        if answers.get_view(i) is .Some(.Ok(tracks)) && sources.get_view(i) is .Some(source) {
+            for t in tracks {
+                if addon_of.contains_str(t.url) || !keeno.net.subtitles.is_subtitle_url(t.url, source.address.expose()) { continue }
+                addon_of.insert(t.url.clone(), source.address.clone())
+                found.push(t.clone())
+            }
+        }
+    }
 
     let now = std.sys.Clock.now()
     let views: Vec<SubtitleView> = []
@@ -149,7 +162,8 @@ priv fn find_subtitles(config: Config, state: State, mut store: keeno.store.Stor
         let count = of_language.get_cloned(t.lang) ?? 0
         if count >= MAX_PER_LANGUAGE { continue }
         of_language.insert(t.lang.clone(), count + 1)
-        let token = state.subtitles.offer(config.token_key, t.url, now)
+        let addon = addon_of.get_cloned(t.url) ?? continue
+        let token = state.subtitles.offer(config.token_key, t.url, addon, now)
         views.push(SubtitleView { lang: t.lang.clone(), label: t.label.clone(), source: t.source.clone(), sdh: t.sdh, url: "/api/v1/subtitles/$token.vtt", token })
     }
     // Most addons have no subtitles at all, so only the one that is there for them counts.
@@ -190,11 +204,11 @@ priv fn get_subtitle_file(state: State, req: http.Request) -> http.Response need
         if !std.f64.is_finite(offset_sec) || offset_sec < 0.0 || offset_sec > MAX_SECONDS.to_f64() { fail bad_offset() }
     }
     let now = std.sys.Clock.now()
-    let address = state.subtitles.address(token, now) ?? fail missing("subtitles")
+    let link = state.subtitles.link(token, now) ?? fail missing("subtitles")
     let whole = match state.subtitles.kept_file(token, now) {
         .Some(kept) => kept
         .None => {
-            let fetched = fetch_subtitles(address)?
+            let fetched = fetch_subtitles(link)?
             state.subtitles.keep_file(token, fetched, now)
             fetched
         }
@@ -208,8 +222,8 @@ priv fn get_subtitle_file(state: State, req: http.Request) -> http.Response need
 
 priv fn bad_offset() -> Refusal { bad("`offset_sec` runs from 0 to $MAX_SECONDS") }
 
-priv fn fetch_subtitles(address: std.Redacted<str>) -> str needs { keeno.net.HttpsClient } fails { Refusal } {
-    keeno.net.subtitles.fetch_subtitle_vtt(address.expose(), 0.0, SUBTITLE_WAIT_MS) catch {
+priv fn fetch_subtitles(link: SubtitleLink) -> str needs { keeno.net.HttpsClient } fails { Refusal } {
+    keeno.net.subtitles.fetch_subtitle_vtt(link.url.expose(), 0.0, SUBTITLE_WAIT_MS, link.addon.expose()) catch {
         keeno.net.subtitles.Error.TooLarge => fail Refusal { status: 413, message: "that subtitle file is too large" }
         keeno.net.subtitles.Error.Unreachable | keeno.net.subtitles.Error.TimedOut => fail Refusal { status: 503, message: "the subtitles can't be reached now, try again" }
         _ => fail Refusal { status: 502, message: "the source of these subtitles has no such file" }

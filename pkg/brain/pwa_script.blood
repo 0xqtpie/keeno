@@ -441,24 +441,22 @@ async function skipIntro() {
     if (!isHeard && !now.intro && isNow(media_id, episode_id)) { now.intro = intro; drawNow(); }
   }
 }
-/** How loud the Mac is, in percent, if anybody has said so, and how loud it should be while that is on its way. */
-const sound = { heard: null, wanted: null, isSending: false };
-/** One step on the Mac. It takes only how loud to be, not by how much to change, so without having heard that this begins in
- * the middle, which can't startle anybody. Presses that come fast are sent one after the other, and only the last of those
- * that waited, or they might arrive in another order. */
+/** By how much louder the Mac should be than what it has been told so far, in percent. */
+const sound = { waiting: 0, isSending: false };
+/** One step on the Mac. It hears by how much, and not how loud to be: only the Mac knows how loud it is, and a guess could
+ * startle everybody. Presses that come fast are sent one after the other, and those that waited together. */
 async function louder(by) {
-  sound.wanted = Math.max(0, Math.min((sound.wanted ?? sound.heard ?? 50) + by, 100));
+  sound.waiting = Math.max(-100, Math.min(sound.waiting + by, 100));
   if (sound.isSending) return;
   sound.isSending = true;
   try {
-    for (let sent = null; sent !== sound.wanted;) {
-      sent = sound.wanted;
-      if (!await order({ action: 'volume', volume: sent })) return;
-      sound.heard = sent;
+    while (sound.waiting) {
+      const step = sound.waiting;
+      sound.waiting = 0;
+      if (!await order({ action: 'volume', volume_delta: step })) return;
     }
-  } finally { Object.assign(sound, { wanted: null, isSending: false }); }
+  } finally { Object.assign(sound, { waiting: 0, isSending: false }); }
 }
-const hearSound = ({ volume }) => { if (Number.isFinite(volume)) sound.heard = Math.round(volume); };
 
 function scrubbable(bar) {
   const under = event => {
@@ -521,7 +519,7 @@ async function order(body, done) {
 }
 /** A series goes on with the episode that is next, which Home says, and otherwise its own page. The row of a shelf may still
  * be that of the profile before: then it is the page that says it, for the one that is chosen now. */
-async function playOnMac(film, episode) {
+async function playOnMac(film, episode, more = {}) {
   const who = profile, id = film.id || film.media_id, { progress } = forMe(film);
   let which = episode || (progress && progress.episode_id);
   if (!which && film.kind === 'series') {
@@ -529,7 +527,7 @@ async function playOnMac(film, episode) {
     // Somebody else was chosen meanwhile, and didn't press anything.
     if (who !== profile) return false;
   }
-  return order({ media_id: id, ...(which ? { episode_id: which } : {}) }, 'Sent ' + film.title + ' to the Mac');
+  return order({ media_id: id, ...(which ? { episode_id: which } : {}), ...more }, 'Sent ' + film.title + ' to the Mac');
 }
 
 /**
@@ -614,21 +612,25 @@ function connect() {
     if (isPhone(e.reporter) || isOwn(e.media_id, e.episode_id, e.position_sec)) return;
     const isSame = e.media_id === now.media_id && (e.episode_id || null) === (now.episode_id || null);
     const intro = e.in_intro === true ? e.skip_label || 'SKIP INTRO' : '';
-    hearSound(e);
-    // While it plays the Mac reports every 20 s. One that comes sooner was made because somebody stopped it, and so
-    // was the one that answers an order to pause. But an intro that begins or ends is news of its own.
+    // A Mac from before phones asked doesn't say whether it stands still. While it plays it reports every 20 s. One that comes
+    // sooner was made because somebody stopped it, and so was the one that answers an order to pause. But an intro that begins
+    // or ends is news of its own.
     const isEarly = isSame && now.reports && now.dated && e.watched_at - now.told < 18000 && Boolean(intro) === Boolean(now.intro);
     const isPausing = isSame && now.live && !now.playing && Date.now() - now.heard < 5000;
     // In the credits a film counts as seen, and still plays.
     const isOver = e.completed && e.position_sec >= e.duration_sec - 1;
     const isMoving = !isSame || e.position_sec !== now.position_sec;
+    const isStill = typeof e.paused === 'boolean' ? e.paused : !isMoving || isEarly || isPausing;
     const device = e.device_id || (isNow(e.media_id, e.episode_id, e.profile_id) ? now.device : null);
-    setNow({ media_id: e.media_id, episode_id: e.episode_id, intro, position_sec: e.position_sec, duration_sec: e.duration_sec, who: e.profile_id || null, device, playing: isMoving && !isEarly && !isPausing && !isOver, reports: true, told: Math.max(now.told, e.watched_at), dated: true }, true);
+    setNow({ media_id: e.media_id, episode_id: e.episode_id, intro, position_sec: e.position_sec, duration_sec: e.duration_sec, who: e.profile_id || null, device, playing: !isStill && !isOver, reports: true, told: Math.max(now.told, e.watched_at), dated: true }, true);
   });
-  on('now_playing', e => setNow({ media_id: e.media_id, episode_id: e.episode_id, who: e.profile_id || null, device: null, position_sec: 0, duration_sec: 0, playing: true, reports: false, dated: false, given: false }, true));
+  on('now_playing', e => {
+    // Somebody was faster, at the Mac itself.
+    if (found && e.media_id === found.media_id) closeReveal('remote');
+    setNow({ media_id: e.media_id, episode_id: e.episode_id, who: e.profile_id || null, device: null, position_sec: 0, duration_sec: 0, playing: true, reports: false, dated: false, given: false }, true);
+  });
   on('remote_command', e => {
     const at = placeNow();
-    hearSound(e);
     if (e.command === 'skip_intro') setNow({ position_sec: at, intro: '' }, true);
     if (e.command === 'throw' && found && e.media_id === found.media_id) closeReveal('remote');
     if (e.command === 'pause') setNow({ position_sec: at, playing: false }, true);
@@ -644,6 +646,11 @@ function connect() {
     if (e.command === 'audio_preset') choose($('clarity'), $('clarity').querySelector('[data-preset=' + e.audio_preset + ']'));
   });
   on('sync_complete', () => loadHome().catch(() => {}));
+  on('match_cancelled', e => {
+    if (!found || !room || e.room_id !== room.room_id) return;
+    closeReveal('match');
+    say('Not tonight, somebody said at the Mac');
+  });
   on('match_found', e => { if (room && e.room_id === room.room_id) reveal(e, true); });
 }
 
@@ -935,10 +942,16 @@ function dropCurtain(why = '') {
   $('reveal-line').hidden = true;
   $('reveal-in').textContent = why;
 }
+/** The daemon knows whether somebody in the room was faster, or said no at the Mac, also if this phone missed that. */
 async function playMatch() {
-  const film = found;
+  const film = found, mine = room;
   dropCurtain();
-  if (film && await playOnMac(film) && found === film) closeReveal('remote');
+  if (!film) return;
+  try { if (!await playOnMac(film, null, mine ? { room_id: mine.room_id } : {})) return; } catch (error) {
+    if (error.status !== 409) throw error;
+    say(error.message);
+  }
+  if (found === film) closeReveal('remote');
 }
 function closeReveal(view) {
   dropCurtain();

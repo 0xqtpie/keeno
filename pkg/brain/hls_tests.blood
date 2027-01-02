@@ -917,6 +917,7 @@ priv fn follow_hosted(dir: str, port: u16, name: str, is_finite: bool) -> Vec<st
     let id = hls.start(dir, program, address_of(port, name), .Flat) catch { Error.Full | Error.Unavailable => return ["didn't start"] }
     let about = hls.about(id)
     if about.is_vod || about.length_sec is .Some(_) { return ["said to last ${about.length_sec ?? 0.0} s"] }
+    if answer_to(hls, id, "index.m3u8") == "failed" { return ["the film can't be read"] }
     let playlist = text_of(hls, id, "index.m3u8")?
     let deadline = std.sys.Clock.now() + 20_000_000_000
     while is_finite && !playlist.contains("#EXT-X-ENDLIST") && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(20)); playlist = text_of(hls, id, "index.m3u8")? }
@@ -975,6 +976,31 @@ test "a film from a host that leaves its length open is never cut short" {
         assert hosted("pieces.mp4", 40, ["-movflags", "+frag_keyframe+empty_moov+default_base_moof"], .Whole)? == []
         assert hosted("mixed.mp4", 40, ["-movflags", "+frag_keyframe"], .Whole)? == []
     }
+}
+
+test "a film in pieces from a host that can't skip is never cut short, however much of it is known" {
+    // The pieces that `ffprobe` hears of fill more than nine tenths of the file, and still aren't all.
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert hosted("most.mp4", 40, ["-movflags", "+frag_keyframe+empty_moov+delay_moov+default_base_moof", "-frag_duration", "37000000", "-min_frag_duration", "37000000"], .Whole)? == [] }
+}
+
+test "an MP4 that says last what is in it fails on a host that can't skip, and never seems to be whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert hosted("end.mp4", 40, [], .Whole)? == ["the film can't be read"] }
+}
+
+test "an MP4 that says first what is in it plays from a host that can't skip, as it comes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert hosted("front.mp4", 40, ["-movflags", "+faststart"], .Whole)? == [] }
+}
+
+test "ffprobe asks for one byte in the middle, by the rules of any stream, and never shows the address" {
+    let args = seek_arguments(std.Redacted.new("https://cdn.test/film?token=x"))
+    assert after(args, "-offset") == "1" && after(args, "-end_offset") == "2" && after(args, "-/i") == "pipe:0" && after(args, "-tls_verify") == "1"
+    assert after(args, "-protocol_whitelist") == "https,tcp,tls,crypto" && !args.any({ a => a.contains("cdn.test") })
+}
+
+test "a film that is over with next to nothing of it isn't passed off as one" {
+    let whole = "#EXTM3U\n#EXTINF:4.0,\nseg_000000.m4s\n#EXT-X-ENDLIST\n"
+    assert is_stump(whole, 60.0) && !is_stump(whole, 30.0) && !is_stump(whole, 0.0) && !is_stump(whole, -5.0)
+    assert !is_stump(whole.replace("#EXT-X-ENDLIST\n", ""), 60.0)
 }
 
 test "a film from a host that doesn't say how much there is plays like a live one" {
