@@ -1,0 +1,217 @@
+namespace keeno.brain.api
+
+// Subtitles from elsewhere: what OpenSubtitles and the household's own addons have for a title, and each file as WebVTT.
+//
+// Clients never see the address of a file, and can't name one: they get a token for each that they were offered,
+// and only those are ever fetched.
+
+/// How long a token is good for: two hours after it was last offered.
+priv const TOKEN_NS: u64 = 7_200_000_000_000
+
+/// Tokens kept at a time. The one used least lately goes first.
+priv const MAX_TOKENS: u64 = 2_048
+
+/// How long a file is kept: half an hour. A player asks again for every place a film is started from.
+priv const FILE_NS: u64 = 1_800_000_000_000
+
+/// Files kept at a time, and how large they may be together: 16 MiB.
+priv const MAX_FILES: u64 = 64
+priv const MAX_FILE_BYTES: u64 = 16_777_216
+
+/// Most subtitles of one language in an answer, and most of them all. Popular films have hundreds, and nobody
+/// tries more than the first few.
+priv const MAX_PER_LANGUAGE: u64 = 20
+priv const MAX_OFFERED: u64 = 200
+
+/// Longest wait for one source, and for one file.
+priv const SUBTITLE_WAIT_MS: u32 = 6_000
+
+/// Addons asked, the most important first. All are asked at the same time, so the slowest sets the pace.
+priv const MAX_SUBTITLE_ADDONS: u64 = 15
+
+/// Subtitles that clients were offered. Has to be closed.
+pub struct Subtitles {
+    /// Addresses by token, in at most one cache. An addon's may say whose it is.
+    priv links: std.sync.Mutex<Vec<cache.Cache<str, std.Redacted<str>>>>
+    /// Whole files as WebVTT by token, in at most one cache.
+    priv files: std.sync.Mutex<Vec<cache.Cache<str, str>>>
+}
+
+pub fn Subtitles.new() -> Subtitles {
+    Subtitles { links: std.sync.Mutex.new(new_links()), files: std.sync.Mutex.new(new_files()) }
+}
+
+pub fn Subtitles.close(move subtitles: Subtitles) {
+    let Subtitles { links, files } = move subtitles
+    let _ = std.sync.Mutex.into_inner(move links)
+    let _ = std.sync.Mutex.into_inner(move files)
+}
+
+priv fn new_links() -> Vec<cache.Cache<str, std.Redacted<str>>> {
+    let links: Vec<cache.Cache<str, std.Redacted<str>>> = []
+    links.push(cache.Cache.new<str, std.Redacted<str>>(cache.Config { max_entries: MAX_TOKENS, ttl_ns: TOKEN_NS }) catch { cache.Error.InvalidConfig => return links })
+    links
+}
+
+priv fn new_files() -> Vec<cache.Cache<str, str>> {
+    let files: Vec<cache.Cache<str, str>> = []
+    files.push(cache.Cache.new<str, str>(cache.Config { max_entries: MAX_FILES, max_weight: MAX_FILE_BYTES, ttl_ns: FILE_NS }) catch { cache.Error.InvalidConfig => return files })
+    files
+}
+
+/// Remembers an address under a token, which is the same each time it is offered.
+fn Subtitles.offer(subtitles: Subtitles, token_key: [u8; 32], url: str, now_ns: u64) -> str {
+    let digest = std.hash.blake3_keyed(token_key, std.bytes.of_str("subtitles\n$url"))
+    let token = "sub_${std.text.to_hex(digest[..16].to_vec())}"
+    subtitles.links.with { mut links => for kept in mut links { let _ = kept.put_at(token.clone(), std.Redacted.new(url.clone()), now_ns) } }
+    token
+}
+
+priv fn Subtitles.address(subtitles: Subtitles, token: str, now_ns: u64) -> Option<std.Redacted<str>> {
+    subtitles.links.with { mut links =>
+        for kept in mut links { return kept.get_at(token, now_ns) }
+        .None
+    }
+}
+
+priv fn Subtitles.kept_file(subtitles: Subtitles, token: str, now_ns: u64) -> Option<str> {
+    subtitles.files.with { mut files =>
+        for kept in mut files { return kept.get_at(token, now_ns) }
+        .None
+    }
+}
+
+priv fn Subtitles.keep_file(subtitles: Subtitles, token: str, text: str, now_ns: u64) {
+    subtitles.files.with { mut files => for kept in mut files { let _ = kept.put_weighted_at(token.clone(), text.clone(), text.len(), now_ns) } }
+}
+
+// ---------------------------------------------------------------- what there is
+
+@derive(std.Json)
+priv struct SubtitleView {
+    token: str
+    /// Code such as `en`, or `und` if nobody says.
+    lang: str
+    /// For people: `English`, or `English (SDH)`.
+    label: str
+    /// Who has it, such as `OpenSubtitles`.
+    source: str
+    /// For the deaf and hard of hearing.
+    sdh: bool
+    /// Where the file is, on this daemon.
+    url: str
+}
+
+@derive(std.Json)
+priv struct SubtitleList {
+    /// Those in the profile's language first, then English, then the others.
+    tracks: Vec<SubtitleView>
+    /// Why there are none, ready to show. Left out if there are some, or nobody has any.
+    @std.Json(omit_empty: true)
+    note: Option<str> = .None
+}
+
+/// A film or an episode, as addons know it.
+priv struct Subtitled { kind: keeno.core.MediaKind, imdb_id: str, season: Option<u32>, episode: Option<u32> }
+
+priv struct SubtitleSource { name: str, address: std.Redacted<str> }
+
+/// Answers `GET /api/v1/subtitles?media_id=heat&profile_id=ada`, for a series with `episode_id`.
+priv fn find_subtitles(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
+    keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+} fails { Refusal, keeno.store.Error } {
+    let media_id = query_param(req, "media_id") ?? fail bad("say of what with ?media_id=")
+    let language = "en"
+    if query_param(req, "profile_id") is .Some(id) {
+        let pref = find_profile(mut store, id)?.sub_pref
+        if pref != "auto_en" && pref != "off" { language = pref }
+    }
+    let wanted = subtitled(state, mut store, media_id, query_param(req, "episode_id"))?
+    if !keeno.net.cinemeta.is_imdb_id(wanted.imdb_id) { return http.Response.json(200, SubtitleList { tracks: [] }) }
+
+    let sources = [SubtitleSource { name: "OpenSubtitles", address: std.Redacted.new(keeno.net.subtitles.OPENSUBTITLES_V3.clone()) }].to_vec()
+    for s in store.list_sources()? {
+        if sources.len() > MAX_SUBTITLE_ADDONS { break }
+        if s.enabled && s.kind == .StremioAddon && stored_setting(s) is .Some(address) { sources.push(SubtitleSource { name: s.name.clone(), address: std.Redacted.new(address) }) }
+    }
+    let answers = std.tasks.for_n_bounded(sources.len(), MAX_SUBTITLE_ADDONS + 1, { i => try {
+        let source = sources.get_view(i) ?? fail keeno.net.subtitles.Error.BadUrl
+        keeno.net.subtitles.fetch_addon_subtitles(source.address.expose(), source.name, wanted.kind, wanted.imdb_id, wanted.season, wanted.episode, SUBTITLE_WAIT_MS)?
+    } })
+    let found: Vec<keeno.net.subtitles.SubtitleTrack> = []
+    for answer in answers { if answer is .Ok(tracks) { found.append_cloned(tracks) } }
+
+    let now = std.sys.Clock.now()
+    let views: Vec<SubtitleView> = []
+    let of_language: Map<str, u64> = []
+    for t in keeno.net.subtitles.rank_subtitles(found, language) {
+        if views.len() >= MAX_OFFERED { break }
+        let count = of_language.get_cloned(t.lang) ?? 0
+        if count >= MAX_PER_LANGUAGE { continue }
+        of_language.insert(t.lang.clone(), count + 1)
+        let token = state.subtitles.offer(config.token_key, t.url, now)
+        views.push(SubtitleView { lang: t.lang.clone(), label: t.label.clone(), source: t.source.clone(), sdh: t.sdh, url: "/api/v1/subtitles/$token.vtt", token })
+    }
+    // Most addons have no subtitles at all, so only the one that is there for them counts.
+    let is_missed = views.is_empty() && answers.get_view(0) is .Some(.Err(_))
+    http.Response.json(200, SubtitleList { tracks: views, note: if is_missed { .Some("OpenSubtitles didn't answer. Try again in a moment.") } else { .None } })
+}
+
+/// What `media_id` and `episode_id` name. `imdb_id` is "" if nobody knows it. A title that isn't in the library goes by
+/// what its `imdb:` id says, and its episode by one such as `imdb:tt0098904:s4e1`.
+priv fn subtitled(state: State, mut store: keeno.store.Store, media_id: str, episode_id: Option<str>) -> Subtitled needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    if known_title(mut store, media_id)? is .Some(m) {
+        let wanted = Subtitled { kind: m.kind, imdb_id: m.imdb_id.clone() ?? "", season: .None, episode: .None }
+        if m.kind == .Movie { return wanted }
+        let id = episode_id ?? fail bad("say which episode with `episode_id`")
+        let known = episodes_of(mut store, m, [id.clone()])?.get_cloned(0) ?? fail missing("episode")
+        let e = store.get_episode(known)? ?? fail missing("episode")
+        wanted.season = .Some(small(e.season))
+        wanted.episode = .Some(small(e.episode))
+        return wanted
+    }
+    let imdb_id = imdb_id_in(media_id) ?? fail missing("title")
+    let seen = state.catalog.glimpse(imdb_id)
+    let is_series = episode_id is .Some(_) || (seen is .Some(g) && g.kind == .Series)
+    if !is_series { return Subtitled { kind: .Movie, imdb_id, season: .None, episode: .None } }
+    let (title, season, episode) = episode_number_in(episode_id ?? "") ?? fail bad("say which episode with `episode_id`")
+    if title != media_id { fail bad("that episode doesn't belong to that series") }
+    Subtitled { kind: .Series, imdb_id, season: .Some(small(season)), episode: .Some(small(episode)) }
+}
+
+// ---------------------------------------------------------------- one file
+
+/// Answers `GET /api/v1/subtitles/{token}.vtt`. With `?offset_sec=`, for a player whose clock is 0 at that second.
+priv fn get_subtitle_file(state: State, req: http.Request) -> http.Response needs { keeno.net.HttpsClient, std.sys.Clock } fails { Refusal } {
+    let token = path_param(req, 0)?.strip_suffix(".vtt") ?? fail missing("subtitles")
+    let offset_sec: f64 = 0.0
+    if query_param(req, "offset_sec") is .Some(given) {
+        offset_sec = std.num.parse_f64(given) catch { std.Malformed { .. } => fail bad_offset() }
+        if !std.f64.is_finite(offset_sec) || offset_sec < 0.0 || offset_sec > MAX_SECONDS.to_f64() { fail bad_offset() }
+    }
+    let now = std.sys.Clock.now()
+    let address = state.subtitles.address(token, now) ?? fail missing("subtitles")
+    let whole = match state.subtitles.kept_file(token, now) {
+        .Some(kept) => kept
+        .None => {
+            let fetched = fetch_subtitles(address)?
+            state.subtitles.keep_file(token, fetched, now)
+            fetched
+        }
+    }
+    let text = if offset_sec > 0.0 { keeno.net.subtitles.srt_to_vtt(whole, offset_sec) } else { whole }
+    http.Response.bytes(200, std.bytes.of_str(text))
+        .with_content_type("text/vtt; charset=utf-8")
+        .with_header("Cache-Control", "private, max-age=300")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv fn bad_offset() -> Refusal { bad("`offset_sec` runs from 0 to $MAX_SECONDS") }
+
+priv fn fetch_subtitles(address: std.Redacted<str>) -> str needs { keeno.net.HttpsClient } fails { Refusal } {
+    keeno.net.subtitles.fetch_subtitle_vtt(address.expose(), 0.0, SUBTITLE_WAIT_MS) catch {
+        keeno.net.subtitles.Error.TooLarge => fail Refusal { status: 413, message: "that subtitle file is too large" }
+        keeno.net.subtitles.Error.Unreachable | keeno.net.subtitles.Error.TimedOut => fail Refusal { status: 503, message: "the subtitles can't be reached now, try again" }
+        _ => fail Refusal { status: 502, message: "the source of these subtitles has no such file" }
+    }
+}

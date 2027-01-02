@@ -181,11 +181,14 @@ priv struct ThrowRequest {
     channel_id: Option<str>
     /// What to call a `url` on screen.
     title: Option<str>
-    /// `play`, `pause`, `toggle_pause`, `seek`, `seek_to`, `audio_preset` or `next`.
+    /// `play`, `pause`, `toggle_pause`, `seek`, `seek_to`, `audio_preset`, `next`, `volume`, `mute`, `subtitles` or
+    /// `skip_intro`. `mute` and `subtitles` switch between on and off.
     action: Option<str>
     /// For `seek`, seconds to jump, back if negative. For `seek_to`, the place to go to, in seconds from the
     /// beginning. For `audio_preset`, the preset's name.
     value: Option<std.json.Value>
+    /// For `volume`, how loud to be, from 0 to 100.
+    volume: Option<i64> = .None
     /// Whose history it counts towards.
     profile_id: Option<str>
 }
@@ -213,9 +216,10 @@ priv fn throw_to_player(config: Config, state: State, mut store: keeno.store.Sto
     for part in [body.url is .Some(_), body.media_id is .Some(_), body.channel_id is .Some(_)] { if part { given += 1 } }
     if given > 1 { fail bad("throw one thing at a time: a `url`, a `media_id` or a `channel_id`") }
     let action = (body.action ?? "").clone()
+    if body.volume is .Some(_) && action != "volume" { fail bad("`volume` goes with the action `volume`") }
     if given == 0 {
         if body.episode_id is .Some(_) || body.title is .Some(_) { fail bad("say what to play with `url`, `media_id` or `channel_id`") }
-        give_order(mut order, action, body.value)?
+        give_order(mut order, action, body.value, body.volume)?
     } else {
         if body.action is .Some(_) && action != "play" { fail bad("only `play` goes with something to play") }
         if body.value is .Some(_) { fail bad("`value` goes with `seek`, `seek_to` and `audio_preset`") }
@@ -240,9 +244,9 @@ priv fn throw_to_player(config: Config, state: State, mut store: keeno.store.Sto
     http.Response.json(200, ThrowReply { command, listeners: heard.players + heard.remotes, player_listeners: heard.players })
 }
 
-priv fn give_order(mut order: keeno.brain.sse.RemoteCommand, action: str, value: Option<std.json.Value>) fails { Refusal } {
+priv fn give_order(mut order: keeno.brain.sse.RemoteCommand, action: str, value: Option<std.json.Value>, volume: Option<i64>) fails { Refusal } {
     match action {
-        "play" | "pause" | "toggle_pause" | "next" => if value is .Some(_) { fail bad("`value` goes with `seek`, `seek_to` and `audio_preset`") }
+        "play" | "pause" | "toggle_pause" | "next" | "mute" | "subtitles" | "skip_intro" => if value is .Some(_) { fail bad("`value` goes with `seek`, `seek_to` and `audio_preset`") }
         "seek" => {
             let seconds: Option<f64> = if value is .Some(v) { v.as_f64() } else { .None }
             let by = seconds ?? fail bad("`seek` needs a `value`: seconds to jump, back if negative")
@@ -262,10 +266,19 @@ priv fn give_order(mut order: keeno.brain.sse.RemoteCommand, action: str, value:
             let name = if value is .Some(v) { v.as_str() ?? "" } else { "" }
             order.audio_preset = .Some(preset_name(checked_preset(name)?))
         }
+        "volume" => {
+            if value is .Some(_) { fail bad("`volume` takes its number as `volume`") }
+            order.volume = .Some(checked_volume(volume ?? fail bad("`volume` needs a `volume` from 0 to 100"))?)
+        }
         "" => fail bad("say what to do: `url`, `media_id`, `channel_id` or `action`")
-        _ => fail bad("`action` should be `play`, `pause`, `toggle_pause`, `seek`, `seek_to`, `audio_preset` or `next`")
+        _ => fail bad("`action` should be `play`, `pause`, `toggle_pause`, `seek`, `seek_to`, `audio_preset`, `next`, `volume`, `mute`, `subtitles` or `skip_intro`")
     }
     order.command = action.clone()
+}
+
+priv fn checked_volume(volume: i64) -> i64 fails { Refusal } {
+    if volume < 0 || volume > 100 { fail bad("`volume` runs from 0 to 100") }
+    volume
 }
 
 priv fn pick_title(mut store: keeno.store.Store, mut order: keeno.brain.sse.RemoteCommand, id: str, episode_id: Option<str>) needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {

@@ -34,8 +34,17 @@ priv struct Card {
     progress: Option<ProgressView>
     imdb_id: Option<str>
     overview: Option<str>
-    /// False for a title that only Cinemeta has so far. Opening it adds it.
+    /// False for a title that only Cinemeta has so far, and on shelves and in lists also for one that was only looked
+    /// at. In a dossier it is true, since the title can be played and mixed by then.
     in_library: bool = true
+    /// Whether it is in the library to stay, until `/api/v1/library/remove` takes it out.
+    saved: bool = false
+    /// On the watchlist of the profile that asks. For a Together profile, also on any member's.
+    in_watchlist: bool = false
+    /// What TMDb's users give it on average, from 0 to 10.
+    rating: Option<f64> = .None
+    /// The first names on the bill.
+    cast: Vec<str> = []
     poster_url: Option<str> = .None
     /// How far a Together profile of the viewer is with it, ready to show: `Together is at S01E04` or `Watched
     /// Together`. Null for a Together profile itself.
@@ -83,6 +92,10 @@ priv fn card(m: keeno.store.MediaItem, reason: Option<str>, progress: Option<Pro
         progress: progress.clone()
         imdb_id: m.imdb_id.clone()
         overview: m.overview.clone()
+        in_library: m.saved
+        saved: m.saved
+        rating: m.rating
+        cast: std.json.decode<Vec<str>>(m.cast_json) ?? []
     }
 }
 
@@ -99,12 +112,11 @@ priv fn get_home(config: Config, state: State, mut store: keeno.store.Store, req
     let overlap: Vec<str> = []
     let wished_by_any: Vec<str> = []
     let members: u64 = 0
+    let wishes = wishes_of(mut store, profile)?
     if profile.kind == .Together {
         for m in store.list_watchlist_overlap(profile.id)? { overlap.push(m.id.clone()) }
-        for member in store.list_together_members(profile.id)? {
-            members += 1
-            for m in store.list_watchlist(member.id)? { wished_by_any.push(m.id.clone()) }
-        }
+        members = store.list_together_members(profile.id)?.len()
+        for m in wishes { wished_by_any.push(m.id.clone()) }
     }
     let signals = watch_signals(mut store, profile.id, overlap)?
     let Browsable { files, catalog } = browse(mut store, library, signals, wished_by_any)?
@@ -116,6 +128,7 @@ priv fn get_home(config: Config, state: State, mut store: keeno.store.Store, req
         if find_title(library, at, seen.media_id) is .Some(m) { watching.push(card(m, .None, .Some(progress_of(state, mut store, seen)?))) }
     }
     push_shelf(mut shelves, "continue_watching", "Continue Watching", watching)
+    push_shelf(mut shelves, "watchlist", "Watchlist", [card(m, .None, .None) for m in wishes.slice(0, std.num.min(wishes.len(), SHELF_LEN))])
 
     let finished: Set<str> = []
     for s in signals { if s.completed { let _ = finished.insert(s.media_id.clone()) } }
@@ -145,7 +158,8 @@ priv fn get_home(config: Config, state: State, mut store: keeno.store.Store, req
         if added.len() >= SHELF_LEN { break }
         let .Some(id) = f.media_id else { continue }
         if !newest.insert(id.clone()) { continue }
-        if find_title(library, at, id) is .Some(m) { added.push(card(m, .None, .None)) }
+        // Somebody may have taken it out of the library, and left the file.
+        if find_title(library, at, id) is .Some(m) && m.saved { added.push(card(m, .None, .None)) }
     }
     push_shelf(mut shelves, "recently_added", "Recently Added", added)
 
@@ -158,16 +172,30 @@ priv fn get_home(config: Config, state: State, mut store: keeno.store.Store, req
     push_shelf(mut shelves, "popular_series", "Popular Series", series.slice(0, std.num.min(series.len(), SHELF_LEN)))
 
     let best = keeno.core.recs.score_catalog(catalog, signals)
-    best.truncate(HERO_LEN * 2)
+    // A film that was watched to the end is no news. A series may go on.
+    let over: Set<str> = []
+    for m in library { if m.kind == .Movie && finished.contains(m.id) { over.insert(m.id.clone()) } }
+    let fresh = [t.clone() for t in best if !over.contains(t.media_id)]
+    fresh.truncate(HERO_LEN * 2)
     let hero: Vec<Card> = []
     let chosen: Set<str> = []
     for c in agreed { if hero.len() < HERO_LEN && chosen.insert(c.id.clone()) { hero.push(c.clone()) } }
-    for c in scored_cards(library, at, best) { if hero.len() < HERO_LEN && chosen.insert(c.id.clone()) { hero.push(c.clone()) } }
+    for c in scored_cards(library, at, fresh) { if hero.len() < HERO_LEN && chosen.insert(c.id.clone()) { hero.push(c.clone()) } }
     // A small library has little to feature, and one title looked up shouldn't take over Home.
-    for c in films { if hero.len() < HERO_LEN && chosen.insert(c.id.clone()) { hero.push(c.clone()) } }
+    for c in films { if hero.len() < HERO_LEN && !over.contains(c.id) && chosen.insert(c.id.clone()) { hero.push(c.clone()) } }
+    // Somebody who has seen it all still gets something to look at.
+    if hero.is_empty() {
+        best.truncate(HERO_LEN)
+        hero = scored_cards(library, at, best)
+    }
+    if hero.is_empty() { hero = films.slice(0, std.num.min(films.len(), HERO_LEN)) }
     let notes = together_notes(mut store, profile)?
     add_notes(mut notes, mut store, mut hero)?
     for s in mut shelves { add_notes(mut notes, mut store, mut s.items)? }
+    let wished: Set<str> = []
+    for m in wishes { wished.insert(m.id.clone()) }
+    mark_wishes(wished, mut hero)
+    for s in mut shelves { mark_wishes(wished, mut s.items) }
     http.Response.json(200, HomeView { profile_id: profile.id.clone(), hero, shelves })
 }
 
@@ -187,7 +215,8 @@ priv struct Browsable {
     catalog: Vec<keeno.core.recs.CatalogTitle>
 }
 
-/// Leaves out what only a source that was switched off had, since such a source keeps its rows.
+/// Leaves out what only a source that was switched off had, since such a source keeps its rows, and what isn't in the
+/// library because somebody only looked at it or took it out.
 /// Titles in `signals` or `wished_by_any` stay in any case.
 priv fn browse(
     mut store: keeno.store.Store, library: Vec<keeno.store.MediaItem>, signals: Vec<keeno.core.recs.WatchSignal>, wished_by_any: Vec<str>
@@ -202,6 +231,7 @@ priv fn browse(
     for f in files { if f.media_id is .Some(id) && keeno.brain.scanner.is_4k(f) { in_4k.push(id.clone()) } }
     for f in files { if f.media_id is .Some(id) { hidden.remove(id) } }
     for id in in_4k { hidden.remove(id) }
+    for m in library { if !m.saved { hidden.insert(m.id.clone()) } }
     for s in signals { hidden.remove(s.media_id) }
     for id in wished_by_any { hidden.remove(id) }
     Browsable { files, catalog: recs_catalog([m.clone() for m in library if !hidden.contains(m.id)], in_4k) }
@@ -252,10 +282,12 @@ priv fn watch_signals(mut store: keeno.store.Store, profile_id: str, also_wished
         let i = signal_index(mut signals, mut at, e.media_id)
         if signals.get_view(i) is .None { continue }
         signals[i].completed = signals[i].completed || e.watched
-        signals[i].in_watchlist = e.in_watchlist
         if e.rating_half_stars is .Some(stars) { signals[i].rating_half_stars = std.num.clamp(stars, 0, 10).to_u8() }
     }
-    for id in also_wished {
+    // Also those that were put there in Keeno, which Letterboxd doesn't know of.
+    let wished = also_wished.clone()
+    for m in store.list_watchlist(profile_id)? { wished.push(m.id.clone()) }
+    for id in wished {
         let i = signal_index(mut signals, mut at, id)
         if signals.get_view(i) is .Some(_) { signals[i].in_watchlist = true }
     }
@@ -363,6 +395,7 @@ priv fn get_media(config: Config, state: State, mut store: keeno.store.Store, re
     let next_up_episode_id: Option<str> = .None
     let next_up_position_ms: i64 = 0
     let together_note: Option<str> = .None
+    let in_watchlist = false
     if query_param(req, "profile_id") is .Some(id) {
         let profile = find_profile(mut store, id)?
         states = store.list_watch_states_for_media(profile.id, media.id)?
@@ -371,6 +404,7 @@ priv fn get_media(config: Config, state: State, mut store: keeno.store.Store, re
             for seen in states { if seen.episode_id == Option.Some(next.id.clone()) { next_up_position_ms = seen.position_sec.saturating_mul(1_000) } }
             next_up_episode_id = .Some(next.id)
         }
+        in_watchlist = wished_ids(mut store, profile)?.contains(media.id)
         let notes = together_notes(mut store, profile)?
         together_note = note_about(mut notes, mut store, media.id)?
     }
@@ -397,7 +431,7 @@ priv fn get_media(config: Config, state: State, mut store: keeno.store.Store, re
         })
     }
     http.Response.json(200, Dossier {
-        media: Card { together_note: together_note.clone(), ..card(media, .None, film_progress) }
+        media: Card { in_library: true, in_watchlist, together_note: together_note.clone(), ..card(media, .None, film_progress) }
         imdb_id: media.imdb_id.clone()
         tmdb_id: media.tmdb_id
         cinematographer: media.cinematographer.clone()

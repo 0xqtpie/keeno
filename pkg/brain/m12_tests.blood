@@ -1,0 +1,469 @@
+/// Subtitles from elsewhere, watchlists and the library, finding people, and what a remote can do and show.
+/// Every source is made up: nothing leaves the machine.
+namespace keeno.brain.api
+
+priv const OPEN_SUBTITLES: str = "https://opensubtitles-v3.strem.io"
+priv const SRT: str = "1\n00:01:00,000 --> 00:01:02,000\nYou can't walk away.\n\n2\n00:10:00,500 --> 00:10:02,000\nI do what I do best.\n"
+
+priv fn canned(url: str, status: u16, body: str) -> keeno.net.Canned {
+    keeno.net.Canned { url: url.clone(), response: keeno.net.Response { status, body: std.bytes.of_str(body) } }
+}
+
+priv fn subtitles_json(tracks: str) -> str { "{\"subtitles\":[$tracks]}" }
+
+priv fn one_track(id: str, lang: str, url: str) -> str { "{\"id\":\"$id\",\"lang\":\"$lang\",\"url\":\"$url\"}" }
+
+priv fn in_library(server: http.TestServer, more: str = "") -> Vec<str> needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    [m.media_id.clone() for m in server.get("/api/v1/library?limit=1000$more").json<LibraryView>()?.items]
+}
+
+priv fn wish(server: http.TestServer, who: str, media_id: str, wanted: bool) -> http.TestRes needs { http.Exchange } {
+    post(server, "/api/v1/watchlist", "{\"profile_id\":\"$who\",\"media_id\":\"$media_id\",\"in_watchlist\":$wanted}")
+}
+
+priv fn home_of(server: http.TestServer, who: str) -> HomeView needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    server.get("/api/v1/home?profile_id=$who").json<HomeView>()?
+}
+
+// ---------------------------------------------------------------- subtitles
+
+test "a film's subtitles come from OpenSubtitles and the addons, and never say where they are" {
+    let replies: Vec<keeno.net.Canned> = [
+        canned("$OPEN_SUBTITLES/subtitles/movie/tt0113277.json", 200, subtitles_json("${one_track("1", "ger", "https://subs.test/hidden-de.srt")},${one_track("2", "eng", "https://subs.test/hidden-en.srt")},${one_track("3", "fre", "http://127.0.0.1:7979/api/v1/sources")}"))
+        canned("https://addon.test/s3cret-config/subtitles/movie/tt0113277.json", 200, subtitles_json(one_track("4", "fre", "https://addon.test/s3cret-config/fr.srt")))
+        canned("https://subs.test/hidden-en.srt", 200, SRT), canned("https://subs.test/hidden-de.srt", 200, "<html>sorry</html>")
+    ]
+    provide { Bench, keeno.net.FakeHttps(replies), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m12")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                add_addon(server)?
+                let who = new_profile(server, "{\"name\":\"Ada\",\"sub_pref\":\"fr\"}")?
+                let res = server.get("/api/v1/subtitles?media_id=heat&profile_id=$who")
+                assert res.status == 200
+                let said = res.body_text()?
+                for secret in ["subs.test", "addon.test", "s3cret", "127.0.0.1", "https:"] { assert !said.contains(secret) }
+                let tracks = res.json<SubtitleList>()?.tracks
+                // Their own language, then English. An address that isn't https is not offered at all.
+                assert [t.lang.clone() for t in tracks] == ["fr", "en", "de"]
+                assert [t.source.clone() for t in tracks] == ["Addon", "OpenSubtitles", "OpenSubtitles"]
+                assert tracks[1].label == "English" && !tracks[1].sdh
+                for t in tracks { assert t.token.starts_with("sub_") && t.url == "/api/v1/subtitles/${t.token}.vtt" }
+                // Without a profile English comes first, and the same file has the same token.
+                let again = server.get("/api/v1/subtitles?media_id=heat").json<SubtitleList>()?.tracks
+                assert again[0].token == tracks[1].token && again[0].lang == "en"
+
+                let file = server.get(tracks[1].url)
+                assert file.status == 200 && file.header("content-type") == .Some("text/vtt; charset=utf-8") && file.header("cache-control") == .Some("private, max-age=300")
+                let text = file.body_text()?
+                assert text.starts_with("WEBVTT") && text.contains("00:01:00.000 --> 00:01:02.000") && text.contains("You can't walk away.")
+                // A player that starts at 9:00 has its clock at 0 there.
+                let later = server.get("${tracks[1].url}?offset_sec=540").body_text()?
+                assert later.starts_with("WEBVTT") && later.contains("00:01:00.500 --> 00:01:02.000") && !later.contains("You can't walk away.")
+                assert server.get("${tracks[1].url}?offset_sec=0").body_text()? == text && server.get("${tracks[1].url}?offset_sec=539.5").body_text()?.contains("00:01:01.000 -->")
+
+                // Not a subtitle file, and one that can't be reached.
+                assert is_error(server.get(tracks[2].url), 502) && is_error(server.get(tracks[0].url), 503)
+            }
+        }
+    }
+}
+
+test "only files that were offered are ever fetched" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    let replies = [
+        Timed { url: "$OPEN_SUBTITLES/subtitles/movie/tt0113277.json", body: std.bytes.of_str(subtitles_json(one_track("1", "eng", "https://subs.test/en.srt"))) }
+        Timed { url: "https://subs.test/en.srt", body: std.bytes.of_str(SRT) }, Timed { url: "https://evil.test/x.srt", body: std.bytes.of_str(SRT) }
+    ].to_vec()
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m12")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                for odd in [
+                    "sub_00000000000000000000000000000000.vtt", "sub_.vtt", ".vtt", "x", "https%3A%2F%2Fevil.test%2Fx.srt.vtt", "https%3A%2F%2Fevil.test%2Fx.srt", "..%2F..%2Fkeeno.db.vtt", "%00.vtt", "%ff%fe.vtt"
+                ] {
+                    let status = server.get("/api/v1/subtitles/$odd").status
+                    assert status == 404 || status == 400
+                }
+                let url = "/api/v1/subtitles/sub_00000000000000000000000000000000.vtt"
+                assert is_error(server.get("$url?url=https%3A%2F%2Fevil.test%2Fx.srt"), 404)
+                assert count_of(sent) == 0
+
+                let track = server.get("/api/v1/subtitles?media_id=heat").json<SubtitleList>()?.tracks.get_cloned(0) ?? fail std.NotFound {}
+                assert count_of(sent) == 1
+                for odd in ["-1", "nan", "inf", "1e400", "ten", "99999999999", "0x10"] { assert is_error(server.get("${track.url}?offset_sec=$odd"), 400) }
+                assert count_of(sent) == 1
+                // The token without its ending is no address, and a file is fetched once however often it is asked for.
+                assert is_error(server.get("/api/v1/subtitles/${track.token}"), 404)
+                for offset in ["", "?offset_sec=30", "?offset_sec=90.25"] { assert server.get("${track.url}$offset").status == 200 }
+                assert count_of(sent) == 2
+
+                // A title that nobody knows by an IMDb id has none, and that isn't worth a question.
+                let none = server.get("/api/v1/subtitles?media_id=mood")
+                assert none.status == 200 && none.body_text()? == "{\"tracks\":[]}" && count_of(sent) == 2
+                assert is_error(server.get("/api/v1/subtitles"), 400) && is_error(server.get("/api/v1/subtitles?media_id=nothing"), 404)
+                assert is_error(server.get("/api/v1/subtitles?media_id=heat&profile_id=nobody"), 404)
+            }
+        }
+    }
+}
+
+test "subtitles of an episode are asked for by its number, and an outage is no error" {
+    let replies: Vec<keeno.net.Canned> = [
+        canned("$OPEN_SUBTITLES/subtitles/series/tt0098904:4:2.json", 200, subtitles_json(one_track("1", "eng", "https://subs.test/sf.srt")))
+        canned("$OPEN_SUBTITLES/subtitles/series/tt0386676:1:2.json", 200, subtitles_json(one_track("1", "eng", "https://subs.test/office.srt")))
+        canned("$OPEN_SUBTITLES/subtitles/movie/tt15239678.json", 200, subtitles_json(""))
+    ]
+    provide { Bench, keeno.net.FakeHttps(replies), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m12")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        {
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            store.upsert_media(keeno.store.MediaItem { kind: .Series, imdb_id: .Some("tt0098904"), ..film("seinfeld", "Seinfeld") })?
+        }
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                assert server.get("/api/v1/subtitles?media_id=seinfeld&episode_id=sf-2").json<SubtitleList>()?.tracks.len() == 1
+                assert is_error(server.get("/api/v1/subtitles?media_id=seinfeld"), 400) && is_error(server.get("/api/v1/subtitles?media_id=seinfeld&episode_id=sf-99"), 400)
+                // A title that isn't in the library goes by its IMDb id.
+                assert server.get("/api/v1/subtitles?media_id=imdb%3Att0386676&episode_id=imdb%3Att0386676%3As1e2").json<SubtitleList>()?.tracks.len() == 1
+                assert is_error(server.get("/api/v1/subtitles?media_id=imdb%3Att0386676&episode_id=imdb%3Att0098904%3As1e2"), 400)
+
+                let nobody = server.get("/api/v1/subtitles?media_id=imdb%3Att15239678").json<SubtitleList>()?
+                assert nobody.tracks.is_empty() && nobody.note is .None
+                let outage = server.get("/api/v1/subtitles?media_id=heat")
+                assert outage.status == 200 && outage.json<SubtitleList>()?.tracks.is_empty() && outage.json<SubtitleList>()?.note is .Some(_)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the library
+
+test "looking at a title doesn't put it in the library, but a wish, a play or a channel does" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    let replies = dune_pages()
+    replies.append_cloned([meta_page("movie", "tt0113277", HEAT), meta_page("series", "tt0113277", "{}"), meta_page("series", "tt0386676", OFFICE), meta_page("movie", "tt0386676", "{}")])
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m12")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { Api(online(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let who = new_profile(server, "{\"name\":\"Ada\"}")?
+                for id in ["tt15239678", "tt0113277", "tt0386676"] {
+                    let seen = server.get("/api/v1/media/imdb%3A$id?profile_id=$who").json<Dossier>()?.media
+                    // It can be played and mixed already.
+                    assert seen.in_library && !seen.saved && !seen.in_watchlist
+                }
+                assert in_library(server)?.is_empty()
+                assert !home_of(server, who)?.shelves.any({ s => s.kind == "recently_added" })
+
+                assert post(server, "/api/v1/watch/progress", "{\"profile_id\":\"$who\",\"media_id\":\"imdb:tt0113277\",\"position_sec\":600,\"duration_sec\":10000}").status == 200
+                assert in_library(server)? == ["imdb:tt0113277"]
+                assert post(server, "/api/v1/channels", "{\"profile_id\":\"$who\",\"name\":\"Work\",\"shows\":[{\"series_id\":\"imdb:tt0386676\"}]}").status == 201
+                assert in_library(server)? == ["imdb:tt0113277", "imdb:tt0386676"]
+                let liked = wish(server, who, "imdb:tt15239678", true)
+                assert liked.status == 200 && liked.body_text()? == "{\"in_watchlist\":true}"
+                assert in_library(server)?.len() == 3 && in_library(server, "&kind=series")? == ["imdb:tt0386676"] && in_library(server, "&kind=movie")?.len() == 2
+                let dune = server.get("/api/v1/media/imdb%3Att15239678?profile_id=$who").json<Dossier>()?.media
+                assert dune.saved && dune.in_watchlist
+
+                // Taken out, it is off every list, until somebody wants it again.
+                let out = post(server, "/api/v1/library/remove", "{\"media_id\":\"imdb:tt15239678\"}")
+                assert out.status == 200 && out.body_text()? == "{\"removed\":true}"
+                assert post(server, "/api/v1/library/remove", "{\"media_id\":\"imdb:tt15239678\"}").body_text()? == "{\"removed\":false}"
+                assert !in_library(server)?.contains("imdb:tt15239678") && shelf_of(home_of(server, who)?, "watchlist").is_empty()
+                let gone = server.get("/api/v1/media/imdb%3Att15239678?profile_id=$who").json<Dossier>()?.media
+                assert !gone.saved && !gone.in_watchlist && gone.in_library
+                assert !in_library(server)?.contains("imdb:tt15239678")
+            }
+        }
+    }
+}
+
+test "a title that nobody has opened can go straight on the watchlist, and everybody hears of it" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    let replies = dune_pages()
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m12")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        provide { Api(online(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let ada = new_profile(server, "{\"name\":\"Ada\"}")?
+                let bea = new_profile(server, "{\"name\":\"Bea\"}")?
+                let us = new_profile(server, "{\"name\":\"Us\",\"kind\":\"together\"}")?
+                for who in [ada.clone(), bea.clone()] { assert post(server, "/api/v1/profiles/$us/members", "{\"member_id\":\"$who\"}").status == 200 }
+                assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+                assert wish(server, ada, "imdb:tt15239678", true).json<WatchlistReply>()?.in_watchlist
+                assert events().any({ e => e.starts_with("sync_complete ") })
+                assert wish(server, ada, "heat", true).status == 200 && wish(server, bea, "heat", true).status == 200
+
+                let shelves = home_of(server, ada)?.shelves
+                let shelf = [s.clone() for s in shelves if s.kind == "watchlist"].get_cloned(0) ?? fail std.NotFound {}
+                assert shelf.title == "Watchlist" && ids_of(shelf.items) == ["heat", "imdb:tt15239678"] && shelf.items.all({ c => c.in_watchlist && c.saved })
+                assert ids_of(shelf_of(home_of(server, bea)?, "watchlist")) == ["heat"]
+                // Together it is what either of them wants, and the overlap is still what both do.
+                let together = home_of(server, us)?
+                assert ids_of(shelf_of(together, "watchlist")).len() == 2 && ids_of(shelf_of(together, "watchlist_overlap")) == ["heat"]
+                let listed = server.get("/api/v1/library?profile_id=$ada").json<LibraryView>()?.items
+                assert [m.media_id.clone() for m in listed if m.in_watchlist].len() == 2
+
+                let _ = events()
+                assert !wish(server, ada, "heat", false).json<WatchlistReply>()?.in_watchlist
+                assert events().len() == 1 && ids_of(shelf_of(home_of(server, ada)?, "watchlist")) == ["imdb:tt15239678"]
+                // Off the list is not out of the library.
+                assert in_library(server)?.contains("heat")
+                // Bea still wants it, so they both do together.
+                assert wish(server, us, "heat", false).json<WatchlistReply>()?.in_watchlist
+
+                let _ = events()
+                assert is_error(wish(server, "nobody", "heat", true), 404) && is_error(wish(server, ada, "nothing", true), 404) && is_error(wish(server, ada, "nothing", false), 404)
+                for body in ["", "{}", "[]", "{\"profile_id\":\"$ada\",\"media_id\":\"heat\"}", "{\"profile_id\":\"$ada\",\"media_id\":\"heat\",\"in_watchlist\":\"yes\"}", "{\"profile_id\":\"$ada\",\"media_id\":\"heat\",\"in_watchlist\":true,\"more\":1}"] {
+                    assert is_error(post(server, "/api/v1/watchlist", body), 400)
+                }
+                assert is_error(post(server, "/api/v1/library/remove", "{\"media_id\":\"nothing\"}"), 404) && is_error(post(server, "/api/v1/library/remove", "{\"media_id\":\"heat\",\"files\":true}"), 400)
+                assert events().is_empty()
+            }
+        }
+    }
+}
+
+test "the library comes page by page" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m12")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        {
+            let store = keeno.store.Store.open(keeno.store.db_path(temp.path()))?
+            defer keeno.store.Store.close(move store)
+            for i in 0..510u64 { store.upsert_media(film("many-$i", "Many $i"))? }
+        }
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let first = server.get("/api/v1/library").json<LibraryView>()?
+                assert first.items.len() == 500 && first.total == 513 && first.has_more && first.next_offset == 500
+                let rest = server.get("/api/v1/library?offset=${first.next_offset}").json<LibraryView>()?
+                assert rest.items.len() == 13 && !rest.has_more && rest.total == 513 && rest.next_offset == 513
+                let seen: Set<str> = []
+                for items in [first.items, rest.items] { for m in items { assert seen.insert(m.media_id.clone()) } }
+                let series = server.get("/api/v1/library?kind=series&limit=1").json<LibraryView>()?
+                assert series.total == 1 && !series.has_more && series.items[0].media_id == "seinfeld"
+                let past = server.get("/api/v1/library?offset=9000").json<LibraryView>()?
+                assert past.items.is_empty() && !past.has_more && past.total == 513
+                for odd in ["limit=0", "limit=1001", "limit=-1", "limit=x", "offset=-1", "offset=99999999999999999999", "kind=person"] { assert is_error(server.get("/api/v1/library?$odd"), 400) }
+            }
+        }
+    }
+}
+
+test "a film that was watched to the end leaves the top of Home, unless there is nothing else" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m12")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let who = new_profile(server, "{\"name\":\"Ada\"}")?
+                assert ids_of(home_of(server, who)?.hero).contains("heat")
+                let end = "\"position_sec\":990,\"duration_sec\":1000}"
+                assert post(server, "/api/v1/watch/progress", "{\"profile_id\":\"$who\",\"media_id\":\"heat\",$end").status == 200
+                let hero = ids_of(home_of(server, who)?.hero)
+                assert !hero.contains("heat") && hero.contains("mood")
+                assert post(server, "/api/v1/watch/progress", "{\"profile_id\":\"$who\",\"media_id\":\"mood\",$end").status == 200
+                assert !home_of(server, who)?.hero.is_empty()
+            }
+        }
+    }
+}
+
+test "Letterboxd never takes off what was put on the watchlist here" {
+    provide { std.sys.Host } {
+        let store = keeno.store.Store.open_memory()?
+        defer keeno.store.Store.close(move store)
+        for (id, kind) in [("you", keeno.core.models.ProfileKind.Solo), ("us", .Together)] {
+            store.upsert_profile(keeno.store.Profile { id: id.clone(), name: id.clone(), kind, letterboxd_handle: .None, avatar_color: "#c8a45c", created_at: 1 })?
+        }
+        // One that is wanted here, one on both lists, one that Letterboxd alone has, and one that was only looked at.
+        for (id, title, year) in [("film:alien:1979", "Alien", 1979u32), ("film:heat:1995", "Heat", 1995), ("film:ronin:1998", "Ronin", 1998)] {
+            store.upsert_media(keeno.store.MediaItem { year: .Some(year.to_i64()), saved: false, ..film(id, title) })?
+        }
+        store.set_watchlist("you", "film:alien:1979", true, 1)?
+        store.set_watchlist("you", "film:heat:1995", true, 1)?
+        let list = keeno.brain.scanner.LetterboxdFilms {
+            watchlist: [keeno.net.letterboxd.WatchlistItem { title: "Heat", year: .Some(1995) }, keeno.net.letterboxd.WatchlistItem { title: "Ronin", year: .Some(1998) }], whole_watchlist: true
+        }
+        assert keeno.brain.scanner.sync_letterboxd_to_store(mut store, "you", "us", list, 2)?.dropped == 0
+        assert store.list_watchlist("you")?.len() == 3 && (store.get_media("film:ronin:1998")? ?? fail std.NotFound {}).saved
+
+        // Off Letterboxd, only the one that was nowhere else is gone.
+        list.watchlist = []
+        let _ = keeno.brain.scanner.sync_letterboxd_to_store(mut store, "you", "us", list, 3)?
+        let kept: Set<str> = []
+        for m in store.list_watchlist("you")? { kept.insert(m.id.clone()) }
+        assert kept.len() == 2 && kept.contains("film:alien:1979") && kept.contains("film:heat:1995")
+    }
+}
+
+// ---------------------------------------------------------------- search
+
+test "the title everybody means comes first, and older namesakes after it" {
+    let sent = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move sent)
+    let replies = [
+        list_page("movie/top/search=severance", "{\"id\":\"tt0464196\",\"name\":\"Severance\",\"releaseInfo\":\"2006\"},{\"id\":\"tt9000001\",\"name\":\"Severance Pay\",\"releaseInfo\":\"2023\"}")
+        list_page("series/top/search=severance", "{\"id\":\"tt9000002\",\"name\":\"Severance\",\"releaseInfo\":\"1998\"},{\"id\":\"tt11280740\",\"name\":\"Severance\",\"releaseInfo\":\"2022–\"}")
+    ].to_vec()
+    provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m12")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        provide { Api(online(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let found = server.get("/api/v1/search?q=severance").json<SearchReply>()?.results
+                assert ids_of(found) == ["imdb:tt11280740", "imdb:tt0464196", "imdb:tt9000002", "imdb:tt9000001"]
+            }
+        }
+    }
+}
+
+test "what is popular or in the library leads, and newer comes before older" {
+    let named: fn(str, i64, bool) -> keeno.store.MediaItem = { id, year, saved => keeno.store.MediaItem { id: "imdb:$id", imdb_id: .Some(id.clone()), year: .Some(year), saved, ..film(id, "Heat") } }
+    let library: Vec<keeno.store.MediaItem> = [named("tt1", 1972, true), named("tt2", 2001, false), film("other", "Heat Wave")]
+    let online: fn(str, str, u32) -> keeno.net.cinemeta.CinemetaMeta = { id, title, year => keeno.net.cinemeta.CinemetaMeta {
+        imdb_id: id.clone(), kind: .Movie, title: title.clone(), year: .Some(year), runtime_min: .None, director: .None, overview: "", genres: [], poster_url: .None, backdrop_url: .None, episodes: []
+    } }
+    let hits = CatalogHits { films: [online("tt3", "The Heat", 2013), online("tt4", "Heat", 2020), online("tt5", "Heat", 1995), online("tt2", "Heat", 2001)], series: [], failed: false }
+    let popular: Set<str> = ["tt5", "tt3"]
+    // 1995 is popular and 1972 is theirs. 2020 is newer than both, but nobody knows it.
+    assert ids_of(in_order("heat", popular, library, .None, hits)) == ["imdb:tt5", "imdb:tt1", "other", "imdb:tt4", "imdb:tt2", "imdb:tt3"]
+}
+
+/// What TMDb says about Christopher Nolan.
+priv fn nolan_pages() -> Vec<Timed> {
+    let credits = "{\"cast\":[],\"crew\":[{\"id\":27205,\"media_type\":\"movie\",\"title\":\"Inception\",\"release_date\":\"2010-07-15\",\"job\":\"Director\",\"vote_count\":36000},{\"id\":949,\"media_type\":\"movie\",\"title\":\"Heat\",\"release_date\":\"1995-12-15\",\"job\":\"Director\",\"vote_count\":9000},{\"id\":5,\"media_type\":\"movie\",\"title\":\"Nameless\",\"job\":\"Director\",\"vote_count\":1}]}"
+    [
+        Timed { url: "$TMDB/search/person?include_adult=false&query=christopher%20nolan", body: std.bytes.of_str("{\"results\":[{\"id\":525,\"name\":\"Christopher Nolan\",\"known_for_department\":\"Directing\"}]}") }
+        Timed { url: "$TMDB/person/525/combined_credits", body: std.bytes.of_str(credits) }
+        Timed { url: "$TMDB/movie/27205/external_ids", body: std.bytes.of_str("{\"imdb_id\":\"tt1375666\"}") }
+        Timed { url: "$TMDB/movie/949/external_ids", body: std.bytes.of_str("{\"imdb_id\":\"tt0113277\"}") }
+        Timed { url: "$TMDB/movie/5/external_ids", body: std.bytes.of_str("{\"imdb_id\":null}") }
+    ]
+}
+
+test "a director's name finds their films, each once, and TMDb's silence costs nothing" {
+    for has_people in [true, false] {
+        let sent = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move sent)
+        let replies = if has_people { nolan_pages() } else { [] }
+        replies.push(list_page("movie/top/search=christopher%20nolan", "{\"id\":\"tt9000003\",\"name\":\"Nolan: A Portrait\",\"releaseInfo\":\"2019\"},{\"id\":\"tt1375666\",\"name\":\"Inception\",\"releaseInfo\":\"2010\"}"))
+        replies.push(list_page("series/top/search=christopher%20nolan", ""))
+        provide { Bench, TimedHttps(move replies, sent.share()), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+            let temp = std.r#test.TempDir.with_prefix("keeno-m12")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            seed(temp.path())?
+            provide { Api(with_tmdb(temp.path())) } {
+                provide { keeno.brain.server.ApiExchange } {
+                    let server = http.TestServer.new(keeno.brain.server.http_config())?
+                    let reply = server.get("/api/v1/search?q=christopher%20nolan").json<SearchReply>()?
+                    assert reply.note is .None
+                    // Heat is the library's own, whoever made it.
+                    assert ids_of(reply.results) == (if has_people { ["imdb:tt1375666", "heat", "imdb:tt9000003"] } else { ["imdb:tt9000003", "imdb:tt1375666"] })
+                    if has_people {
+                        let asked = count_of(sent)
+                        assert server.get("/api/v1/search?q=christopher%20nolan").json<SearchReply>()?.results.len() == 3 && count_of(sent) == asked
+                        assert server.get("/api/v1/search?q=christopher%20nolan&kind=series").json<SearchReply>()?.results.is_empty()
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- remote and progress
+
+test "a remote can set how loud it is, silence it, switch subtitles and skip the intro" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m12")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let throw_it = "/api/v1/remote/throw"
+                // Silence is a volume too.
+                for volume in [0i64, 35, 100] {
+                    assert post(server, throw_it, "{\"action\":\"volume\",\"volume\":$volume}").json<ThrowReply>()?.command == "volume"
+                    let heard = events()
+                    assert heard.len() == 1 && heard[0].starts_with("remote_command {") && heard[0].contains("\"command\":\"volume\"") && heard[0].contains("\"volume\":$volume")
+                }
+                for action in ["mute", "subtitles", "skip_intro"] {
+                    assert post(server, throw_it, "{\"action\":\"$action\"}").status == 200
+                    let heard = events()
+                    assert heard.len() == 1 && heard[0].contains("\"command\":\"$action\"") && !heard[0].contains("\"volume\"")
+                }
+                for body in [
+                    "{\"action\":\"volume\"}", "{\"action\":\"volume\",\"volume\":101}", "{\"action\":\"volume\",\"volume\":-1}", "{\"action\":\"volume\",\"volume\":\"50\"}", "{\"action\":\"volume\",\"volume\":1.5}", "{\"action\":\"volume\",\"value\":50}"
+                    "{\"action\":\"mute\",\"volume\":5}", "{\"action\":\"mute\",\"value\":true}", "{\"media_id\":\"heat\",\"volume\":5}", "{\"volume\":5}", "{\"action\":\"explode\"}"
+                ] { assert is_error(post(server, throw_it, body), 400) }
+                assert events().is_empty()
+            }
+        }
+    }
+}
+
+test "a player says how loud it is and whether an intro can be skipped, even while it stands still" {
+    provide { Bench, keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-m12")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(temp.path())?
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                let who = new_profile(server, "{\"name\":\"Ada\"}")?
+                assert http.SseHub.subscribe(LISTENER, keeno.brain.sse.TOPIC)
+                let told: fn(str, i64, str) -> str = { who, seq, more =>
+                    "{\"profile_id\":\"$who\",\"media_id\":\"heat\",\"position_sec\":${seq * 10},\"duration_sec\":10000,\"reporter\":\"mac-1\",\"seq\":$seq$more}"
+                }
+                let path = "/api/v1/watch/progress"
+                assert post(server, path, told(who, 5, "")).json<ProgressReply>()?.applied
+                let plain = events()
+                assert plain.len() == 1 && plain[0].contains("\"in_intro\":false") && !plain[0].contains("\"volume\"") && !plain[0].contains("skip_label")
+
+                // The same report again, as somebody turns it up: nothing new to store, but the remotes hear it.
+                let same = post(server, path, told(who, 5, ",\"volume\":0,\"in_intro\":true,\"skip_label\":\" Skip Intro \""))
+                assert same.status == 200 && !same.json<ProgressReply>()?.applied
+                let heard = events()
+                assert heard.len() == 1 && heard[0].contains("\"volume\":0") && heard[0].contains("\"in_intro\":true") && heard[0].contains("\"skip_label\":\"Skip Intro\"") && heard[0].contains("\"position_sec\":50")
+                // One that comes late is as silent as ever, and the same one without news is too.
+                for (seq, more) in [(4i64, ",\"volume\":80"), (5, "")] { assert post(server, path, told(who, seq, more)).status == 200 }
+                assert events().is_empty()
+
+                let long = "é".repeat(40)
+                assert post(server, path, told(who, 6, ",\"volume\":100,\"skip_label\":\"$long\"")).json<ProgressReply>()?.applied
+                let cut = events()
+                assert cut.len() == 1 && cut[0].contains("\"skip_label\":\"${"é".repeat(16)}\"") && cut[0].contains("\"volume\":100")
+                for more in [",\"volume\":101", ",\"volume\":-1", ",\"skip_label\":\"a\\nb\"", ",\"in_intro\":\"yes\""] { assert is_error(post(server, path, told(who, 7, more)), 400) }
+                assert events().is_empty()
+            }
+        }
+    }
+}
