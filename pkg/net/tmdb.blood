@@ -60,7 +60,16 @@ pub struct TmdbMedia {
     pub backdrop_path: Option<str>
     /// TMDb's recommendations, best first. They have the same `kind` as this title.
     pub similar_tmdb_ids: Vec<u64>
+    /// What TMDb's users give it on average, from 0 to 10. `.None` with fewer than [[MIN_VOTES]] votes.
+    pub rating: Option<f64> = .None
+    /// The first [[MAX_CAST]] actors on the bill.
+    pub cast: Vec<str> = []
 }
+
+/// Votes from which an average says something.
+pub const MIN_VOTES: u64 = 10
+
+pub const MAX_CAST: u64 = 5
 
 /// One episode of a season.
 @derive(std.Eq, std.Show)
@@ -76,7 +85,7 @@ pub struct TmdbEpisode {
     pub air_date: Option<str>
 }
 
-/// One film or series found by [[search_multi]].
+/// One film or series found by [[search_multi]] or [[search_person_titles]].
 @derive(std.Eq, std.Show)
 pub struct SearchHit {
     pub tmdb_id: u64
@@ -160,19 +169,21 @@ pub fn find_by_imdb(config: TmdbConfig, kind: keeno.core.MediaKind, imdb_id: str
     if hits.get_view(0) is .Some(first) { .Some(first.id) } else { .None }
 }
 
-/// TMDb's top rated films or series, the page numbered `page` from 1. With a `genre` that [[has_rated_genre]], the
-/// best of that, by the same measure.
+/// The best rated films or series, the page numbered `page` from 1, or those of a `genre` that [[has_rated_genre]].
+/// Only what many have voted on counts, so that they are classics and not what a few fans love. Series get fewer
+/// votes than films, and a genre has fewer titles to choose from, so both need fewer.
 pub fn fetch_top_rated(config: TmdbConfig, kind: keeno.core.MediaKind, page: u32, genre: Option<str> = .None) -> RatedPage needs { keeno.net.HttpsClient } fails { Error } {
     if page < 1 || page > MAX_RATED_PAGE { return RatedPage { titles: [], total_pages: MAX_RATED_PAGE } }
     let part = match kind { .Movie => "movie", .Series => "tv" }
-    let path = match genre {
-        .None => "/$part/top_rated?page=$page"
-        // Its own list takes no genre. This is how TMDb says it makes that.
-        .Some(name) => {
+    let (votes, of_genre): (u32, str) = match (kind, genre) {
+        (.Movie, .None) => (2_000, "")
+        (.Series, .None) => (1_000, "")
+        (_, .Some(name)) => {
             let id = genre_id(kind, name) ?? fail .NotFound
-            "/discover/$part?include_adult=false&sort_by=vote_average.desc&vote_count.gte=200&with_genres=$id&page=$page"
+            (if kind == .Movie { 500 } else { 250 }, "&with_genres=$id")
         }
     }
+    let path = "/discover/$part?include_adult=false&sort_by=vote_average.desc&vote_count.gte=$votes$of_genre&page=$page"
     let reply = get<RatedWire>(config, path)?
     let titles: Vec<RatedTitle> = []
     for r in reply.results {
@@ -229,26 +240,94 @@ pub fn search_multi(cfg: TmdbConfig, query: str) -> Vec<SearchHit> needs { keeno
     let path = "/search/multi?include_adult=false&query="
     std.enc.push_percent(mut path, wanted, .Component)
 
+    [hit for r in get<SearchWire>(cfg, path)?.results if hit_from(r) is .Some(hit)]
+}
+
+/// Most titles that [[search_person_titles]] finds.
+pub const MAX_PERSON_TITLES: u64 = 20
+
+/// Films and series by or with the people that free text names, each once. If it is the name of the best match,
+/// as `christopher nolan` is, they are that person's: first those in the work the person is known for, the most
+/// voted on first. Otherwise they are what everybody of such a name is known for. Blank text finds nothing.
+pub fn search_person_titles(cfg: TmdbConfig, query: str) -> Vec<SearchHit> needs { keeno.net.HttpsClient } fails { Error } {
+    let wanted = query.trim()
+    if wanted.is_empty() { return [] }
+    let path = "/search/person?include_adult=false&query="
+    std.enc.push_percent(mut path, wanted, .Component)
+
+    let people = get<PeopleWire>(cfg, path)?.results
+    let found: Vec<HitWire> = []
+    if people.get_view(0) is .Some(first) && is_named(first.name ?? "", wanted) {
+        // Without the credits, what the person is known for is still an answer.
+        if (try get<CreditedWire>(cfg, "/person/${first.id}/combined_credits")) is .Ok(credits) { found = filmography(credits, first.known_for_department ?? "") }
+        found.append_cloned(first.known_for ?? [])
+    } else {
+        for person in people { found.append_cloned(person.known_for ?? []) }
+    }
     let hits: Vec<SearchHit> = []
-    for r in get<SearchWire>(cfg, path)?.results {
-        let kind: keeno.core.MediaKind = match r.media_type ?? "" {
-            "movie" => .Movie
-            "tv" => .Series
-            _ => continue
-        }
-        let .Some(title) = either(r.title, r.name) else { continue }
-        hits.push(SearchHit {
-            tmdb_id: r.id
-            kind
-            original_title: distinct(either(r.original_title, r.original_name), title)
-            year: year_of(either(r.release_date, r.first_air_date))
-            overview: filled(r.overview) ?? ""
-            poster_path: filled(r.poster_path)
-            backdrop_path: filled(r.backdrop_path)
-            title
-        })
+    for r in found {
+        if hits.len() >= MAX_PERSON_TITLES { break }
+        if hit_from(r) is .Some(hit) && !hits.any({ h => h.tmdb_id == hit.tmdb_id && h.kind == hit.kind }) { hits.push(hit) }
     }
     hits
+}
+
+/// What a person made or acted in. Somebody who was a guest on a show, or is thanked at the end, had no part in it.
+priv fn filmography(credits: CreditedWire, department: str) -> Vec<HitWire> {
+    let acts = department == "Acting"
+    let parts = [(acts, r.clone()) for r in credits.cast ?? [] if !plays_self(r.character ?? "")]
+    for r in credits.crew ?? [] {
+        let job = r.job ?? ""
+        if job == "Thanks" { continue }
+        // Of all who work in directing, only the director is known for the film. Actors who direct are known for that too.
+        let is_main = job == "Director" || (!acts && department != "Directing" && (r.department ?? "") == department)
+        parts.push((is_main, r.clone()))
+    }
+    parts.sort_by { a, b =>
+        let (x, y) = (if a.0 { 0u8 } else { 1 }, if b.0 { 0u8 } else { 1 })
+        x.cmp(y).then(higher_first(a.1.vote_count, b.1.vote_count)).then(higher_first(a.1.popularity, b.1.popularity))
+    }
+    [r.clone() for (_, r) in parts]
+}
+
+priv fn higher_first(a: Option<f64>, b: Option<f64>) -> Ordering {
+    let (x, y) = (a ?? 0.0, b ?? 0.0)
+    if x > y { .Less } else if x < y { .Greater } else { .Equal }
+}
+
+/// TMDb writes `Self`, `Self - Host`, `Himself` or `Herself`.
+priv fn plays_self(character: str) -> bool {
+    let first = name_words(character).get_cloned(0) ?? ""
+    first == "self" || first == "himself" || first == "herself" || first == "themselves"
+}
+
+/// Whether `query` is somebody's name, or two words of it at least, such as `paul thomas` for Paul Thomas Anderson.
+/// One word is the whole name of few, and may be a film's title.
+priv fn is_named(name: str, query: str) -> bool {
+    let (names, words) = (name_words(name), name_words(query))
+    if words.is_empty() || (words.len() < 2 && names.len() > 1) { return false }
+    words.all({ w => names.any({ n => is_same_word(w, n) }) })
+}
+
+/// Lowercase words, without the ASCII punctuation in and between them.
+priv fn name_words(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    for c in std.text.lower(text).chars() {
+        if c >= 128 || std.text.is_ascii_alpha(c.to_u8()) || std.text.is_ascii_digit(c.to_u8()) { word.push(std.text.from_scalar(c)) } else if !word.is_empty() { words.push(std.mem.take(mut word)) }
+    }
+    if !word.is_empty() { words.push(word) }
+    words
+}
+
+/// Few type the accent in Almodóvar, so a letter that isn't ASCII passes for any. TMDb has already matched the name.
+priv fn is_same_word(a: str, b: str) -> bool {
+    let (x, y) = ([c for c in a.chars()], [c for c in b.chars()])
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() {
+        if x.get_cloned(i) is .Some(p) && y.get_cloned(i) is .Some(q) && p != q && p < 128 && q < 128 { return false }
+    }
+    true
 }
 
 // ---- Requests ----
@@ -302,6 +381,8 @@ priv struct MediaWire {
     priv images: Option<ImagesWire>
     priv external_ids: Option<ExternalIdsWire>
     priv recommendations: Option<RecommendationsWire>
+    priv vote_average: Option<f64>
+    priv vote_count: Option<f64>
 }
 
 @derive(Copy, std.Json)
@@ -311,7 +392,11 @@ priv struct RuntimeWire { priv runtime: Option<u32> }
 priv struct NamedWire { priv name: Option<str> }
 
 @derive(std.Json)
-priv struct CreditsWire { priv crew: Option<Vec<CrewWire>> }
+priv struct CreditsWire { priv cast: Option<Vec<CastWire>>, priv crew: Option<Vec<CrewWire>> }
+
+/// `order` is the place on the bill, from 0.
+@derive(std.Json)
+priv struct CastWire { priv name: Option<str>, priv order: Option<u32> }
 
 @derive(std.Json)
 priv struct CrewWire { priv name: Option<str>, priv job: Option<str> }
@@ -370,7 +455,28 @@ priv struct HitWire {
     priv overview: Option<str>
     priv poster_path: Option<str>
     priv backdrop_path: Option<str>
+    priv adult: Option<bool>
+    // Only in what one person is credited for.
+    priv character: Option<str>
+    priv department: Option<str>
+    priv job: Option<str>
+    priv popularity: Option<f64>
+    priv vote_count: Option<f64>
 }
+
+@derive(std.Json)
+priv struct PeopleWire { priv results: Vec<PersonWire> }
+
+@derive(std.Json)
+priv struct PersonWire {
+    priv id: u64
+    priv name: Option<str>
+    priv known_for_department: Option<str>
+    priv known_for: Option<Vec<HitWire>>
+}
+
+@derive(std.Json)
+priv struct CreditedWire { priv cast: Option<Vec<HitWire>>, priv crew: Option<Vec<HitWire>> }
 
 @derive(std.Json)
 priv struct RatedWire { priv results: Vec<RatedHitWire>, priv total_pages: Option<u32> }
@@ -390,9 +496,31 @@ priv struct RatedHitWire {
 
 // ---- Mapping ----
 
+/// `.None` for a person, and for what has no title or is for adults only.
+priv fn hit_from(r: HitWire) -> Option<SearchHit> {
+    let kind: keeno.core.MediaKind = match r.media_type ?? "" {
+        "movie" => .Movie
+        "tv" => .Series
+        _ => return .None
+    }
+    if r.adult ?? false { return .None }
+    let .Some(title) = either(r.title, r.name) else { return .None }
+    .Some(SearchHit {
+        tmdb_id: r.id
+        kind
+        original_title: distinct(either(r.original_title, r.original_name), title)
+        year: year_of(either(r.release_date, r.first_air_date))
+        overview: filled(r.overview) ?? ""
+        poster_path: filled(r.poster_path)
+        backdrop_path: filled(r.backdrop_path)
+        title
+    })
+}
+
 priv fn media_from(m: MediaWire, kind: keeno.core.MediaKind) -> TmdbMedia fails { Error } {
     let .Some(title) = either(m.title, m.name) else { fail .BadResponse }
     let crew = if m.credits is .Some(c) { c.crew ?? [] } else { [] }
+    let cast = if m.credits is .Some(c) { c.cast ?? [] } else { [] }
     let external_imdb: Option<str> = if m.external_ids is .Some(ids) { ids.imdb_id.clone() } else { .None }
     let backdrops = if m.images is .Some(images) { images.backdrops ?? [] } else { [] }
     let similar = if m.recommendations is .Some(r) { r.results ?? [] } else { [] }
@@ -412,6 +540,8 @@ priv fn media_from(m: MediaWire, kind: keeno.core.MediaKind) -> TmdbMedia fails 
         poster_path: filled(m.poster_path)
         backdrop_path: filled(m.backdrop_path)
         similar_tmdb_ids: [r.id for r in similar]
+        rating: rating_of(m.vote_average, m.vote_count)
+        cast: billed(cast)
         title
     }
 }
@@ -469,6 +599,23 @@ priv fn credited(crew: Vec<CrewWire>, job: str) -> Option<str> {
         if c.job is .Some(j) && j == job && filled(c.name) is .Some(name) && !names.contains(name) { names.push(name) }
     }
     if names.is_empty() { .None } else { .Some(std.text.join(names, ", ")) }
+}
+
+/// The first names on the bill, each once.
+priv fn billed(cast: Vec<CastWire>) -> Vec<str> {
+    let ordered = cast.clone()
+    ordered.sort_by { a, b => (a.order ?? std.u32.MAX).cmp(b.order ?? std.u32.MAX) }
+    let names: Vec<str> = []
+    for c in ordered {
+        if names.len() >= MAX_CAST { break }
+        if filled(c.name) is .Some(name) && !names.contains(name) { names.push(name) }
+    }
+    names
+}
+
+priv fn rating_of(average: Option<f64>, votes: Option<f64>) -> Option<f64> {
+    let .Some(rating) = average else { return .None }
+    if (votes ?? 0.0) >= MIN_VOTES.to_f64() && rating >= 0.0 && rating <= 10.0 { .Some(rating) } else { .None }
 }
 
 /// The shape of the best-voted usable backdrop. The first wins a tie.

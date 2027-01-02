@@ -1,0 +1,375 @@
+/// Subtitles from Stremio addons such as OpenSubtitles v3, and their conversion to WebVTT.
+///
+/// An addon's answer and the files it links to are untrusted. Only `https://` addresses are ever asked,
+/// and no error here repeats one.
+namespace keeno.net.subtitles
+
+/// The public OpenSubtitles addon. It needs no key.
+pub const OPENSUBTITLES_V3: str = "https://opensubtitles-v3.strem.io"
+
+/// Largest subtitle file to accept. Real ones have about 100 KB.
+pub const MAX_SUBTITLE_BYTES: u64 = 2_097_152
+
+/// Largest list of tracks to accept.
+const MAX_LIST_BYTES: u64 = 4_194_304
+
+/// Tracks read from one answer. Popular films have a few hundred.
+const MAX_TRACKS: u64 = 1_000
+
+/// Why there are no subtitles. Never holds an address, so errors are safe to log.
+@derive(Copy, std.Eq, std.Show)
+pub enum Error {
+    /// The address of the addon or the file is not `https://`.
+    BadUrl
+    /// Not an IMDb id.
+    BadId
+    /// A series was asked for without a season and an episode.
+    MissingEpisode
+    Unreachable
+    TimedOut
+    Status { code: u16 }
+    /// The answer is larger than any real one.
+    TooLarge
+    /// The answer isn't a list of subtitles, or the file has none.
+    BadResponse
+}
+
+/// One subtitle file that can be fetched with [[fetch_subtitle_vtt]].
+@derive(std.Eq, std.Show, std.Json)
+pub struct SubtitleTrack {
+    /// What the addon calls it, or "".
+    pub id: str
+    /// ISO 639-1 code such as `en` where there is one, or `und` if the addon doesn't say.
+    pub lang: str
+    /// For people: `English`, or `English (SDH)`.
+    pub label: str
+    /// Who offers it, such as `OpenSubtitles`.
+    pub source: str
+    /// Always `https://`.
+    pub url: str
+    /// For the deaf and hard of hearing.
+    pub sdh: bool
+}
+
+/// The subtitles an addon has for a film, or for one episode of a series, in its order. Entries that don't
+/// link to an `https://` address are left out.
+pub fn fetch_addon_subtitles(
+    addon_base_url: str, source_name: str, kind: keeno.core.MediaKind, imdb_id: str, season: Option<u32>, episode: Option<u32>, timeout_ms: u32 = 8_000
+) -> Vec<SubtitleTrack> needs { keeno.net.HttpsClient } fails { Error } {
+    let url = list_url(addon_base_url, kind, imdb_id, season, episode)?
+    let body = fetch(url, timeout_ms, MAX_LIST_BYTES)?
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => fail .BadResponse }
+    let root = doc.root()
+    let .Some(entries) = root.get("subtitles") else { fail .BadResponse }
+    if !entries.is_array() { fail .BadResponse }
+    let tracks: Vec<SubtitleTrack> = []
+    let looked: u64 = 0
+    let it = entries.elems()
+    while looked < MAX_TRACKS && it.next(entries) is .Some(entry) {
+        looked += 1
+        if read_track(entry, source_name) is .Some(track) { tracks.push(track) }
+    }
+    tracks
+}
+
+/// Each track once: those in `pref_lang` first, then English, then the others by language. Within a language,
+/// those that are for the hard of hearing come first or last, as `prefer_sdh` says. Otherwise the order stays.
+pub fn rank_subtitles(tracks: Vec<SubtitleTrack>, pref_lang: str, prefer_sdh: bool = false) -> Vec<SubtitleTrack> {
+    let (wanted, _) = language_of(pref_lang)
+    let ranked: Vec<SubtitleTrack> = []
+    for track in tracks { if !ranked.any({ kept => is_same(kept, track) }) { ranked.push(track.clone()) } }
+    ranked.sort_by { a, b =>
+        place_of(a, wanted).cmp(place_of(b, wanted)).then(std.text.cmp(a.lang, b.lang)).then(sdh_place(a, prefer_sdh).cmp(sdh_place(b, prefer_sdh)))
+    }
+    ranked
+}
+
+/// A subtitle file as WebVTT, for a player whose clock is 0 at second `offset_sec` of the film. See [[srt_to_vtt]].
+pub fn fetch_subtitle_vtt(url: str, offset_sec: f64 = 0.0, timeout_ms: u32 = 8_000) -> str needs { keeno.net.HttpsClient } fails { Error } {
+    if !is_secure(url) { fail .BadUrl }
+    // Old files in another encoding lose their accents, but can still be read.
+    let text = std.text.from_utf8_lossy(fetch(url, timeout_ms, MAX_SUBTITLE_BYTES)?)
+    // A page that says sorry is not a subtitle file, whatever its status.
+    if !text.contains("-->") { fail .BadResponse }
+    srt_to_vtt(text, offset_sec)
+}
+
+// ---------------------------------------------------------------- requests
+
+priv fn is_secure(url: str) -> bool { url.starts_with("https://") && url.len() > 8 }
+
+/// `{base}/subtitles/movie/tt0113277.json`, or `{base}/subtitles/series/tt0903747:1:2.json`.
+priv fn list_url(base_url: str, kind: keeno.core.MediaKind, imdb_id: str, season: Option<u32>, episode: Option<u32>) -> str fails { Error } {
+    let pasted = base_url.trim()
+    if !is_secure(pasted) { fail .BadUrl }
+    if !keeno.net.cinemeta.is_imdb_id(imdb_id) { fail .BadId }
+    // Some addons take their settings as a query.
+    let cut = pasted.split_once("?") ?? std.text.Pair { before: pasted.clone(), after: "" }
+    let base = (cut.before.strip_suffix("/manifest.json") ?? cut.before).trim_matches("/")
+    if !is_secure(base) { fail .BadUrl }
+    let query = if cut.after.is_empty() { "" } else { "?${cut.after}" }
+    match kind {
+        .Movie => "$base/subtitles/movie/$imdb_id.json$query"
+        .Series => {
+            let s = season ?? fail .MissingEpisode
+            let e = episode ?? fail .MissingEpisode
+            "$base/subtitles/series/$imdb_id:$s:$e.json$query"
+        }
+    }
+}
+
+priv fn fetch(url: str, timeout_ms: u32, max_bytes: u64) -> Vec<u8> needs { keeno.net.HttpsClient } fails { Error } {
+    let response = keeno.net.HttpsClient.send(keeno.net.Request { timeout_ms, max_bytes, ..keeno.net.Request.get(url) }) catch {
+        keeno.net.HttpsError.Unreachable => fail .Unreachable
+        keeno.net.HttpsError.TimedOut => fail .TimedOut
+        keeno.net.HttpsError.InvalidUrl | keeno.net.HttpsError.InvalidHeader => fail .BadUrl
+        keeno.net.HttpsError.BodyTooLarge => fail .TooLarge
+    }
+    if response.status != 200 { fail .Status { code: response.status } }
+    if response.body.len() > max_bytes { fail .TooLarge }
+    response.body
+}
+
+// ---------------------------------------------------------------- tracks
+
+/// The field's text, or "" when it is missing or not text.
+priv fn text_field(node: std.json.DocNode, key: str) -> str {
+    let .Some(value) = node.get(key) else { return "" }
+    value.as_str() ?? ""
+}
+
+priv fn read_track(entry: std.json.DocNode, source: str) -> Option<SubtitleTrack> {
+    let url = text_field(entry, "url")
+    if !is_secure(url) { return .None }
+    let id = text_field(entry, "id")
+    let told = text_field(entry, "lang")
+    let (lang, name) = language_of(told)
+    let sdh = [told, id.clone(), text_field(entry, "label"), text_field(entry, "title"), text_field(entry, "subtitleFileName")].any({ text => says_sdh(text, lang) })
+    .Some(SubtitleTrack { id, lang, label: if sdh { "$name (SDH)" } else { name }, source: source.clone(), url, sdh })
+}
+
+/// Codes of languages, how addons spell them, and what people call them.
+priv const LANGUAGES: [(str, str, str); 54] = [
+    ("en", " en eng english ", "English"), ("es", " es spa esp spl ea spanish ", "Spanish"), ("fr", " fr fre fra french ", "French"), ("de", " de ger deu german ", "German")
+    ("it", " it ita italian ", "Italian"), ("pt", " pt por pob pb ptbr portuguese ", "Portuguese"), ("ja", " ja jpn jp japanese ", "Japanese"), ("ko", " ko kor korean ", "Korean")
+    ("zh", " zh chi zho zht zhs zhe cmn chinese ", "Chinese"), ("ru", " ru rus russian ", "Russian"), ("pl", " pl pol polish ", "Polish"), ("nl", " nl dut nld dutch ", "Dutch")
+    ("sv", " sv swe swedish ", "Swedish"), ("no", " no nor nob nno nb nn norwegian ", "Norwegian"), ("da", " da dan danish ", "Danish"), ("fi", " fi fin finnish ", "Finnish")
+    ("tr", " tr tur turkish ", "Turkish"), ("ar", " ar ara arabic ", "Arabic"), ("he", " he heb iw hebrew ", "Hebrew"), ("hi", " hi hin hindi ", "Hindi")
+    ("cs", " cs cze ces czech ", "Czech"), ("sk", " sk slo slk slovak ", "Slovak"), ("hu", " hu hun hungarian ", "Hungarian"), ("ro", " ro rum ron romanian ", "Romanian")
+    ("bg", " bg bul bulgarian ", "Bulgarian"), ("el", " el gre ell greek ", "Greek"), ("uk", " uk ukr ukrainian ", "Ukrainian"), ("hr", " hr hrv scr croatian ", "Croatian")
+    ("sr", " sr srp scc serbian ", "Serbian"), ("sl", " sl slv slovenian ", "Slovenian"), ("et", " et est estonian ", "Estonian"), ("lv", " lv lav latvian ", "Latvian")
+    ("lt", " lt lit lithuanian ", "Lithuanian"), ("vi", " vi vie vietnamese ", "Vietnamese"), ("th", " th tha thai ", "Thai"), ("id", " id ind indonesian ", "Indonesian")
+    ("ms", " ms may msa malay ", "Malay"), ("fa", " fa per fas persian farsi ", "Persian"), ("ta", " ta tam tamil ", "Tamil"), ("te", " te tel telugu ", "Telugu")
+    ("ml", " ml mal malayalam ", "Malayalam"), ("kn", " kn kan kannada ", "Kannada"), ("bn", " bn ben bengali ", "Bengali"), ("ur", " ur urd urdu ", "Urdu")
+    ("ca", " ca cat catalan ", "Catalan"), ("eu", " eu baq eus basque ", "Basque"), ("gl", " gl glg galician ", "Galician"), ("is", " is ice isl icelandic ", "Icelandic")
+    ("mk", " mk mac mkd macedonian ", "Macedonian"), ("sq", " sq alb sqi albanian ", "Albanian"), ("bs", " bs bos bosnian ", "Bosnian"), ("ka", " ka geo kat georgian ", "Georgian")
+    ("hy", " hy arm hye armenian ", "Armenian"), ("tl", " tl tgl fil filipino tagalog ", "Filipino")
+]
+
+/// The code and the name of the language that an addon calls `told`: `eng`, `en-US` and `English` are all `en`.
+/// A code nobody here knows stays as it is, and anything else is `und`.
+priv fn language_of(told: str) -> (str, str) {
+    let words = words_of(told)
+    let first = words.get_cloned(0) ?? ""
+    for (code, spellings, name) in LANGUAGES {
+        if !first.is_empty() && spellings.contains(" $first ") {
+            let is_brazilian = first == "pob" || first == "pb" || first == "ptbr" || (code == "pt" && (words.get_cloned(1) ?? "") == "br")
+            return (code.clone(), if is_brazilian { "Portuguese (Brazil)" } else { name.clone() })
+        }
+    }
+    if keeno.core.models.Language.from_code(first) is .Some(_) { (first.clone(), std.text.ascii_upper_str(first)) } else { ("und", "Unknown") }
+}
+
+/// The runs of ASCII letters and digits in `text`, in lowercase.
+priv fn words_of(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    for b in std.bytes.of_str(text) {
+        if std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) { word.push_byte(std.text.ascii_lower(b)) } else if !word.is_empty() { words.push(std.mem.take(mut word)) }
+    }
+    if !word.is_empty() { words.push(word) }
+    words
+}
+
+priv const FILE_WORDS: str = " srt vtt sub ass ssa utf8 "
+
+/// Whether a label or the name of a file says that it is for the hard of hearing. `HI` and `CC` only count at its
+/// end, as in `Heat.1995.en.hi.srt`: elsewhere they are a greeting and the Criterion Collection. And in a file in
+/// Hindi, `hi` is the language.
+priv fn says_sdh(text: str, lang: str) -> bool {
+    let words = words_of(text)
+    if words.any({ w => w == "sdh" || w.starts_with("hearing") }) { return true }
+    for i in 0..words.len() {
+        let last = words.get_cloned(words.len() - 1 - i) ?? ""
+        let (spoken, _) = language_of(last)
+        if FILE_WORDS.contains(" $last ") || spoken == lang { continue }
+        return words.len() > 1 && (last == "hi" || last == "cc")
+    }
+    false
+}
+
+/// Whether two entries are the same file, by its address or by what its source calls it.
+priv fn is_same(a: SubtitleTrack, b: SubtitleTrack) -> bool {
+    a.url == b.url || (!a.id.is_empty() && a.id == b.id && a.source == b.source && a.lang == b.lang)
+}
+
+priv fn place_of(track: SubtitleTrack, wanted: str) -> u8 {
+    if track.lang == wanted { 0 } else if track.lang == "en" { 1 } else { 2 }
+}
+
+priv fn sdh_place(track: SubtitleTrack, prefer_sdh: bool) -> u8 { if track.sdh == prefer_sdh { 0 } else { 1 } }
+
+// ---------------------------------------------------------------- WebVTT
+
+/// SRT as WebVTT, and WebVTT as it is. With an `offset_sec` above 0, every cue comes that much earlier: one that
+/// would end before the start is left out, and one that would begin before it begins with it.
+pub fn srt_to_vtt(raw: str, offset_sec: f64 = 0.0) -> str {
+    let text = (raw.strip_prefix("\u{feff}") ?? raw.clone()).replace("\r\n", "\n").replace("\r", "\n")
+    // Also turns away what isn't a number. Ten days are longer than any film.
+    let shift_ms = if offset_sec > 0.0 { (std.num.min(offset_sec, 864_000.0) * 1_000.0 + 0.5).to_u64() } else { 0 }
+    let is_vtt = text == "WEBVTT" || text.starts_with("WEBVTT\n") || text.starts_with("WEBVTT ") || text.starts_with("WEBVTT\t")
+    if !is_vtt { return read_srt(text, shift_ms) }
+    if shift_ms == 0 { text } else { shift_vtt(text, shift_ms) }
+}
+
+/// When a cue is shown, in milliseconds, and what its line says after that.
+priv struct Timing { start_ms: u64, end_ms: u64, settings: str }
+
+/// Goes by the lines that hold times, because files in the wild forget the blank line between cues, or have some
+/// within one, which would end it in WebVTT.
+priv fn read_srt(text: str, shift_ms: u64) -> str {
+    let out = "WEBVTT\n"
+    let cue: Option<Timing> = .None
+    let lines: Vec<str> = []
+    for line in text.split("\n") {
+        if read_timing(line) is .Some(next) {
+            // The line before is the next cue's number.
+            if lines.get_view(std.num.max(lines.len(), 1) - 1) is .Some(last) && is_digits(last) { let _ = lines.pop() ?? "" }
+            push_srt_cue(mut out, cue, lines, shift_ms)
+            cue = .Some(next)
+            lines = []
+        } else {
+            let said = without_ass_tags(line).trim()
+            if !said.is_empty() { lines.push(said) }
+        }
+    }
+    push_srt_cue(mut out, cue, lines, shift_ms)
+    out
+}
+
+priv fn push_srt_cue(mut out: str, cue: Option<Timing>, lines: Vec<str>, shift_ms: u64) {
+    let .Some(timing) = cue else { return }
+    let .Some(shown) = shifted(timing, shift_ms) else { return }
+    if lines.is_empty() { return }
+    out.push("\n")
+    // What follows the times in SRT are coordinates, which WebVTT doesn't have.
+    push_times(mut out, shown)
+    // An arrow in the text would pass for times.
+    for line in lines { out.push("\n${line.replace("-->", "--&gt;")}") }
+    out.push("\n")
+}
+
+priv fn shift_vtt(text: str, shift_ms: u64) -> str {
+    let out = ""
+    let block: Vec<str> = []
+    for line in text.split("\n") {
+        if !line.trim_view().is_empty() { block.push(line.clone()); continue }
+        push_vtt_block(mut out, block, shift_ms)
+        block = []
+    }
+    push_vtt_block(mut out, block, shift_ms)
+    out
+}
+
+/// A cue with its times moved, or the header, a note or a style as it is.
+priv fn push_vtt_block(mut out: str, block: Vec<str>, shift_ms: u64) {
+    if block.is_empty() { return }
+    let lines: Vec<str> = []
+    let is_moved = false
+    for line in block {
+        // A cue's times are on its first line, or on the second after its name.
+        if is_moved || lines.len() > 1 || !line.contains("-->") { lines.push(line.clone()); continue }
+        let .Some(timing) = read_timing(line) else { lines.push(line.clone()); continue }
+        let .Some(shown) = shifted(timing, shift_ms) else { return }
+        let moved = ""
+        push_times(mut moved, shown)
+        if !shown.settings.is_empty() { moved.push(" ${shown.settings}") }
+        lines.push(moved)
+        is_moved = true
+    }
+    if !out.is_empty() { out.push("\n") }
+    for line in lines { out.push("$line\n") }
+}
+
+/// `.None` for a cue that is over before the start, or that never shows.
+priv fn shifted(t: Timing, shift_ms: u64) -> Option<Timing> {
+    if t.end_ms <= shift_ms || t.end_ms <= t.start_ms { return .None }
+    .Some(Timing { start_ms: if t.start_ms > shift_ms { t.start_ms - shift_ms } else { 0 }, end_ms: t.end_ms - shift_ms, settings: t.settings.clone() })
+}
+
+priv fn read_timing(line: str) -> Option<Timing> {
+    let halves = line.split_once("-->") ?? return .None
+    let start_ms = read_time(halves.before.trim())?
+    let rest = halves.after.trim()
+    let end = rest.skip_bytes(0, { b => b != ' ' && b != '\t' })
+    .Some(Timing { start_ms, end_ms: read_time(rest[..end].clone())?, settings: rest[end..].trim() })
+}
+
+/// `01:02:03,456`, `02:03.456` or `01:02:03`, in milliseconds.
+priv fn read_time(text: str) -> Option<u64> {
+    let parts = text.replace(",", ".").split(":")
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let total: u64 = 0
+    for i in 0..parts.len() - 1 { total = total * 60 + small_number(parts.get_view(i)?)? }
+    let last = parts.get_cloned(parts.len() - 1)?
+    let seconds = last.split_once(".") ?? std.text.Pair { before: last.clone(), after: "0" }
+    if !is_digits(seconds.after) { return .None }
+    // `5` is half a second, and what comes after the third digit is too little to matter.
+    let fraction = "${seconds.after}00"[..3].clone()
+    .Some((total * 60 + small_number(seconds.before)?) * 1_000 + small_number(fraction)?)
+}
+
+priv fn is_digits(text: str) -> bool { !text.is_empty() && std.bytes.of_str(text).all({ b => std.text.is_ascii_digit(b) }) }
+
+/// At most four digits, so that no sum of them overflows.
+priv fn small_number(text: str) -> Option<u64> {
+    if text.len() > 4 || !is_digits(text) { return .None }
+    .Some(std.num.parse_u64(text) ?? return .None)
+}
+
+priv fn push_times(mut out: str, t: Timing) {
+    push_time(mut out, t.start_ms)
+    out.push(" --> ")
+    push_time(mut out, t.end_ms)
+}
+
+/// `01:02:03.456`.
+priv fn push_time(mut out: str, ms: u64) {
+    push_padded(mut out, ms / 3_600_000, 2)
+    out.push(":")
+    push_padded(mut out, ms / 60_000 % 60, 2)
+    out.push(":")
+    push_padded(mut out, ms / 1_000 % 60, 2)
+    out.push(".")
+    push_padded(mut out, ms % 1_000, 3)
+}
+
+priv fn push_padded(mut out: str, n: u64, width: u64) {
+    let digits = "$n"
+    for _ in digits.len()..std.num.max(width, digits.len()) { out.push("0") }
+    out.push(digits)
+}
+
+/// Without marks such as `{\an8}`, which many SRT files borrow from another format and a browser would show.
+priv fn without_ass_tags(line: str) -> str {
+    let out = ""
+    let kept: u64 = 0
+    loop {
+        let start = line.find_from("{\\", kept) catch { NotFound { .. } => break }
+        let end = line.find_from("}", start) catch { NotFound { .. } => break }
+        out.push(line[kept..start])
+        kept = end + 1
+    }
+    out.push(line[kept..])
+    out
+}
