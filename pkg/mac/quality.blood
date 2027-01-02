@@ -1,0 +1,109 @@
+/// How much a film may take on this Mac, and going over to another version of the one that plays.
+namespace keeno.mac
+
+/// What the brain is told a film may take at most, in `client_caps.max_bitrate_kbps`.
+@derive(Copy, std.Eq, std.Show)
+pub enum QualityCap { Best, Balanced, Saver }
+
+pub fn QualityCap.label(q: QualityCap) -> str { match q { .Best => "BEST", .Balanced => "BALANCED", .Saver => "SAVER" } }
+
+/// In kb/s, or nothing without a limit.
+pub fn QualityCap.kbps(q: QualityCap) -> Option<u32> { match q { .Best => .None, .Balanced => .Some(25_000), .Saver => .Some(10_000) } }
+
+fn QualityCap.note(q: QualityCap) -> str { match q { .Best => "NO LIMIT", .Balanced => "UP TO 25 MBPS", .Saver => "UP TO 10 MBPS" } }
+
+/// As `client.json` writes it, and back. What isn't one is no limit.
+fn quality_word(q: QualityCap) -> str { match q { .Best => "best", .Balanced => "balanced", .Saver => "saver" } }
+fn quality_of(word: str) -> QualityCap { match word { "balanced" => .Balanced, "saver" => .Saver, _ => .Best } }
+
+/// What to ask for: as much as the screen can show, within the limit of this Mac.
+fn AppState.wanted_caps(s: AppState) -> keeno.core.models.ClientCaps {
+    let caps = s.caps
+    if s.quality.kbps() is .Some(most) { caps.max_bitrate_kbps = if caps.max_bitrate_kbps == 0 { most } else { std.num.min(caps.max_bitrate_kbps, most) } }
+    caps
+}
+
+fn AppState.set_quality(mut s: AppState, to: QualityCap) {
+    if s.quality == to { return }
+    s.quality = to
+    // What was had ready is for the old limit.
+    s.warmed = []
+}
+
+// ---------------------------------------------------------------- versions of what plays
+
+/// Stalls after which a smaller version is offered, and after which the brain is asked what others there are.
+const STALLS_TO_OFFER: u32 = 3
+const STALLS_TO_LOOK: u32 = 2
+
+/// The versions to choose from during a film: those that could start, and the one that plays.
+fn Screen.take_versions(mut s: Screen, all: Vec<StreamOption>) {
+    let out = [o.clone() for o in all if o.can_start()]
+    if s.version is .Some(on) && !out.any({ o => o.is_twin(on) }) { let _ = try out.insert(0, on.clone()) }
+    for o in s.versions { if !out.any({ x => x.is_twin(o) }) { out.push(o.clone()) } }
+    out.truncate(MOST_ROWS)
+    s.versions = out
+}
+
+/// Whether the version at `ix` is the one that plays.
+fn Screen.plays(s: Screen, ix: u64) -> bool { s.version is .Some(on) && s.versions.get_view(ix) is .Some(o) && o.is_twin(on) }
+
+/// A version that takes much less than the one that plays, the best of those, in a language it has.
+fn Screen.smaller(s: Screen) -> Option<u64> {
+    let now: StreamOption = s.version.clone() ?? return .None
+    for i in 0..s.versions.len() {
+        let o = s.versions[i].clone()
+        if !o.starts_itself() || o.cam || o.is_twin(now) { continue }
+        let heard = o.multi_audio || o.languages.is_empty() || (if now.languages.get_cloned(0) is .Some(tongue) { o.languages.contains(tongue) } else { true })
+        let less = if now.bitrate_kbps > 0 && o.bitrate_kbps > 0 { o.bitrate_kbps.to_u64() * 10 <= now.bitrate_kbps.to_u64() * 6 } else { sharpness(o.resolution) > 0 && sharpness(o.resolution) < sharpness(now.resolution) }
+        if heard && less { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether to offer that: the stream stopped to load again and again.
+fn Screen.offers_smaller(s: Screen) -> bool { s.stalls >= STALLS_TO_OFFER && !s.mini && s.fault.is_empty() && !s.moving_on && !s.resolving && s.smaller().is_some() }
+
+/// Counts a film that stops to load by itself. After a seek it has to.
+fn Screen.note_stall(mut s: Screen) {
+    if !s.began || s.seeking_to.is_some() || s.play.seeking { return }
+    s.stalls += 1
+    if s.stalls == STALLS_TO_LOOK { s.wants_versions = true }
+}
+
+/// Goes on with the version at `ix` from where the film is. The one that played stands in should that not start.
+fn App.switch_version(mut a: App, was: Screen, ix: u64) {
+    let .Some(on) = a.playing.clone() else { return }
+    let .Some(o) = was.versions.get_cloned(ix) else { return }
+    if was.plays(ix) { return }
+    let others: Vec<StreamOption> = if was.version is .Some(now) { [now.clone()] } else { [] }
+    others.append_cloned(on.versions)
+    let next = a.state.from_stream(on, o, others)
+    next.gen = a.state.play_gen
+    next.mini = was.mini
+    next.audio = was.audio
+    if was.began && was.play.time_pos is .Some(at) && at > 0.0 { next.resume_ms = (at * 1000.0).to_i64() }
+    a.state.outbox.push(.Play { film: next })
+}
+
+/// Asks for every version there is of what plays.
+fn App.look_for_versions(mut a: App) {
+    let .Some(on) = a.playing.clone() else { return }
+    if on.media_id.is_empty() || !(a.state.brain is .Online) { return }
+    a.state.outbox.push(.Aside { ask: .Versions { media_id: on.media_id.clone(), episode_id: on.episode_id.clone(), kind: if on.episode_id.is_some() { "series" } else { "movie" }, caps: a.state.wanted_caps(), profile_id: on.profile_id.clone(), gen: on.gen } })
+}
+
+/// What `App.versions` is kept under.
+fn Playable.title_key(on: Playable) -> str { "${on.media_id} ${on.episode_id ?? ""}" }
+
+fn App.heard_versions(mut a: App, streams: Vec<StreamOption>, gen: u64) {
+    let .Some(on) = a.playing.clone() else { return }
+    if on.gen != gen { return }
+    a.versions = streams.clone()
+    a.versions_of = on.title_key()
+    let .Some(f) = a.film.clone() else { return }
+    let film = f.clone()
+    film.take_versions(streams)
+    film.versions_known = true
+    a.film = .Some(film)
+}

@@ -658,7 +658,10 @@ priv struct Shelf {
     priv key: str
     /// Its id in the library, or `key` if it isn't there.
     priv media_id: str
+    /// Whether there is a row for it.
     priv is_in_library: bool
+    /// Whether that is known to be in the library to stay.
+    priv is_saved: bool = false
     priv files: Vec<keeno.store.LocalFile>
     priv episodes: Vec<keeno.store.Episode>
 }
@@ -670,6 +673,7 @@ priv fn Shelf.load(mut shelf: Shelf, mut store: keeno.store.Store, key: str) nee
     let known = store.get_media(key)?
     shelf.fill(mut store, if known is .Some(m) { m.id } else { key })?
     shelf.is_in_library = known is .Some(_)
+    shelf.is_saved = known is .Some(m) && m.saved
     shelf.key = key.clone()
 }
 
@@ -781,6 +785,7 @@ priv fn store_video(mut store: keeno.store.Store, mut shelf: Shelf, names: Catal
             known = shelf.files.find_index({ file => file.id == video.id })
         } else {
             store.upsert_media(placeholder(video.key, parsed.kind, parsed.title, parsed.year, now_ms))?
+            shelf.is_saved = true
         }
         shelf.is_in_library = true
     }
@@ -797,6 +802,11 @@ priv fn store_video(mut store: keeno.store.Store, mut shelf: Shelf, names: Catal
     }
     store.upsert_local_file(file)?
     if known is .Some(i) { shelf.files[i] = file; return .Updated }
+    // A title that was only looked at so far is here to stay now.
+    if !shelf.is_saved {
+        store.set_media_saved(shelf.media_id, true)?
+        shelf.is_saved = true
+    }
     shelf.files.push(file)
     .Added
 }
@@ -1093,7 +1103,11 @@ pub fn LetterboxdIntake.add_wishes(mut intake: LetterboxdIntake, mut store: keen
         let film = Film { kind: .Movie, title: item.title.clone(), year: film_year(item.title, item.year, item.slug), tmdb_id: .None }
         let id = place_film(mut store, intake.wished, film, intake.now_ms)?
         let entry = letterboxd_entry(mut store, intake.profile_id, id)?
-        if !entry.in_watchlist { has_new = true }
+        if !entry.in_watchlist {
+            has_new = true
+            // It may have been only looked at so far.
+            store.set_media_saved(id, true)?
+        }
         entry.in_watchlist = true
         entry.synced_at = intake.now_ms
         store.upsert_letterboxd_entry(entry)?
@@ -1122,9 +1136,9 @@ pub fn LetterboxdIntake.add_viewings(intake: LetterboxdIntake, mut store: keeno.
 }
 
 /// Takes films off the watchlist that were not in [[LetterboxdIntake.add_wishes]]. Only right once the
-/// whole list was. Returns how many.
+/// whole list was. What somebody put on the watchlist in Keeno is no business of Letterboxd's. Returns how many.
 pub fn LetterboxdIntake.drop_others(intake: LetterboxdIntake, mut store: keeno.store.Store) -> u64 needs { std.sys.Fs } fails { keeno.store.Error } {
-    let gone = [film.id.clone() for film in store.list_watchlist(intake.profile_id)? if !intake.current.contains(film.id)]
+    let gone = [e.media_id.clone() for e in store.list_letterboxd_entries(intake.profile_id)? if e.in_watchlist && !intake.current.contains(e.media_id)]
     if gone.is_empty() { return 0 }
     // Reading the list takes a while, in which a film may have turned out to be one with another id.
     let renamed: Set<str> = []

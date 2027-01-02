@@ -3,9 +3,9 @@
 > Living handoff ledger. Update at the close of each milestone so any fresh thread starts at 100% velocity.
 
 ## Current State
-- **Phase:** **M0–M10, 10WH, macOS-15 CI and `BEN-114`–`BEN-117` are on `main` (PRs #1–#20, #22–#37). M11 (`BEN-118`–`BEN-122`) is in review in [PR #38](https://github.com/0xqtpie/keeno/pull/38)** on `milestone/m11-daily-driver-polish`, with `1,181/1,181` Blood tests green and 0 lint warnings. `BEN-109`–`BEN-110` stay in `Backlog`.
+- **Phase:** **M0–M11, 10WH, macOS-15 CI and `BEN-114`–`BEN-117` are on `main` (PRs #1–#20, #22–#38). M12 (`BEN-109`, `BEN-123`–`BEN-126`) is in review in [PR #39](https://github.com/0xqtpie/keeno/pull/39)** on `milestone/m12-subtitles-watchlist-couch`, with `1,299/1,299` Blood tests green and 0 lint warnings. Next is **M13** (`BEN-110` + `BEN-89` `keeno-tv`).
 - **Repository:** `https://github.com/0xqtpie/keeno` (public)
-- **Linear Board:** [Keeno (`P-BEN-9`)](https://linear.app/benbenben/project/keeno-2c9ef4952f36) — Team `BENBENBEN` (`BEN`), label `personal` (`BEN-64`–`BEN-122`)
+- **Linear Board:** [Keeno (`P-BEN-9`)](https://linear.app/benbenben/project/keeno-2c9ef4952f36) — Team `BENBENBEN` (`BEN`), label `personal` (`BEN-64`–`BEN-126`)
 - **Workspace Root:** `/Volumes/SharedStorage/Files/keeno`
 - **Blood Toolchain:** `0.0.26` installed at `~/.blood/bin/blood` (`macos-arm64`), verified with native Metal `pkg/ui` `--headless-render`
 - **Linear MCP:** Configured for `keeno` project (`https://mcp.linear.app/mcp`)
@@ -29,15 +29,22 @@
 - [x] **BEN-116 · Ranker bitrate floor** ([PR #35](https://github.com/0xqtpie/keeno/pull/35)) — starved labels (`4K < 6 Mb/s`, `1440p < 3.5`, `1080p < 1.5`, `720p < 0.7`) rank below cleaner rips; bitrate is estimated from size and runtime and shown, or left out if unknown.
 - [x] **BEN-115 · Fast Episode Source Loading** ([PR #36](https://github.com/0xqtpie/keeno/pull/36)) — 350 ms grace after the first good instant stream, parallel TorBox checks, 15-min stream lists, two-stage Dossier without a jump, and pre-warming on hover and for the next episodes.
 - [x] **BEN-117 · `/remote` 1-Tap Watch Here & iPhone Up Next** ([PR #37](https://github.com/0xqtpie/keeno/pull/37)) — Now Playing goes on on the phone at the same second, and an episode is followed by the next after a 10 s countdown.
-- [ ] **M11 · Daily-Driver Polish** (`BEN-118`–`BEN-122`, [PR #38](https://github.com/0xqtpie/keeno/pull/38), in review)
+- [x] **M11 · Daily-Driver Polish** (`BEN-118`–`BEN-122`, [PR #38](https://github.com/0xqtpie/keeno/pull/38))
   - **Sync:** Schema V8; monotonic progress, whoever reports it; checkpoints that are retried with their original time; Together completion reaches both members; orders go to one Mac of several by `device_id`, which Home names too.
   - **Watch Here:** synthetic VOD HLS with seeking (only for a length that `ffprobe` measured), voice track picker, TorBox-cached torrents, one 40 s limit from the tap on. An answer offers at most 512 streams, all of them startable, and none if a source was edited meanwhile.
   - **Remember me:** voice and subtitle choice per series and profile; last profile, volume and sound preset per Mac; watched / unwatched / start over / up to here; remove from Continue Watching.
   - **Setup:** source health, and X25519 sealed requests with a pinned key, so that a paired Mac can manage sources over the LAN.
   - **Discover & Match Night:** Featured and real TMDb Top Rated; a deck filled from Popular; a QR code with the LAN address.
   - **Channels:** 24 seasons wrap in even rows, a preview that records nothing, and a warm amber neutral Color World for artwork without color.
-- [ ] **Ecosystem & Discovery** (`BEN-109`–`BEN-110`, `Backlog`, once planned as M11) — OpenSubtitles v3 / subtitle addons + WebVTT; Watchlist, Library hygiene, Custom Stremio Catalogs, revived TMDb recs & Trakt/Simkl sync
-- [ ] **Phase 2 · TV & Sommelier** (`BEN-88`–`BEN-89`) — AI Film Sommelier, optional YouTube module, `keeno-tv` Android TV / Fire TV
+- [ ] **M12 · Subtitles, Watchlist & Couch Craft** (`BEN-109`, `BEN-123`–`BEN-126`, [PR #39](https://github.com/0xqtpie/keeno/pull/39), in review)
+  - **Subtitles:** OpenSubtitles v3 and Stremio subtitle addons for the Mac's player and Watch Here. SRT, ASS and SSA become WebVTT, moved to where the film starts. Files come only over `https://` from approved public hosts, checked at every redirect.
+  - **Watchlist & Library:** Schema V9 (`watchlist`, `saved`); opening a Dossier no longer fills the Library, which is paged, sorted and can be tidied. A Together change updates Dossier, Home and Library alike.
+  - **Picture & couch:** uniform `16:9` backdrop frames on Home, Hero, Dossier and Channels, with the measured shape only as a spec on the Dossier; 10-foot controls in fullscreen, media keys and AirPods, Programme Spread, Color World reveal on Match Night, credits-triggered `UP NEXT`.
+  - **`/remote`:** volume steps, mute, `CC`, `SKIP INTRO` / `SKIP RECAP` from the first second, poster rows. The brain decides once whether a room's film starts or is called off, and everybody's countdown obeys.
+  - **Watch Here:** MP4 films get a whole, seekable playlist if their host proves that it can skip; otherwise the playlist grows, and nothing is cut off.
+  - **Search & Setup:** people search, exact matches first, version switch in the player, quality cap per Mac.
+- [ ] **M13 · Ecosystem & `keeno-tv`** (`BEN-110`, `BEN-89`, next) — custom Stremio catalogs, revived TMDb recommendations, Trakt/Simkl sync; `keeno-tv` for Android TV / Fire TV
+- [ ] **Phase 2 · Sommelier** (`BEN-88`) — AI Film Sommelier, optional YouTube module
 
 ## Host Environment Notes (Mac mini Apple Silicon)
 - Installed: `blood 0.0.26`, `mpv 0.42.0_1` (`libmpv` API `2.6`, `libplacebo 7.387.0`, `molten-vk 1.4.2`, `libass`), `ffmpeg`, `yt-dlp`, `sqlite`, `gh` (`0xqtpie`, SSH).
@@ -62,7 +69,7 @@
 - One title, one row (schema V3): the scanner names titles by file name (`film:heat:1995`), the catalog by IMDb id (`imdb:tt0113277`). `Store.merge_media` / `unite_media` join the two, and `media_aliases` / `episode_aliases` keep old ids working, so always go on with the `id` of the row that `get_media` / `get_episode` return. A build from before V3 refuses a database that this one has opened.
 - `GET /api/v1/home` never waits for the internet: `run_catalog` asks Cinemeta and publishes `sync_complete`, on which `keeno.mac` loads Home again. Cinemeta artwork is fetched from an allowlist of hosts, checked at every redirect (`images.metahub.space` sends new titles to `live.metahub.space`).
 - Pairing (`BEN-108`): a brain on any address but `127.0.0.1` answers `401 pairing_required` to other machines. `keeno-mac` then shows a code by itself and keeps its key per brain in `device_tokens.json` (`0600`, or `$KEENO_TOKEN_FILE`); `keeno-brain pair approve CODE` lets it in from a terminal. Requests send it as a header; only the addresses of films and of the event stream carry `?token=`.
-- Database schema is V8 since M11 (progress order per reporter, dismissals, track choices; V7 in M10 added `app_settings`, `aspect_measured` and source deletion): a build from before it refuses a database that a newer `keeno-brain` has opened.
+- Database schema is V9 since M12 (`watchlist`, `saved`; V8 in M11 added progress order per reporter, dismissals and track choices, V7 in M10 `app_settings`, `aspect_measured` and source deletion): a build from before it refuses a database that a newer `keeno-brain` has opened.
 - Standalone `Keeno.app` (`scripts/build-app.sh`) bundles both `ffmpeg` and `ffprobe` into `Contents/Helpers/` with relocated `@executable_path/../Frameworks/` dylibs; GitHub Actions `macos-15` runner builds macOS 15.0-compatible bundles (Mac mini Homebrew bottles target macOS 26.0).
 - In-app self-updater (`pkg/mac/updater.blood`) pins the Ed25519 release public key (`KcbYq/n68t4XI+wITF+3veiX9NDeWhshgferBdgtZ2k=`), paired with `KEENO_UPDATE_SIGNING_KEY` in GitHub Actions Secrets so `macos-15` CI signs `Keeno-macos-arm64.zip` and writes `signature_ed25519` into `latest.json`.
 - Progress reports carry `watched_at`, `reporter`, `seq` and `interrupted`: the store drops what was seen before what it has, and an interrupted film is never counted as watched.
@@ -70,8 +77,12 @@
 - In `/remote`, every wait of Watch Here has to end with its 40 s limit: give each `fetch` a signal (`within`, or `next(signal)` of `versionsHere`), as racing it against a timer leaves the request running.
 - `keeno.mac` declares `ffi` only so that its tests can run a whole brain (`std.os.Libc`). A `fork` can't capture `linear` values or use `keeno.player.Mpv`: open sockets and signal watchers inside it, and keep the player outside.
 - `design/` contains early HTML visual explorations (`visual-directions.html`, `visual-directions-v2.html`) and local poster assets; do not ship copyrighted film posters in public release builds.
+- `run_with` and `browse` in `pkg/mac/app.blood` (Blood `0.0.26`): a fifth `fork` in one scope that reads `bell` is refused with `[lower] unsupported ownership: BIR ownership rule UseUninit … already-moved slot (keeno.mac.run_with)`, at a `fork` that is fine by itself. Let one `fork` in a loop do both jobs, as `ask_aside` does. Run `blood build keeno.mac.main` after every change to the two, as it lowers the whole app.
+- A host may ignore `Range` and answer with the whole file, and `ffmpeg` still reads it, but can't skip in it. `seek_arguments` in `pkg/brain/hls.blood` asks `ffprobe` for a byte further on, and only a host that gives it gets `vod: true`.
+- A player reports a film's first 30 s with `transient: true`: phones hear of it, and nothing is stored. `paused` says whether the film stands still; `/remote` guesses only if an older Mac leaves it out.
+- Subtitles whose files lie on a host outside `is_subtitle_url` (`pkg/net/subtitles.blood`) aren't offered. The check goes by names and written addresses, not by what a name resolves to.
 
 ## Next Step
-1. **Close M11:** a fresh reviewer checks only the fixes of pass 2 in [PR #38](https://github.com/0xqtpie/keeno/pull/38). With no blocker left, merge, move `BEN-118`–`BEN-122` to `Done`, and restart the live `keeno-brain`, which upgrades its database to V8 for good.
-2. **Daily-driver test on M11:** with the `Keeno-macos-arm64.zip` that `macos-15` CI publishes after the merge, try Watch Here from Now Playing with two Macs on, seeking on the iPhone, remote Setup from a paired Mac, and a channel of many seasons.
-3. **Ecosystem & Discovery (`BEN-109`–`BEN-110`, `Backlog`):** external subtitles, Watchlist, Library hygiene, custom Stremio catalogs, TMDb recommendations and Trakt/Simkl sync.
+1. **Close M12:** a fresh reviewer checks only the eight fixes of pass 1 in [PR #39](https://github.com/0xqtpie/keeno/pull/39). With no blocker left, merge, move `BEN-109` and `BEN-123`–`BEN-126` to `Done`, and restart the live `keeno-brain`, which upgrades its database to V9 for good.
+2. **Daily-driver test on M12:** outside subtitles on the Mac and the iPhone, an MP4 with seeking in Watch Here, Match Night with two phones and `NOT TONIGHT` on the Mac, and volume and `SKIP RECAP` from the phone.
+3. **M13 (`BEN-110` + `BEN-89`):** custom Stremio catalogs, TMDb recommendations and Trakt/Simkl sync, and the first `keeno-tv` build for Android TV / Fire TV.

@@ -131,12 +131,13 @@ pub fn Store.delete_setting(mut s: Store, key: str) -> bool needs { std.sys.Fs }
 
 // Media and episodes
 
-/// Leaves a shape that a player measured alone, unless `m` has a measured one too.
+/// Leaves a shape that a player measured alone, unless `m` has a measured one too. A title in the library stays
+/// there, whatever `m.saved` says: that takes [[Store.remove_from_library]].
 pub fn Store.upsert_media(mut s: Store, m: MediaItem) needs { std.sys.Fs } fails { Error } {
     let _ = run(mut s.db, """
         INSERT INTO media_items (id, kind, tmdb_id, imdb_id, title, original_title, year, runtime_min, aspect_ratio,
-            director, cinematographer, overview, genres_json, poster_path, backdrop_path, palette_json, updated_at, original_language, aspect_measured)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+            director, cinematographer, overview, genres_json, poster_path, backdrop_path, palette_json, updated_at, original_language, aspect_measured, saved, rating, cast_json)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
         ON CONFLICT(id) DO UPDATE SET
             kind = excluded.kind, tmdb_id = excluded.tmdb_id, imdb_id = excluded.imdb_id,
             title = excluded.title, original_title = excluded.original_title, year = excluded.year,
@@ -147,14 +148,38 @@ pub fn Store.upsert_media(mut s: Store, m: MediaItem) needs { std.sys.Fs } fails
             overview = excluded.overview, genres_json = excluded.genres_json,
             poster_path = excluded.poster_path, backdrop_path = excluded.backdrop_path,
             palette_json = excluded.palette_json, updated_at = excluded.updated_at,
-            original_language = excluded.original_language
+            original_language = excluded.original_language,
+            saved = CASE WHEN media_items.saved > excluded.saved THEN 1 ELSE excluded.saved END,
+            rating = excluded.rating, cast_json = excluded.cast_json
     """, [
         text(m.id), text(media_kind_text(m.kind)), maybe_int(m.tmdb_id), maybe_text(m.imdb_id), text(m.title),
         maybe_text(m.original_title), maybe_int(m.year), maybe_int(m.runtime_min), maybe_real(m.aspect_ratio),
         maybe_text(m.director), maybe_text(m.cinematographer), maybe_text(m.overview), text(m.genres_json),
         maybe_text(m.poster_path), maybe_text(m.backdrop_path), maybe_text(m.palette_json), .Int(m.updated_at),
-        maybe_text(m.original_language), flag(m.aspect_measured),
+        maybe_text(m.original_language), flag(m.aspect_measured), flag(m.saved), maybe_real(m.rating), text(m.cast_json),
     ])?
+}
+
+/// The id that `id` goes by now, which is another one if its title was merged with another.
+priv fn current_id(mut s: Store, id: str) -> str needs { std.sys.Fs } fails { Error } {
+    if s.get_media(id)? is .Some(m) { m.id.clone() } else { id.clone() }
+}
+
+/// Put a title in the library, or out of it. Everything else about it stays, also its place on watchlists.
+pub fn Store.set_media_saved(mut s: Store, media_id: str, saved: bool) needs { std.sys.Fs } fails { Error } {
+    let id = current_id(mut s, media_id)?
+    let _ = run(mut s.db, "UPDATE media_items SET saved = ?2 WHERE id = ?1 AND saved <> ?2", [text(id), flag(saved)])?
+}
+
+/// Take a title out of the library and off everybody's watchlist. What was watched stays known. It is back once
+/// somebody plays it or puts it on a watchlist.
+pub fn Store.remove_from_library(mut s: Store, media_id: str) needs { std.sys.Fs } fails { Error } {
+    s.transaction({ mut s =>
+        let id = current_id(mut s, media_id)?
+        s.set_media_saved(id, false)?
+        let _ = run(mut s.db, "DELETE FROM watchlist WHERE media_id = ?1", [text(id)])?
+        let _ = run(mut s.db, "UPDATE letterboxd_entries SET in_watchlist = 0 WHERE media_id = ?1", [text(id)])?
+    })?
 }
 
 /// Note the shape a player measured, in thousandths: 2390 for 2.39 to 1. It holds against whatever TMDb says
@@ -213,6 +238,22 @@ pub fn Store.list_media(mut s: Store) -> Vec<MediaItem> needs { std.sys.Fs } fai
     [media_from(row)? for row in found.rows]
 }
 
+/// `limit` titles after the first `offset`, by title whatever its case, and how many there are in all. With
+/// `saved_only`, only those in the library.
+pub fn Store.list_library_page(mut s: Store, limit: u64, offset: u64, kind: Option<keeno.core.MediaKind>, saved_only: bool) -> (Vec<MediaItem>, u64) needs { std.sys.Fs } fails { Error } {
+    let of_kind = if kind is .Some(k) { media_kind_text(k) } else { "" }
+    let counted = fetch(mut s.db, "SELECT count(*) FROM media_items WHERE $IN_PAGES", [text(of_kind), flag(saved_only)])?
+    let .Some(total) = counted.get(0) else { fail .BadRow { column: 0 } }
+    let found = fetch(mut s.db, """
+        SELECT ${MEDIA_COLUMNS} FROM media_items WHERE $IN_PAGES
+        ORDER BY title COLLATE NOCASE ASC, id ASC LIMIT ?3 OFFSET ?4
+    """, [text(of_kind), flag(saved_only), row_limit(limit), row_limit(offset)])?
+    ([media_from(row)? for row in found.rows], std.num.max(int_at(total, 0)?, 0).to_u64())
+}
+
+/// Kind `?1`, or any if that is '', and with `?2` only what is in the library.
+priv const IN_PAGES: str = "(?1 = '' OR kind = ?1) AND (?2 = 0 OR saved = 1)"
+
 /// Look up by TMDb id. TMDb numbers films and series separately, so the kind is part of the key.
 pub fn Store.get_media_by_tmdb(mut s: Store, kind: keeno.core.MediaKind, tmdb_id: i64) -> Option<MediaItem> needs { std.sys.Fs } fails { Error } {
     let found = fetch(mut s.db, "SELECT ${MEDIA_COLUMNS} FROM media_items WHERE kind = ?1 AND tmdb_id = ?2", [text(media_kind_text(kind)), .Int(tmdb_id)])?
@@ -228,7 +269,8 @@ pub fn Store.get_media_by_imdb(mut s: Store, imdb_id: str) -> Option<MediaItem> 
 
 /// Stores a title and its episodes, all or nothing. A title that is there stays as it is. So does an
 /// episode, if its series has one of the same season and number: it keeps its id, and only gets what it
-/// lacks, such as a proper title. A new title without a palette gets the one kept for its poster.
+/// lacks, such as a proper title. A new title without a palette gets the one kept for its poster. With `m.saved`,
+/// one that was only looked at is in the library from then on.
 pub fn Store.add_title(mut s: Store, m: MediaItem, episodes: Vec<Episode>) needs { std.sys.Fs } fails { Error } {
     s.transaction({ mut s => add_title_now(mut s, m, episodes)? })?
 }
@@ -236,7 +278,10 @@ pub fn Store.add_title(mut s: Store, m: MediaItem, episodes: Vec<Episode>) needs
 /// The body of [[Store.add_title]], under the write lock.
 priv fn add_title_now(mut s: Store, m: MediaItem, episodes: Vec<Episode>) needs { std.sys.Fs } fails { Error } {
     let series_id = m.id.clone()
-    if s.get_media(m.id)? is .Some(row) { series_id = row.id } else {
+    if s.get_media(m.id)? is .Some(row) {
+        series_id = row.id.clone()
+        if m.saved { s.set_media_saved(row.id, true)? }
+    } else {
         s.upsert_media(MediaItem { palette_json: either(m.palette_json, s.get_art_palette(m.id)?), ..m.clone() })?
         let _ = run(mut s.db, "DELETE FROM art_palettes WHERE media_id = ?1", [text(m.id)])?
     }
@@ -366,7 +411,8 @@ priv fn record_now(mut s: Store, p: Progress) -> Recorded needs { std.sys.Fs } f
         if !applied { state = before.clone() }
         state.play_count = plays
     }
-    s.upsert_watch_state(state)?
+    let _ = put_watch_state(mut s, state, false)?
+    if applied { keep_if_played(mut s, state)? }
     if applied && is_numbered { note_writer(mut s, state)? }
     Recorded { state, applied }
 }
@@ -393,8 +439,19 @@ priv fn note_writer(mut s: Store, w: WatchState) needs { std.sys.Fs } fails { Er
 
 /// Store a whole state, unless the stored one was watched more recently. With `force` it is stored all the
 /// same. `play_count` never goes down. An `episode_id` that is not an episode of the series `media_id` fails
-/// `UnknownEpisode`. To report playback, use [[Store.record_progress]], which counts plays itself.
+/// `UnknownEpisode`. A title that was played is in the library from then on. To report playback, use
+/// [[Store.record_progress]], which counts plays itself.
 pub fn Store.upsert_watch_state(mut s: Store, w: WatchState, force: bool = false) needs { std.sys.Fs } fails { Error } {
+    s.transaction({ mut s => if put_watch_state(mut s, w, force)? { keep_if_played(mut s, w)? } })?
+}
+
+/// Puts the title in the library if `w` says that somebody has watched some of it.
+priv fn keep_if_played(mut s: Store, w: WatchState) needs { std.sys.Fs } fails { Error } {
+    if w.completed || w.position_sec > 0 { s.set_media_saved(w.media_id, true)? }
+}
+
+/// [[Store.upsert_watch_state]] without putting the title in the library. Returns whether `w` was stored.
+priv fn put_watch_state(mut s: Store, w: WatchState, force: bool) -> bool needs { std.sys.Fs } fails { Error } {
     let episode_id = w.episode_id ?? ""
     let saved = run(mut s.db, """
         INSERT INTO watch_state (media_id, episode_id, profile_id, position_sec, duration_sec,
@@ -413,9 +470,10 @@ pub fn Store.upsert_watch_state(mut s: Store, w: WatchState, force: bool = false
         flag(w.completed), .Int(w.play_count), .Int(w.last_watched_at), flag(w.interrupted), text(w.reporter), .Int(w.report_seq),
         .Int(w.dismissed_at), flag(force),
     ])?
-    if saved > 0 || episode_id == "" { return }
+    if saved > 0 || episode_id == "" { return saved > 0 }
     // Nothing was written: either the heartbeat was late, or the episode was refused.
     if fetch(mut s.db, EPISODE_OF_SERIES, [text(w.media_id), text(episode_id)])?.is_empty() { fail .UnknownEpisode }
+    false
 }
 
 /// Take a title off Continue Watching until this profile plays it again. What was watched, and how far, stays.
@@ -693,41 +751,96 @@ pub fn Store.list_letterboxd_entries(mut s: Store, profile_id: str) -> Vec<Lette
     [letterboxd_from(row)? for row in found.rows]
 }
 
-/// Titles on one profile's watchlist, by title.
+// Watchlists. A title is on one because somebody put it there in Keeno, or on Letterboxd.
+
+/// Put a title on a profile's watchlist, which puts it in the library too, or take it off. Off means also if
+/// Letterboxd has it there, until the next sync says so again. Fails `Constraint` if there is no such title to put
+/// there, or no such profile.
+pub fn Store.set_watchlist(mut s: Store, profile_id: str, media_id: str, in_watchlist: bool, now_ms: i64) needs { std.sys.Fs } fails { Error } {
+    s.transaction({ mut s =>
+        let id = current_id(mut s, media_id)?
+        if in_watchlist {
+            let _ = run(mut s.db, """
+                INSERT INTO watchlist (profile_id, media_id, added_at) VALUES (?1, ?2, ?3)
+                ON CONFLICT(profile_id, media_id) DO UPDATE SET added_at = excluded.added_at
+            """, [text(profile_id), text(id), .Int(now_ms)])?
+            s.set_media_saved(id, true)?
+            return
+        }
+        let _ = run(mut s.db, "DELETE FROM watchlist WHERE profile_id = ?1 AND media_id = ?2", [text(profile_id), text(id)])?
+        let _ = run(mut s.db, "UPDATE letterboxd_entries SET in_watchlist = 0 WHERE profile_id = ?1 AND media_id = ?2", [text(profile_id), text(id)])?
+    })?
+}
+
+/// Whether [[Store.list_watchlist]] has the title.
+pub fn Store.is_in_watchlist(mut s: Store, profile_id: str, media_id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let id = current_id(mut s, media_id)?
+    !fetch(mut s.db, "SELECT 1 FROM ($WISHES) WHERE profile_id = ?1 AND media_id = ?2 LIMIT 1", [text(profile_id), text(id)])?.is_empty()
+}
+
+/// Who wants to watch what, and since when. Of Letterboxd only the last sync is known, which stands in for that. A
+/// title that is on both lists is here twice.
+priv const WISHES: str = """
+    SELECT profile_id, media_id, added_at AS wished_at FROM watchlist
+    UNION ALL SELECT profile_id, media_id, synced_at AS wished_at FROM letterboxd_entries WHERE in_watchlist = 1
+"""
+
+/// Titles on one profile's watchlist, here or on Letterboxd, the latest first, and then by title.
 pub fn Store.list_watchlist(mut s: Store, profile_id: str) -> Vec<MediaItem> needs { std.sys.Fs } fails { Error } {
     let found = fetch(mut s.db, """
-        SELECT ${MEDIA_COLUMNS} FROM media_items
-        WHERE id IN (SELECT media_id FROM letterboxd_entries WHERE profile_id = ?1 AND in_watchlist = 1)
-        ORDER BY title, id
+        SELECT ${MEDIA_COLUMNS} FROM media_items JOIN (
+            SELECT media_id AS wish_id, max(wished_at) AS latest FROM ($WISHES) WHERE profile_id = ?1 GROUP BY media_id
+        ) ON wish_id = id
+        ORDER BY latest DESC, title, id
     """, [text(profile_id)])?
     [media_from(row)? for row in found.rows]
 }
 
-/// Titles on the watchlist of every solo profile linked into the Together profile `together_id`, by
-/// title. Empty with fewer than two such members, or for any other kind of profile.
+/// Titles on the watchlist of every solo profile linked into the Together profile `together_id`, in the order
+/// of [[Store.list_watchlist]]. Empty with fewer than two such members, or for any other kind of profile.
 pub fn Store.list_watchlist_overlap(mut s: Store, together_id: str) -> Vec<MediaItem> needs { std.sys.Fs } fails { Error } {
     let found = fetch(mut s.db, """
-        SELECT ${MEDIA_COLUMNS} FROM media_items
-        WHERE id IN (
-            SELECT e.media_id FROM profile_members AS m
+        SELECT ${MEDIA_COLUMNS} FROM media_items JOIN (
+            SELECT w.media_id AS wish_id, max(w.wished_at) AS latest FROM profile_members AS m
             JOIN profiles AS t ON t.id = m.together_profile_id
             JOIN profiles AS p ON p.id = m.member_profile_id
-            JOIN letterboxd_entries AS e ON e.profile_id = p.id
-            WHERE t.id = ?1 AND t.kind = 'together' AND p.kind = 'solo' AND e.in_watchlist = 1
-            GROUP BY e.media_id
-            HAVING count(*) >= 2 AND count(*) = (
+            JOIN ($WISHES) AS w ON w.profile_id = p.id
+            WHERE t.id = ?1 AND t.kind = 'together' AND p.kind = 'solo'
+            GROUP BY w.media_id
+            HAVING count(DISTINCT p.id) >= 2 AND count(DISTINCT p.id) = (
                 SELECT count(*) FROM profile_members AS m JOIN profiles AS p ON p.id = m.member_profile_id
                 WHERE m.together_profile_id = ?1 AND p.kind = 'solo'
             )
-        )
-        ORDER BY title, id
+        ) ON wish_id = id
+        ORDER BY latest DESC, title, id
     """, [text(together_id)])?
     [media_from(row)? for row in found.rows]
 }
 
 // Channels
 
+/// The shows and films of a channel are in the library from then on.
 pub fn Store.upsert_channel(mut s: Store, c: Channel) needs { std.sys.Fs } fails { Error } {
+    s.transaction({ mut s =>
+        put_channel(mut s, c)?
+        for id in shows_of(c) { s.set_media_saved(id, true)? }
+    })?
+}
+
+/// The ids in `shows_json`, a list of objects with a `series_id`, which a film has too.
+priv fn shows_of(c: Channel) -> Vec<str> {
+    let ids: Vec<str> = []
+    let doc = std.json.Doc.parse(c.shows_json) catch { std.json.Bad { .. } => return ids }
+    let shows = doc.root()
+    if !shows.is_array() { return ids }
+    let it = shows.elems()
+    while it.next(shows) is .Some(show) {
+        if show.get("series_id") is .Some(field) && field.as_str() is .Some(id) { ids.push(id) }
+    }
+    ids
+}
+
+priv fn put_channel(mut s: Store, c: Channel) needs { std.sys.Fs } fails { Error } {
     let _ = run(mut s.db, """
         INSERT INTO channels (id, profile_id, name, shows_json, season_filters_json, audio_preset, sleep_min, created_at)
         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)

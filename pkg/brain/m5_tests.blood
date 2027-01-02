@@ -440,23 +440,25 @@ test "two phones swipe over live sockets until both say yes, and everybody hears
 
 // ---------------------------------------------------------------- Watch Here
 
-/// Makes an H.264 and AAC film of `seconds` seconds.
-priv fn make_film(path: str, seconds: u64) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+/// Makes an H.264 and AAC film of `seconds` seconds, written the way `flags` say.
+priv fn make_film(path: str, seconds: u64, flags: Vec<str> = []) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let cmd = std.sys.command(FFMPEG)
     cmd.args = [
         "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10:duration=$seconds", "-f", "lavfi", "-i", "sine=frequency=440:duration=$seconds"
-        "-c:v", "libx264", "-preset", "ultrafast", "-g", "10", "-pix_fmt", "yuv420p", "-c:a", "aac", "-y", path.clone()
+        "-c:v", "libx264", "-preset", "ultrafast", "-g", "10", "-pix_fmt", "yuv420p", "-c:a", "aac"
     ]
+    cmd.args.append_cloned(flags)
+    cmd.args.append_cloned(["-y", path.clone()])
     let _ = std.sys.Process.run(cmd)?
 }
 
-/// A folder `films` that is on, with `clip`, and one that is off, with `hidden`.
-priv fn seed_films(dir: str, seconds: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { keeno.store.Error, std.sys.IoError, std.sys.Nonzero } {
+/// A folder `films` that is on, with `clip` in a file called `name`, and one that is off, with `hidden`.
+priv fn seed_films(dir: str, seconds: u64, name: str = "it's a clip.mkv", flags: Vec<str> = []) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { keeno.store.Error, std.sys.IoError, std.sys.Nonzero } {
     seed(dir)?
     let films = std.path.join(dir, "films")
     std.sys.Fs.make_dir_all(films)?
-    let clip = std.path.join(films, "it's a clip.mkv")
-    make_film(clip, seconds)?
+    let clip = std.path.join(films, name)
+    make_film(clip, seconds, flags)?
     let store = keeno.store.Store.open(keeno.store.db_path(dir))?
     defer keeno.store.Store.close(move store)
     for (id, path, enabled) in [("on", films.clone(), true), ("off", "/off", false)] {
@@ -706,48 +708,58 @@ priv fn watch_from_a_link(port: u16, dir: str) -> Vec<str> needs { std.sys.Clock
         let said = std.bytes.to_str(std.sys.Process.run(cmd)?.stdout)?
         begins.push(said.lines().get_cloned(0) ?? "nothing")
     }
+    // Anybody can see what a process was called with.
+    let search = std.sys.command("/usr/bin/pgrep")
+    search.args = ["-f", "127.0.0.1:$port/"]
+    let seen: Option<std.sys.Output> = try std.sys.Process.run(search)
+    if seen is .Some(_) { return ["a running process shows the address"] }
     let _ = ask(port, "DELETE", "/api/v1/hls/${session.session_id}", "")
     begins
 }
 
-test "a plain link without a cache badge plays anywhere in the film" {
-    provide { Bench } {
-        let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
-        defer std.r#test.TempDir.close_quiet(move temp)
-        seed_films(temp.path(), 600)?
-        // The daemon itself is the host the film comes from. The token only depends on the file and the daemon's key.
-        let path = ""
-        provide { keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
-            provide { Api(config_for(temp.path())) } {
-                provide { keeno.brain.server.ApiExchange } {
-                    let server = http.TestServer.new(keeno.brain.server.http_config())?
-                    path = quoted_after(post(server, "/api/v1/streams/resolve", "{\"media_id\":\"heat\"}").body_text()?, "\"play_path\":\"")
-                }
+/// Plays a film from a plain link to a file called `name`, written the way `flags` say.
+priv fn play_a_link(name: str, flags: Vec<str>) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { http.RouteConflict, keeno.store.Error, std.Malformed, std.sys.IoError, std.sys.Nonzero } {
+    let temp = std.r#test.TempDir.with_prefix("keeno-m5")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    seed_films(temp.path(), 600, name, flags)?
+    // The daemon itself is the host the film comes from. The token only depends on the file and the daemon's key.
+    let path = ""
+    provide { keeno.net.FakeHttps([]), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        provide { Api(config_for(temp.path())) } {
+            provide { keeno.brain.server.ApiExchange } {
+                let server = http.TestServer.new(keeno.brain.server.http_config())?
+                path = quoted_after(post(server, "/api/v1/streams/resolve", "{\"media_id\":\"heat\"}").body_text()?, "\"play_path\":\"")
             }
-        }
-        let signals = std.sys.Signals.open([])?
-        defer { signals.close() ?? () }
-        let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
-        let port = bound.port()
-        let dir = temp.path().clone()
-        let replies: Vec<keeno.net.Canned> = [page(HEAT_STREAMS, "{\"streams\":[{\"name\":\"1080p WEB-DL x264\",\"url\":\"http://127.0.0.1:$port$path\"}]}")]
-        provide { keeno.net.FakeHttps(replies), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
-            let begins: Vec<str> = scope {
-                let token = std.tasks.scope_token()
-                let client = fork {
-                    let result: Option<Vec<str>> = try watch_from_a_link(port, dir)
-                    std.tasks.CancelToken.cancel(token)
-                    result ?? ["a program failed"]
-                }
-                let _ = try (move bound).serve(config_for(temp.path()), signals)
-                match std.tasks.Task.join(move client) { .Ok(begins) => begins, .Err(_) => Vec.new() }
-            }
-            // A twentieth of a second later than in the film.
-            assert begins.len() == 3
-            for i in 0..3 { let sec = std.num.parse_f64(begins[i])?; let from = [20.0f64, 560.0, 0.0][i]; assert sec >= from && sec < from + 0.16 }
         }
     }
+    let signals = std.sys.Signals.open([])?
+    defer { signals.close() ?? () }
+    let bound = keeno.brain.server.bind(http.LOOPBACK, 0)?
+    let port = bound.port()
+    let dir = temp.path().clone()
+    let replies: Vec<keeno.net.Canned> = [page(HEAT_STREAMS, "{\"streams\":[{\"name\":\"1080p WEB-DL x264\",\"url\":\"http://127.0.0.1:$port$path\"}]}")]
+    provide { keeno.net.FakeHttps(replies), http.SseHub.MemoryWithKey(hub_key(), http.SseHubConfig {}) } {
+        let begins: Vec<str> = scope {
+            let token = std.tasks.scope_token()
+            let client = fork {
+                let result: Option<Vec<str>> = try watch_from_a_link(port, dir)
+                std.tasks.CancelToken.cancel(token)
+                result ?? ["a program failed"]
+            }
+            let _ = try (move bound).serve(config_for(temp.path()), signals)
+            match std.tasks.Task.join(move client) { .Ok(begins) => begins, .Err(_) => Vec.new() }
+        }
+        // A twentieth of a second later than in the film.
+        assert begins.len() == 3
+        for i in 0..3 { let sec = std.num.parse_f64(begins[i])?; let from = [20.0f64, 560.0, 0.0][i]; assert sec >= from && sec < from + 0.16 }
+    }
 }
+
+test "a plain link without a cache badge plays anywhere in the film" { provide { Bench } { play_a_link("it's a clip.mkv", [])? } }
+
+test "a plain link to an MP4 that says first what is in it plays anywhere in the film" { provide { Bench } { play_a_link("clip.mp4", ["-movflags", "+faststart"])? } }
+
+test "a plain link to an MP4 that says last what is in it plays anywhere in the film" { provide { Bench } { play_a_link("clip.mp4", [])? } }
 
 /// Starts a film with two voices, the first of them Russian. Returns which one plays for each request.
 priv fn choose_voices(dir: str, state: State) -> Vec<str> needs { Services } fails { http.RouteConflict, std.Malformed, std.json.Bad } {

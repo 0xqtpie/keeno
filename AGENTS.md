@@ -63,7 +63,7 @@ Every PR touching UI, color worlds, typography, or playback MUST include concret
 | **Lane A · Core & Store** | `keeno.core`, `keeno.store` | Pure domain models, stream ranker, anti-repeat shuffle, recs scorer, OKLCH color worlds, `bsqlite` WAL |
 | **Lane B · Brain & Sources** | `keeno.net`, `keeno.brain` | `NSURLSession` HTTPS effect, Stremio addons, TorBox, TMDb, Letterboxd, HTTP/SSE/WS, pre-warmer, SSD cache, `/remote` PWA |
 | **Lane C · Native Player** | `keeno.player` | `libmpv` C FFI + `keeno_mpv_layer.m` `CAMetalLayer` sublayer (`vo=gpu-next`, VideoToolbox, XDR EDR, `lavfi` DSP) |
-| **Lane D · Native Mac UI** | `keeno.mac` | Editorial Nocturne Metal UI (`pkg/ui`), true aspect-ratio frames, Per-Film Color Worlds, Mini-Player, frosted OSD |
+| **Lane D · Native Mac UI** | `keeno.mac` | Editorial Nocturne Metal UI (`pkg/ui`), uniform `16:9` frames, Per-Film Color Worlds, Mini-Player, frosted OSD |
 
 ---
 
@@ -94,7 +94,7 @@ Every PR touching UI, color worlds, typography, or playback MUST include concret
 
 1. **Editorial Nocturne only:** Swiss hairline grid (`02 HU`) + nocturnal dark-room cinema (`04 KEENO`). No generic rounded-card streaming templates, no bright white/cream glare slabs.
 2. **Per-Film Color World WCAG guarantee:** Derived `ground` stays dark-room safe (`OKLCH L 0.14–0.19`, `#0b0a0c`–`#19161b`); derived `ink_accent` passes WCAG AA (`>= 4.5:1`) against both `ground` and `surface`.
-3. **True aspect-ratio framing:** Hero frames conform to the film's real aspect ratio (`1.37:1`, `1.85:1`, `2.39:1`, etc.) with original-language title pairing when distinct.
+3. **Uniform `16:9` backdrop framing:** Home shelves, Hero, Dossier, and Channels all frame artwork at `16:9`, which is the shape of the real TMDb/Cinemeta backdrops, with original-language title pairing when distinct. A film's measured aspect ratio (`1.37:1`, `1.85:1`, `2.39:1`, etc.) appears only as a quiet technical spec on the Dossier and never shapes a frame.
 4. **SDR Chrome / XDR Film contrast:** UI chrome stays strictly in reference SDR; only video/film imagery unlocks Apple XDR EDR headroom.
 5. **Zero idle wakeups during playback:** Once player OSD fades out (2s), `pkg/ui`'s `CADisplayLink` pauses completely while `libmpv` paces video uninterrupted.
 6. **Felt speed target:** Speculative pre-warming and local artwork/SSD caching aim for `< 1s` from Play to first frame on cached TorBox/local sources.

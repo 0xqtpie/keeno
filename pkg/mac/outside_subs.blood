@@ -1,0 +1,156 @@
+/// Subtitles that no file brought along: the brain finds them, the list of tracks offers them, and the player reads
+/// them from the brain.
+namespace keeno.mac
+
+@derive(std.Eq, std.Show)
+pub struct OutsideTrack {
+    /// A code such as `en`.
+    pub lang: str
+    /// What their maker calls them.
+    pub label: str = ""
+    /// Who has them, such as `OpenSubs`.
+    pub source: str = ""
+    /// They also say what there is to hear.
+    pub sdh: bool = false
+    /// Where, from the brain's address on.
+    pub url: str
+}
+
+/// One that was loaded, and the number the player gave it.
+@derive(Copy, std.Eq, std.Show)
+struct LoadedLines { ix: u64, id: i64 }
+
+/// More than these nobody reads through.
+priv const MOST_OUTSIDE: u64 = 40
+priv const OUTSIDE_PATH: str = "/api/v1/subtitles/"
+
+/// Those that can be shown and asked for. An address that leads anywhere but to the brain's own subtitles is none.
+fn outside_tracks(from: Vec<OutsideTrack>) -> Vec<OutsideTrack> {
+    let out: Vec<OutsideTrack> = []
+    for x in from {
+        if out.len() >= MOST_OUTSIDE { break }
+        let name = (try std.text.strip_prefix(x.url, OUTSIDE_PATH)).ok() ?? continue
+        let plain = std.bytes.of_str(name).all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '_' || b == '.' || b == '%' || b == '~' })
+        if !plain || !name.ends_with(".vtt") || name.contains("..") || name.len() > 2_048 || tongue_code(x.lang).is_empty() || x.lang.len() > 16 { continue }
+        out.push(OutsideTrack { lang: x.lang.clone(), label: one_line(x.label), source: one_line(x.source), sdh: x.sdh, url: x.url.clone() })
+    }
+    out
+}
+
+/// `ENG SDH · OpenSubs`
+pub fn OutsideTrack.name(x: OutsideTrack) -> str {
+    dotted(["${keeno.core.models.language_label(tongue_code(x.lang))}${if x.sdh { " SDH" } else { "" }}", if x.source.is_empty() { "Online" } else { x.source.clone() }])
+}
+
+/// What the track is called once it is one of the player's, so that the next episode finds its like.
+priv fn OutsideTrack.title(x: OutsideTrack) -> str { dotted([if x.sdh { "SDH" } else { "" }, if x.source.is_empty() { "Online" } else { x.source.clone() }]) }
+
+/// The one that is most like what was chosen before. Nobody has those that are only for some of what is said.
+fn TrackChoice.outside_in(c: TrackChoice, tracks: Vec<OutsideTrack>) -> Option<u64> {
+    if c.pref.sub_off || c.pref.sub_forced || c.pref.sub_lang.is_empty() { return .None }
+    let other: Option<u64> = .None
+    for i in 0..tracks.len() {
+        if !same_tongue(tracks[i].lang, c.pref.sub_lang) { continue }
+        if tracks[i].sdh == c.pref.sub_sdh { return .Some(i) }
+        if other.is_none() { other = .Some(i) }
+    }
+    other
+}
+
+/// The ones that aren't loaded, by their place among `outside`.
+fn Screen.outside_left(s: Screen) -> Vec<u64> { [i for i in 0..s.outside.len() if !s.outside_loaded.any({ l => l.ix == i })] }
+
+/// Somebody picked one of them.
+fn Screen.pick_outside(mut s: Screen, ix: u64) -> () needs { keeno.player.Mpv } {
+    let .Some(x) = s.outside.get_cloned(ix) else { return }
+    s.choice.pref.sub_off = false
+    s.choice.pref.sub_lang = tongue_code(x.lang)
+    s.choice.pref.sub_sdh = x.sdh
+    s.choice.pref.sub_forced = false
+    s.choice.sub_title = x.title()
+    s.chose = true
+    s.want_outside(ix)
+}
+
+/// Has the app load it, or turns to it if that was done before.
+fn Screen.want_outside(mut s: Screen, ix: u64) -> () needs { keeno.player.Mpv } {
+    s.lines_due = false
+    s.sub_visible = true
+    if s.outside_loaded.find({ l => l.ix == ix }) is .Some(l) { s.show_lines(l.id); return }
+    s.outside_asked = .Some(ix)
+    s.wants_outside = .Some(ix)
+}
+
+/// The one that somebody picked and that isn't there yet.
+fn Screen.outside_coming(s: Screen) -> Option<u64> { if s.outside_asked.is_some() { s.outside_asked } else { s.outside_due } }
+
+/// Hands the track at `ix` to the player, from `url`.
+fn Screen.load_outside(mut s: Screen, ix: u64, url: str) -> () needs { keeno.player.Mpv } {
+    let .Some(p) = s.player else { return }
+    s.outside_due = .Some(ix)
+    let r = try p.add_external_subtitle(url)
+    if r is .Err(e) { s.outside_due = .None; s.problem = e.message(); return }
+    let _ = try p.set_sub_visibility(true)
+}
+
+/// Finds the one that was loaded among the player's tracks, those before being `had`, and gives each the name it has in
+/// the list: the player only knows an address, which nobody should have to read.
+fn Screen.name_outside(mut s: Screen, had: Vec<i64>) {
+    for i in 0..s.tracks.len() {
+        let t = s.tracks[i].clone()
+        if !(t.kind is .Subtitle) || !t.external { continue }
+        if s.outside_due is .Some(ix) && !had.contains(t.id) && !s.outside_loaded.any({ l => l.id == t.id }) {
+            s.outside_loaded.push(LoadedLines { ix, id: t.id })
+            s.outside_due = .None
+        }
+        let .Some(l) = s.outside_loaded.find({ l => l.id == t.id }) else { continue }
+        let .Some(x) = s.outside.get_cloned(l.ix) else { continue }
+        s.tracks[i] = keeno.player.Track { lang: .Some(x.lang.clone()), title: .Some(x.title()), ..t }
+    }
+}
+
+/// The name of the player's own track at `ix` of its kind in the list: one from outside goes by its short name.
+fn Screen.track_name(s: Screen, t: keeno.player.Track, ix: u64) -> str {
+    if t.kind is .Subtitle && s.outside_loaded.find({ l => l.id == t.id }) is .Some(l) && s.outside.get_cloned(l.ix) is .Some(x) { return x.name() }
+    track_label(t, ix)
+}
+
+/// The file was opened anew, and brings only its own.
+fn Screen.lose_outside(mut s: Screen) {
+    if s.outside_loaded.is_empty() && s.outside_due.is_none() { return }
+    s.outside_loaded = []
+    s.outside_due = .None
+    s.lines_due = s.choice.has_lines() && !s.choice.pref.sub_off
+}
+
+/// What the brain found for the film that plays.
+fn App.heard_outside(mut a: App, lines: Vec<OutsideTrack>, gen: u64) -> () needs { keeno.player.Mpv } {
+    if !(a.playing is .Some(on) && on.gen == gen) { return }
+    let .Some(f) = a.film.clone() else { return }
+    let film = f.clone()
+    // Those that are loaded are known by their place in the first list.
+    if !film.outside.is_empty() { return }
+    film.outside = lines.clone()
+    film.find_tracks()
+    a.film = .Some(film)
+}
+
+/// Has the brain get what the film's screen asks for.
+fn App.load_outside(mut a: App, ix: u64) {
+    let .Some(on) = a.playing.clone() else { return }
+    if a.film is .Some(f) && f.outside.get_cloned(ix) is .Some(x) { a.state.outbox.push(.Aside { ask: .ReadyLines { url: x.url.clone(), ix, gen: on.gen } }) }
+}
+
+/// The brain has the file: the player takes it from there, with this Mac's key if it has one. Somebody may have picked
+/// something else in the meantime.
+fn App.lines_ready(mut a: App, ix: u64, good: bool, gen: u64) -> () needs { keeno.player.Mpv } {
+    if !(a.playing is .Some(on) && on.gen == gen) { return }
+    let .Some(f) = a.film.clone() else { return }
+    if f.outside_asked != .Some(ix) { return }
+    let .Some(x) = f.outside.get_cloned(ix) else { return }
+    let film = f.clone()
+    film.outside_asked = .None
+    if !good { film.say("THESE SUBTITLES DIDN’T LOAD"); film.stir(); a.film = .Some(film); return }
+    film.load_outside(ix, with_key("${a.state.brain_url}${x.url}", a.state.brain_url, a.state.key))
+    a.film = .Some(film)
+}

@@ -1,0 +1,213 @@
+/// The Library as it is paged, sorted and thinned out, the watchlist, and the title that Home shows while somebody
+/// goes along its shelves.
+namespace keeno.mac
+
+/// The order of the Library's rows. `Title` is the brain's own, which is also how it sends its pages.
+@derive(Copy, std.Eq, std.Show)
+pub enum LibrarySort { Title, Year, Length }
+
+pub fn LibrarySort.label(o: LibrarySort) -> str { match o { .Title => "TITLE", .Year => "NEWEST", .Length => "SHORTEST" } }
+
+/// What can be chosen: live channels only for a household that has any, or has a playlist.
+fn AppState.library_filters(s: AppState) -> Vec<LibraryFilter> {
+    let all: Vec<LibraryFilter> = [.All, .Watchlist, .Overlap, .LocalSsd, .TorBox]
+    if s.has_live() { all.push(.Live) }
+    all
+}
+
+priv fn AppState.has_live(s: AppState) -> bool {
+    if s.sources.settings is .Some(have) && have.iptv { return true }
+    s.sources.items.any({ x => x.kind == "m3u" && x.enabled }) || s.count(.Live) > 0
+}
+
+/// The Library under the chosen filter and in the chosen order, as far as it is here.
+fn AppState.sorted(s: AppState) -> Vec<FilmCard> {
+    let all = s.filtered(s.filter)
+    match s.sort {
+        .Title => {}
+        // What doesn't say comes last either way.
+        .Year => all.sort_by { a, b => b.year.cmp(a.year) }
+        .Length => all.sort_by { a, b => length_key(a).cmp(length_key(b)) }
+    }
+    all
+}
+
+priv fn length_key(f: FilmCard) -> u32 { if f.runtime_min == 0 { 1_000_000 } else { f.runtime_min } }
+
+/// How many titles `filter` has, as its chip says: with a `+` while the brain has more to send.
+fn AppState.count_label(s: AppState, filter: LibraryFilter) -> str {
+    let h = s.home()
+    let n = s.count(filter)
+    if !h.index_more { "$n" } else if filter is .All && h.index_total >= n { "${h.index_total}" } else { "$n+" }
+}
+
+/// Asks for the next page if the rows on screen need it: in the brain's order those that come next, and in any other
+/// order, or for a filter that lets few titles through, all there are.
+fn AppState.fill_library(mut s: AppState) {
+    let h = s.home()
+    if !h.index_more || h.paging || !(s.brain is .Online) || (s.sort is .Title && s.count(s.filter) > s.rows) { return }
+    let next = h.index_next
+    s.homes[s.profile.index()].paging = true
+    s.ask(.Library { profile_id: s.who(), offset: next })
+}
+
+/// Whether the Library is scrolled to less than a screen from its last row, with more titles to follow.
+fn AppState.near_last_row(s: AppState) -> bool {
+    let h = s.home()
+    let follow = s.count(s.filter) > s.rows || h.index_more && !h.paging
+    s.tab is .Library && follow && s.rows_scroll + 2.0 * s.window_h > std.num.min(s.rows, s.count(s.filter)).to_f32() * LIBRARY_ROW
+}
+
+/// Shows more rows.
+fn AppState.more_rows(mut s: AppState) {
+    if s.count(s.filter) > s.rows { s.rows += LIBRARY_PAGE }
+    s.fill_library()
+}
+
+fn AppState.heard_library(mut s: AppState, profile_id: str, films: Vec<FilmCard>, offset: u64, total: u64, more: bool, next: u64) {
+    for i in 0..s.people.len() {
+        if s.people[i].id != profile_id { continue }
+        let h = s.homes[i].clone()
+        if offset > 0 {
+            // A page of a list that was begun anew since.
+            if !h.paging || offset != h.index_next { continue }
+            let all: Vec<FilmCard> = h.indexed.clone() ?? []
+            let have: Set<str> = []
+            for f in all { let _ = have.insert(f.id.clone()) }
+            for f in films { if have.insert(f.id.clone()) { all.push(f.clone()) } }
+            h.indexed = .Some(all)
+        } else { h.indexed = .Some(films.clone()) }
+        h.index_total = total
+        h.index_more = more
+        h.index_next = next
+        h.paging = false
+        h.relist()
+        for id in s.on_disk { h.mark_local(id, true) }
+        s.homes[i] = h
+    }
+    if s.tab is .Library { s.fill_library() }
+}
+
+// ---------------------------------------------------------------- the watchlist
+
+/// Puts the open title on the watchlist of whoever is chosen, or takes it off. It shows at once.
+fn AppState.toggle_wish(mut s: AppState, mut c: ui.Cmds<AppMsg>) {
+    let .Some(d) = s.dossier.clone() else { return }
+    if !s.can_mark() { s.tell("The watchlist needs keeno-brain, which can’t be reached.", mut c); return }
+    let (on, profile_id, media_id) = (!d.film.wished, s.who(), d.film.id.clone())
+    s.wish_gen += 1
+    // What the brain still has, if the last press hasn't been answered either.
+    let was = d.film.wished
+    for w in s.wishes { if w.profile_id == profile_id && w.media_id == media_id { was = w.was } }
+    s.wishes = [w.clone() for w in s.wishes if !(w.profile_id == profile_id && w.media_id == media_id)]
+    s.wishes.push(PendingWish { profile_id: profile_id.clone(), media_id: media_id.clone(), gen: s.wish_gen, was })
+    s.wish_for(profile_id, media_id, on)
+    s.ask(.Wish { profile_id, media_id, on, gen: s.wish_gen })
+}
+
+/// A change to somebody's watchlist that the brain has yet to answer. `was` is how it was before.
+pub struct PendingWish { profile_id: str, media_id: str, gen: u64, was: bool }
+
+/// The brain's own word on it. It may differ from what was pressed: what one of two took off Together's list stays there
+/// for as long as the other wants it. An answer that a newer press has overtaken says nothing.
+fn AppState.heard_wish(mut s: AppState, profile_id: str, media_id: str, gen: u64, in_watchlist: bool) {
+    if !s.wishes.any({ w => w.gen == gen && w.profile_id == profile_id && w.media_id == media_id }) { return }
+    s.wishes = [w.clone() for w in s.wishes if w.gen != gen]
+    s.wish_for(profile_id, media_id, in_watchlist)
+    s.ask(.Home { profile_id: profile_id.clone() })
+    s.ask(.Library { profile_id: profile_id.clone() })
+}
+
+/// The brain wouldn't have it.
+fn AppState.take_back_wish(mut s: AppState, gen: u64) {
+    let .Some(w) = s.wishes.find({ w => w.gen == gen }) else { return }
+    s.wishes = [x.clone() for x in s.wishes if x.gen != gen]
+    s.wish_for(w.profile_id, w.media_id, w.was)
+}
+
+/// Notes on every card of a title whether it is on the watchlist of `profile_id`. What is open shows only that of whoever is
+/// chosen now.
+fn AppState.wish_for(mut s: AppState, profile_id: str, id: str, on: bool) {
+    let who = s.profile
+    if s.who() != profile_id {
+        let at = s.people.find_index({ p => !p.id.is_empty() && p.id == profile_id }) ?? return
+        who = if at == 0 { .You } else if at == 1 { .Partner } else { .Together }
+    }
+    let note: fn(mut FilmCard, bool, ProfileTab) -> () = { mut f, on, who =>
+        f.wished = on
+        // What Letterboxd said before, for the one whose list it is.
+        if !on { if who is .You { f.on_yours = false }; if who is .Partner { f.on_theirs = false } }
+    }
+    let h = s.homes[who.index()].clone()
+    for i in 0..h.library.len() { if h.library[i].id == id { note(mut h.library[i], on, who) } }
+    for i in 0..h.mentioned.len() { if h.mentioned[i].id == id { note(mut h.mentioned[i], on, who) } }
+    for i in 0..h.heroes.len() { if h.heroes[i].id == id { note(mut h.heroes[i], on, who) } }
+    if h.indexed.clone() is .Some(all) {
+        let films = all.clone()
+        for i in 0..films.len() { if films[i].id == id { note(mut films[i], on, who) } }
+        h.indexed = .Some(films)
+    }
+    for i in 0..h.shelves.len() {
+        for j in 0..h.shelves[i].items.len() { if h.shelves[i].items[j].id == id { note(mut h.shelves[i].items[j], on, who) } }
+        if h.shelves[i].kind is .Watchlist && !on { h.shelves[i].items = [f.clone() for f in h.shelves[i].items if f.id != id] }
+    }
+    s.homes[who.index()] = h
+    if who != s.profile { return }
+    for i in 0..s.discover.items.len() { if s.discover.items[i].id == id { s.discover.items[i].wished = on } }
+    if s.dossier.clone() is .Some(d) && d.film.id == id { s.dossier = .Some(DossierState { wish: .Some(on), film: FilmCard { wished: on, ..d.film.clone() }, ..d.clone() }) }
+}
+
+/// `REMOVE` in the Library, once it was confirmed.
+priv fn without(all: Vec<FilmCard>, id: str) -> Vec<FilmCard> { [x.clone() for x in all if x.id != id] }
+
+fn AppState.forget_title(mut s: AppState, id: str, mut c: ui.Cmds<AppMsg>) {
+    s.forgetting = ""
+    let .Some(f) = s.find(id) else { return }
+    if !s.can_mark() { s.tell("The library needs keeno-brain, which can’t be reached.", mut c); return }
+    for i in 0..s.homes.len() {
+        let h = s.homes[i].clone()
+        h.library = without(h.library, id)
+        h.mentioned = without(h.mentioned, id)
+        h.heroes = without(h.heroes, id)
+        if h.indexed.clone() is .Some(all) { h.indexed = .Some(without(all, id)) }
+        for j in 0..h.shelves.len() { h.shelves[j].items = without(h.shelves[j].items, id) }
+        if h.index_total > 0 { h.index_total -= 1 }
+        s.homes[i] = h
+    }
+    if s.dossier.clone() is .Some(d) && d.film.id == id { s.dossier = .Some(DossierState { film: FilmCard { saved: false, ..d.film.clone() }, ..d.clone() }) }
+    if s.spot is .Some(at) && s.tab is .Library && at.col >= s.listed().len() { s.spot = .None }
+    s.ask(.Forget { media_id: id.clone() })
+    s.tell("${f.title} is out of the library.", mut c)
+}
+
+// ---------------------------------------------------------------- a shelf that dims the room
+
+/// How long the pointer has to rest on a title before the room takes its light.
+const CARD_REST_MS: i64 = 600
+
+/// A title on a shelf of the chosen profile's Home.
+fn AppState.on_shelf(s: AppState, id: str) -> Option<FilmCard> {
+    for shelf in s.home().shelves { for f in shelf.items { if f.id == id { return .Some(f.clone()) } } }
+    .None
+}
+
+/// Has Home show the title that the arrow keys are at, in its hero and in the colour of the room. It stays there on the
+/// way up to the hero's own buttons, which are for that title then. Anywhere else there is nothing to show.
+fn AppState.follow_spot(mut s: AppState) {
+    if !(s.tab is .Home) { s.peeked = .None; return }
+    if s.spot is .Some(at) && at.row > 0 {
+        let .Some(shelf) = s.home().shelves.get_view(at.row - 1) else { return }
+        // A channel is no film.
+        if shelf.kind is .Comfort { return }
+        if shelf.items.get_cloned(at.col) is .Some(f) { s.peeked = .Some(f) }
+        return
+    }
+    // What is known of it may have changed since, and it may be gone.
+    if s.peeked is .Some(p) { s.peeked = s.on_shelf(p.id) }
+}
+
+fn AppState.rest_on_card(mut s: AppState, id: str, gen: u64) {
+    if gen != s.peek_gen || !(s.tab is .Home) || s.dossier.is_some() || s.is_covered() { return }
+    s.spot = .None
+    s.peeked = s.on_shelf(id)
+}

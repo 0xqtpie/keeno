@@ -1,0 +1,266 @@
+namespace keeno.net.subtitles
+
+const FILM_URL: str = "https://opensubtitles-v3.strem.io/subtitles/movie/tt0113277.json"
+
+// Shaped like a real answer.
+const HEAT: str = """
+{"subtitles":[
+ {"id":"3625335","url":"https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/1952263524","SubEncoding":"ASCII","lang":"eng","m":"i","g":"1","subtitleFileName":"Heat.1995.BluRay.1080p.DTS.x264.dxva-EuReKA.ENG.srt","fpsMilli":23976,"season":0},
+ {"id":"4217328","url":"https://subs5.strem.io/file/1952903039","lang":"eng","subtitleFileName":"Heat.1995.1080p.MULTi.BluRay.x264-NOWiNHD.Hi.srt"},
+ {"id":"1","url":"http://subs5.strem.io/file/1","lang":"eng"},
+ {"id":"2","url":"file:///etc/passwd","lang":"eng"},
+ {"id":"3","lang":"eng"}, null, 7, [],
+ {"id":4,"url":"https://subs5.strem.io/file/4","lang":"pob"},
+ {"id":"5","url":"https://subs5.strem.io/file/5"}
+],"cacheMaxAge":1}
+"""
+
+priv fn reply(url: str, status: u16, body: str) -> keeno.net.Canned {
+    keeno.net.Canned { url: url.clone(), response: keeno.net.Response { status, body: std.bytes.of_str(body) } }
+}
+
+priv fn a_track(id: str, lang: str, sdh: bool) -> SubtitleTrack {
+    SubtitleTrack { id: id.clone(), lang: lang.clone(), label: "", source: "OpenSubtitles", url: "https://subs.test/$id", sdh }
+}
+
+priv fn film_tracks(body: str) -> Result<Vec<SubtitleTrack>, Error> {
+    provide { keeno.net.FakeHttps([reply(FILM_URL, 200, body)]) } { try fetch_addon_subtitles(OPENSUBTITLES_V3, "OpenSubtitles", .Movie, "tt0113277", .None, .None) }
+}
+
+test "an addon's subtitles are read, and only those at https addresses" {
+    let tracks = film_tracks(HEAT)?
+    assert tracks.len() == 4
+    assert tracks[0] == SubtitleTrack {
+        id: "3625335", lang: "en", label: "English", source: "OpenSubtitles", sdh: false
+        url: "https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/1952263524"
+    }
+    assert tracks[1].sdh && tracks[1].label == "English (SDH)"
+    assert tracks[2].lang == "pt" && tracks[2].label == "Portuguese (Brazil)" && tracks[2].id == ""
+    assert tracks[3].lang == "und" && tracks[3].label == "Unknown"
+    assert std.json.decode<Vec<SubtitleTrack>>(std.json.encode(tracks))? == tracks
+}
+
+test "answers that aren't a list of subtitles are refused, and an empty one is none" {
+    for body in ["", "null", "[]", "{}", "{\"subtitles\":{}}", "{\"subtitles\":[{\"id\":\"1\"", "<html>502</html>"] { assert film_tracks(body) is .Err(.BadResponse) }
+    assert film_tracks("{\"subtitles\":[]}")?.is_empty()
+    // Cut anywhere, it is refused whole.
+    let whole = HEAT.trim()
+    for end in 0..whole.len() { if whole.is_char_boundary(end) { assert film_tracks(whole[..end].clone()) is .Err(.BadResponse) } }
+}
+
+test "a hostile addon can't send more tracks than anybody would read" {
+    let entries = std.text.join(["{\"id\":\"$i\",\"url\":\"https://a.test/$i\",\"lang\":\"eng\"}" for i in 0..MAX_TRACKS + 50], ",")
+    assert film_tracks("{\"subtitles\":[$entries]}")?.len() == MAX_TRACKS
+}
+
+test "the address says what is asked for, however the addon's own was pasted" {
+    for base in ["https://a.test/x", "https://a.test/x/", " https://a.test/x/manifest.json "] {
+        assert list_url(base, .Movie, "tt1", .None, .None)? == "https://a.test/x/subtitles/movie/tt1.json"
+        assert list_url(base, .Series, "tt1", .Some(2), .Some(13))? == "https://a.test/x/subtitles/series/tt1:2:13.json"
+    }
+    assert list_url("https://a.test/manifest.json?key=1", .Movie, "tt1", .None, .None)? == "https://a.test/subtitles/movie/tt1.json?key=1"
+    for base in ["http://a.test", "stremio://a.test", "file:///etc", "https://", "https:///", "https://?x", "", "a.test"] { assert (try list_url(base, .Movie, "tt1", .None, .None)) is .Err(.BadUrl) }
+    for id in ["", "tt", "949", "../tt1", "tt1/x", "tt1?x"] { assert (try list_url("https://a.test", .Movie, id, .None, .None)) is .Err(.BadId) }
+    assert (try list_url("https://a.test", .Series, "tt1", .Some(1), .None)) is .Err(.MissingEpisode) && (try list_url("https://a.test", .Series, "tt1", .None, .Some(1))) is .Err(.MissingEpisode)
+}
+
+priv fn ask() -> Vec<SubtitleTrack> needs { keeno.net.HttpsClient } fails { Error } { fetch_addon_subtitles(OPENSUBTITLES_V3, "x", .Movie, "tt0113277", .None, .None)? }
+
+test "every outage has its own error" {
+    let cases: Vec<(keeno.net.HttpsError, Error)> = [(.Unreachable, .Unreachable), (.TimedOut, .TimedOut), (.InvalidUrl, .BadUrl), (.InvalidHeader, .BadUrl), (.BodyTooLarge, .TooLarge)]
+    for (given, wanted) in cases { provide { keeno.net.FakeHttpsError(given) } { assert (try ask()) == .Err(wanted) } }
+    provide { keeno.net.FakeHttps([reply(FILM_URL, 302, "")]) } { assert (try ask()) == .Err(Error.Status { code: 302 }) }
+}
+
+test "languages go by many names" {
+    let cases = [
+        ("eng", "en", "English"), ("en", "en", "English"), ("EN-us", "en", "English"), ("English", "en", "English"), ("spa", "es", "Spanish"), ("es", "es", "Spanish")
+        ("fre", "fr", "French"), ("fra", "fr", "French"), ("fr", "fr", "French"), ("jpn", "ja", "Japanese"), ("ja", "ja", "Japanese"), ("ron", "ro", "Romanian"), ("zht", "zh", "Chinese")
+        ("pt-BR", "pt", "Portuguese (Brazil)"), ("pob", "pt", "Portuguese (Brazil)"), ("por", "pt", "Portuguese"), ("xyz", "xyz", "XYZ"), ("", "und", "Unknown"), ("???", "und", "Unknown"), ("日本語", "und", "Unknown")
+    ]
+    for (told, code, name) in cases { assert language_of(told) == (code.clone(), name.clone()) }
+}
+
+test "subtitles for the hard of hearing say so, and nothing else passes for them" {
+    for text in ["Heat.1995.SDH.srt", "English [SDH]", "eng-sdh", "English (Hearing Impaired)", "Heat.1995.HI.srt", "Heat.1995.en.hi.srt", "Heat.1995.hi.eng.srt", "en_cc", "Heat.1995.CC.srt"] { assert says_sdh(text, "en") }
+    for text in ["", "eng", "hi", "Hi.Mom.1970.srt", "Seven.Samurai.1954.CC.1080p.srt", "High.Noon.srt", "Heat.1995.srt"] { assert !says_sdh(text, "en") }
+    // Hindi.
+    assert !says_sdh("Heat.1995.hi.srt", "hi") && !says_sdh("hi", "hi") && says_sdh("Heat.1995.hi.sdh.srt", "hi")
+}
+
+/// The ids of a few tracks as they are ranked.
+priv fn order(lang: str, sdh: bool) -> Vec<str> {
+    let tracks: Vec<SubtitleTrack> = [a_track("1", "fr", false), a_track("2", "en", true), a_track("3", "ja", false), a_track("4", "en", false), a_track("5", "es", true), a_track("6", "es", false), a_track("7", "en", false)]
+    rank_subtitles(tracks, lang, sdh).map({ t => t.id.clone() })
+}
+
+test "the preferred language comes first, then English, then the others" {
+    assert order("es", false) == ["6", "5", "4", "7", "2", "1", "3"]
+    assert order("spa", true) == ["5", "6", "2", "4", "7", "1", "3"]
+    assert order("en", false) == ["4", "7", "2", "6", "5", "1", "3"]
+    assert order("", false) == ["4", "7", "2", "6", "5", "1", "3"]
+    assert rank_subtitles([], "en").is_empty()
+}
+
+test "a file is listed once" {
+    let same_url = SubtitleTrack { url: "https://subs.test/1", ..a_track("other", "en", false) }
+    let same_id = SubtitleTrack { url: "https://mirror.test/1", ..a_track("1", "en", false) }
+    let elsewhere = SubtitleTrack { source: "Another", ..same_id.clone() }
+    let nameless = SubtitleTrack { url: "https://subs.test/a", ..a_track("", "en", false) }
+    let nameless_too = SubtitleTrack { url: "https://subs.test/b", ..a_track("", "en", false) }
+    let ranked = rank_subtitles([a_track("1", "en", false), same_url, same_id, elsewhere.clone(), nameless.clone(), nameless_too.clone()], "en")
+    assert ranked == [a_track("1", "en", false), elsewhere, nameless, nameless_too]
+}
+
+test "SRT becomes WebVTT" {
+    let srt = "\u{feff}1\r\n00:01:02,345 --> 00:01:05,678\r\nFirst line\r\n<i>Second</i> line\r\n\r\n2\r\n01:00:00,000 --> 01:00:01,5  X1:10 Y1:20\r\n{\\an8}Up here\r\n\r\n"
+    assert srt_to_vtt(srt) == "WEBVTT\n\n00:01:02.345 --> 00:01:05.678\nFirst line\n<i>Second</i> line\n\n01:00:00.000 --> 01:00:01.500\nUp here\n"
+}
+
+test "careless SRT files still make sense" {
+    // No blank line between cues, one within a cue, old Mac line ends, and times without hours or thousandths.
+    assert srt_to_vtt("1\n00:00:01,000 --> 00:00:02,000\nOne\n2\n00:00:03,000 --> 00:00:04,000\nTwo\n\nstill two\n\n42\n\n3\n00:00:05,000 --> 00:00:06,000\nThree") ==
+        "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nOne\n\n00:00:03.000 --> 00:00:04.000\nTwo\nstill two\n42\n\n00:00:05.000 --> 00:00:06.000\nThree\n"
+    assert srt_to_vtt("1\r01:02.3 --> 0:01:04\rHi\r") == "WEBVTT\n\n00:01:02.300 --> 00:01:04.000\nHi\n"
+    // An arrow in the text, a cue without any, one that ends before it starts, and times that are none.
+    assert srt_to_vtt("1\n00:00:01,000 --> 00:00:02,000\nA --> B\n\n2\n00:00:03,000 --> 00:00:04,000\n\n3\n00:00:09,000 --> 00:00:08,000\nNever\n") == "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nA --&gt; B\n"
+    for text in ["", "\u{feff}", "nothing", "-->", "1\n--> 00:00:01,000\nx", "1\n99999999999999999999:00:00,000 --> 99999999999999999999:00:01,000\nx", "1\n00:00:aa,000 --> 00:00:02,000\nx", "1\n00:00:01, --> 00:00:02,000\nx", "1\n٠٠:٠٠ --> ٠٠:٠١\nx"] {
+        assert srt_to_vtt(text) == "WEBVTT\n"
+    }
+}
+
+test "cues move with the player's clock, and those that are over are left out" {
+    let srt = "1\n00:00:01,000 --> 00:00:10,000\nOver\n\n2\n00:00:08,000 --> 00:00:12,500\nUnder way\n\n3\n01:00:10,250 --> 01:00:12,000\nLater\n"
+    assert srt_to_vtt(srt, 10.0) == "WEBVTT\n\n00:00:00.000 --> 00:00:02.500\nUnder way\n\n01:00:00.250 --> 01:00:02.000\nLater\n"
+    assert srt_to_vtt(srt, 10.0004) == srt_to_vtt(srt, 10.0) && srt_to_vtt(srt, 0.001).contains("00:00:00.999 --> 00:00:09.999")
+    for offset in [0.0f64, -5.0, std.f64.NAN] { assert srt_to_vtt(srt, offset) == srt_to_vtt(srt) }
+    for offset in [std.f64.INFINITY, 1.0e300] { assert srt_to_vtt(srt, offset) == "WEBVTT\n" }
+}
+
+test "WebVTT stays as it is, and only its times move" {
+    let vtt = "WEBVTT - Heat\nKind: captions\n\nSTYLE\n::cue { color: white }\n\nNOTE a --remark\n\nintro\n00:01.000 --> 00:02.000 align:start\nOver\n\n00:00:04.000 --> 00:00:06.000 line:0 position:20%\nHere\nand here\n"
+    assert srt_to_vtt("\u{feff}${vtt.replace("\n", "\r\n")}") == vtt && srt_to_vtt("WEBVTT") == "WEBVTT"
+    assert srt_to_vtt(vtt, 3.0) == "WEBVTT - Heat\nKind: captions\n\nSTYLE\n::cue { color: white }\n\nNOTE a --remark\n\n00:00:01.000 --> 00:00:03.000 line:0 position:20%\nHere\nand here\n"
+    assert srt_to_vtt("WEBVTT\n\nlast\n00:09.000 --> 00:10.000\nEnd", 1.0) == "WEBVTT\n\nlast\n00:00:08.000 --> 00:00:09.000\nEnd\n"
+}
+
+const ASS: str = """
+[Script Info]
+Title: Heat
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize
+Style: Default,Arial,20
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:10.50,0:00:12.25,Default,,0,0,0,,{\\an8\\i1}Up, here{\\i0}\\Nand <there> & on
+Dialogue: 1,0:00:01.05,0:00:11.00,Sign,,0,0,0,,A --> B\\hC
+Comment: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,not said
+Dialogue: 0,1:02:03.99,1:02:05.00,Default,,0,0,0,,{\\p1}m 0 0 l 100 0{\\p0}{\\pos(3,4)}Later
+Dialogue: 0,1:02:03.99,1:02:05.00,Shadow,,0,0,0,,Later
+Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,{\\p2}m 0 0 l 100 0
+Dialogue: 0,never,0:00:05.00,Default,,0,0,0,,x
+Dialogue: 0,0:00:04.00
+"""
+
+test "ASS becomes WebVTT, by the time and without its looks" {
+    assert to_vtt(ASS) ==
+        "WEBVTT\n\n00:00:01.050 --> 00:00:11.000\nA --&gt; B C\n\n00:00:10.500 --> 00:00:12.250\nUp, here\nand &lt;there&gt; &amp; on\n\n01:02:03.990 --> 01:02:05.000\nLater\n"
+    assert to_vtt("\u{feff}${ASS.replace("\n", "\r\n")}") == to_vtt(ASS)
+    // The same clock as any other file, and two lines at once stay two.
+    assert to_vtt(ASS, 10.75) == "WEBVTT\n\n00:00:00.000 --> 00:00:00.250\nA --&gt; B C\n\n00:00:00.000 --> 00:00:01.500\nUp, here\nand &lt;there&gt; &amp; on\n\n01:01:53.240 --> 01:01:54.250\nLater\n"
+    assert srt_to_vtt(to_vtt(ASS), 10.75) == to_vtt(ASS, 10.75)
+}
+
+test "a file's own columns count, and SSA's are where they always were" {
+    assert to_vtt("[Events]\nFormat: End, Start, Text\nDialogue: 0:00:02.00,0:00:01.00,One, two\\nthree") == "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nOne, two\nthree\n"
+    for format in ["", "Format: Layer, Start, Text\n"] {
+        assert to_vtt("[Events]\n${format}Dialogue: Marked=0,0:00:01.00,0:00:02.00,Default,,0000,0000,0000,,Hi") == "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n"
+    }
+    // Without any section, and words that only look like one.
+    assert to_vtt("Dialogue: 0,0:00:01.00,0:00:02.00,,,,,,,Hi {there") == "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi {there\n"
+    assert to_vtt("1\n00:00:01,000 --> 00:00:02,000\nDialogue: all of it\n") == "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nDialogue: all of it\n"
+    for cut in 0..ASS.len() { if ASS.is_char_boundary(cut) { assert to_vtt(ASS[..cut].clone()).starts_with("WEBVTT\n") } }
+}
+
+test "a file comes only from a public host that has subtitles, or from the addon's own" {
+    let addon = "https://My.addon.example/s3cret/manifest.json"
+    for url in [
+        "https://subs5.strem.io/file/1", "https://strem.io/x", "https://dl.opensubtitles.org/en/download/1", "https://www.opensubtitles.com/x?y=1", "https://DL.OpenSubtitles.org/x", "https://subs5.strem.io:443/x"
+        "https://my.addon.example/1.srt", "https://files.my.addon.example/1.srt"
+    ] { assert is_subtitle_url(url, addon) }
+    for url in [
+        "http://subs5.strem.io/file/1", "HTTPS://subs5.strem.io/x", "file:///etc/passwd", "ftp://strem.io/x", "", "https://", "https:///x", "strem.io"
+        "https://evilstrem.io/x", "https://strem.io.evil.example/x", "https://addon.example/x", "https://other.example/x", "https://evil.example/strem.io", "https://evil.example?x=.strem.io", "https://evil.example#.strem.io"
+        "https://strem.io@evil.example/x", "https://evil.example@strem.io/x", "https://evil.example\\.strem.io/x", "https://evil.example%2f.strem.io/x", "https://strem.io./x", "https://.strem.io/x"
+        "https://subs5.strem.io:8443/x", "https://strem.io:/x", "https://strem.io:443:1/x", "https://strem.io/a b", "https://strem.io/a\nb"
+        "https://127.0.0.1/x", "https://localhost/x", "https://10.0.0.5/x", "https://192.168.1.1/x", "https://172.16.0.1/x", "https://169.254.169.254/x", "https://[::1]/x", "https://[fd00::1]/x", "https://nas.local/x", "https://2130706433/x", "https://0x7f.1/x"
+    ] { assert !is_subtitle_url(url, addon) }
+    assert !is_subtitle_url("https://my.addon.example/1.srt")
+    // An addon at home doesn't make home a place to fetch from, and one on a port of its own has its files there.
+    for home in ["https://127.0.0.1/x", "https://nas.local/x", "https://192.168.1.1/x", "https://[::1]/x", "https://localhost/x", "https://nas.home.arpa/x", "https://nas/x"] { assert !is_subtitle_url(home, home) }
+    assert is_subtitle_url("https://a.example:8443/1.srt", "https://a.example:8443/manifest.json") && !is_subtitle_url("https://a.example:22/1.srt", "https://a.example:8443/manifest.json")
+}
+
+priv fn leading(url: str, to: str, status: u16 = 302) -> keeno.net.Canned { keeno.net.Canned { url: url.clone(), response: keeno.net.Response { status, body: [], location: .Some(to.clone()) } } }
+
+/// Answers whatever it is asked, but fails whoever leaves the redirects to it.
+priv layer Hops(replies: Vec<keeno.net.Canned>): keeno.net.HttpsClient {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        if req.follow_redirects { fail .InvalidUrl }
+        for r in replies { if r.url == req.url.expose() { return r.response.clone() } }
+        fail .Unreachable
+    }
+}
+
+test "every redirect of a file is looked at before it is followed" {
+    let (first, addon) = ("https://subs5.strem.io/1", "https://my.addon.example/s3cret/manifest.json")
+    let srt = "1\n00:00:05,000 --> 00:00:06,000\nHello\n"
+    let good: Vec<keeno.net.Canned> = [leading(first, "https://dl.opensubtitles.org/2", 301), leading("https://dl.opensubtitles.org/2", "https://my.addon.example/3", 307), reply("https://my.addon.example/3", 200, srt)]
+    provide { keeno.net.FakeHttps(good) } { assert fetch_subtitle_vtt(first, 0.0, 8_000, addon)?.contains("Hello") && (try fetch_subtitle_vtt(first)) is .Err(.BadUrl) }
+    for bad in ["http://dl.opensubtitles.org/2", "https://127.0.0.1/2", "https://127.0.0.1:7878/api/v1/sources", "https://10.0.0.2/2", "https://192.168.1.1/2", "https://169.254.169.254/latest", "https://[::1]/2", "https://nas.local/2", "https://evil.example/2", "file:///etc/passwd", "/2", ""] {
+        // The second hop, after one that was fine. It would answer if it were asked.
+        let replies: Vec<keeno.net.Canned> = [leading(first, "https://subs6.strem.io/hop"), leading("https://subs6.strem.io/hop", bad), reply(bad, 200, srt)]
+        provide { Hops(replies) } { assert (try fetch_subtitle_vtt(first, 0.0, 8_000, addon)) is .Err(.BadUrl) }
+    }
+    // Five at most, and one that leads nowhere.
+    let chain: Vec<keeno.net.Canned> = [leading("https://subs5.strem.io/$i", "https://subs5.strem.io/${i + 1}") for i in 1..6]
+    chain.push(reply("https://subs5.strem.io/6", 200, srt))
+    provide { keeno.net.FakeHttps(chain) } { assert fetch_subtitle_vtt(first)?.contains("Hello") }
+    provide { keeno.net.FakeHttps([leading(first, first)]) } { assert (try fetch_subtitle_vtt(first)) is .Err(.BadResponse) }
+    provide { keeno.net.FakeHttps([reply(first, 302, "")]) } { assert (try fetch_subtitle_vtt(first)) is .Err(.BadResponse) }
+}
+
+test "a subtitle file is fetched, converted and moved" {
+    let url = "https://subs5.strem.io/1"
+    provide { keeno.net.FakeHttps([reply(url, 200, ASS)]) } { assert fetch_subtitle_vtt(url, 10.75)? == to_vtt(ASS, 10.75) }
+    provide { keeno.net.FakeHttps([reply(url, 200, "1\r\n00:00:05,000 --> 00:00:06,000\r\nHello\r\n")]) } {
+        assert fetch_subtitle_vtt(url)? == "WEBVTT\n\n00:00:05.000 --> 00:00:06.000\nHello\n"
+        assert fetch_subtitle_vtt(url, 4.5)? == "WEBVTT\n\n00:00:00.500 --> 00:00:01.500\nHello\n"
+        for other in ["http://subs5.strem.io/1", "file:///etc/passwd", "", "https://"] { assert (try fetch_subtitle_vtt(other)) is .Err(.BadUrl) }
+    }
+    provide { keeno.net.FakeHttps([reply(url, 200, "<html>Sorry</html>")]) } { assert (try fetch_subtitle_vtt(url)) is .Err(.BadResponse) }
+    provide { keeno.net.FakeHttps([reply(url, 404, "")]) } { assert (try fetch_subtitle_vtt(url)) == .Err(Error.Status { code: 404 }) }
+    // Latin-1, which is not UTF-8.
+    let old: Vec<u8> = std.bytes.of_str("1\n00:00:01,000 --> 00:00:02,000\nCaf")
+    old.push(0xe9)
+    provide { keeno.net.FakeHttps([keeno.net.Canned { url: url.clone(), response: keeno.net.Response { status: 200, body: old } }]) } { assert fetch_subtitle_vtt(url)?.contains("Caf\u{fffd}") }
+}
+
+/// Answers with `size` bytes that begin like a subtitle file, and refuses a request that would take more than the cap.
+priv layer BigFile(size: u64): keeno.net.HttpsClient {
+    fn send(req: keeno.net.Request) -> keeno.net.Response fails { keeno.net.HttpsError } {
+        if req.max_bytes != MAX_SUBTITLE_BYTES || req.timeout_ms != 8_000 { fail .Unreachable }
+        let body = std.bytes.of_str("1\n00:00:01,000 --> 00:00:02,000\nHi\n")
+        body.append_cloned(Vec.filled<u8>(size - body.len(), '\n'))
+        keeno.net.Response { status: 200, body }
+    }
+}
+
+test "a file larger than two megabytes is refused" {
+    provide { BigFile(MAX_SUBTITLE_BYTES) } { assert fetch_subtitle_vtt("https://subs5.strem.io/1")?.contains("Hi") }
+    provide { BigFile(MAX_SUBTITLE_BYTES + 1) } { assert (try fetch_subtitle_vtt("https://subs5.strem.io/1")) is .Err(.TooLarge) }
+    provide { keeno.net.FakeHttpsError(.BodyTooLarge) } { assert (try fetch_subtitle_vtt("https://subs5.strem.io/1")) is .Err(.TooLarge) }
+}

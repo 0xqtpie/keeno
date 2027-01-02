@@ -181,11 +181,19 @@ priv struct ThrowRequest {
     channel_id: Option<str>
     /// What to call a `url` on screen.
     title: Option<str>
-    /// `play`, `pause`, `toggle_pause`, `seek`, `seek_to`, `audio_preset` or `next`.
+    /// `play`, `pause`, `toggle_pause`, `seek`, `seek_to`, `audio_preset`, `next`, `volume`, `mute`, `subtitles` or
+    /// `skip_intro`. `mute` and `subtitles` switch between on and off.
     action: Option<str>
     /// For `seek`, seconds to jump, back if negative. For `seek_to`, the place to go to, in seconds from the
     /// beginning. For `audio_preset`, the preset's name.
     value: Option<std.json.Value>
+    /// For `volume`, how loud to be, from 0 to 100.
+    volume: Option<i64> = .None
+    /// The same by how much louder than now, from -100 to 100, for whoever doesn't know how loud it is.
+    volume_delta: Option<i64> = .None
+    /// With the `media_id` that a Match Night room agreed on: plays it only if nobody in that room has started it or said no
+    /// to it by now. Otherwise the answer is 409.
+    room_id: Option<str> = .None
     /// Whose history it counts towards.
     profile_id: Option<str>
 }
@@ -213,9 +221,11 @@ priv fn throw_to_player(config: Config, state: State, mut store: keeno.store.Sto
     for part in [body.url is .Some(_), body.media_id is .Some(_), body.channel_id is .Some(_)] { if part { given += 1 } }
     if given > 1 { fail bad("throw one thing at a time: a `url`, a `media_id` or a `channel_id`") }
     let action = (body.action ?? "").clone()
+    if (body.volume is .Some(_) || body.volume_delta is .Some(_)) && action != "volume" { fail bad("`volume` and `volume_delta` go with the action `volume`") }
+    if body.room_id is .Some(_) && body.media_id is .None { fail bad("`room_id` goes with `media_id`") }
     if given == 0 {
         if body.episode_id is .Some(_) || body.title is .Some(_) { fail bad("say what to play with `url`, `media_id` or `channel_id`") }
-        give_order(mut order, action, body.value)?
+        give_order(mut order, action, body.value, body.volume, body.volume_delta)?
     } else {
         if body.action is .Some(_) && action != "play" { fail bad("only `play` goes with something to play") }
         if body.value is .Some(_) { fail bad("`value` goes with `seek`, `seek_to` and `audio_preset`") }
@@ -233,16 +243,20 @@ priv fn throw_to_player(config: Config, state: State, mut store: keeno.store.Sto
         }
         if body.channel_id is .Some(id) { pick_channel(state, mut store, mut order, id)? }
     }
+    // The last thing that can fail, so that a room never counts a film as started that isn't.
+    if body.room_id is .Some(room) { claim_match(state, room, body.media_id ?? "")?; order.room_id = .Some(room.clone()) }
     // Otherwise every Mac in the house would play it.
     match order.target { .Some(name) => state.players.use(name), .None => { order.target = state.players.active() } }
     let command = order.command.clone()
     let heard = keeno.brain.sse.publish_order(order)
+    // Nobody plays it, so anybody may try again.
+    if heard.players == 0 && body.room_id is .Some(room) { state.matches.release(room) }
     http.Response.json(200, ThrowReply { command, listeners: heard.players + heard.remotes, player_listeners: heard.players })
 }
 
-priv fn give_order(mut order: keeno.brain.sse.RemoteCommand, action: str, value: Option<std.json.Value>) fails { Refusal } {
+priv fn give_order(mut order: keeno.brain.sse.RemoteCommand, action: str, value: Option<std.json.Value>, volume: Option<i64>, volume_delta: Option<i64>) fails { Refusal } {
     match action {
-        "play" | "pause" | "toggle_pause" | "next" => if value is .Some(_) { fail bad("`value` goes with `seek`, `seek_to` and `audio_preset`") }
+        "play" | "pause" | "toggle_pause" | "next" | "mute" | "subtitles" | "skip_intro" => if value is .Some(_) { fail bad("`value` goes with `seek`, `seek_to` and `audio_preset`") }
         "seek" => {
             let seconds: Option<f64> = if value is .Some(v) { v.as_f64() } else { .None }
             let by = seconds ?? fail bad("`seek` needs a `value`: seconds to jump, back if negative")
@@ -262,10 +276,23 @@ priv fn give_order(mut order: keeno.brain.sse.RemoteCommand, action: str, value:
             let name = if value is .Some(v) { v.as_str() ?? "" } else { "" }
             order.audio_preset = .Some(preset_name(checked_preset(name)?))
         }
+        "volume" => {
+            if value is .Some(_) { fail bad("`volume` takes its number as `volume`") }
+            if volume is .Some(_) && volume_delta is .Some(_) { fail bad("`volume` takes either a `volume` or a `volume_delta`") }
+            if volume_delta is .Some(by) {
+                if by < -100 || by > 100 { fail bad("`volume_delta` runs from -100 to 100") }
+                order.volume_delta = .Some(by)
+            } else { order.volume = .Some(checked_volume(volume ?? fail bad("`volume` needs a `volume` from 0 to 100, or a `volume_delta`"))?) }
+        }
         "" => fail bad("say what to do: `url`, `media_id`, `channel_id` or `action`")
-        _ => fail bad("`action` should be `play`, `pause`, `toggle_pause`, `seek`, `seek_to`, `audio_preset` or `next`")
+        _ => fail bad("`action` should be `play`, `pause`, `toggle_pause`, `seek`, `seek_to`, `audio_preset`, `next`, `volume`, `mute`, `subtitles` or `skip_intro`")
     }
     order.command = action.clone()
+}
+
+priv fn checked_volume(volume: i64) -> i64 fails { Refusal } {
+    if volume < 0 || volume > 100 { fail bad("`volume` runs from 0 to 100") }
+    volume
 }
 
 priv fn pick_title(mut store: keeno.store.Store, mut order: keeno.brain.sse.RemoteCommand, id: str, episode_id: Option<str>) needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {

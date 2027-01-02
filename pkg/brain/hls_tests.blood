@@ -10,7 +10,10 @@ test "an https stream can't be sent on to http" {
         ("https://cdn.test/film?token=x", STRICT), ("HTTPS://cdn.test/film", STRICT), ("HttpS://cdn.test/http://a", STRICT)
         ("http://192.168.1.4:8080/film", "pipe,fd,http,https,tcp,tls,crypto"), ("HTTP://127.0.0.1/film", "pipe,fd,http,https,tcp,tls,crypto")
     ] {
-        assert value_of(.Address(std.Redacted.new(address.clone())), "-protocol_whitelist") == expected
+        let input = Input.Address(std.Redacted.new(address.clone()))
+        assert value_of(input, "-protocol_whitelist") == expected
+        // `ffprobe` opens it without a list, and may use even less.
+        assert "pipe,fd,${after(probe_arguments(input), "-protocol_whitelist")}" == expected
     }
 }
 
@@ -23,13 +26,12 @@ test "a file may be only a film, and may open only files" {
 
 test "the helpers open a film under the same rules, and never show its address" {
     for input in [Input.File("/films/heat.mkv"), Input.Address(std.Redacted.new("https://cdn.test/film?token=x"))] {
-        for args in [probe_arguments(input), subtitle_arguments(input, 7.5, 6.0, 2)] {
-            for flag in ["-protocol_whitelist", "-format_whitelist", "-safe"] {
-                let given = [args.get_cloned(i + 1) ?? "" for i in 0..args.len() if args[i] == flag]
-                assert (given.get_cloned(0) ?? "") == value_of(input, flag)
-            }
-            assert !args.any({ a => a.contains("cdn.test") })
+        let (probe, writer) = (probe_arguments(input), subtitle_arguments(input, 7.5, 6.0, 2))
+        for flag in ["-protocol_whitelist", "-format_whitelist", "-safe"] {
+            assert after(writer, flag) == value_of(input, flag)
+            if input is .File(_) { assert after(probe, flag) == value_of(input, flag) }
         }
+        for args in [probe, writer] { assert !args.any({ a => a.contains("cdn.test") }) }
         // The film begins at its key frame, a second and a half early, or else a little late.
         for (origin_sec, shift) in [(6.0f64, "1.500"), (7.5, "0.000"), (7.75, "-0.250")] {
             let args = subtitle_arguments(input, 7.5, origin_sec, 2)
@@ -498,6 +500,31 @@ test "a film's length is the file's, or else the picture's" {
     assert length_of(found) == .Some(52.4) && picture_length_of(found) == .Some(52.0)
 }
 
+test "ffprobe is given a stream's address by its standard input, and checks who the host is" {
+    let input = Input.Address(std.Redacted.new("https://cdn.test/it's a film?token=x"))
+    let args = probe_arguments(input)
+    assert after(args, "-/i") == "pipe:0" && after(args, "-tls_verify") == "1" && after(args, "-ca_file") == AUTHORITIES && !args.contains("-i")
+    assert named(input) == .Some("https://cdn.test/it%27s a film?token=x") && named(.File("/films/heat.mkv")) is .None && told(.File("/films/heat.mkv"), 4.0) is .None
+}
+
+priv fn measured(format: str, video: str, audio: str = "") -> bool fails { std.json.Bad } {
+    is_measured(std.json.decode<Probed>("{\"streams\":[{\"index\":0,\"codec_type\":\"video\"$video},{\"index\":1,\"codec_type\":\"audio\"$audio}],\"format\":{$format}}")?)
+}
+
+test "a stream's length counts only if it is the whole film's" {
+    let mp4 = "\"format_name\":\"mov,mp4,m4a,3gp,3g2,mj2\",\"duration\":\"60.5\""
+    let (picture, sound) = (",\"duration\":\"60.0\",\"bit_rate\":\"1000000\"", ",\"duration\":\"60.5\",\"bit_rate\":\"69000\"")
+    assert measured("$mp4,\"size\":\"8066267\"", picture, sound)?
+    // One that comes in pieces, of which only the first is known, and a host that doesn't say how much there is.
+    assert !measured("$mp4,\"size\":\"96000000\"", picture, sound)? && !measured("$mp4,\"size\":\"8066267\"", ",\"duration\":\"60.0\"")?
+    for size in ["", ",\"size\":\"N/A\"", ",\"size\":\"0\"", ",\"size\":\"-5\"", ",\"size\":\"nan\""] { assert !measured("$mp4$size", picture, sound)? }
+    let mkv = "\"format_name\":\"matroska,webm\",\"duration\":\"60.5\""
+    assert measured("$mkv,\"size\":\"8066267\"", ",\"duration\":\"N/A\"", ",\"duration\":\"60.5\"")? && !measured(mkv, "")?
+    // Guessed from the size, and kinds of which `ffprobe` can only guess.
+    assert !measured("$mkv,\"size\":\"8066267\"", picture)?
+    for kind in ["mpegts", "hls", "avi", "concat", ""] { assert !measured("\"format_name\":\"$kind\",\"duration\":\"60.5\",\"size\":\"8066267\"", picture, sound)? }
+}
+
 /// What follows `flag`.
 priv fn after(args: Vec<str>, flag: str) -> str {
     for i in 0..args.len() { if args[i] == flag { return args.get_cloned(i + 1) ?? "" } }
@@ -786,4 +813,196 @@ test "what is found only after the film has begun names its voices, and changes 
         let about = hls.about(id)
         assert !about.is_vod && about.length_sec is .None && turns_of(hls, id) == 1 && !text_of(hls, id, "index.m3u8")?.contains("PLAYLIST-TYPE:VOD")
     }
+}
+
+// ---------------------------------------------------------------- films from a host
+
+/// How a host gives its films.
+@derive(Copy, std.Eq)
+priv enum Manner {
+    /// From wherever it is asked to.
+    Ranged
+    /// Always from the beginning, but it says how much there is.
+    Whole
+    /// Always from the beginning, without a word on how much there is.
+    Endless
+}
+
+/// In each address, and nowhere else.
+priv const MARK: str = "mark-of-the-address"
+
+priv fn address_of(port: u16, name: str) -> Input { .Address(std.Redacted.new("http://127.0.0.1:$port/$name?mark=$MARK")) }
+
+/// Answers one request for a film in `dir`.
+priv fn give_film(move fd: std.os.Fd, dir: str, manner: Manner) needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move fd)
+    let asked = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(asked.view_of()).contains("\r\n\r\n") { if std.sys.Net.recv_upto(fd, mut asked, 65_536)? == 0 { return } }
+    let request = std.text.from_utf8_lossy(asked.view_of())
+    let name = (request.split("?").get_cloned(0) ?? "").replace("GET /", "")
+    let film = std.sys.Fs.read(std.path.join(dir, name))?
+    let start: u64 = 0
+    for line in request.lines() {
+        if (try std.text.ascii_lower_str(line.trim()).strip_prefix("range: bytes=")) is .Ok(range) { start = std.num.parse_u64(range.split("-").get_cloned(0) ?? "") ?? 0 }
+    }
+    let total = film.len()
+    if manner != .Ranged { start = 0 }
+    if start >= total && total > 0 { std.sys.Net.send(fd, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?; return }
+    let head = match manner {
+        .Ranged => "206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes $start-${total - 1}/$total\r\nContent-Length: ${total - start}"
+        .Whole => "200 OK\r\nContent-Length: $total"
+        .Endless => "200 OK"
+    }
+    std.sys.Net.send(fd, "HTTP/1.1 $head\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n")?
+    std.sys.Net.send(fd, film.slice(start, total))?
+}
+
+/// A host of the films in `dir`, until `token` is cancelled. An `ffmpeg` keeps a worker for as long as it reads.
+priv fn host_films(listener: std.os.Fd, dir: str, manner: Manner, token: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..8 {
+            workers.push_linear(fork {
+                while !std.tasks.CancelToken.is_cancelled(token) {
+                    let .Ok(fd) = move (try std.sys.Net.accept(listener)) else { break }
+                    let _: Option<()> = try give_film(move fd, dir, manner)
+                }
+            })
+        }
+        for worker in move workers { std.tasks.Task.join_ok<()>(move worker) }
+    }
+}
+
+/// Programs by the names of `ffmpeg`'s own that note what they are called with in `argv`.
+priv fn noting(dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    for name in ["ffmpeg", "ffprobe"] {
+        let path = std.path.join(dir, name)
+        std.sys.Fs.write(path, std.bytes.of_str("#!/bin/sh\necho \"$name $$*\" >> '$dir/argv'\nexec /opt/homebrew/bin/$name \"$$@\"\n"))?
+        let mark = std.sys.command("/bin/chmod")
+        mark.args = ["755", path]
+        let _ = std.sys.Process.run(mark)?
+    }
+    std.path.join(dir, "ffmpeg")
+}
+
+/// Watches the film `name` from a host: a minute in, far ahead, and back to the beginning. Returns what is wrong with that.
+priv fn seek_hosted(dir: str, port: u16, name: str) -> Vec<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.Malformed, std.sys.IoError, std.sys.Nonzero } {
+    let hls = HlsManager.new()
+    defer HlsManager.close(move hls)
+    let program = noting(dir)?
+    let id = hls.start(dir, program, address_of(port, name), .Flat, 60.0) catch { Error.Full | Error.Unavailable => return ["didn't start"] }
+    let about = hls.about(id)
+    let sec = about.length_sec ?? 0.0
+    let flaws: Vec<str> = []
+    if !about.is_vod || !(sec >= 120.0 && sec < 120.2) || about.audio_tracks.len() != 1 || hls.origin_sec(id) != .Some(0.0) { flaws.push("vod ${about.is_vod}, $sec s, ${about.audio_tracks.len()} voices") }
+    let playlist = text_of(hls, id, "index.m3u8")?
+    if !playlist.contains("\n#EXT-X-PLAYLIST-TYPE:VOD\n") || !playlist.ends_with("\nseg_000029.m4s\n#EXT-X-ENDLIST\n") { flaws.push(playlist) }
+    for k in [15u64, 28, 29, 0, 1] {
+        let (kinds, first, last) = span_of(fetched(hls, id, k, dir)?)?
+        let begin = k.to_f64() * 4.0
+        if kinds != "h264,avc1 aac,mp4a" || !(first > begin - 0.2 && first <= begin + 0.06 && last > begin + 3.7 && last < begin + 4.06) { flaws.push("segment $k is $kinds from $first to $last") }
+    }
+    if is_open(MARK) { flaws.push("a running process shows the address") }
+    let noted = std.sys.Fs.read_text(std.path.join(dir, "argv"))?
+    if noted.contains(MARK) || noted.contains("127.0.0.1") || !noted.contains("ffprobe ") || !noted.contains("ffmpeg ") { flaws.push(noted) }
+    if !hls.stop(id) || std.sys.Fs.exists(std.path.join(root_of(dir), id))? { flaws.push("its folder stayed") }
+    flaws
+}
+
+/// Watches the film `name`, of forty seconds, from a host that leaves its length unknown. `is_finite` if its end can be told.
+priv fn follow_hosted(dir: str, port: u16, name: str, is_finite: bool) -> Vec<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.Malformed, std.sys.IoError, std.sys.Nonzero } {
+    let hls = HlsManager.new()
+    defer HlsManager.close(move hls)
+    let program = noting(dir)?
+    let id = hls.start(dir, program, address_of(port, name), .Flat) catch { Error.Full | Error.Unavailable => return ["didn't start"] }
+    let about = hls.about(id)
+    if about.is_vod || about.length_sec is .Some(_) { return ["said to last ${about.length_sec ?? 0.0} s"] }
+    if answer_to(hls, id, "index.m3u8") == "failed" { return ["the film can't be read"] }
+    let playlist = text_of(hls, id, "index.m3u8")?
+    let deadline = std.sys.Clock.now() + 20_000_000_000
+    while is_finite && !playlist.contains("#EXT-X-ENDLIST") && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(20)); playlist = text_of(hls, id, "index.m3u8")? }
+    let sec: f64 = 0.0
+    for l in playlist.lines() { if (try l.strip_prefix("#EXTINF:")) is .Ok(rest) { sec += std.num.parse_f64(rest.strip_suffix(",") ?? "") ?? 0.0 } }
+    // All of it is there, and not just what the length would have covered.
+    if playlist.contains("PLAYLIST-TYPE:VOD") || !playlist.contains("seg_000000.m4s") || (is_finite && !(sec > 39.8 && sec < 40.3)) { return ["$sec s in $playlist"] }
+    if std.sys.Fs.read_text(std.path.join(dir, "argv"))?.contains(MARK) { return ["a program was called with the address"] }
+    []
+}
+
+/// A film of `seconds` seconds by way of `flags`, watched from a host. Returns what is wrong with that.
+priv fn hosted(name: str, seconds: u64, flags: Vec<str>, manner: Manner) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.sys.Nonzero } {
+    let temp = std.r#test.TempDir.with_prefix("keeno-hls")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let dir = temp.path().clone()
+    make_sparse(temp.join("made.mkv")?, "libx264", seconds)?
+    let args: Vec<str> = ["-v", "error", "-i", temp.join("made.mkv")?, "-c", "copy"]
+    args.append_cloned(flags)
+    args.push(temp.join(name)?)
+    let _ = run("ffmpeg", args)?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let token = std.tasks.scope_token()
+        let host = fork { host_films(listener, dir, manner, token) }
+        let flaws: Option<Vec<str>> = try { if seconds == 120 { seek_hosted(dir, port, name)? } else { follow_hosted(dir, port, name, manner != .Endless)? } }
+        std.tasks.CancelToken.cancel(token)
+        let _ = std.tasks.Task.join(move host)
+        flaws ?? ["a program failed"]
+    }
+}
+
+test "a phone can go anywhere in an MP4 from a host that says first what is in it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert hosted("front.mp4", 120, ["-movflags", "+faststart"], .Ranged)? == [] }
+}
+
+test "a phone can go anywhere in an MP4 from a host that says last what is in it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert hosted("end.mp4", 120, [], .Ranged)? == [] }
+}
+
+test "a phone can go anywhere in an MP4 from a host that comes in pieces" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert hosted("pieces.mp4", 120, ["-movflags", "+frag_keyframe+empty_moov+delay_moov+default_base_moof"], .Ranged)? == [] }
+}
+
+test "a phone can go anywhere in a Matroska film from a host" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert hosted("film.mkv", 120, [], .Ranged)? == [] }
+}
+
+test "a film from a host that leaves its length open is never cut short" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Recorded live, without a length.
+        assert hosted("live.mkv", 40, ["-live", "1"], .Ranged)? == []
+        // In pieces, of which `ffprobe` sees only the first, as the host can't skip. The second says so less plainly.
+        assert hosted("pieces.mp4", 40, ["-movflags", "+frag_keyframe+empty_moov+default_base_moof"], .Whole)? == []
+        assert hosted("mixed.mp4", 40, ["-movflags", "+frag_keyframe"], .Whole)? == []
+    }
+}
+
+test "a film in pieces from a host that can't skip is never cut short, however much of it is known" {
+    // The pieces that `ffprobe` hears of fill more than nine tenths of the file, and still aren't all.
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert hosted("most.mp4", 40, ["-movflags", "+frag_keyframe+empty_moov+delay_moov+default_base_moof", "-frag_duration", "37000000", "-min_frag_duration", "37000000"], .Whole)? == [] }
+}
+
+test "an MP4 that says last what is in it fails on a host that can't skip, and never seems to be whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert hosted("end.mp4", 40, [], .Whole)? == ["the film can't be read"] }
+}
+
+test "an MP4 that says first what is in it plays from a host that can't skip, as it comes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert hosted("front.mp4", 40, ["-movflags", "+faststart"], .Whole)? == [] }
+}
+
+test "ffprobe asks for one byte in the middle, by the rules of any stream, and never shows the address" {
+    let args = seek_arguments(std.Redacted.new("https://cdn.test/film?token=x"))
+    assert after(args, "-offset") == "1" && after(args, "-end_offset") == "2" && after(args, "-/i") == "pipe:0" && after(args, "-tls_verify") == "1"
+    assert after(args, "-protocol_whitelist") == "https,tcp,tls,crypto" && !args.any({ a => a.contains("cdn.test") })
+}
+
+test "a film that is over with next to nothing of it isn't passed off as one" {
+    let whole = "#EXTM3U\n#EXTINF:4.0,\nseg_000000.m4s\n#EXT-X-ENDLIST\n"
+    assert is_stump(whole, 60.0) && !is_stump(whole, 30.0) && !is_stump(whole, 0.0) && !is_stump(whole, -5.0)
+    assert !is_stump(whole.replace("#EXT-X-ENDLIST\n", ""), 60.0)
+}
+
+test "a film from a host that doesn't say how much there is plays like a live one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { for name in ["film.mkv", "film.mp4"] { assert hosted(name, 40, ["-movflags", "+faststart"], .Endless)? == [] } }
 }

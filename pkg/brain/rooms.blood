@@ -263,3 +263,55 @@ priv fn swipe_film(state: State, req: http.Request) -> http.Response needs { htt
     if swiped.found is .Some(f) { reply = SwipeReply { matched: true, media_id: .Some(f.media_id.clone()), title: .Some(f.title.clone()) } }
     http.Response.json(200, reply)
 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MatchStart {
+    /// Whose history the film counts towards.
+    profile_id: str = ""
+}
+
+@derive(std.Json)
+priv struct MatchFate {
+    room_id: str
+    media_id: str
+    /// `started` or `cancelled`.
+    status: str
+    /// False if the room had decided before.
+    is_new: bool
+}
+
+priv fn fate_reply(d: keeno.brain.matchmaker.Decided) -> http.Response {
+    http.Response.json(200, MatchFate { room_id: d.room_id.clone(), media_id: d.media_id.clone(), status: if d.fate == .Cancelled { "cancelled" } else { "started" }, is_new: d.is_new })
+}
+
+priv fn decided(state: State, room: str, to: keeno.brain.matchmaker.Fate) -> keeno.brain.matchmaker.Decided needs { std.sys.Clock } fails { Refusal } {
+    let found = state.matches.decide(room, to, std.sys.Clock.now()) catch { _ => fail missing("room") }
+    found ?? fail Refusal { status: 409, message: "this room has no film yet" }
+}
+
+/// Answers `POST /api/v1/match/{room_id}/start`, from a player that starts the room's film by itself. The phones hear of it, and
+/// stop counting. Asking twice does no harm.
+priv fn start_match(state: State, req: http.Request) -> http.Response needs { http.SseHub, std.sys.Clock } fails { Refusal } {
+    let who = read_json<MatchStart>(req)?.profile_id
+    if who.len() > 200 || has_control(who) { fail bad("no such profile") }
+    let d = decided(state, path_param(req, 0)?, .Started)?
+    if d.is_new { let _ = keeno.brain.sse.publish(.NowPlaying(keeno.brain.sse.NowPlaying { profile_id: who, media_id: d.media_id.clone(), episode_id: .None, channel_id: .None })) }
+    fate_reply(d)
+}
+
+/// Answers `POST /api/v1/match/{room_id}/cancel`: nobody starts the room's film any more, unless somebody already has.
+priv fn cancel_match(state: State, req: http.Request) -> http.Response needs { http.SseHub, std.sys.Clock } fails { Refusal } {
+    let d = decided(state, path_param(req, 0)?, .Cancelled)?
+    if d.is_new { let _ = keeno.brain.sse.publish(.MatchCancelled(keeno.brain.sse.MatchCancelled { room_id: d.room_id.clone(), media_id: d.media_id.clone() })) }
+    fate_reply(d)
+}
+
+/// Has a phone's order start the room's film, if it may. A room that has ended has nobody left who counts.
+priv fn claim_match(state: State, room: str, media_id: str) needs { std.sys.Clock } fails { Refusal } {
+    let seen = state.matches.view(room, std.sys.Clock.now()) catch { keeno.brain.matchmaker.Error.NoRoom => return, _ => fail missing("room") }
+    if seen.matched_media_id != .Some(media_id.clone()) { fail bad("the room didn't agree on that") }
+    let d = decided(state, room, .Started)?
+    if d.is_new { return }
+    fail Refusal { status: 409, message: if d.fate == .Cancelled { "somebody said not tonight" } else { "it has already started" } }
+}

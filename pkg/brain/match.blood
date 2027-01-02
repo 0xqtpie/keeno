@@ -1,5 +1,6 @@
 /// `keeno.brain.matchmaker`: Match Night. Everybody in a room swipes through the same titles, and
-/// the first one two people say yes to is the one.
+/// the first one two people say yes to is the one. Each of their screens then counts down to it, so the room
+/// also keeps what became of it: started once, or cancelled for everybody.
 ///
 /// Rooms live in memory. HTTP handlers and WebSockets go through the same [[MatchHub]], so a phone
 /// whose socket won't open still plays along. One thread, [[run]], owns every socket: others leave
@@ -67,12 +68,18 @@ priv struct Participant {
     priv sockets: u64
 }
 
+/// What became of the film a room agreed on. Once it is no longer `Open`, only a start that nobody heard changes it.
+@derive(Copy, std.Eq, std.Show)
+pub enum Fate { Open, Started, Cancelled }
+
 priv struct Room {
     priv id: str
     priv deck: Vec<Candidate>
     priv people: Vec<Participant>
     /// Position in the deck.
     priv matched: Option<u64>
+    /// What became of that film.
+    priv fate: Fate
     priv used_ns: u64
 }
 
@@ -209,7 +216,7 @@ pub fn MatchHub.create(hub: MatchHub, deck: Vec<Candidate>, now_ns: u64) -> str 
             let code = ""
             for i in 0..CODE_LEN { code.push_byte(CODE_LETTERS.byte((random[attempt * CODE_LEN + i] & 31).to_u64()) & 127) }
             if find_room(l.rooms, code) is .Some(_) { continue }
-            l.rooms.push(Room { id: code.clone(), deck: deck.clone(), people: [], matched: .None, used_ns: now_ns })
+            l.rooms.push(Room { id: code.clone(), deck: deck.clone(), people: [], matched: .None, fate: .Open, used_ns: now_ns })
             return .Some(code)
         }
         .None
@@ -258,6 +265,36 @@ priv fn seat(mut r: Room, person: str) -> Option<u64> {
     if r.people.len() >= MAX_PARTICIPANTS { return .None }
     r.people.push(Participant { id: person.clone(), votes: [], sockets: 0 })
     .Some(r.people.len() - 1)
+}
+
+/// What somebody wanted done with a room's film, and what came of it.
+@derive(std.Eq, std.Show)
+pub struct Decided {
+    pub room_id: str
+    pub media_id: str
+    /// What it is now.
+    pub fate: Fate
+    /// Whether that is by this call, and not by an earlier one.
+    pub is_new: bool
+}
+
+/// Starts the room's film, or says no to it, unless somebody has done either before. Whoever comes first decides for everybody.
+/// `.None` if the room has no film yet.
+pub fn MatchHub.decide(hub: MatchHub, room_id: str, to: Fate, now_ns: u64) -> Option<Decided> fails { Error } {
+    let result: Result<Option<Decided>, Error> = hub.lobby.with { mut l => try {
+        drop_old(mut l.rooms, now_ns)
+        let at = find_room(l.rooms, room_id) ?? fail .NoRoom
+        let film = found_in(l.rooms[at]) ?? return .Ok(.None)
+        let is_new = l.rooms[at].fate == .Open && to != .Open
+        if is_new { l.rooms[at].fate = to; l.rooms[at].used_ns = now_ns }
+        .Some(Decided { room_id: l.rooms[at].id.clone(), media_id: film.media_id, fate: l.rooms[at].fate, is_new })
+    } }
+    result?
+}
+
+/// Takes back a start that no player heard.
+pub fn MatchHub.release(hub: MatchHub, room_id: str) {
+    hub.lobby.with { mut l => if find_room(l.rooms, room_id) is .Some(at) && l.rooms[at].fate == .Started { l.rooms[at].fate = .Open } }
 }
 
 /// Records an answer, tells the room, and says whether it made a match. Once a room has its film,

@@ -20,6 +20,8 @@ const APART_NS: u64 = 20_000_000_000
 
 /// Browsing, and the film on top of it if one plays.
 pub struct App {
+    /// The size its window opens in.
+    pub opens: ui.Size = FIRST_SIZE
     pub state: AppState
     pub film: Option<Screen> = .None
     pub playing: Option<Playable> = .None
@@ -60,6 +62,17 @@ pub struct App {
     snapshot_rev: u64 = 0
     /// Where the film was paused, for as long as it stands there.
     paused_at: Option<Checkpoint> = .None
+    /// Readable once a media key was pressed.
+    keys_fd: Option<i32> = .None
+    /// Every version there is of the title named by `versions_of`, which a film that changes over keeps.
+    versions: Vec<StreamOption> = []
+    versions_of: str = ""
+    /// What a phone was last told that it can skip.
+    told_skip: str = ""
+    /// Whether the last report said that the film stands still.
+    told_paused: bool = false
+    /// The brain knows that this film was seen to its end.
+    told_end: bool = false
 }
 
 /// The report of a pause as it was sent. Nothing happens in a film that stands still, so nothing newer can be said of it:
@@ -78,21 +91,22 @@ fn Checkpoint.holds(c: Checkpoint, place: BrainAsk) -> bool {
 
 /// What the app goes on with after a restart.
 @derive(std.Eq, std.Show)
-struct Habits { profile_id: str = "", volume: i32 = 100, preset: keeno.core.models.AudioPreset = .Flat }
+struct Habits { profile_id: str = "", volume: i32 = 100, preset: keeno.core.models.AudioPreset = .Flat, quality: QualityCap = .Best }
 
 /// As they are now. A volume counts once its film is closed, and `closing` says that the app is.
 fn App.habits(a: App, closing: bool = false) -> Habits {
     // Before the household is known nobody has been chosen yet, and whoever was still is.
     let who = a.state.who()
     let volume = if closing && a.film is .Some(f) { f.volume } else { a.volume }
-    Habits { profile_id: if who.is_empty() || !a.state.wanted_profile.is_empty() { a.kept.profile_id.clone() } else { who }, volume, preset: a.state.preset }
+    Habits { profile_id: if who.is_empty() || !a.state.wanted_profile.is_empty() { a.kept.profile_id.clone() } else { who }, volume, preset: a.state.preset, quality: a.state.quality }
 }
 
 /// Takes up what the file says.
 fn App.resume_habits(mut a: App, c: ClientConfig) {
-    a.kept = Habits { profile_id: c.profile_id.clone(), volume: c.loudness() ?? 100, preset: preset_of(c.audio_preset) }
+    a.kept = Habits { profile_id: c.profile_id.clone(), volume: c.loudness() ?? 100, preset: preset_of(c.audio_preset), quality: quality_of(c.quality) }
     a.volume = a.kept.volume
     a.state.preset = a.kept.preset
+    a.state.quality = a.kept.quality
     a.state.wanted_profile = c.profile_id.clone()
     a.state.pins = c.pinned_seal_keys.clone()
 }
@@ -106,14 +120,23 @@ fn App.keep_habits(mut a: App, path: str, closing: bool = false) -> () needs { s
         c.profile_id = now.profile_id.clone()
         c.volume = .Some(now.volume.to_f64())
         c.audio_preset = preset_word(now.preset).clone()
+        c.quality = quality_word(now.quality)
     }
 }
 
 pub fn draw_app(a: App, mut v: ui.View<AppMsg>) {
     let .Some(film) = a.film else { draw_browse(a.state, mut v); return }
     if !film.mini {
+        if film.at_end() {
+            draw_end_plate(a.state, film, a.playing, mut v)
+            if a.state.pairing.get_view(0) is .Some(asks) { draw_pairing(asks, Theme.from_world(a.state.world()), mut v) }
+            return
+        }
         let shown = film.clone()
         shown.pair = a.state.pairing.get_cloned(0)
+        // Nothing that was pressed elsewhere goes wrong in silence.
+        shown.notice = a.state.notice.clone()
+        if film.count.is_some() && a.playing is .Some(on) { let art = a.state.artwork(on.media_id); shown.next_art = if art.card.is_some() { art.card } else { art.wide } }
         v.scope("film", { move msg: Msg => AppMsg.Player { msg } }) { mut v => draw_player(shown, mut v) }
         return
     }
@@ -125,6 +148,13 @@ pub fn draw_app(a: App, mut v: ui.View<AppMsg>) {
 }
 
 pub fn App.update(mut a: App, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) -> () needs { keeno.player.Mpv, std.sys.Clock } {
+    let said = !a.state.notice.is_empty()
+    a.hear(move msg, mut c)
+    // A line that went from over the film has to go from the screen, as the controls do after their fade.
+    if said && a.state.notice.is_empty() && a.is_full() && a.film.clone() is .Some(f) && !f.osd { a.film = .Some(Screen { fading: true, ..f.clone() }) }
+}
+
+priv fn App.hear(mut a: App, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) -> () needs { keeno.player.Mpv, std.sys.Clock } {
     match move msg {
         .Player { msg: heard } => {
             if heard is .Pair { approve } { update(mut a.state, .AnswerPair { approve }, mut c); return }
@@ -140,6 +170,15 @@ pub fn App.update(mut a: App, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) -> () ne
             a.take_cues(mut c)
             // At once: the answer it waited for may be next in line.
             if a.film is .Some(f) && f.left { a.give_up_next() }
+            a.tell_skip()
+        }
+        .Brain { reply: .LinesReady { ix, good, gen } } => a.lines_ready(ix, good, gen)
+        .Brain { reply: .OutsideLines { lines, gen } } => { a.heard_outside(lines, gen); a.take_cues(mut c) }
+        .Brain { reply: .Versions { streams, gen } } => a.heard_versions(streams, gen)
+        // A title from the plate at a film's end closes that film.
+        .OpenFilm { id } => {
+            if a.film.clone() is .Some(f) && f.at_end() { a.film = .Some(Screen { left: true, ..f.clone() }) }
+            update(mut a.state, .OpenFilm { id }, mut c)
         }
         .Brain { reply: .Skips { segments, gen } } => {
             if a.playing is .Some(on) && on.gen == gen && a.film.clone() is .Some(film) {
@@ -147,6 +186,8 @@ pub fn App.update(mut a: App, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) -> () ne
                 next.told_segments = segments
                 next.merge_segments()
                 a.film = .Some(next)
+                // The film may be in one of them already.
+                a.tell_skip()
             }
         }
         .Brain { reply: .Series { film, episodes, next_up, next_up_ms, gen } } => {
@@ -159,6 +200,8 @@ pub fn App.update(mut a: App, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) -> () ne
             update(mut a.state, .Brain { reply: .Noted { profile_id, seq } }, mut c)
         }
         .Feed { event } => a.order(event, mut c)
+        // What plays isn't thrown out for what was found meanwhile. Somebody has to press Play for that.
+        .RevealTick { gen } => if a.film.is_some() { a.state.match_night.left = 0 } else { update(mut a.state, .RevealTick { gen }, mut c) }
         .Clock => {
             let (now_min, now_sec) = local_minute()
             if now_min != a.state.now_min { update(mut a.state, .Minute { now_min, now_sec }, mut c) }
@@ -177,13 +220,23 @@ fn App.take_cues(mut a: App, mut c: ui.Cmds<AppMsg>) -> () needs { keeno.player.
     film.wants_version = false
     film.wants_replay = false
     film.wants_next = false
+    film.wants_outside = .None
+    film.wants_versions = false
+    film.wants_pick = .None
+    film.just_ended = false
     a.film = .Some(film.clone())
     if !was.play.paused { a.paused_at = .None }
+    if was.wants_outside is .Some(ix) { a.load_outside(ix) }
+    if was.wants_versions { a.look_for_versions() }
+    if was.wants_pick is .Some(ix) && !was.moving_on && !was.resolving { a.switch_version(was, ix); return }
+    if !was.finished() { a.told_end = false }
+    // Whoever falls asleep over the plate at the end has still seen the film.
+    if was.just_ended && !a.told_end { a.told_end = true; a.note_place(a.progress()) }
     if was.just_paused && a.progress() is .Some(place) {
         let report = a.stamped(place)
         a.paused_at = .Some(Checkpoint { report: report.clone() })
         a.state.note_progress(report)
-    }
+    } else if was.just_paused { a.note_place(a.progress(0.0, true)) }
     if was.slept {
         // They fell asleep a while before the sound went, unless they had paused it themselves.
         if a.stands_still() { a.note_last(a.progress()) } else { a.note_place(a.progress(SLEEP_REWIND_S)) }
@@ -306,7 +359,8 @@ fn App.stands_still(a: App) -> bool {
 fn App.last_word(mut a: App, place: Option<BrainAsk>) -> Option<BrainAsk> needs { std.sys.Clock } {
     let now = place ?? return .None
     if a.film is .Some(f) && f.play.paused && a.paused_at is .Some(at) && at.holds(now) { return if at.kept { .None } else { .Some(at.report.clone()) } }
-    .Some(a.stamped(now))
+    // Whatever it did there, it does so no longer.
+    .Some(a.stamped(now, true))
 }
 
 /// How many reports may follow from one snapshot. At one every 20 s that is most of a year.
@@ -318,13 +372,15 @@ const TICKS_PER_REV: u64 = 1_000_000
 fn seq_of(rev: u64, tick: u64 = 0) -> i64 { (rev * TICKS_PER_REV + std.num.min(tick, TICKS_PER_REV - 1)).to_i64() }
 
 /// A report of progress with its number, which keeps the brain from putting an earlier one in its place,
-/// however late that arrives. No two have the same number.
-fn App.stamped(mut a: App, report: BrainAsk) -> BrainAsk needs { std.sys.Clock } {
-    let .Progress { profile_id, media_id, episode_id, position_sec, duration_sec, interrupted, .. } = report else { return report.clone() }
+/// however late that arrives. No two have the same number. `is_over` is for the last one of a film that is closed, which
+/// doesn't play on.
+fn App.stamped(mut a: App, report: BrainAsk, is_over: bool = false) -> BrainAsk needs { std.sys.Clock } {
+    let .Progress { profile_id, media_id, episode_id, position_sec, duration_sec, interrupted, volume, skip_label, paused, transient, .. } = report else { return report.clone() }
     a.snapshot_rev += 1
+    a.told_paused = is_over || paused == .Some(true)
     .Progress {
         profile_id: profile_id.clone(), media_id: media_id.clone(), episode_id: episode_id.clone(), position_sec, duration_sec, interrupted
-        reporter: a.reporter.clone(), device_id: a.device_id.clone(), seq: seq_of(a.snapshot_rev), at_ms: std.sys.Clock.wall().ns / 1_000_000
+        reporter: a.reporter.clone(), device_id: a.device_id.clone(), seq: seq_of(a.snapshot_rev), at_ms: std.sys.Clock.wall().ns / 1_000_000, volume, skip_label: skip_label.clone(), paused: if is_over { .Some(true) } else { paused }, transient
     }
 }
 
@@ -343,9 +399,19 @@ fn App.order(mut a: App, event: FeedEvent, mut c: ui.Cmds<AppMsg>) -> () needs {
         .SeekBy { seconds } => .Some(.Skip { seconds })
         .SeekTo { seconds } => .Some(.SeekTo { seconds })
         .Audio { to } => .Some(.Audio { to })
+        .Volume { percent } => .Some(.VolumeTo { percent })
+        .VolumeBy { percent } => .Some(.Volume { by: percent })
+        .Mute => .Some(.ToggleMute)
+        .Subtitles => .Some(.CycleSubtitles)
+        .SkipIntro => .Some(.SkipSegment)
         _ => .None
     }
-    if film is .Some(msg) { a.update(.Player { msg }, mut c); return }
+    if film is .Some(msg) {
+        a.update(.Player { msg }, mut c)
+        // The phone shows what it asked for. Of a film that stands still nothing may be said anew.
+        if event is .Volume { .. } | .VolumeBy { .. } | .Mute && a.film is .Some(f) && f.runs() && f.began { a.note_place(a.progress(0.0, true)) }
+        return
+    }
     if event is .Next {
         let .Some(on) = a.playing.clone() else { return }
         let mini = if a.film is .Some(f) { f.mini } else { false }
@@ -353,6 +419,10 @@ fn App.order(mut a: App, event: FeedEvent, mut c: ui.Cmds<AppMsg>) -> () needs {
         return
     }
     update(mut a.state, .Feed { event: event.clone() }, mut c)
+    if event is .Matched { .. } && a.film.is_some() && a.state.match_night.left > 0 && a.state.match_night.found.clone() is .Some(f) {
+        a.state.match_night.left = 0
+        a.state.tell("You both want ${f.title}. Match Night has it.", mut c)
+    }
 }
 
 /// Whether a film fills the window, with nothing of Home to be seen.
@@ -371,7 +441,7 @@ fn local_minute() -> (u32, i64) needs { std.sys.Clock } {
 
 /// The window, and the timers this state needs.
 pub fn App.shell(a: App, mut sh: ui.app.Shell<ui.app.Main, AppMsg>) {
-    sh.window_with(ui.app.MAIN, keeno.core.brand(), main_window())
+    sh.window_with(ui.app.MAIN, keeno.core.brand(), main_window(a.opens))
     let browsing = if a.film is .Some(f) { f.mini } else { true }
     // A film that fills the window sleeps through a sync. Its answer waits until the film is left.
     // Beside a film, a list of versions rings the bell when it is there. Its page may be long gone, and it can
@@ -389,16 +459,17 @@ pub fn App.shell(a: App, mut sh: ui.app.Shell<ui.app.Main, AppMsg>) {
     if a.film.is_none() && a.state.looks_again_in() is .Some(wait) { sh.every("brain", std.time.seconds(wait.to_i64()), .FindBrain) }
     // No timer: a film with its controls hidden sleeps until a phone really asks for something.
     if a.bell is .Some(fd) { sh.fd(fd, .Poll) }
+    if a.film.is_some() && a.keys_fd is .Some(fd) { sh.fd(fd, .Poll) }
     if a.film is .Some(f) { f.wake_ups(mut sh, a.event_fd, { m => AppMsg.Player { msg: m } }) }
 }
 
 // ---------------------------------------------------------------- previews
 
 /// Shows one state of the sample library until the window closes, with pictures from `art_dir`.
-pub fn show_sample(move s: AppState, film: Option<Screen>, art_dir: Option<str>) -> u8 needs { ui.WindowHost, ImageIO, keeno.player.Mpv, std.sys.Clock, std.sys.Fs } {
+pub fn show_sample(move s: AppState, film: Option<Screen>, art_dir: Option<str>, opens: ui.Size = FIRST_SIZE) -> u8 needs { ui.WindowHost, ImageIO, keeno.player.Mpv, std.sys.Clock, std.sys.Fs } {
     let r = ui.app.Runner.open<ui.app.Main, AppMsg>()
     defer r.close()
-    let a = App { state: move s, film: film.clone() }
+    let a = App { state: move s, film: film.clone(), opens }
     while r.next(mut a, { a, mut sh => a.shell(mut sh) }, { _id, a, mut v => draw_app(a, mut v) }, { mut a, move m, mut c => a.update(move m, mut c) }) {
         a.state.outbox = []
         let .Some(dir) = art_dir else { continue }
@@ -491,8 +562,11 @@ fn AppState.look(mut s: AppState, scene: ui.Scene<AppMsg>, window: ui.Size, scre
     s.window_h = window.h
     s.wall_scroll = scene.scroll_of(wall_id(s.discover.gen))
     s.rows_scroll = scene.scroll_of(library_id())
+    // The rows that come next, before anybody is at the end of these.
+    let longer = s.near_last_row()
+    if longer { s.more_rows() }
     let needs = s.wall_rows(window)
-    s.tab is .Discover && (needs != drawn || needs is .Some(_) && window.w != was)
+    longer || s.tab is .Discover && (needs != drawn || needs is .Some(_) && window.w != was)
 }
 
 // ---------------------------------------------------------------- live
@@ -599,14 +673,14 @@ const BEAT_AGAIN_NS: u64 = 1_500_000_000
 /// How far a film was when the window last looked, and whether it went on from there. Pauses, seeks and
 /// stalls all reach the window as events, so in between its place follows from the clock. `rev` is its
 /// `App.snapshot_rev`.
-struct Beat { base: str, on: Playable, play: keeno.player.Playback, read_at: u64, runs: bool, reporter: str = "", device_id: str = "", rev: u64 = 0 }
+struct Beat { base: str, on: Playable, play: keeno.player.Playback, read_at: u64, runs: bool, reporter: str = "", device_id: str = "", rev: u64 = 0, volume: i64 = -1, segments: Vec<keeno.net.skip.SkipSegment> = [] }
 
 /// The film that is up, as the window knows it.
 fn App.beat(a: App) -> Option<Beat> {
     let .Some(f) = a.film else { return .None }
     let .Some(on) = a.playing else { return .None }
     if f.player.is_none() || f.read_at == 0 { return .None }
-    .Some(Beat { base: a.state.brain_url.clone(), on: on.clone(), play: f.play.clone(), read_at: f.read_at, runs: f.runs() && f.began, reporter: a.reporter.clone(), device_id: a.device_id.clone(), rev: a.snapshot_rev })
+    .Some(Beat { base: a.state.brain_url.clone(), on: on.clone(), play: f.play.clone(), read_at: f.read_at, runs: f.runs() && f.began, reporter: a.reporter.clone(), device_id: a.device_id.clone(), rev: a.snapshot_rev, volume: f.loudness(), segments: f.segments.clone() })
 }
 
 /// Whether the worker has to hear of the film anew, which `kept` then is what to tell it. After a report from
@@ -629,7 +703,7 @@ fn Beat.place(b: Beat, now: u64) -> f64 {
 
 /// Whether `later` says nothing that wouldn't follow from `b`.
 fn Beat.foretells(b: Beat, later: Beat) -> bool {
-    b.rev == later.rev && b.on.gen == later.on.gen && b.on.tried == later.on.tried && b.on.episode_id == later.on.episode_id && b.runs == later.runs && b.play.speed == later.play.speed
+    b.rev == later.rev && b.volume == later.volume && b.segments.len() == later.segments.len() && b.on.gen == later.on.gen && b.on.tried == later.on.tried && b.on.episode_id == later.on.episode_id && b.runs == later.runs && b.play.speed == later.play.speed
         && b.play.duration == later.play.duration && std.f64.abs(b.place(later.read_at) - (later.play.time_pos ?? 0.0)) < 2.0
 }
 
@@ -674,10 +748,13 @@ fn Beat.report(b: Beat, now: u64, at_ms: i64 = 0, tick: u64 = 1) -> bool needs {
     if !b.runs { return true }
     let play = b.play.clone()
     play.time_pos = .Some(b.place(now))
-    let .Some(.Progress { profile_id, media_id, episode_id, position_sec, duration_sec, interrupted, .. }) = place_of(b.on, play) else { return true }
-    let place = BrainAsk.Progress { profile_id, media_id, episode_id, position_sec, duration_sec, interrupted, reporter: b.reporter.clone(), device_id: b.device_id.clone(), seq: seq_of(b.rev, tick), at_ms }
+    let .Some(.Progress { profile_id, media_id, episode_id, position_sec, duration_sec, interrupted, volume, skip_label, paused, .. }) = place_of(b.on, play, 0.0, b.volume, skip_at(b.segments, play.time_pos ?? 0.0)) else { return true }
+    let place = BrainAsk.Progress { profile_id, media_id, episode_id, position_sec, duration_sec, interrupted, reporter: b.reporter.clone(), device_id: b.device_id.clone(), seq: seq_of(b.rev, tick), at_ms, volume, skip_label, paused }
     !((try note_place(b.base, place)) is .Err(.Busy { .. }))
 }
+
+/// Requests during a film that wait for somebody else's server, at once.
+priv const FAR_AT_ONCE: u64 = 2
 
 /// Asks what a film can do without: nobody waits for the answer, which rings when it is there.
 fn ask_aside(name: str, asks: std.sync.Channel<Slow>, heard: std.sync.Channel<BrainReply>, bell: Option<std.os.Fd>) -> () needs { keeno.net.HttpsClient, std.sys.Net, std.sys.Random } {
@@ -693,7 +770,7 @@ fn ask_aside(name: str, asks: std.sync.Channel<Slow>, heard: std.sync.Channel<Br
 /// brains on other machines, and `device_name` what they are to call this Mac. `client_path` remembers
 /// the brain Setup reaches, and `updates` says where newer versions of the app come from.
 pub fn run_app(brain_url: str, art_dir: Option<str>, key_path: str, device_name: str, client_path: str, updates: UpdateConfig) -> u8 needs {
-    ImageIO, std.os.Libc, std.sys.Env, ui.WindowHost, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.net.Verifier, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks
+    ImageIO, NowPlaying, std.os.Libc, std.sys.Env, ui.WindowHost, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.net.Verifier, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks
 } {
     let ring = KeyRing.open(key_path)
     defer KeyRing.close(move ring)
@@ -702,14 +779,14 @@ pub fn run_app(brain_url: str, art_dir: Option<str>, key_path: str, device_name:
 
 /// Whatever a worker sends goes through the keys, pictures and progress as well.
 priv fn run_with_keys(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_name: str, client_path: str, updates: UpdateConfig) -> u8 needs {
-    ImageIO, std.os.Libc, std.sys.Env, ui.WindowHost, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.net.Verifier, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks
+    ImageIO, NowPlaying, std.os.Libc, std.sys.Env, ui.WindowHost, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.net.Verifier, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks
 } {
     ring.select_brain(brain_url)
     provide { WithKeys(ring) } { run_with(ring, brain_url, art_dir, device_name, client_path, updates) }
 }
 
 priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_name: str, client_path: str, updates: UpdateConfig) -> u8 needs {
-    ImageIO, std.os.Libc, std.sys.Env, ui.WindowHost, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.net.Verifier, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks
+    ImageIO, NowPlaying, std.os.Libc, std.sys.Env, ui.WindowHost, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.net.Verifier, keeno.player.Mpv, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks
 } {
     let jobs = std.sync.Channel.unbounded<Job>()
     let pool = ArtPool.new(art_cache_dir())
@@ -722,6 +799,7 @@ priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_nam
     let slow = std.sync.Channel.unbounded<Job>()
     let films = std.sync.Channel.unbounded<Option<Beat>>()
     let aside = std.sync.Channel.unbounded<Slow>()
+    let far = std.sync.Channel.unbounded<Slow>()
     let heard = std.sync.Channel.unbounded<BrainReply>()
     let renewals = std.sync.Channel.unbounded<UpdateJob>()
     let line = FeedLine.new()
@@ -745,13 +823,16 @@ priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_nam
         let quit = std.tasks.scope_token()
         let e = fork { if bell is .Some(b) { follow(ring, brains, orders, b, quit, line, me) } }
         let g = fork { keep_place(films) }
-        let h = fork { ask_aside(name, aside, heard, bell) }
+        let patient = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        // The first is for what the next episode needs. Those that wait for somebody else's server keep clear of it.
+        // One `fork` for both: Blood 0.0.26 refuses a fifth one that reads `bell`.
+        for n in 0..1 + FAR_AT_ONCE { patient.push_linear(fork { if n == 0 { ask_aside(name, aside, heard, bell) } else { ask_aside(name, far, heard, bell) } }) }
         let i = fork { renew(updates, renewals, heard, bell) }
         // What waits for addons and the online catalog has workers of its own as well: three pages
         // opened in a row would otherwise hold up everything else until the slowest addon answers.
         let lookups = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _i in 0..SLOW_AT_ONCE { lookups.push_linear(fork { look_up(name, slow, done, bell) }) }
-        code = browse(pool, ring, device_name, me, brain_url, art_dir, jobs, pictures, done, warm, brains, orders, line, bell, slow, films, aside, heard, renewals, client_path, client, updates)
+        code = browse(pool, ring, device_name, me, brain_url, art_dir, jobs, pictures, done, warm, brains, orders, line, bell, slow, films, aside, far, heard, renewals, client_path, client, updates)
         // Nobody waits for the rest: requests under way stop with the window.
         std.sync.Channel.close(jobs)
         std.sync.Channel.close(pictures)
@@ -761,6 +842,7 @@ priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_nam
         std.sync.Channel.close(slow)
         std.sync.Channel.close(films)
         std.sync.Channel.close(aside)
+        std.sync.Channel.close(far)
         std.sync.Channel.close(renewals)
         std.tasks.CancelToken.cancel(quit)
         line.hang_up()
@@ -770,8 +852,8 @@ priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_nam
         let _ = (move d).join()
         let _ = (move e).join()
         let _ = (move g).join()
-        let _ = (move h).join()
         let _ = (move i).join()
+        patient.drain_with { move one => let _ = (move one).join() }
         lookups.drain_with { move one => let _ = (move one).join() }
         artwork.drain_with { move one => let _ = (move one).join() }
     }
@@ -782,6 +864,7 @@ priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_nam
     std.sync.Channel.release(move slow)
     std.sync.Channel.release(move films)
     std.sync.Channel.release(move aside)
+    std.sync.Channel.release(move far)
     std.sync.Channel.release(move heard)
     std.sync.Channel.release(move renewals)
     FeedLine.close(move line)
@@ -794,14 +877,14 @@ priv fn run_with(ring: KeyRing, brain_url: str, art_dir: Option<str>, device_nam
 
 /// `brains` takes the address whose feed to read, empty for none, and `orders` is what it asks for. `line` ends the feed
 /// that is open.
-/// `films` takes the film whose place to keep, and `aside` questions whose answers come to `heard`.
+/// `films` takes the film whose place to keep, and `aside` and `far` questions whose answers come to `heard`.
 priv fn browse(
     pool: ArtPool, ring: KeyRing, device_name: str, me: Listener, brain_url: str, art_dir: Option<str>, jobs: std.sync.Channel<Job>, pictures: std.sync.Channel<ArtJob>, done: std.sync.Channel<Done>, warm: std.sync.Channel<Warming>
     brains: std.sync.Channel<FeedOf>, orders: std.sync.Channel<FromFeed>, line: FeedLine, bell: Option<std.os.Fd>, slow: std.sync.Channel<Job>
-    films: std.sync.Channel<Option<Beat>>, aside: std.sync.Channel<Slow>, heard: std.sync.Channel<BrainReply>
+    films: std.sync.Channel<Option<Beat>>, aside: std.sync.Channel<Slow>, far: std.sync.Channel<Slow>, heard: std.sync.Channel<BrainReply>
     renewals: std.sync.Channel<UpdateJob>, client_path: str, client: ClientConfig, updates: UpdateConfig
 ) -> u8 needs {
-    ui.WindowHost, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.player.Mpv, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random
+    NowPlaying, ui.WindowHost, keeno.net.HttpsClient, keeno.net.UrlSession, keeno.player.Mpv, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random
 } {
     let r = ui.app.Runner.open<ui.app.Main, AppMsg>()
     defer r.close()
@@ -825,6 +908,11 @@ priv fn browse(
     let opened = false
     let relaunch = false
     let kept: Option<Beat> = .None
+    // Without the media keys everything else works.
+    let keys = NowPlaying.open()
+    if keys >= 0 { a.keys_fd = .Some(keys) }
+    defer { let _ = NowPlaying.close() }
+    let announced: Option<NowShown> = .None
     defer { if a.film is .Some(f) && f.player is .Some(p) { p.close() } }
     while r.next(mut a, { a, mut sh => a.shell(mut sh) }, { _id, a, mut v => draw_app(a, mut v) }, { mut a, move m, mut c => a.update(move m, mut c) }) {
         opened = true
@@ -860,6 +948,11 @@ priv fn browse(
             let _ = r.send(mut a, ui.app.MAIN, AppMsg.Brain { reply }, { mut a, move m, mut c => a.update(move m, mut c) })
             r.invalidate(ui.app.MAIN)
         }
+        loop {
+            let code = NowPlaying.take()
+            if code == 0 { break }
+            if media_key(code) is .Some(event) && a.film.is_some() { let _ = r.send(mut a, ui.app.MAIN, AppMsg.Feed { event }, { mut a, move m, mut c => a.update(move m, mut c) }); r.invalidate(ui.app.MAIN) }
+        }
         if a.film.is_some() {
             let then = a.settle()
             if then is .Some(m) { let _ = r.send(mut a, ui.app.MAIN, m.clone(), { mut a, move m, mut c => a.update(move m, mut c) }) }
@@ -880,7 +973,7 @@ priv fn browse(
                 .KeepKey { .. } | .DropKey { .. } => {}
                 .Ask { ask } => asks.push(ask.clone())
                 .Prewarm { want } => { let _ = warm.send(Warming { base: a.state.brain_url.clone(), want: want.clone() }) }
-                .Aside { ask } => { let _ = aside.send(Slow { base: a.state.brain_url.clone(), ask: ask.clone() }) }
+                .Aside { ask } => { let it = Slow { base: a.state.brain_url.clone(), ask: ask.clone() }; let _ = if ask.is_far() { far.send(move it) } else { aside.send(move it) } }
                 .Play { film } => { a.play(film); was_fading = false; r.invalidate(ui.app.MAIN) }
                 .Update { job } => { let _ = renewals.send(job.clone()) }
                 .KeepBrain { base } => { if !remember_brain(client_path, base) { let _ = r.send(mut a, ui.app.MAIN, AppMsg.BrainUnsaved, { mut a, move m, mut c => a.update(move m, mut c) }) } }
@@ -893,7 +986,7 @@ priv fn browse(
         for effect in a.state.take_work() {
             match effect {
                 .Ask { ask } => asks.push(ask.clone())
-                .Aside { ask } => { let _ = aside.send(Slow { base: a.state.brain_url.clone(), ask: ask.clone() }) }
+                .Aside { ask } => { let it = Slow { base: a.state.brain_url.clone(), ask: ask.clone() }; let _ = if ask.is_far() { far.send(move it) } else { aside.send(move it) } }
                 other => a.state.outbox.push(other.clone())
             }
         }
@@ -913,6 +1006,7 @@ priv fn browse(
         listening.keep_to(a.state, mut new_key, brains, line)
         line.keep_quiet(a.is_full())
         a.keep_habits(client_path)
+        a.announce(mut announced)
         if a.film.clone() is .Some(f) {
             let next = f.clone()
             next.scale = a.state.scale
@@ -986,33 +1080,66 @@ fn App.last_progress(mut a: App) -> Option<BrainAsk> needs { keeno.player.Mpv, s
         if f.reported { return .None }
         let now = f.clone()
         now.refresh()
+        let over = a.told_end && now.finished()
         a.film = .Some(now)
+        if over { return .None }
     }
     a.progress()
 }
 
-/// Where the film stands, or `back` seconds before that, for the brain to remember.
-fn App.progress(a: App, back: f64 = 0.0) -> Option<BrainAsk> {
+/// Where the film stands, or `back` seconds before that, for the brain to remember. `for_phones` is for what only they have to
+/// know, such as how loud it is: then there is something to say of the opening seconds as well.
+fn App.progress(a: App, back: f64 = 0.0, for_phones: bool = false) -> Option<BrainAsk> {
     let .Some(on) = a.playing else { return .None }
     let .Some(f) = a.film else { return .None }
-    place_of(on, f.play, back)
+    place_of(on, f.play, back, f.loudness(), f.skip_name(), for_phones)
+}
+
+/// The part of a film that can be skipped at `at` seconds, as a phone shows it, or nothing.
+fn skip_at(segments: Vec<keeno.net.skip.SkipSegment>, at: f64) -> str {
+    let ms = (at * 1000.0).to_i64()
+    for x in segments { if x.start_ms <= ms && ms < x.end_ms { return segment_label(x.kind) } }
+    ""
+}
+
+fn Screen.skip_name(s: Screen) -> str { if s.segment() is .Some(x) { segment_label(x.kind) } else { "" } }
+
+/// How loud it is for whoever asks, 0 while it is muted.
+fn Screen.loudness(s: Screen) -> i64 { if s.muted { 0 } else { s.volume.to_i64() } }
+
+/// Lets a phone know at once when something can be skipped, or no longer can, and when a film goes on in its opening seconds:
+/// of those no other report follows that would say so.
+priv fn App.tell_skip(mut a: App) -> () needs { std.sys.Clock } {
+    let .Some(f) = a.film else { return }
+    let now = f.skip_name()
+    if (now == a.told_skip && !a.told_paused) || !f.runs() || !f.began { return }
+    // How long it is may not be known yet.
+    let .Some(place) = a.progress(0.0, true) else { return }
+    if now == a.told_skip && !(place is .Progress { transient: true, .. }) { a.told_paused = false; return }
+    a.told_skip = now
+    a.note_place(.Some(place))
 }
 
 /// How far `on` is. Only a film that really came to its end counts as seen to the end: one whose stream
-/// broke off is where it stopped, and so is one that was put to sleep: near its end neither was seen.
-fn place_of(on: Playable, play: keeno.player.Playback, back: f64 = 0.0) -> Option<BrainAsk> {
+/// broke off is where it stopped, and so is one that was put to sleep: near its end neither was seen. Nobody goes on from
+/// the first half minute, so of that there is a report only `for_phones`, which the brain doesn't store.
+fn place_of(on: Playable, play: keeno.player.Playback, back: f64 = 0.0, volume: i64 = -1, skip_label: str = "", for_phones: bool = false) -> Option<BrainAsk> {
     let length = play.duration ?? return .None
     if on.profile_id.is_empty() || !(length >= 1.0 && length < 1e6) { return .None }
     let reached = if play.ended && play.ended_cleanly && play.last_error.is_none() { length } else { std.num.clamp(play.time_pos ?? 0.0, 0.0, length) }
-    if reached < 30.0 { return .None }
+    let is_opening = reached < 30.0
+    if is_opening && !for_phones { return .None }
     let place = std.num.max(reached - back, 0.0)
     let interrupted = play.last_error.is_some() || (play.ended && !play.ended_cleanly) || back > 0.0
-    .Some(.Progress { profile_id: on.profile_id.clone(), media_id: on.media_id.clone(), episode_id: on.episode_id.clone(), position_sec: place.to_i64(), duration_sec: length.to_i64(), interrupted })
+    .Some(.Progress { profile_id: on.profile_id.clone(), media_id: on.media_id.clone(), episode_id: on.episode_id.clone(), position_sec: place.to_i64(), duration_sec: length.to_i64(), interrupted, volume, skip_label: skip_label.clone(), paused: .Some(play.paused || play.ended || back > 0.0), transient: is_opening })
 }
 
 /// Closes the film and tells the brain how far it got.
 fn App.stop(mut a: App) -> () needs { keeno.player.Mpv, std.sys.Clock } {
-    a.note_last(a.last_progress())
+    let last = a.last_progress()
+    a.note_last(last)
+    // A phone that was offered to skip the recap would offer that for ever.
+    if last.is_none() && !a.told_skip.is_empty() && a.progress(0.0, true) is .Some(place) && place is .Progress { transient: true, .. } { a.state.note_progress(a.stamped(place, true)) }
     a.paused_at = .None
     if a.film is .Some(f) {
         a.volume = f.volume
@@ -1025,7 +1152,12 @@ fn App.stop(mut a: App) -> () needs { keeno.player.Mpv, std.sys.Clock } {
     a.film = .None
     a.playing = .None
     a.event_fd = .None
-    if a.stale_home { a.stale_home = false; a.state.see_progress(a.state.who(), "") }
+    a.told_skip = ""
+    a.told_paused = false
+    a.told_end = false
+    // The list it was started from is still there, and has a tick to show.
+    let sheet = if a.state.dossier is .Some(d) { d.film.id.clone() } else { "" }
+    if a.stale_home || !sheet.is_empty() { a.stale_home = false; a.state.see_progress(a.state.who(), sheet) }
 }
 
 /// The brain to follow, or nothing for what isn't the address of one.
@@ -1074,8 +1206,8 @@ fn App.play(mut a: App, film: Playable) -> () needs { keeno.player.Mpv, std.sys.
     // A phone names an episode without those after it.
     if on.episode_id.is_some() && on.channel.is_empty() && on.upcoming.is_empty() { a.state.outbox.push(.Aside { ask: .Series { media_id: on.media_id.clone(), profile_id: on.profile_id.clone(), gen: on.gen } }) }
     if !on.media_id.is_empty() { a.state.outbox.push(.Aside { ask: .Skips { media_id: on.media_id.clone(), episode_id: on.episode_id.clone(), gen: on.gen } }) }
+    if !on.media_id.is_empty() && a.state.brain is .Online { a.state.outbox.push(.Aside { ask: .OutsideLines { media_id: on.media_id.clone(), episode_id: on.episode_id.clone(), profile_id: on.profile_id.clone(), gen: on.gen } }) }
     a.playing = .Some(on)
-    a.state.dossier = .None
 }
 
 /// The screen for `on`, still without its player.
@@ -1093,6 +1225,11 @@ fn App.screen_for(mut a: App, on: Playable, subs_shown: bool) -> Screen {
     s.channel = !on.channel.is_empty()
     s.tries = on.tried + 1
     s.has_version = a.state.next_version(on).is_some()
+    s.version = on.versions.get_cloned(on.tried)
+    if s.version.is_some() {
+        s.take_versions(on.versions)
+        if a.versions_of == on.title_key() { s.take_versions(a.versions); s.versions_known = true }
+    }
     if on.tried > 0 { s.version_note = "TRYING VERSION ${on.tried + 1} OF ${on.versions.len()}" }
     // A channel's own timer starts with its first episode, and goes on through the ones after it.
     if s.channel && a.sleep_of != on.channel {

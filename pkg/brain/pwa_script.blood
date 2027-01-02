@@ -101,11 +101,14 @@ function letIn(token) {
 
 let toastTimer;
 const hush = () => { $('toast').hidden = true; };
+/** Puts it above Yes and No, where they are. */
+const lift = () => $('toast').style.setProperty('--foot', ($('answers').offsetHeight || 0) + 'px');
 function say(text) {
   // The code says already what is wrong.
   if (pairing) return;
   $('toast').textContent = sentence(text);
   $('toast').hidden = false;
+  lift();
   clearTimeout(toastTimer);
   toastTimer = setTimeout(hush, 4000);
 }
@@ -124,9 +127,10 @@ const endsAt = minutes => new Date(Date.now() + minutes * 60000).toLocaleTimeStr
 const shapeOf = film => film.aspect_ratio >= 1 && film.aspect_ratio <= 3 ? film.aspect_ratio : 16 / 9;
 const dotted = parts => parts.filter(Boolean).join(' · ');
 const about = film => dotted([film.kind === 'series' ? 'Series' : film.director, film.year, film.runtime_min && film.runtime_min + ' min']);
-/** The line of an instrument, as on the Mac: `1.66:1 · 2000 · 98 MIN · ENDS 23:18`. A series has no evening's end. */
-const facts = (film, more) => dotted([film.kind === 'series' ? 'Series' : shapeOf(film).toFixed(2) + ':1', film.year, film.runtime_min && film.runtime_min + '\u00a0min',
-  film.kind !== 'series' && film.runtime_min && 'Ends\u00a0' + endsAt(film.runtime_min), more]);
+/** The line of an instrument: `2000 · 98 MIN · ENDS 23:18`. A series has no evening's end. */
+const facts = film => [film.kind === 'series' && 'Series', film.year, film.runtime_min && film.runtime_min + ' min', film.kind !== 'series' && film.runtime_min && 'Ends ' + endsAt(film.runtime_min)];
+/** Shows such a line. Each fact is a part of its own, which the style gives its dot, so that none is left over where a line ends. */
+const instrument = (element, parts) => element.replaceChildren(...parts.filter(Boolean).map(part => el('span', part)));
 const episodeName = e => 'S' + e.season + ' E' + e.episode + (e.title ? ' · ' + e.title : '');
 
 function picture(frame, img, film) {
@@ -134,9 +138,13 @@ function picture(frame, img, film) {
   const id = film.id || film.media_id;
   if (img.dataset.film === id) return;
   img.dataset.film = id;
+  load(img, id, 'backdrop_hd');
+}
+/** Shows a picture once it is there. Until then, and if there is none, its frame has a light of its own. */
+function load(img, id, size) {
   img.hidden = true;
   img.onload = () => { img.hidden = false; };
-  img.src = signed('/api/v1/art/' + encodeURIComponent(id) + '/backdrop_hd');
+  img.src = signed('/api/v1/art/' + encodeURIComponent(id) + '/' + size);
   // One that was on the page a moment ago is there at once, and so shows without a blink.
   if (img.complete && img.naturalWidth) img.hidden = false;
 }
@@ -148,11 +156,11 @@ function tint(element, palette) {
     element.style.setProperty('--' + name, c ? 'rgb(' + c.r + ',' + c.g + ',' + c.b + ')' : '');
   }
 }
-/** The colors of each screen, which the whole page takes on while it is open. */
+/** The colors of each screen, which the whole page takes on while it is open. A match has its film's, whatever is below it. */
 const worlds = {};
 let screen = 'remote';
 function paint() {
-  const palette = worlds[screen], c = palette && palette.ground;
+  const palette = found ? found.palette : worlds[screen], c = palette && palette.ground;
   tint($('page'), palette);
   $('chrome').setAttribute('content', c ? 'rgb(' + c.r + ',' + c.g + ',' + c.b + ')' : '#0b0a0c');
 }
@@ -162,8 +170,8 @@ function original(element, film) {
   element.hidden = !film.original_title;
 }
 function row(title, detail, mark, action) {
-  const button = el('button', '', { type: 'button' });
-  button.append(el('b', title), el('span', detail || '\u00a0'), el('em', mark));
+  const button = el('button', '', { type: 'button', className: detail ? '' : 'lone' });
+  button.append(el('b', title), ...(detail ? [el('span', detail)] : []), ...(mark ? [el('em', mark)] : []));
   button.addEventListener('click', attempt(action));
   const item = el('li');
   item.append(button);
@@ -176,11 +184,27 @@ function choose(group, chosen) {
   for (const button of group.querySelectorAll('button')) button.setAttribute('aria-pressed', String(button === chosen));
 }
 /** A row with a poster. Not every title has one. */
-function posterRow(film, mark, action) {
-  const item = row(film.title, about(film), mark, action), img = el('img', '', { alt: '', loading: 'lazy' });
+function posterRow(film, mark, action, detail = about(film)) {
+  const item = row(film.title, detail, mark, action), img = el('img', '', { alt: '', loading: 'lazy' });
   img.onerror = () => img.classList.add('none');
   img.src = signed('/api/v1/art/' + encodeURIComponent(film.id) + '/poster_sm');
   item.children[0].append(img);
+  return item;
+}
+/** A title of Home. The row itself only opens its page, as a thumb that scrolls past mustn't stop what somebody is watching.
+ * Each of `ways`, a name, what it does and how, is a button that starts it at once. */
+function shelfRow(film, tab, ways) {
+  const { progress } = film;
+  // The next episode of a series has no length yet, as nobody has started it.
+  const detail = !progress ? about(film) : progress.duration_sec ? clock(progress.duration_sec - progress.position_sec) + ' left' : progress.episode_id ? 'Next episode' : about(film);
+  const item = posterRow(film, '', () => pick(film, tab), detail);
+  item.className = 'both';
+  item.append(...ways.map(([name, label, action]) => {
+    const button = el('button', name, { type: 'button' });
+    button.setAttribute('aria-label', label);
+    button.addEventListener('click', attempt(action));
+    return button;
+  }));
   return item;
 }
 
@@ -200,7 +224,7 @@ function show(view) {
   const address = view === 'match' ? '/remote/match' + (room ? '?room=' + room.room_id : '') : '/remote';
   if (location.pathname + location.search !== address) history.replaceState(null, '', address);
   if (view === 'live') loadChannels();
-  if (view === 'match') fitOverview();
+  lift();
 }
 
 // ---- profiles and library
@@ -240,6 +264,9 @@ const lastSeen = new Map();
 /** Returns whether the answer was still wanted: not if the profile was switched, or a newer one came first. */
 async function loadHome(signal) {
   if (!profile) {
+    $('resume-box').hidden = true;
+    $('shelf-box').hidden = false;
+    $('library-label').textContent = 'On your shelves';
     fill($('shelf'), [], 'Add a profile in Keeno on the Mac to see your films here.');
     fill($('library'), [], 'Add a profile in Keeno on the Mac to see your films here.');
     return true;
@@ -254,22 +281,16 @@ async function loadHome(signal) {
     films.set(item.id, item);
     if (!seen.has(item.id)) { seen.add(item.id); items.push(item); }
   }
-  // The next episode of a series has no length yet, as nobody has started it.
-  const line = item => !item.progress ? about(item) : item.progress.duration_sec ? clock(item.progress.duration_sec - item.progress.position_sec) + ' left' : item.progress.episode_id ? 'Next episode' : about(item);
-  fill($('shelf'), items.slice(0, 12).map(item => {
-    // The row itself only opens the title's page. A thumb that scrolls past mustn't stop what somebody is watching.
-    const both = row(item.title, line(item), '', () => pick(item, 'remote'));
-    const way = (name, label, action) => {
-      const button = el('button', name, { type: 'button' });
-      button.setAttribute('aria-label', label);
-      button.addEventListener('click', attempt(action));
-      return button;
-    };
-    both.className = 'both';
-    both.append(way('Play', 'Play ' + item.title + ' on the Mac', () => playOnMac(item)), way('Here', 'Watch ' + item.title + ' here', () => watchRow(item)));
-    return both;
-  }), 'Your library is empty. Add a folder or an addon in Keeno on the Mac.');
-  fill($('library'), items.map(item => row(item.title, about(item), '', () => pick(item))), 'Your library is empty. Add a folder or an addon in Keeno on the Mac.');
+  const begun = items.filter(item => item.progress), rest = items.filter(item => !item.progress), nothing = 'Your library is empty. Add a folder or an addon in Keeno on the Mac.';
+  const there = item => ['Play', 'Play ' + item.title + ' on the Mac', () => playOnMac(item)], here = item => ['Here', 'Watch ' + item.title + ' here', () => watchRow(item)];
+  const onRemote = item => shelfRow(item, 'remote', [there(item), here(item)]);
+  $('resume-box').hidden = !begun.length;
+  $('shelf-box').hidden = begun.length > 0 && !rest.length;
+  fill($('resume'), begun.slice(0, 12).map(onRemote), '');
+  fill($('shelf'), rest.slice(0, 12).map(onRemote), nothing);
+  // Whoever has begun nothing may begin something.
+  $('library-label').textContent = begun.length ? 'Continue on this phone' : 'On your shelves';
+  fill($('library'), (begun.length ? begun : rest.slice(0, 30)).map(item => shelfRow(item, 'watch', [here(item)])), nothing);
   shelves = items;
   if (!$('query').value.trim()) showShelves();
   drawGenres();
@@ -283,7 +304,7 @@ async function loadHome(signal) {
   if (p.last_watched_at > known) {
     // The same film further on has been playing meanwhile, and most likely still is. If it isn't, no report follows.
     const goesOn = now.playing && last.id === now.media_id && p.episode_id === now.episode_id;
-    setNow({ device: p.device_id || (isNow(last.id, p.episode_id, who) ? now.device : null), media_id: last.id, episode_id: p.episode_id, position_sec: p.position_sec, duration_sec: p.duration_sec, who, playing: goesOn, reports: true, told: Math.max(now.told, p.last_watched_at), dated: true }, false);
+    setNow({ device: p.device_id || (isNow(last.id, p.episode_id, who) ? now.device : null), media_id: last.id, episode_id: p.episode_id, position_sec: p.position_sec, duration_sec: p.duration_sec, who, playing: goesOn, intro: goesOn ? now.intro : '', reports: true, told: Math.max(now.told, p.last_watched_at), dated: true }, false);
   }
   return true;
 }
@@ -300,9 +321,10 @@ async function filmOf(id) {
  * name of something that isn't in the library. `given` is whether whoever gave it to the Mac said where to begin, so that
  * the place is known before the Mac has reported any. `reports` is whether the Mac says how far this one is, which it does
  * every 20 s while it plays: not for a stream, or a film whose length it doesn't know. `nobody` counts the beats in a
- * row that said no player is there, and `left` is where the film was by then. `who` is the profile that watches, and `device`
+ * row that said no player is there, and `left` is where the film was by then. `intro` is what the Mac calls what can be skipped
+ * right now, such as `SKIP INTRO`, and empty if nothing can. `who` is the profile that watches, and `device`
  * the Mac it is on, if that is known, which Home says too. */
-const now = { media_id: null, episode_id: null, stream: null, who: null, device: null, position_sec: 0, duration_sec: 0, playing: false, live: false, heard: 0, told: 0, dated: false, given: false, reports: false, nobody: 0, left: 0 };
+const now = { media_id: null, episode_id: null, stream: null, who: null, device: null, position_sec: 0, duration_sec: 0, playing: false, live: false, heard: 0, told: 0, dated: false, given: false, reports: false, nobody: 0, left: 0, intro: '' };
 
 /** Whether that is what Now Playing has, for that profile. Whoever isn't known may be anybody. */
 const isNow = (id, episode, who) => id === now.media_id && (episode || null) === (now.episode_id || null) && !(who && now.who && who !== now.who);
@@ -317,6 +339,8 @@ const keyOf = (id, episode) => JSON.stringify([id, episode || null]);
 
 async function setNow(change, live) {
   if (change.media_id) change = { stream: null, ...change };
+  // Only a report says that there is something to skip, and not for long.
+  if ('media_id' in change) change = { intro: '', ...change };
   Object.assign(now, change, { heard: Date.now() });
   if (now.media_id && change.duration_sec > 0) measured.set(keyOf(now.media_id, now.episode_id), change.duration_sec);
   if (live) { now.live = true; now.nobody = 0; }
@@ -328,6 +352,7 @@ async function setNow(change, live) {
       $('now-title').textContent = now.stream;
       $('now-original').hidden = true;
       $('now-meta').textContent = 'Stream';
+      $('next').hidden = false;
       world('remote', null);
     }
     return drawNow();
@@ -340,8 +365,13 @@ async function setNow(change, live) {
     $('now-title').textContent = film.title;
     original($('now-original'), film);
     $('now-meta').textContent = about(film);
+    // Nothing comes after a film.
+    $('next').hidden = film.kind === 'movie';
     if (!now.duration_sec && film.runtime_min) now.duration_sec = film.runtime_min * 60;
-  } catch { $('now-title').textContent = 'A stream'; }
+  } catch {
+    $('now-title').textContent = 'A stream';
+    $('next').hidden = false;
+  }
   drawNow();
   if (!episode) return;
   const which = (await episodesOf(id)).find(e => e.id === episode);
@@ -376,6 +406,8 @@ function drawNow() {
   $('toggle').classList.toggle('playing', playing);
   $('toggle').setAttribute('aria-label', playing ? 'Pause' : 'Play');
   $('here').hidden = !now.media_id;
+  $('skip').hidden = !now.intro || !playing;
+  if (now.intro) $('skip').textContent = now.intro;
   if (!now.media_id && !now.stream) return;
   $('now-label').textContent = playing ? 'Now playing' : !now.live ? 'Last watched' : now.nobody > 1 ? 'Mac is away' : 'Paused';
   $('now-at').textContent = clock(at);
@@ -398,6 +430,34 @@ async function seekTo(place) {
     if (!isHeard && now.media_id === media_id && now.position_sec === to) { Object.assign(now, { position_sec, heard }); drawNow(); }
   }
 }
+/** Jumps over what the Mac says can be skipped. The button is gone at once, and comes back if the Mac didn't hear. Only
+ * that Mac is meant, if its name is known: another one may be past it. */
+async function skipIntro() {
+  const { intro, device, media_id, episode_id } = now;
+  now.intro = '';
+  drawNow();
+  let isHeard = false;
+  try { isHeard = await order({ action: 'skip_intro', ...(device ? { target: device } : {}) }); } finally {
+    if (!isHeard && !now.intro && isNow(media_id, episode_id)) { now.intro = intro; drawNow(); }
+  }
+}
+/** By how much louder the Mac should be than what it has been told so far, in percent. */
+const sound = { waiting: 0, isSending: false };
+/** One step on the Mac. It hears by how much, and not how loud to be: only the Mac knows how loud it is, and a guess could
+ * startle everybody. Presses that come fast are sent one after the other, and those that waited together. */
+async function louder(by) {
+  sound.waiting = Math.max(-100, Math.min(sound.waiting + by, 100));
+  if (sound.isSending) return;
+  sound.isSending = true;
+  try {
+    while (sound.waiting) {
+      const step = sound.waiting;
+      sound.waiting = 0;
+      if (!await order({ action: 'volume', volume_delta: step })) return;
+    }
+  } finally { Object.assign(sound, { waiting: 0, isSending: false }); }
+}
+
 function scrubbable(bar) {
   const under = event => {
     const box = $('track').getBoundingClientRect();
@@ -459,7 +519,7 @@ async function order(body, done) {
 }
 /** A series goes on with the episode that is next, which Home says, and otherwise its own page. The row of a shelf may still
  * be that of the profile before: then it is the page that says it, for the one that is chosen now. */
-async function playOnMac(film, episode) {
+async function playOnMac(film, episode, more = {}) {
   const who = profile, id = film.id || film.media_id, { progress } = forMe(film);
   let which = episode || (progress && progress.episode_id);
   if (!which && film.kind === 'series') {
@@ -467,7 +527,7 @@ async function playOnMac(film, episode) {
     // Somebody else was chosen meanwhile, and didn't press anything.
     if (who !== profile) return false;
   }
-  return order({ media_id: id, ...(which ? { episode_id: which } : {}) }, 'Sent ' + film.title + ' to the Mac');
+  return order({ media_id: id, ...(which ? { episode_id: which } : {}), ...more }, 'Sent ' + film.title + ' to the Mac');
 }
 
 /**
@@ -551,19 +611,28 @@ function connect() {
     // Phones report as well, and none of them is the Mac.
     if (isPhone(e.reporter) || isOwn(e.media_id, e.episode_id, e.position_sec)) return;
     const isSame = e.media_id === now.media_id && (e.episode_id || null) === (now.episode_id || null);
-    // While it plays the Mac reports every 20 s. One that comes sooner was made because somebody stopped it, and so
-    // was the one that answers an order to pause.
-    const isEarly = isSame && now.reports && now.dated && e.watched_at - now.told < 18000;
+    const intro = e.in_intro === true ? e.skip_label || 'SKIP INTRO' : '';
+    // A Mac from before phones asked doesn't say whether it stands still. While it plays it reports every 20 s. One that comes
+    // sooner was made because somebody stopped it, and so was the one that answers an order to pause. But an intro that begins
+    // or ends is news of its own.
+    const isEarly = isSame && now.reports && now.dated && e.watched_at - now.told < 18000 && Boolean(intro) === Boolean(now.intro);
     const isPausing = isSame && now.live && !now.playing && Date.now() - now.heard < 5000;
     // In the credits a film counts as seen, and still plays.
     const isOver = e.completed && e.position_sec >= e.duration_sec - 1;
     const isMoving = !isSame || e.position_sec !== now.position_sec;
+    const isStill = typeof e.paused === 'boolean' ? e.paused : !isMoving || isEarly || isPausing;
     const device = e.device_id || (isNow(e.media_id, e.episode_id, e.profile_id) ? now.device : null);
-    setNow({ media_id: e.media_id, episode_id: e.episode_id, position_sec: e.position_sec, duration_sec: e.duration_sec, who: e.profile_id || null, device, playing: isMoving && !isEarly && !isPausing && !isOver, reports: true, told: Math.max(now.told, e.watched_at), dated: true }, true);
+    setNow({ media_id: e.media_id, episode_id: e.episode_id, intro, position_sec: e.position_sec, duration_sec: e.duration_sec, who: e.profile_id || null, device, playing: !isStill && !isOver, reports: true, told: Math.max(now.told, e.watched_at), dated: true }, true);
   });
-  on('now_playing', e => setNow({ media_id: e.media_id, episode_id: e.episode_id, who: e.profile_id || null, device: null, position_sec: 0, duration_sec: 0, playing: true, reports: false, dated: false, given: false }, true));
+  on('now_playing', e => {
+    // Somebody was faster, at the Mac itself.
+    if (found && e.media_id === found.media_id) closeReveal('remote');
+    setNow({ media_id: e.media_id, episode_id: e.episode_id, who: e.profile_id || null, device: null, position_sec: 0, duration_sec: 0, playing: true, reports: false, dated: false, given: false }, true);
+  });
   on('remote_command', e => {
     const at = placeNow();
+    if (e.command === 'skip_intro') setNow({ position_sec: at, intro: '' }, true);
+    if (e.command === 'throw' && found && e.media_id === found.media_id) closeReveal('remote');
     if (e.command === 'pause') setNow({ position_sec: at, playing: false }, true);
     if (e.command === 'play') setNow({ position_sec: at, playing: true }, true);
     if (e.command === 'toggle_pause') setNow({ position_sec: at, playing: !isPlaying() }, true);
@@ -573,11 +642,16 @@ function connect() {
       // `mac` is every Mac in the house, and no name of one.
       setNow({ media_id: e.media_id, episode_id: e.episode_id, who: e.profile_id || null, device: e.target && e.target !== 'mac' ? e.target : null, ...(isSame ? {} : { duration_sec: 0 }), position_sec: given ? e.position_ms / 1000 : isSame ? at : 0, playing: true, reports: false, dated: false, given }, true);
     } else if (e.command === 'throw') setNow({ media_id: null, episode_id: null, device: null, stream: e.title || 'A stream', position_sec: 0, duration_sec: 0, playing: true, reports: false, dated: false, given: false }, true);
-    if (e.command === 'seek') setNow({ position_sec: Math.max(0, e.seek_to_sec ?? at + e.seek_by_sec), ...(Number.isFinite(e.seek_to_sec) ? { given: true } : {}) }, now.live);
+    if (e.command === 'seek') setNow({ position_sec: Math.max(0, e.seek_to_sec ?? at + e.seek_by_sec), intro: '', ...(Number.isFinite(e.seek_to_sec) ? { given: true } : {}) }, now.live);
     if (e.command === 'audio_preset') choose($('clarity'), $('clarity').querySelector('[data-preset=' + e.audio_preset + ']'));
   });
   on('sync_complete', () => loadHome().catch(() => {}));
-  on('match_found', e => { if (room && e.room_id === room.room_id) reveal(e); });
+  on('match_cancelled', e => {
+    if (!found || !room || e.room_id !== room.room_id) return;
+    closeReveal('match');
+    say('Not tonight, somebody said at the Mac');
+  });
+  on('match_found', e => { if (room && e.room_id === room.room_id) reveal(e, true); });
 }
 
 // ---- Match Night
@@ -629,6 +703,7 @@ async function enter(code) {
   room = view;
   // What this phone answered before it was reloaded.
   const kept = JSON.parse(memory.get('votes') || '{}');
+  room.others = [];
   room.answered = new Set(kept.room === room.room_id ? kept.films : []);
   deck = view.candidates.filter(film => !room.answered.has(film.media_id));
   $('room-code').textContent = room.room_id;
@@ -660,7 +735,7 @@ function join(mine) {
     if (room !== mine) return;
     const heard = JSON.parse(event.data);
     if (heard.participants) people(heard.participants);
-    if (heard.type === 'match') reveal(heard);
+    if (heard.type === 'match') reveal(heard, true);
     if (heard.type === 'error') say(heard.message);
   };
   line.onclose = async () => {
@@ -684,6 +759,9 @@ function join(mine) {
 }
 function people(list) {
   const others = list.filter(p => p.participant_id !== me), here = others.filter(p => p.connected);
+  // Whoever doesn't want it tonight leaves the room, and then nothing starts by itself.
+  if (curtain && room.others.length && !here.length) dropCurtain('Your partner has left');
+  room.others = here.map(p => p.participant_id);
   const most = Math.max(0, ...others.map(p => p.swiped));
   $('partner').classList.toggle('here', here.length > 0);
   $('partner').textContent = here.length > 1 ? here.length + ' others are here' : here.length ? 'Partner here · ' + most + ' swiped' : others.length ? 'Partner stepped away' : 'Waiting for partner';
@@ -710,10 +788,9 @@ function deal() {
   $('card-title').textContent = film.title;
   original($('card-original'), film);
   $('card-by').textContent = film.director || '';
-  $('card-facts').textContent = facts(film, film.in_4k ? '4K' : 'HD');
+  instrument($('card-facts'), [...facts(film), film.in_4k ? '4K' : 'HD']);
   $('card-overview').textContent = film.overview || '';
   $('card-genres').textContent = dotted(film.genres || []);
-  fitOverview();
   // The next one shows below, in colors of its own.
   $('under').hidden = !next;
   if (!next) return;
@@ -721,12 +798,6 @@ function deal() {
   picture($('under-frame'), $('under-art'), next);
   $('under-title').textContent = next.title;
   $('under-next').textContent = 'Next · ' + next.title;
-  $('under-next').style.setProperty('--still', 'url("' + $('under-art').src + '")');
-}
-/** As many lines as there is room for, so that none is cut in half. */
-function fitOverview() {
-  const box = $('card-overview'), left = $('card').clientHeight - $('card-frame').clientHeight + 44 - box.offsetTop - 24 - ($('card-genres').offsetHeight || 0);
-  box.style.webkitLineClamp = String(Math.max(3, Math.min(Math.floor(left / 21) || 3, 9)));
 }
 /**
  * Brings one answer to the daemon. It goes as a request rather than over the socket, because only a
@@ -739,7 +810,7 @@ async function deliver(mine, body) {
     try {
       const result = await api('/match/' + mine.room_id + '/swipe', body, limit.signal);
       if (room !== mine) return false;
-      if (result.matched) reveal(result);
+      if (result.matched) reveal(result, true);
       return true;
     } catch (error) {
       if (room !== mine) return false;
@@ -818,20 +889,72 @@ async function answer(yes) {
   }
 }
 
-let found = null;
-function reveal(match) {
+/** Seconds until something starts by itself: a match on the Mac, the next episode here. */
+const COUNT = 10;
+/** Fills the line of `id` up to where it is a second from now, and its style takes that second. */
+const fillLine = (id, left) => $(id).style.setProperty('--at', String(left > 0 ? (COUNT - left + 1) / COUNT : 0));
+/** Counts down to `act`, and tells `draw` each second how many are left. `act` hears whether the phone was awake: one that slept
+ * through it shouldn't start anything when somebody wakes it. Returns the timer, for whoever wants it stopped. */
+function countTo(draw, act) {
+  const due = Date.now() + COUNT * 1000;
+  const tick = () => {
+    const left = Math.max(0, Math.ceil((due - Date.now()) / 1000));
+    draw(left);
+    if (left > 0) return;
+    clearInterval(timer);
+    act(due - Date.now() > -5000);
+  };
+  const timer = setInterval(tick, 1000);
+  tick();
+  return timer;
+}
+
+/** The film of the match that is on screen, and the timer that starts it on the Mac. */
+let found = null, curtain = 0;
+/** Shows the film that both want. If that `isNew`, it starts on the Mac by itself. A match that was found before this phone
+ * came into the room, or came back to it, may be hours old and have been seen. */
+function reveal(match, isNew = false) {
   const film = room && room.candidates.find(c => c.media_id === match.media_id);
   if (!film || (found && found.media_id === film.media_id)) return;
+  dropCurtain();
   found = film;
-  tint($('reveal'), film.palette);
+  paint();
   picture($('reveal-frame'), $('reveal-art'), film);
   $('reveal-title').textContent = film.title;
-  $('reveal-meta').textContent = dotted([film.director, facts(film)]);
+  original($('reveal-original'), film);
+  instrument($('reveal-meta'), [film.director, ...facts(film)]);
+  if (isNew) raiseCurtain();
   $('reveal').hidden = false;
   $('reveal-play').focus();
   if (navigator.vibrate) navigator.vibrate([40, 60, 120]);
 }
+/** Every phone in the room counts, and one of them starts the film. The others wait for a moment, and hear that it has: an order
+ * goes to every phone. Only if they don't, as that one is asleep, does another one do it. */
+function raiseCurtain() {
+  const isFirst = !room.others.some(id => id < me);
+  const draw = left => { fillLine('reveal-line', left || 1); $('reveal-in').textContent = left ? 'Plays on the Mac in ' + left + ' s' : 'Starting on the Mac'; };
+  $('reveal-line').hidden = false;
+  curtain = countTo(draw, isAwake => { if (!isAwake) dropCurtain(); else if (isFirst) attempt(playMatch)(); else curtain = setTimeout(attempt(playMatch), 3000); });
+}
+function dropCurtain(why = '') {
+  clearTimeout(curtain);
+  curtain = 0;
+  $('reveal-line').hidden = true;
+  $('reveal-in').textContent = why;
+}
+/** The daemon knows whether somebody in the room was faster, or said no at the Mac, also if this phone missed that. */
+async function playMatch() {
+  const film = found, mine = room;
+  dropCurtain();
+  if (!film) return;
+  try { if (!await playOnMac(film, null, mine ? { room_id: mine.room_id } : {})) return; } catch (error) {
+    if (error.status !== 409) throw error;
+    say(error.message);
+  }
+  if (found === film) closeReveal('remote');
+}
 function closeReveal(view) {
+  dropCurtain();
   $('reveal').hidden = true;
   found = null;
   leave();
@@ -963,7 +1086,7 @@ function drawFilm({ film }) {
   picture($('film-frame'), $('film-art'), film);
   $('film-title').textContent = film.title;
   original($('film-original'), film);
-  $('film-meta').textContent = dotted([film.director, facts(film)]);
+  instrument($('film-meta'), [film.director, ...facts(film)]);
   $('film-overview').textContent = film.overview || '';
 }
 function drawSeasons(here, season) {
@@ -1141,6 +1264,7 @@ async function watch(source, from, page = watching, isAuto = false, who = profil
   const ended = stop(), gen = ++hlsGen, isOvertaken = () => gen !== hlsGen;
   const mine = wanted = { source, from, page, isAuto, who, others, ready, tries, until };
   if (!isSame) drawTracks([]);
+  captionsFor(page, who);
   stage(page, tries < VERSIONS ? 'Trying another version' : 'Getting the film ready');
   await ended;
   if (isOvertaken()) return;
@@ -1202,6 +1326,8 @@ async function getReady(mine, isOvertaken) {
       const told = made.vod ? NaN : parseFloat(reply.headers.get('X-Keeno-Origin-Sec'));
       if (Number.isFinite(told)) { mySession.origin = told; mySession.lead = Math.max(0, begins - told); }
       play(made.playlist);
+      showCaptions();
+      findCaptions();
       if (made.subtitle_url) subtitles(made.subtitle_url, isOvertaken);
       return;
     }
@@ -1269,16 +1395,105 @@ async function subtitles(path, isOvertaken) {
     const reply = await fetch(path, { headers: withKey({}) }).catch(() => null);
     if (isOvertaken()) return;
     if (reply && reply.ok) {
-      const before = video.textTracks && video.textTracks[0], isShown = before ? before.mode === 'showing' : subtitled !== 'off';
-      const track = el('track', '', { kind: 'subtitles', label: 'Subtitles', src: signed(path) });
-      if (isShown) track.setAttribute('default', '');
-      video.replaceChildren(track);
+      hearMenu();
+      captions.own = path;
+      drawCaptions();
+      // Somebody else's stay as they are, whatever is new in the film's own.
+      if (!elsewhere()) showCaptions();
       if (reply.headers.get('X-Keeno-Subtitles') !== 'partial') return;
     } else if (reply && (reply.status !== 503 || reply.headers.get('X-Keeno-Subtitles') === 'unavailable')) return;
     await wait(ms);
     if (isOvertaken()) return;
   }
 }
+/** The subtitles of the title that the player's screen is for. `own` is where the film's own are, once there are some, and `tracks` are
+ * those that the daemon found elsewhere. `chosen` is what somebody chose: `off`, `own` or the token of a track. `like` is that as it
+ * goes for the next episode as well: `off`, or a language and whether it is for the deaf. */
+let captions = { key: '', tracks: [], own: null, chosen: null, like: null, isAsked: false };
+/** Which ones the player has, whether it shows them or not. */
+let mounted = 'own';
+/** Gets them ready for `page` and `who`. The same title started again keeps what was found and chosen for it. */
+function captionsFor({ film, episode }, who) {
+  const id = film.id || film.media_id, key = JSON.stringify([id, (episode && episode.id) || null, who]), whose = JSON.stringify([id, who]);
+  if (captions.key !== key) {
+    const like = captions.whose === whose ? captions.like : null;
+    const asks = ['media_id=' + encodeURIComponent(id), ...(episode ? ['episode_id=' + encodeURIComponent(episode.id)] : []), ...(who ? ['profile_id=' + encodeURIComponent(who)] : [])];
+    captions = { key, whose, path: '/subtitles?' + asks.join('&'), tracks: [], chosen: like === 'off' ? 'off' : null, like, isAsked: false };
+  }
+  // Each session writes them anew.
+  captions.own = null;
+  drawCaptions();
+}
+/** Asks the daemon for more of them, while the film plays already. One that has none, or is too old to know, is nothing to talk about. */
+async function findCaptions() {
+  const mine = captions;
+  if (mine.isAsked) return;
+  mine.isAsked = true;
+  const answer = await within(12000, signal => api(mine.path, undefined, signal)).catch(() => null);
+  // Asked again the next time it starts.
+  if (!answer) { mine.isAsked = false; return; }
+  mine.tracks = answer.tracks || [];
+  const { like } = mine, alike = like && like !== 'off' && mine.chosen === null && mine.tracks.find(t => t.lang === like.lang && Boolean(t.sdh) === like.sdh);
+  if (alike) mine.chosen = alike.token;
+  if (captions !== mine) return;
+  drawCaptions();
+  if (alike) showCaptions();
+}
+/** Which ones are on: what somebody chose, or else the film's own unless this profile wants none. */
+function captionOn() {
+  const { chosen, own } = captions;
+  return chosen === 'own' && !own ? 'off' : chosen ?? (own && subtitled !== 'off' ? 'own' : 'off');
+}
+/** The track from elsewhere that is on, if one is. */
+const elsewhere = () => captions.tracks.find(t => t.token === captions.chosen);
+/** Puts them on the film, which plays on. Its own are there also if this profile wants none, for the player's own menu, but not
+ * once somebody has said no here: a browser may show by itself what it showed before. */
+function showCaptions() {
+  if (!session) return;
+  const isOn = captionOn() !== 'off', other = elsewhere(), { origin } = session;
+  // Those from elsewhere go by the film's clock, and a playlist that doesn't begin with the film has one of its own.
+  const path = other ? other.url + (origin > 0 ? (other.url.includes('?') ? '&' : '?') + 'offset_sec=' + origin : '') : captions.own;
+  mounted = other ? other.token : 'own';
+  if (!path || captions.chosen === 'off') return void video.replaceChildren();
+  const track = el('track', '', { kind: 'subtitles', label: other ? captionName(other) : 'Subtitles', src: signed(path) });
+  if (isOn) track.setAttribute('default', '');
+  if (other) track.onerror = () => { if (elsewhere() === other) { captions.chosen = 'off'; drawCaptions(); say('Those subtitles could not be loaded'); } };
+  video.replaceChildren(track);
+  // A browser heeds `default` only for the first one.
+  if (track.track) track.track.mode = isOn ? 'showing' : 'disabled';
+}
+const captionName = ({ lang, label, source, sdh }) => {
+  const code = (lang || '').toLowerCase().split('-')[0];
+  return dotted([(code ? (TONGUES[code] || code).toUpperCase() : label || 'Subtitles') + (sdh ? ' SDH' : ''), source]);
+};
+function drawCaptions() {
+  const { tracks, own } = captions, on = captionOn(), names = tracks.map(captionName), isNone = !own && !tracks.length;
+  // Several for one language are told apart by number.
+  const named = names.map((name, i) => { const nth = names.slice(0, i).filter(n => n === name).length; return nth ? name + ' ' + (nth + 1) : name; });
+  const all = [['off', 'Off'], ...(own ? [['own', 'Embedded']] : []), ...tracks.map((t, i) => [t.token, named[i], t.label])];
+  $('captions').hidden = isNone;
+  $('here-captions').replaceChildren(...(isNone ? [] : all).map(([what, name, says]) => {
+    const button = el('button', name, { type: 'button' });
+    if (says) button.setAttribute('aria-label', dotted([name, says]));
+    button.setAttribute('aria-pressed', String(what === on));
+    button.addEventListener('click', () => {
+      captions.chosen = what;
+      const other = elsewhere();
+      captions.like = other ? { lang: other.lang, sdh: Boolean(other.sdh) } : what === 'off' ? 'off' : null;
+      choose($('here-captions'), button);
+      showCaptions();
+    });
+    return button;
+  }));
+}
+/** The player has a menu for them too, in which somebody may have switched them on or off. */
+function hearMenu() {
+  const shown = video.textTracks && video.textTracks[0], isOn = shown && shown.mode === 'showing';
+  if (!session || !shown || isOn === (captionOn() !== 'off')) return;
+  captions.chosen = isOn ? mounted : 'off';
+  drawCaptions();
+}
+if (video.textTracks && video.textTracks.addEventListener) video.textTracks.addEventListener('change', hearMenu);
 /** Where in the film this screen is. Its player's 0 is the session's `origin`, the key frame before the wanted place,
  * and until it was sent on from there nothing before that place counts. */
 const placeHere = () => !session ? wanted.from : session.lead && !session.placed ? session.from : session.origin + (video.currentTime || 0);
@@ -1436,15 +1651,15 @@ async function* searchHere(page, group, cut, who, faults) {
   yield* lesser;
 }
 /** Goes on here with a title for the profile `who`, from second `from` or from where that one stopped. `ready` is called once it
- * plays. If it can't, the remote is back, and `orElse` says how things stand. */
-async function takeOver(film, episodeId, from, { who = profile, ready = null, orElse = '' } = {}) {
+ * plays. If it can't, the screen `back` is there again, and `orElse` says how things stand. `known` are its episodes, if they are. */
+async function takeOver(film, episodeId, from, { who = profile, ready = null, orElse = '', back = 'remote', known = seasons.get(film.id) || [] } = {}) {
   // Before anything is waited for: Safari lets a player start by itself later only if a tap has loaded it once.
   stop();
   // The 40 s begin with the tap, whatever it is that takes so long.
   const mine = errand = new AbortController(), limit = limitOf(mine), isOff = () => errand !== mine, id = film.id;
-  const known = seasons.get(id) || [], isSeries = film.kind === 'series' || Boolean(episodeId);
+  const isSeries = film.kind === 'series' || Boolean(episodeId);
   const at = (episodes, which) => which ? episodes.find(e => e.id === which) || { id: which } : null;
-  const fail = error => { stop(); show('remote'); throw new Error(error.message + orElse); };
+  const fail = error => { stop(); show(back); throw new Error(error.message + orElse); };
   const page = { film, dossier: { episodes: known }, episode: at(known, episodeId) };
   let others, first;
   stage(page, 'Looking for a stream');
@@ -1513,6 +1728,12 @@ async function watchRow(item) {
   const { progress } = forMe(item);
   await takeOver(item, (progress && progress.episode_id) || null);
 }
+/** Plays what is on the page of a title here, from where whoever is chosen stopped, without the list of versions. */
+async function watchPage() {
+  mustPlay();
+  const { film, episode, dossier } = watching;
+  await takeOver(film, episode && episode.id, undefined, { back: 'film', known: (dossier && dossier.episodes) || undefined });
+}
 /** Whether something is on its way to the player's screen that hasn't started to play. */
 const isPending = () => Boolean(errand || (wanted && !(session && session.begun)));
 /** What hasn't started on the player's screen doesn't any more, now that somebody has left it. What plays goes on. */
@@ -1528,8 +1749,8 @@ function leaveProfile() {
 
 // ---- up next
 
-/** Seconds before the end from which the next episode is offered, and those until it starts by itself after that. */
-const NEAR_END = 15, COUNT = 10;
+/** Seconds before the end from which the next episode is offered. */
+const NEAR_END = 15;
 /** The episode that is offered while its card is up: which, on what page, of which release, for whom, and its countdown. */
 let coming = null;
 /** Whether the end of the playlist is that of the film. A source that breaks off ends as well, only too soon: before the
@@ -1554,27 +1775,27 @@ function offerNext() {
   const pad = n => String(n).padStart(2, '0');
   $('coming-code').textContent = 'Up next · S' + pad(episode.season) + 'E' + pad(episode.episode);
   $('coming-title').textContent = episode.title || 'Episode ' + episode.episode;
-  $('coming-in').textContent = $('coming-note').textContent = '';
+  load($('coming-art'), episode.id, 'still_md');
+  tellNext('');
   $('coming-play').disabled = false;
   $('coming').hidden = false;
   $('coming').scrollIntoView({ block: 'nearest' });
+}
+/** What the card says beside the episode: the seconds left, or a word. `why` takes the place of its title, so that the card stays as high. */
+function tellNext(word, why = '') {
+  const isCount = typeof word === 'number';
+  $('coming-in').textContent = String(word);
+  $('coming-in').classList.toggle('word', !isCount);
+  fillLine('coming-line', isCount ? word : 0);
+  $('coming-note').textContent = why;
+  $('coming-title').hidden = Boolean(why);
 }
 function countDown() {
   const mine = coming;
   if (!mine || mine.timer || errand) return;
   // The iPhone's own full screen would hide the card.
   if (video.webkitDisplayingFullscreen) video.webkitExitFullscreen();
-  const due = Date.now() + COUNT * 1000;
-  const tick = () => {
-    const left = Math.ceil((due - Date.now()) / 1000);
-    $('coming-in').textContent = left > 0 ? 'In ' + left + ' s' : '';
-    if (left > 0) return;
-    clearInterval(mine.timer);
-    // A phone that slept through it doesn't make a sound when somebody wakes it. The card is still there.
-    if (left > -5) attempt(playNext)();
-  };
-  mine.timer = setInterval(tick, 1000);
-  tick();
+  mine.timer = countTo(left => tellNext(left || ''), isAwake => { if (isAwake) attempt(playNext)(); });
 }
 function dropNext() {
   if (coming) clearInterval(coming.timer);
@@ -1594,8 +1815,7 @@ async function playNext() {
   clearInterval(next.timer);
   tell(true);
   $('coming-play').disabled = true;
-  $('coming-in').textContent = 'Looking';
-  $('coming-note').textContent = '';
+  tellNext('Looking');
   const limit = limitOf(mine), faults = [], others = versionsHere(next.page, next.group, next.who, faults);
   let best = null, why = NOTHING;
   try {
@@ -1606,8 +1826,7 @@ async function playNext() {
   errand = null;
   if (best) return watch(sourceOf(best), 0, next.page, true, next.who, { others, until: limit.until });
   $('coming-play').disabled = false;
-  $('coming-in').textContent = '';
-  $('coming-note').textContent = sentence(why);
+  tellNext('', sentence(why));
 }
 
 // ---- search
@@ -1657,10 +1876,16 @@ $('query').addEventListener('input', findSoon);
 for (const button of $('find-kind').children) button.addEventListener('click', () => { sought = button.dataset.kind; choose($('find-kind'), button); find(); });
 $('film-back').addEventListener('click', () => show(tabs.film));
 $('film-play').addEventListener('click', attempt(() => playOnMac(watching.film, watching.episode && watching.episode.id)));
+$('film-here').addEventListener('click', attempt(watchPage));
 $('back').addEventListener('click', attempt(() => order({ action: 'seek', value: -10 })));
 $('ahead').addEventListener('click', attempt(() => order({ action: 'seek', value: 10 })));
 $('toggle').addEventListener('click', attempt(() => order({ action: 'toggle_pause' })));
 $('next').addEventListener('click', attempt(() => order({ action: 'next' })));
+$('skip').addEventListener('click', attempt(skipIntro));
+$('quieter').addEventListener('click', attempt(() => louder(-5)));
+$('louder').addEventListener('click', attempt(() => louder(5)));
+$('mute').addEventListener('click', attempt(() => order({ action: 'mute' })));
+$('cc').addEventListener('click', attempt(() => order({ action: 'subtitles' })));
 for (const button of $('clarity').children) button.addEventListener('click', attempt(async () => {
   await order({ action: 'audio_preset', value: button.dataset.preset });
   choose($('clarity'), button);
@@ -1686,7 +1911,7 @@ $('pass').addEventListener('click', () => answer(false));
 $('like').addEventListener('click', () => answer(true));
 $('undo').addEventListener('click', undo);
 $('undo-last').addEventListener('click', undo);
-$('reveal-play').addEventListener('click', attempt(async () => { const film = found; if (await playOnMac(film) && found === film) closeReveal('remote'); }));
+$('reveal-play').addEventListener('click', attempt(playMatch));
 $('reveal-close').addEventListener('click', () => closeReveal('match'));
 $('pair-again').addEventListener('click', newCode);
 $('stop').addEventListener('click', attempt(stop));
@@ -1701,7 +1926,6 @@ $('tap').addEventListener('click', startVideo);
 $('coming-play').addEventListener('click', attempt(playNext));
 $('coming-cancel').addEventListener('click', declineNext);
 $('here').addEventListener('click', attempt(watchNow));
-addEventListener('resize', () => { if (screen === 'match' && room) fitOverview(); });
 $('throw').addEventListener('submit', attempt(async () => {
   const url = $('address').value.trim(), title = $('name').value.trim();
   await order({ url, ...(title ? { title } : {}) }, 'Sent to the Mac');

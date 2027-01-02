@@ -1,0 +1,866 @@
+namespace keeno.mac
+
+// One shape for every still, a player to use from the couch, the room that follows a shelf, the dossier as a
+// programme, subtitles and versions from elsewhere, and a library that comes in pages.
+
+/// A Home with a 4:3 series and a wide one on a shelf.
+priv fn two_shapes() -> AppState {
+    let old = FilmCard { title: "Deep Space Nine", aspect: 1.33, aspect_measured: true, ..show("ds9") }
+    let wide = FilmCard { title: "Arrakis", aspect: 2.39, aspect_measured: true, ..card("dune") }
+    let s = at_home([old.clone(), wide.clone()])
+    for i in 0..3 { s.homes[i].shelves = [Shelf { kind: .Watchlist, title: "Watchlist", items: [old.clone(), wide.clone()] }] }
+    s.window_w = 1280.0
+    s.window_h = 800.0
+    s
+}
+
+priv fn has_id(scene: ui.Scene<AppMsg>, id: ui.Id) -> bool { scene.rect_of(id).is_some() }
+
+// ---------------------------------------------------------------- one shape
+
+test "a 4:3 series has as wide a card as a film in scope, and its dossier still says 1.33:1" {
+    assert std.f32.abs(STILL_WIDTH / STILL_HEIGHT - BACKDROP.to_f32()) < 0.01
+    let s = two_shapes()
+    let wants = wanted_art(s)
+    assert !wants.is_empty() && wants.all({ w => w.poster || w.aspect == BACKDROP })
+    // Both are drawn as wide as each other, at every size of window.
+    for (w, h) in [(1100.0f32, 700.0f32), (1280.0, 800.0), (1920.0, 1080.0)] {
+        let at = s.clone()
+        at.spot = .Some(Spot { row: 1, col: 0 })
+        let old = at.spotted().1 ?? fail std.NotFound {}
+        at.spot = .Some(Spot { row: 1, col: 1 })
+        let wide = at.spotted().1 ?? fail std.NotFound {}
+        let scene = laid(at, w, h * 2.0)
+        let (a, b) = (scene.rect_of(old) ?? fail std.NotFound {}, scene.rect_of(wide) ?? fail std.NotFound {})
+        assert a.w == STILL_WIDTH && b.w == STILL_WIDTH && a.h == b.h && a.x < b.x
+    }
+    let d = s.clone()
+    send(mut d, [.OpenFilm { id: "ds9" }])
+    assert d.dossier is .Some(x) && x.film.shape() == "1.33:1"
+    // Nobody is told a shape that nobody measured.
+    assert (FilmCard { aspect: 1.33, ..card("x") }).shape() == "" && !d.dossier.is_none()
+}
+
+test "type under a monument, chips and the red button keep their distance and their contrast" {
+    // A `y` of 132 pt reaches 29 pt below its line.
+    assert under_monument(100.0, 132.0) >= 100.0 + 132.0 * 0.22 + 10.0 && under_monument(100.0, 20.0) == 128.0
+    let worlds = [f.world for f in sample_films()]
+    worlds.push(keeno.core.color_world.default_world())
+    for w in worlds {
+        let t = Theme.from_world(w)
+        assert contrast(t.muted, t.ground) >= 4.6 && contrast(t.muted, t.surface) >= 4.6
+    }
+    assert contrast(ui.Color.from_rgb(0xffffff, 1.0), danger()) >= 4.5
+    // A bright poster rests darker than a dark one.
+    assert resting_veil(0.1) == REST && resting_veil(0.9) == REST_BRIGHT && resting_veil(0.55) > REST && resting_veil(0.55) < REST_BRIGHT
+}
+
+// ---------------------------------------------------------------- from the couch
+
+@target(os: "macos")
+test "full screen has controls to read and hit from a couch, and a window has those for a desk" {
+    let s = preview_osd(.Night)
+    assert s.play.fullscreen
+    let z = s.ramp()
+    assert z.label >= 16.0 && z.control >= 44.0 && z.skip_w == 240.0 && z.skip_h == 52.0
+    s.play.fullscreen = false
+    assert s.ramp().label < z.label && s.ramp().control < z.control
+    // The menu has everything else, and never covers what it is opened from.
+    for (w, h) in [(1100.0f32, 700.0f32), (1280.0, 800.0), (1920.0, 1080.0)] {
+        for full in [false, true] {
+            let open = preview_osd(.Tracks)
+            open.play.fullscreen = full
+            let r = picker_frame(open, ui.Size { w, h })
+            assert r.x >= 0.0 && r.y >= STRIP_HEIGHT && r.x + r.w <= w && r.y + r.h <= h - OSD_MARGIN.to_f32() - open.ramp().bar
+        }
+    }
+}
+
+@target(os: "macos")
+test "S is for subtitles during an intro, and I and Return jump over it" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        for (pressed, skips) in [(key('i'), true), (ui.Input.Key { key: .Enter }, true), (key('s'), false)] {
+            let s = preview_hidden()
+            s.embedded = true
+            s.began = true
+            s.play.duration = .Some(1320.0)
+            s.play.time_pos = .Some(40.0)
+            s.told_segments = [keeno.net.skip.SkipSegment { kind: .Intro, start_ms: 31_000, end_ms: 62_000, source: "t" }]
+            s.merge_segments()
+            let scale = s.sub_scale
+            assert s.segment().is_some()
+            let k = Keyed { screen: s.clone(), said: [] }
+            let w = ui.Scene.open<Msg>(512, 1280.0, 800.0)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(k, mut sh, ui.OutlineText {}, draw_keyed)
+            w.input_with(mut k, pressed.clone(), draw_keyed, { mut k, move m, move c => k.said.push(move m); c })
+            assert k.said.len() == 1 && (if skips { k.said[0] is .SkipSegment } else { k.said[0] is .CycleSubtitles })
+            keys_on(mut s, [pressed.clone()])
+            assert (s.sub_scale == scale) == skips
+        }
+    }
+}
+
+@target(os: "macos")
+test "pointing at the line says what time is there, and a hidden bar wakes for nothing" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let s = preview_screen(false)
+        let c = ui.Cmds.new<Msg>()
+        let plain = things(s)
+        s.update(.HoverLine { at: 0.5, x: 640.0 }, mut c)
+        assert s.hover == .Some(0.5)
+        let w = ui.Scene.open<Msg>(512, 1280.0, 800.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_player)
+        let plate = w.rect_of(ui.key("player").child("hover-time").child("plate"))
+        assert plate is .Some(r) && r.y + r.h < 800.0 - OSD_MARGIN.to_f32() - s.ramp().bar && std.f32.abs(r.x + r.w / 2.0 - 640.0) < 2.0
+        s.update(.LeaveLine, mut c)
+        assert s.hover.is_none() && things(s) == plain
+        // Nothing to draw, nothing to wake for.
+        let quiet = preview_hidden()
+        let app = ui.app.Shell.new<ui.app.Main, Msg>()
+        quiet.shell(mut app, .None)
+        assert app.everies.is_empty() && app.ats.is_empty()
+    }
+}
+
+@target(os: "macos")
+test "a line for the household shows over a film that fills the screen" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let a = watching(100.0)
+        look(mut a) { mut s => s.osd = false }
+        let count: fn(App) -> u64 = { a =>
+            let w = ui.Scene.open<AppMsg>(1024, 1280.0, 800.0)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw_app)
+            w.a11y_count()
+        }
+        let quiet = count(a)
+        a.state.notice = "Nothing plays that link."
+        assert count(a) > quiet
+    }
+}
+
+// ---------------------------------------------------------------- media keys
+
+@target(os: "macos")
+test "media keys do nothing before the app is open, and macOS hears only news" {
+    provide { NowPlaying, std.sys.Host, keeno.player.Mpv } {
+        // As in every headless run.
+        assert NowPlaying.take() == 0 && NowPlaying.show(std.bytes.of_str("x"), std.bytes.of_str(""), 10.0, 0.0, 1.0, 0) == 0
+        let _ = NowPlaying.clear()
+        let _ = NowPlaying.close()
+        let a = watching(100.0)
+        let first = a.airing() ?? fail std.NotFound {}
+        assert first.title == "The Quiet Harbour" && first.artist == "Show" && first.duration == 1320.0 && first.elapsed == 100.0 && first.rate == 1.0 && first.follows
+        // Ten seconds on it is where macOS thinks it is. After a jump it isn't, nor once it stands still.
+        let later = NowShown { elapsed: 110.0, read_at: first.read_at + 10_000_000_000, ..first.clone() }
+        assert first.foretells(later) && !first.foretells(NowShown { elapsed: 400.0, ..later.clone() }) && !first.foretells(NowShown { rate: 0.0, ..later.clone() })
+        look(mut a) { mut s => s.play.paused = true }
+        assert a.airing() is .Some(x) && x.rate == 0.0
+        a.film = .None
+        assert a.airing().is_none()
+    }
+    assert [media_key(n) for n in 0..8i32] == [.None, .Some(.Play), .Some(.Pause), .Some(.TogglePause), .Some(.Next), .Some(.SeekBy { seconds: 10.0 }), .Some(.SeekBy { seconds: -10.0 }), .None]
+}
+
+// ---------------------------------------------------------------- what phones ask
+
+@target(os: "macos")
+test "a phone sets the volume, mutes, turns to the subtitles and skips the intro" {
+    let order: fn(str) -> Option<FeedEvent> = { more => feed_event("remote_command", "{\"command\":$more}") }
+    assert order("\"volume\",\"volume\":40") == .Some(.Volume { percent: 40 }) && order("\"volume\",\"volume\":140").is_none() && order("\"volume\"").is_none()
+    assert order("\"mute\"") == .Some(.Mute) && order("\"subtitles\"") == .Some(.Subtitles) && order("\"skip_intro\"") == .Some(.SkipIntro)
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let a = watching(40.0)
+        look(mut a) { mut s => s.told_segments = [part_of(.Intro, 30_000, 62_000)]; s.merge_segments() }
+        // Each report says how loud it is, and what can be skipped there.
+        let .Some(.Progress { volume: 100, skip_label: "SKIP INTRO", .. }) = a.progress() else { fail std.NotFound {} }
+        tell_app(mut a, .Feed { event: .Volume { percent: 40 } })
+        assert screen(a)?.volume == 40 && questions_of(mut a.state).any({ q => q is .Progress { volume: 40, .. } })
+        tell_app(mut a, .Feed { event: .Mute })
+        assert questions_of(mut a.state).any({ q => q is .Progress { volume: 0, .. } })
+        look_at_place(mut a, 100.0)
+        let .Some(.Progress { skip_label: "", .. }) = a.progress() else { fail std.NotFound {} }
+    }
+}
+
+@target(os: "macos")
+test "a step on a phone counts from how loud it is here, and the phone hears that the film still plays" {
+    let order: fn(str) -> Option<FeedEvent> = { more => feed_event("remote_command", "{\"command\":\"volume\",$more}") }
+    assert order("\"volume_delta\":-5") == .Some(.VolumeBy { percent: -5 }) && order("\"volume_delta\":100") == .Some(.VolumeBy { percent: 100 })
+    for odd in ["\"volume_delta\":101", "\"volume_delta\":-101", "\"volume_delta\":0", "\"volume_delta\":\"5\""] { assert order(odd).is_none() }
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let a = watching(100.0)
+        tell_app(mut a, .Feed { event: .Volume { percent: 10 } })
+        let _ = questions_of(mut a.state)
+        tell_app(mut a, .Feed { event: .VolumeBy { percent: -5 } })
+        assert screen(a)?.volume == 5
+        assert questions_of(mut a.state).any({ q => q is .Progress { volume: 5, paused: .Some(false), transient: false, .. } })
+        // No further than there is.
+        for (by, to) in [(-100i32, 0i32), (-5, 0), (100, 100), (5, 100)] { tell_app(mut a, .Feed { event: .VolumeBy { percent: by } }); assert screen(a)?.volume == to }
+        // What stands still says so, and so does what is closed.
+        let _ = questions_of(mut a.state)
+        tell_app(mut a, .Feed { event: .Pause })
+        look(mut a) { mut s => s.play.paused = true }
+        assert a.progress() is .Some(.Progress { paused: .Some(true), .. })
+        let b = watching(100.0)
+        b.stop()
+        assert questions_of(mut b.state).any({ q => q is .Progress { position_sec: 100, paused: .Some(true), .. } })
+    }
+}
+
+@target(os: "macos")
+test "a recap in the opening seconds reaches the phones at once, and is no place to go on from" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let a = watching(5.0)
+        let gen = (a.playing ?? fail std.NotFound {}).gen
+        assert a.progress().is_none() && questions_of(mut a.state).is_empty()
+        // What can be skipped is looked up while the film already plays.
+        tell_app(mut a, .Brain { reply: .Skips { segments: [part_of(.Recap, 0, 25_000)], gen } })
+        let told = questions_of(mut a.state)
+        assert told.len() == 1 && told[0] is .Progress { position_sec: 5, skip_label: "SKIP RECAP", paused: .Some(false), transient: true, .. }
+        tell_app(mut a, .Feed { event: .Volume { percent: 40 } })
+        assert questions_of(mut a.state).any({ q => q is .Progress { volume: 40, skip_label: "SKIP RECAP", transient: true, .. } })
+        // Nothing of that is kept, however it ends.
+        assert a.last_progress().is_none()
+        look_at_place(mut a, 26.0)
+        tell_app(mut a, .Player { msg: .HideOsd })
+        assert questions_of(mut a.state).any({ q => q is .Progress { position_sec: 26, skip_label: "", transient: true, .. } })
+        look_at_place(mut a, 31.0)
+        assert a.progress() is .Some(.Progress { transient: false, .. })
+        let b = watching(5.0)
+        tell_app(mut b, .Brain { reply: .Skips { segments: [part_of(.Recap, 0, 25_000)], gen: (b.playing ?? fail std.NotFound {}).gen } })
+        let _ = questions_of(mut b.state)
+        b.stop()
+        let last = [q.clone() for q in questions_of(mut b.state) if q is .Progress { .. }]
+        assert last.len() == 1 && last[0] is .Progress { paused: .Some(true), transient: true, .. }
+    }
+}
+
+@target(os: "macos")
+test "a recap that goes on after a pause tells the phones at once, so that they can skip it again" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let a = watching(5.0)
+        tell_app(mut a, .Brain { reply: .Skips { segments: [part_of(.Recap, 0, 25_000)], gen: (a.playing ?? fail std.NotFound {}).gen } })
+        let _ = questions_of(mut a.state)
+        look(mut a) { mut s => s.play.paused = true; s.just_paused = true }
+        film_says(mut a, .News)
+        let stopped = questions_of(mut a.state)
+        assert stopped.len() == 1 && stopped[0] is .Progress { position_sec: 5, paused: .Some(true), transient: true, .. }
+        // While it stands there is nothing more to say.
+        film_says(mut a, .News)
+        assert questions_of(mut a.state).is_empty()
+        look(mut a) { mut s => s.play.paused = false }
+        film_says(mut a, .News)
+        let told = questions_of(mut a.state)
+        assert told.len() == 1 && told[0] is .Progress { position_sec: 5, skip_label: "SKIP RECAP", volume: 100, paused: .Some(false), transient: true, .. }
+        let (_, sent) = trade(told[0], [canned("watch/progress", 200, "{}")])
+        assert sent[0].contains("\"in_intro\":true") && sent[0].contains("\"paused\":false")
+        film_says(mut a, .News)
+        assert questions_of(mut a.state).is_empty()
+        // Later on the usual reports say it.
+        let b = watching(100.0)
+        look(mut b) { mut s => s.play.paused = true; s.just_paused = true }
+        film_says(mut b, .News)
+        let _ = questions_of(mut b.state)
+        look(mut b) { mut s => s.play.paused = false }
+        film_says(mut b, .News)
+        assert questions_of(mut b.state).is_empty()
+    }
+}
+
+test "what is only for phones says so, and never reaches a brain that would store it" {
+    let place = BrainAsk.Progress { profile_id: "p2", media_id: "m", episode_id: .None, position_sec: 5, duration_sec: 1320, seq: 7, volume: 65, skip_label: "SKIP RECAP", paused: .Some(false), transient: true }
+    let (reply, sent) = trade(place, [canned("watch/progress", 200, "{}")])
+    assert reply is .Noted { .. } && sent.len() == 1
+    for part in ["\"transient\":true", "\"paused\":false", "\"in_intro\":true", "\"skip_label\":\"SKIP RECAP\""] { assert sent[0].contains(part) }
+    let (_, old) = trade(place, [canned("watch/progress", 400, "{\"error\":\"unknown field\"}")])
+    assert old.len() == 1
+    let (_, usual) = trade(.Progress { profile_id: "p2", media_id: "m", episode_id: .None, position_sec: 50, duration_sec: 1320 }, [canned("watch/progress", 200, "{}")])
+    assert usual.len() == 1 && !usual[0].contains("transient") && !usual[0].contains("paused")
+}
+
+test "a report says the volume and the intro, and an older brain hears the rest of it" {
+    let place = BrainAsk.Progress { profile_id: "p2", media_id: "m", episode_id: .None, position_sec: 40, duration_sec: 1320, seq: 7, volume: 65, skip_label: "SKIP INTRO" }
+    let (reply, sent) = trade(place, [canned("watch/progress", 200, "{}")])
+    assert reply is .Noted { .. } && sent.len() == 1 && sent[0].contains("\"volume\":65") && sent[0].contains("\"in_intro\":true") && sent[0].contains("\"skip_label\":\"SKIP INTRO\"")
+    let over = BrainAsk.Progress { profile_id: "p2", media_id: "m", episode_id: .None, position_sec: 90, duration_sec: 1320, seq: 8, volume: 65 }
+    let (_, after) = trade(over, [canned("watch/progress", 200, "{}")])
+    assert after[0].contains("\"volume\":65") && after[0].contains("\"in_intro\":false") && !after[0].contains("skip_label")
+    let (_, old) = trade(place, [canned("watch/progress", 400, "{\"error\":\"unknown field\"}")])
+    assert old.len() == 2 && !old[1].contains("volume") && !old[1].contains("in_intro") && old[1].contains("\"position_sec\":40") && old[1].contains("\"seq\":7")
+}
+
+// ---------------------------------------------------------------- the room
+
+test "the room takes the light of the title that the arrows or the pointer rest on" {
+    let s = two_shapes()
+    s.homes[2].shelves[0].items[1].world = (sample_films().get_cloned(7) ?? fail std.NotFound {}).world
+    let was = s.world()
+    type_into(mut s, [push_key(.Down), push_key(.Down), push_key(.Right)])
+    assert s.spot == .Some(Spot { row: 1, col: 1 }) && s.featured() is .Some(f) && f.id == "dune" && s.world() != was
+    // The pointer has to stay for a moment.
+    let p = two_shapes()
+    send(mut p, [.HoverCard { id: "dune" }])
+    assert p.peeked.is_none() && p.pointed == "dune"
+    let gen = p.peek_gen
+    send(mut p, [.LeaveCard { id: "dune" }, .RestOnCard { id: "dune", gen }])
+    assert p.peeked.is_none() && p.pointed.is_empty()
+    send(mut p, [.HoverCard { id: "dune" }, .RestOnCard { id: "dune", gen: p.peek_gen + 1 }])
+    assert p.featured() is .Some(f) && f.id == "dune"
+}
+
+test "a shelf with more than fits lets the next title be seen" {
+    for (w, h) in [(1100.0f32, 1600.0f32), (1280.0, 1600.0), (1920.0, 1600.0)] {
+        let room = w - COLUMN - MARGIN
+        let whole = shelf_pages(with_shelf(30).homes[2].shelves[0].items, room)[0].1
+        let peek = peek_width(whole, room)
+        // To the edge of the window, or so near it that there is nothing to see a picture by.
+        let end = COLUMN + whole.to_f32() * (STILL_WIDTH + SHELF_GAP) + peek
+        assert end <= w && w - end < STILL_WIDTH && (peek > 0.0 || w - end < 24.0 + SHELF_GAP)
+        // It can be pressed, which turns the page.
+        assert peek == 0.0 || laid(with_shelf(30), w, h).a11y_count() > laid(with_shelf(whole), w, h).a11y_count()
+    }
+}
+
+// ---------------------------------------------------------------- the dossier
+
+test "a dossier puts a title on the watchlist, and takes it back if the brain won't" {
+    let s = at_home([card("m")])
+    s.brain = .Online
+    send(mut s, [.OpenFilm { id: "m" }])
+    s.outbox = []
+    type_into(mut s, [char_key('w')])
+    assert sheet(s)?.film.wished && asked(mut s).any({ q => q is .Wish { media_id: "m", on: true, profile_id: "p2" } })
+    send(mut s, [.ToggleWish])
+    assert !sheet(s)?.film.wished
+    let (_, sent) = trade(.Wish { profile_id: "p2", media_id: "m", on: true }, [canned("watchlist", 200, "{\"in_watchlist\":true}")])
+    assert sent == ["POST /api/v1/watchlist {\"profile_id\":\"p2\",\"media_id\":\"m\",\"in_watchlist\":true}"]
+}
+
+test "Together's list keeps what the other still wants, and the open dossier says so" {
+    let s = at_home([FilmCard { wished: true, ..card("m") }])
+    s.brain = .Online
+    send(mut s, [.OpenFilm { id: "m" }, .ToggleWish])
+    let gen = s.wish_gen
+    assert !sheet(s)?.film.wished && asked(mut s).any({ q => q is .Wish { media_id: "m", on: false, profile_id: "p2", gen: 1 } }) && gen == 1
+    let (reply, _) = trade(.Wish { profile_id: "p2", media_id: "m", on: false, gen }, [canned("watchlist", 200, "{\"in_watchlist\":true}")])
+    assert reply is .Wished { profile_id: "p2", media_id: "m", gen: 1, in_watchlist: true }
+    send(mut s, [.Brain { reply }])
+    assert sheet(s)?.film.wished && s.find("m") is .Some(f) && f.wished && s.homes[2].library.any({ f => f.id == "m" && f.wished })
+    let asks = asked(mut s)
+    assert asks.any({ q => q is .Home { profile_id: "p2" } }) && asks.any({ q => q is .Library { profile_id: "p2", .. } })
+    // The same said twice, by somebody else, of another title or of an earlier press changes nothing.
+    send(mut s, [.ToggleWish])
+    for (who, what, which) in [("p2", "m", gen), ("p1", "m", s.wish_gen), ("p2", "x", s.wish_gen)] {
+        send(mut s, [.Brain { reply: .Wished { profile_id: who.clone(), media_id: what.clone(), gen: which, in_watchlist: true } }])
+        assert !sheet(s)?.film.wished
+    }
+    send(mut s, [.Brain { reply: .Wished { profile_id: "p2", media_id: "m", gen: s.wish_gen, in_watchlist: false } }])
+    assert !sheet(s)?.film.wished && s.wishes.is_empty()
+}
+
+test "a wish that fails goes back to what the brain had, for the one who made it" {
+    let s = at_home([FilmCard { wished: true, ..card("m") }])
+    s.brain = .Online
+    send(mut s, [.OpenFilm { id: "m" }, .ToggleWish, .ToggleWish])
+    let failed: fn(u64) -> AppMsg = { gen => .Brain { reply: .Failed { topic: .Wish, reason: "no", gen } } }
+    // The first press was overtaken.
+    send(mut s, [failed(1)])
+    assert sheet(s)?.film.wished && s.wishes.len() == 1
+    send(mut s, [.ToggleWish, failed(3)])
+    assert sheet(s)?.film.wished && s.wishes.is_empty() && s.notice == "no"
+    // Somebody else's evening by the time it fails.
+    send(mut s, [.ToggleWish])
+    assert !s.homes[2].library.any({ f => f.id == "m" && f.wished })
+    s.profile = .You
+    let mine = s.homes[0].library.any({ f => f.id == "m" && f.wished })
+    send(mut s, [failed(s.wish_gen)])
+    assert s.homes[2].library.any({ f => f.id == "m" && f.wished }) && s.homes[0].library.any({ f => f.id == "m" && f.wished }) == mine
+}
+
+test "what hasn't aired is there to read about and not to play" {
+    assert short_day("2027-02-11") == "Feb 11" && long_day("2027-02-11T20:00:00Z") == "Feb 11, 2027"
+    for none in ["", "2027", "2027-13-01", "2027-02-00", "20270211ab", "２０２７-02-11", "abcd-ef-gh"] { assert short_day(none) == "" && long_day(none) == "" }
+    let soon = EpisodeItem { aired: false, air_date: "2027-02-11", ..part(1, 6) }
+    let s = series_sheet([part(1, 1), soon.clone()])
+    let was = sheet(s)?.episode
+    send(mut s, [.PickEpisode { id: soon.id.clone() }])
+    assert sheet(s)?.episode == was
+    s.outbox = []
+    send(mut s, [.PlayEpisode { id: soon.id.clone() }])
+    assert s.pending_play.is_none() && s.notice == "S01E06 airs Feb 11, 2027."
+}
+
+test "the margin of a dossier has who made it, and a name looks up the rest of their work" {
+    let f = FilmCard { director: "Joel Coen, Ethan Coen", cinematographer: "Roger Deakins", cast: ["Frances McDormand", "William H. Macy"], genres: ["Crime"], rating: 8.1, ..card("m") }
+    let s = at_home([f])
+    send(mut s, [.OpenFilm { id: "m" }])
+    let margin = ui.key("app").child("dossier").child("programme").child("in").child("column")
+    for (w, h) in [(1100.0f32, 700.0f32), (1280.0, 800.0), (1920.0, 1080.0)] {
+        let scene = laid(s, w, h)
+        for part in ["director", "camera", "cast", "genres", "rating"] {
+            let r = scene.rect_of(margin.child(part)) ?? fail std.NotFound {}
+            assert r.x >= MARGIN && r.y + r.h <= h
+        }
+        assert has_id(scene, margin.child("director").index(1)) && has_id(scene, margin.child("cast").index(1))
+    }
+    send(mut s, [.SearchPerson { name: "Roger Deakins" }])
+    assert s.search is .Some(o) && o.query == "Roger Deakins"
+}
+
+test "a search is still there when the title it found is closed" {
+    let s = at_home([FilmCard { title: "Heat", ..card("m") }])
+    send(mut s, [.OpenSearch, .SearchType { text: "hea" }, .SearchEnter])
+    assert s.search.is_none() && s.dossier.is_some() && s.came_from.is_some()
+    type_into(mut s, [push_key(.Escape)])
+    assert s.dossier.is_none() && s.search is .Some(o) && o.query == "hea"
+}
+
+test "search leaves the page in sight, and shows what Return opens beside the list" {
+    let s = at_home([FilmCard { title: "Heat", overview: std.text.repeat("A thief and a cop. ", 90), ..card("m") }])
+    send(mut s, [.OpenSearch, .SearchType { text: "heat" }])
+    let root = ui.key("app").child("search")
+    for (w, h) in [(1100.0f32, 700.0f32), (1280.0, 800.0), (1920.0, 1080.0)] {
+        let scene = laid(s, w, h)
+        let list = scene.rect_of(root.child("place").child("panel")) ?? fail std.NotFound {}
+        let card = scene.rect_of(root.child("preview").child("in").child("film-m")) ?? fail std.NotFound {}
+        assert list.x + list.w < card.x && card.x + card.w <= w - MARGIN + 0.5 && card.y + card.h <= h
+    }
+    send(mut s, [.SearchType { text: "zzz" }])
+    assert !has_id(laid(s, 1280.0, 800.0), root.child("preview"))
+}
+
+// ---------------------------------------------------------------- match night
+
+test "a match takes the whole screen and begins after ten seconds, unless somebody says no" {
+    let found = AppMsg.Feed { event: .Matched { room_id: "kx", media_id: "m", title: "Film m" } }
+    let s = at_home([card("first"), FilmCard { world: (sample_films().get_cloned(1) ?? fail std.NotFound {}).world, ..card("m") }])
+    send(mut s, [.Go { tab: .Match }])
+    let plain = s.world()
+    send(mut s, [found.clone()])
+    assert s.match_night.left == 10 && s.world() != plain
+    for (w, h) in [(1100.0f32, 700.0f32), (1280.0, 800.0), (1920.0, 1080.0)] { assert laid(s, w, h).a11y_count() > 6 }
+    // A clock from before counts for nothing.
+    send(mut s, [.RevealTick { gen: s.reveal_gen + 1 }])
+    assert s.match_night.left == 10
+    for _ in 0..9 { send(mut s, [.RevealTick { gen: s.reveal_gen }]) }
+    assert s.match_night.left == 1 && s.pending_play.is_none()
+    send(mut s, [.RevealTick { gen: s.reveal_gen }])
+    assert s.match_night.left == 0 && s.pending_play.is_none()
+    send(mut s, [decision(s, true)])
+    assert s.pending_play is .Some(p) && p.media_id == "m"
+    // Not tonight, and not behind somebody's back either.
+    for say_no in [true, false] {
+        let n = at_home([card("m")])
+        send(mut n, [.Go { tab: .Match }, found.clone()])
+        if say_no { type_into(mut n, [push_key(.Escape)]); assert n.match_night.found.is_none() } else { send(mut n, [.Go { tab: .Library }]) }
+        for _ in 0..12 { send(mut n, [.RevealTick { gen: n.reveal_gen }]) }
+        assert n.pending_play.is_none()
+    }
+}
+
+/// What the brain answers the Mac that wants to start the film of room `kx`.
+priv fn decision(s: AppState, is_new: bool) -> AppMsg { .Brain { reply: .MatchStart { room_id: "KX", media_id: "m", is_new, gen: s.reveal_gen } } }
+
+/// How often a Mac set out to play the film of room `kx` since it was last asked.
+priv fn plays(mut s: AppState) -> u64 { [q.topic() for q in asked(mut s) if q is .Streams { media_id: "m", quick: true, .. }].len() }
+
+/// A Mac that counts down to the film of room `kx`, which a brain opened for two phones.
+priv fn counting() -> AppState {
+    let s = at_home([card("first"), card("m")])
+    s.brain = .Online
+    send(mut s, [.Go { tab: .Match }, .Feed { event: .Matched { room_id: "kx", media_id: "m", title: "Film m" } }])
+    let _ = asked(mut s)
+    s
+}
+
+test "the brain hears who starts a match and who says no to it, so that no phone does either again" {
+    let starts: fn(Vec<BrainAsk>) -> u64 = { all => [q.clone() for q in all if q is .StartMatch { room_id: "kx", .. }].len() }
+    let early = counting()
+    // However often it is pressed, the brain is asked once.
+    send(mut early, [.PlayMatch, .PlayMatch])
+    assert starts(asked(mut early)) == 1 && early.pending_play.is_none()
+    send(mut early, [decision(early, true)])
+    assert early.pending_play is .Some(p) && p.media_id == "m"
+    let gen = early.play_gen
+    // The phone was first by a hair: its order is for what has begun here already.
+    send(mut early, [.Feed { event: .Started { media_id: "m" } }, .Feed { event: .ThrowTitle { media_id: "m", episode_id: .None, title: "", profile_id: "p2", room_id: "KX" } }])
+    assert early.play_gen == gen && starts(asked(mut early)) == 0
+    let late = counting()
+    for _ in 0..10 { send(mut late, [.RevealTick { gen: late.reveal_gen }]) }
+    assert starts(asked(mut late)) == 1
+
+    for how in [AppMsg.NotTonight, AppMsg.Feed { event: .MatchCancelled { room_id: "KX" } }] {
+        let s = counting()
+        let by_hand = how is .NotTonight
+        send(mut s, [.Feed { event: .MatchCancelled { room_id: "other" } }])
+        assert s.match_night.left == 10
+        send(mut s, [how.clone()])
+        assert s.match_night.found.is_none() && asked(mut s).any({ q => q is .CancelMatch { room_id: "kx" } }) == by_hand
+        for _ in 0..12 { send(mut s, [.RevealTick { gen: s.reveal_gen }]) }
+        assert s.pending_play.is_none() && starts(asked(mut s)) == 0
+    }
+    // A phone or another Mac started it. What comes of that is theirs, and the count here is over.
+    for event in [FeedEvent.Started { media_id: "m" }, FeedEvent.ThrowTitle { media_id: "m", episode_id: .None, title: "", profile_id: "p2", room_id: "kx" }] {
+        let s = counting()
+        send(mut s, [.Feed { event: event.clone() }])
+        let gen = s.play_gen
+        for _ in 0..12 { send(mut s, [.RevealTick { gen: s.reveal_gen }]) }
+        assert s.match_night.left == 0 && s.play_gen == gen && starts(asked(mut s)) == 0
+    }
+}
+
+test "two Macs count down to the same match, and only the one that was first plays it" {
+    // The news of the start goes to both Macs, and may get to either before its own answer does.
+    for news_first in [true, false] {
+        let a = counting()
+        let b = counting()
+        let news = AppMsg.Feed { event: .Started { media_id: "m" } }
+        for _ in 0..10 { send(mut a, [.RevealTick { gen: a.reveal_gen }]); send(mut b, [.RevealTick { gen: b.reveal_gen }]) }
+        for s in [a.clone(), b.clone()] { assert s.match_night.asking.is_some() && s.pending_play.is_none() }
+        assert plays(mut a) == 0 && plays(mut b) == 0
+        if news_first { send(mut a, [news.clone()]); send(mut b, [news.clone()]) }
+        send(mut a, [decision(a, true)])
+        send(mut b, [decision(b, false)])
+        if !news_first { send(mut a, [news.clone()]); send(mut b, [news.clone()]) }
+        assert (plays(mut a), plays(mut b)) == (1, 0)
+        assert a.pending_play is .Some(p) && p.media_id == "m" && b.pending_play.is_none() && b.match_night.found.is_none() && b.match_night.left == 0
+        for _ in 0..12 { send(mut b, [.RevealTick { gen: b.reveal_gen }]) }
+        assert plays(mut b) == 0
+    }
+    // A Mac that still counts hears of the start, and never asks.
+    let c = counting()
+    send(mut c, [.Feed { event: .Started { media_id: "m" } }])
+    assert c.match_night.left == 0 && c.match_night.asking.is_none() && asked(mut c).is_empty()
+}
+
+test "a late word on who starts a match plays nothing that was given up, replaced or overtaken" {
+    for how in [AppMsg.NotTonight, AppMsg.Feed { event: .MatchCancelled { room_id: "kx" } }, AppMsg.CloseRoom, AppMsg.Feed { event: .Matched { room_id: "kx", media_id: "first", title: "Film first" } }] {
+        let s = counting()
+        send(mut s, [.PlayMatch])
+        let late = decision(s, true)
+        // A film found anew in the same room waits for its own answer, as it would in another room.
+        if how is .Feed { event: .Matched { .. } } { send(mut s, [.CloseRoom]) }
+        send(mut s, [how.clone(), late])
+        assert s.pending_play.is_none() && plays(mut s) == 0
+    }
+    // An answer about another room or another film is none.
+    let s = counting()
+    send(mut s, [.PlayMatch])
+    for (room_id, media_id) in [("other", "m"), ("kx", "first")] { send(mut s, [.Brain { reply: .MatchStart { room_id: room_id.clone(), media_id: media_id.clone(), is_new: true, gen: s.reveal_gen } }]) }
+    assert s.pending_play.is_none() && s.match_night.asking.is_some()
+    // Something else was played meanwhile.
+    send(mut s, [.PlayFilm { id: "first" }, decision(s, true)])
+    assert s.pending_play is .Some(p) && p.media_id == "first" && plays(mut s) == 0
+    // The brain didn't answer: nothing plays, and PLAY asks again.
+    let lost = counting()
+    send(mut lost, [.PlayMatch, .Brain { reply: .Failed { topic: .Match, reason: "No answer.", gen: lost.reveal_gen, away: true } }])
+    assert lost.pending_play.is_none() && lost.notice == "No answer." && lost.match_night.found.is_some()
+    let _ = asked(mut lost)
+    send(mut lost, [.PlayMatch])
+    assert asked(mut lost).any({ q => q is .StartMatch { room_id: "kx", .. } })
+}
+
+test "what the feed says of a match is understood, and the brain is asked at the room's own address" {
+    assert feed_event("match_cancelled", "{\"room_id\":\"KX\",\"media_id\":\"m\"}") == .Some(.MatchCancelled { room_id: "KX" }) && feed_event("match_cancelled", "{}").is_none()
+    assert feed_event("now_playing", "{\"profile_id\":\"p\",\"media_id\":\"m\",\"episode_id\":null,\"channel_id\":null}") == .Some(.Started { media_id: "m" }) && feed_event("now_playing", "{\"media_id\":\"\"}").is_none()
+    assert feed_event("remote_command", "{\"command\":\"throw\",\"media_id\":\"m\",\"room_id\":\"KX\"}") is .Some(.ThrowTitle { room_id: "KX", .. })
+    let (begun, start) = trade(.StartMatch { room_id: "KX", profile_id: "p2", gen: 3 }, [canned("match/KX/start", 200, "{\"room_id\":\"KX\",\"media_id\":\"m\",\"status\":\"started\",\"is_new\":false}")])
+    assert begun is .MatchStart { room_id: "KX", media_id: "m", is_new: false, gen: 3 } && start == ["POST /api/v1/match/KX/start {\"profile_id\":\"p2\"}"]
+    let (unclear, _) = trade(.StartMatch { room_id: "KX", profile_id: "p2", gen: 3 }, [canned("match/KX/start", 200, "{}")])
+    assert unclear is .Failed { topic: .Match, gen: 3, .. }
+    let (ended, cancel) = trade(.CancelMatch { room_id: "KX" }, [canned("match/KX/cancel", 200, "{}")])
+    assert ended is .MatchDecided && cancel == ["POST /api/v1/match/KX/cancel {}"]
+}
+
+@target(os: "macos")
+test "a match that comes in during a film waits for it" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let a = watching(100.0)
+        a.state.tab = .Match
+        tell_app(mut a, .Feed { event: .Matched { room_id: "kx", media_id: "m1", title: "Heat" } })
+        assert a.state.match_night.found.is_some() && a.state.match_night.left == 0 && a.state.notice.contains("Heat")
+        for _ in 0..12 { tell_app(mut a, .RevealTick { gen: a.state.reveal_gen }) }
+        assert a.state.pending_play.is_none() && begun(mut a.state).is_empty() && a.film.is_some()
+    }
+}
+
+// ---------------------------------------------------------------- the end
+
+@target(os: "macos")
+test "the credits announce the next episode, and Esc stays in them" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let a = watching(1_100.0)
+        look(mut a) { mut s => s.told_segments = [part_of(.Credits, 1_200_000, 1_310_000)]; s.merge_segments() }
+        assert screen(a)?.count.is_none()
+        look_at_place(mut a, 1_201.0)
+        look(mut a) { mut _s => }
+        assert screen(a)?.count == .Some(COUNT_S)
+        let s = screen(a)?
+        keys_on(mut s, [.Key { key: .Escape }])
+        assert s.count.is_none() && !s.left
+        s.near_end()
+        assert s.count.is_none()
+        // Without anybody knowing where the credits are, the last ten seconds do.
+        let plain = watching(1_312.0)
+        look(mut plain) { mut _s => }
+        assert screen(plain)?.count.is_some()
+    }
+}
+
+@target(os: "macos")
+test "a film that is over makes room for the evening, with the way back and the way to its beginning" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let a = App { state: AppState.sample(), film: .Some(preview_ended()) }
+        a.playing = .Some(Playable { path: "x", media_id: "itmfl", title: "In the Mood for Love", profile_id: "p2", gen: 1 })
+        assert screen(a)?.at_end()
+        let more = a.state.after_film("itmfl")
+        assert !more.is_empty() && more.len() <= 3 && !more.any({ f => f.id == "itmfl" || f.seen })
+        for (w, h) in [(1100.0f32, 700.0f32), (1280.0, 800.0), (1920.0, 1080.0)] {
+            let scene = ui.Scene.open<AppMsg>(1024, w, h)
+            let sh = ui.FakeShell {}
+            let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw_app)
+            assert scene.a11y_count() >= 4
+        }
+        // An episode with one after it goes on instead, and a channel does too.
+        let goes_on = screen(a)?
+        goes_on.channel = true
+        assert !goes_on.at_end()
+        film_says(mut a, .Leave)
+        assert screen(a)?.left
+    }
+}
+
+test "playing an episode leaves its page open under the film" {
+    let s = series_sheet([part(1, 1), part(1, 2)])
+    send(mut s, [.PlayEpisode { id: part(1, 2).id }])
+    assert s.dossier.is_some()
+}
+
+// ---------------------------------------------------------------- subtitles from elsewhere
+
+test "subtitles from outside are listed by language and source, and only the brain's own are taken" {
+    let body = r"{'tracks':[{'token':'a','lang':'en','label':'x','source':'OpenSubs','sdh':false,'url':'/api/v1/subtitles/a.vtt'},{'token':'b','lang':'en','label':'x','source':'OpenSubs','sdh':true,'url':'/api/v1/subtitles/b.vtt'},{'token':'c','lang':'en','label':'x','source':'Evil','sdh':false,'url':'http://elsewhere.example/c.vtt'},{'token':'d','lang':'en','label':'x','source':'Evil','sdh':false,'url':'/api/v1/subtitles/../settings.vtt'}]}"
+    let (reply, sent) = trade(.OutsideLines { media_id: "m", episode_id: .Some("e1"), profile_id: "p2", gen: 4 }, [canned("subtitles?media_id=m&episode_id=e1&profile_id=p2", 200, std.text.replace(body, "'", "\""))])
+    assert sent.len() == 1 && reply is .OutsideLines { lines, gen: 4 } && [x.name() for x in lines] == ["ENG · OpenSubs", "ENG SDH · OpenSubs"]
+    // A Mac elsewhere in the house shows its key, and the address stays the brain's.
+    assert with_key("$BRAIN/api/v1/subtitles/a.vtt", BRAIN, .Some(std.Redacted.new("k"))).contains("token=k")
+}
+
+@target(os: "macos")
+test "the chosen language is found again among the next episode's subtitles from outside" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let lines: Vec<OutsideTrack> = [OutsideTrack { lang: "de", source: "OpenSubs", url: "/api/v1/subtitles/a.vtt" }, OutsideTrack { lang: "en", source: "OpenSubs", sdh: true, url: "/api/v1/subtitles/b.vtt" }, OutsideTrack { lang: "en", source: "OpenSubs", url: "/api/v1/subtitles/c.vtt" }]
+        let a = watching(100.0)
+        look(mut a) { mut s => s.tracks = [] }
+        tell_app(mut a, .Brain { reply: .OutsideLines { lines: lines.clone(), gen: 4 } })
+        film_says(mut a, .PickOutside { ix: 2 })
+        // The brain gets it first. What somebody else picked by then is what counts.
+        let asks = [ask.clone() for e in std.mem.take(mut a.state.outbox) if e is .Aside { ask } && ask is .ReadyLines { .. }]
+        assert asks.len() == 1 && asks[0] is .ReadyLines { url: "/api/v1/subtitles/c.vtt", ix: 2, gen: 4 } && screen(a)?.outside_coming() == .Some(2)
+        tell_app(mut a, .Brain { reply: .LinesReady { ix: 1, good: true, gen: 4 } })
+        assert screen(a)?.outside_coming() == .Some(2)
+        tell_app(mut a, .Brain { reply: .LinesReady { ix: 2, good: false, gen: 4 } })
+        assert screen(a)?.outside_coming().is_none() && screen(a)?.readout.contains("DIDN’T LOAD")
+        let choice = screen(a)?.choice
+        assert choice.pref.sub_lang == "en" && !choice.pref.sub_sdh && !choice.pref.sub_off && choice.outside_in(lines) == .Some(2)
+        // Another language doesn't stand in, and nobody who turned them off gets any.
+        assert choice.outside_in([lines[0].clone()]).is_none() && choice.outside_in([lines[0].clone(), lines[1].clone()]) == .Some(1)
+        let off = choice.clone()
+        off.pref.sub_off = true
+        assert off.outside_in(lines).is_none()
+        // What belongs to another film is dropped.
+        tell_app(mut a, .Brain { reply: .OutsideLines { lines: [], gen: 3 } })
+        assert screen(a)?.outside.len() == 3
+    }
+}
+
+@target(os: "macos")
+test "a subtitle file is loaded into the film that plays, under its short name" {
+    provide { Machine, keeno.player.Mpv } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-lines")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("a.vtt")?
+        std.sys.Fs.write(file, std.bytes.of_str("WEBVTT\n\n00:00.000 --> 00:50.000\nHello.\n"))?
+        let p = keeno.player.Player.headless()?
+        defer p.close()
+        p.pause()?
+        let _ = load(p, tone(60))?
+        let s = preview_screen(false)
+        s.still = false
+        s.tracks = []
+        s.player = .Some(p)
+        s.outside = [OutsideTrack { lang: "en", source: "OpenSubs", url: "/api/v1/subtitles/a.vtt" }]
+        assert shows_so(mut s, { s => s.began && s.tracks.len() == 1 })
+        s.load_outside(0, file)
+        assert shows_so(mut s, { s => s.outside_loaded.len() == 1 && s.subs_on() })
+        let lines = s.tracks_of(.Subtitle)
+        assert lines.len() == 1 && s.track_name(lines[0], 0) == "ENG · OpenSubs" && s.outside_left().is_empty()
+    }
+}
+
+// ---------------------------------------------------------------- versions and quality
+
+@target(os: "macos")
+test "another version goes on from the same second" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let a = watching(600.0)
+        let big = StreamOption { resolution: "4K", bitrate_kbps: 60_000, languages: ["en"], ..stream("big") }
+        let small = StreamOption { resolution: "1080P", bitrate_kbps: 9_000, languages: ["en"], ..stream("small") }
+        look(mut a) { mut s => s.version = .Some(big.clone()) }
+        tell_app(mut a, .Brain { reply: .Versions { streams: [big.clone(), small.clone()], gen: 4 } })
+        assert screen(a)?.versions.len() == 2 && screen(a)?.plays(0)
+        // The one that plays is no change.
+        film_says(mut a, .PickVersion { ix: 0 })
+        assert begun(mut a.state).is_empty()
+        film_says(mut a, .PickVersion { ix: 1 })
+        let next = begun(mut a.state)
+        assert next.len() == 1 && next[0].resume_ms == 600_000 && next[0].media_id == "s1" && next[0].episode_id == .Some("s2e1") && next[0].path.contains("small")
+    }
+}
+
+@target(os: "macos")
+test "a stream that stops again and again offers a smaller one" {
+    provide { std.sys.Host, keeno.player.Mpv } {
+        let s = preview_screen(false)
+        s.began = true
+        s.version = .Some(StreamOption { resolution: "4K", bitrate_kbps: 60_000, ..stream("big") })
+        s.take_versions([StreamOption { resolution: "4K", bitrate_kbps: 50_000, ..stream("near") }, StreamOption { resolution: "1080P", bitrate_kbps: 9_000, ..stream("small") }])
+        for n in 1..4u32 {
+            assert !s.offers_smaller()
+            s.note_stall()
+            assert s.wants_versions == (n >= STALLS_TO_LOOK)
+        }
+        assert s.offers_smaller() && s.smaller() is .Some(ix) && s.versions[ix].token == "small"
+        // After a jump it has to load. That is no fault of the line.
+        let jumped = preview_screen(false)
+        jumped.began = true
+        jumped.play.seeking = true
+        for _ in 0..5 { jumped.note_stall() }
+        assert jumped.stalls == 0
+    }
+}
+
+test "the limit of this Mac goes with every question for versions, and stays in client.json" {
+    let s = at_home([card("m")])
+    assert s.wanted_caps().max_bitrate_kbps == s.caps.max_bitrate_kbps
+    for (q, kbps) in [(QualityCap.Balanced, 25_000u32), (.Saver, 10_000)] {
+        send(mut s, [.SetQuality { to: q }])
+        assert s.wanted_caps().max_bitrate_kbps == kbps && quality_of(quality_word(q)) == q
+        s.outbox = []
+        send(mut s, [.OpenFilm { id: "m" }])
+        assert asked(mut s).any({ a => a is .Streams { caps, .. } && caps.max_bitrate_kbps == kbps })
+        send(mut s, [.Back])
+    }
+    assert quality_of("whatever") is .Best
+    let (_, sent) = trade(.Streams { media_id: "m", episode_id: .None, quick: true, gen: 1, caps: s.wanted_caps() }, [])
+    assert sent[0].contains("\"max_bitrate_kbps\":10000")
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("keeno-cap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("client.json")?
+        let a = App { state: s }
+        a.keep_habits(path)
+        assert quality_of(read_client(path).quality) is .Saver
+    }
+}
+
+// ---------------------------------------------------------------- the library
+
+test "the Library comes in pages, and a page for another list is dropped" {
+    let (reply, sent) = trade(.Library { profile_id: "p2", offset: 200 }, [canned("library?profile_id=p2&limit=$LIBRARY_PAGE&offset=200&kind=all", 200, "{\"items\":[],\"total\":450,\"has_more\":true,\"next_offset\":400}")])
+    assert sent.len() == 1 && reply is .Library { offset: 200, total: 450, more: true, next: 400, .. }
+    let s = at_home([])
+    s.brain = .Online
+    let page: fn(u64, u64, bool) -> AppMsg = { from, n, more => .Brain { reply: .Library { profile_id: "p2", films: [card("t${i + 1000}") for i in from..from + n], offset: from, total: 450, more, next: from + n } } }
+    send(mut s, [.Go { tab: .Library }])
+    s.outbox = []
+    send(mut s, [page(0, 200, true)])
+    assert s.count(.All) == 200 && s.count_label(.All) == "450"
+    // A page ahead of the rows on screen, and each once.
+    s.more_rows()
+    s.window_h = 800.0
+    s.rows_scroll = 0.0
+    assert !s.near_last_row()
+    assert asked(mut s).filter({ q => q is .Library { offset: 200, .. } }).len() == 1
+    send(mut s, [page(400, 50, false)])
+    assert s.count(.All) == 200
+    send(mut s, [page(200, 200, true)])
+    assert s.count(.All) == 400 && !s.near_last_row()
+    s.rows_scroll = 200.0 * LIBRARY_ROW - 1_000.0
+    assert s.near_last_row()
+    s.more_rows()
+    assert s.listed().len() == 400 && asked(mut s).any({ q => q is .Library { offset: 400, .. } })
+}
+
+test "the Library is put in order, and a title goes only after a second press" {
+    let films: Vec<FilmCard> = [FilmCard { year: 1990, runtime_min: 120, ..card("a") }, FilmCard { year: 2020, runtime_min: 0, ..card("b") }, FilmCard { year: 0, runtime_min: 80, ..card("c") }]
+    let s = at_home(films)
+    s.brain = .Online
+    send(mut s, [.Go { tab: .Library }, .SortLibrary { to: .Year }])
+    assert ids(s.listed()) == ["b", "a", "c"]
+    send(mut s, [.SortLibrary { to: .Length }])
+    assert ids(s.listed()) == ["c", "a", "b"]
+    s.outbox = []
+    send(mut s, [.AskForget { id: "a" }])
+    assert s.forgetting == "a" && asked(mut s).is_empty() && s.find("a").is_some()
+    send(mut s, [.ForgetTitle { id: "a" }])
+    assert s.find("a").is_none() && asked(mut s).any({ q => q is .Forget { media_id: "a" } })
+    let (_, sent) = trade(.Forget { media_id: "a" }, [canned("library/remove", 200, "{\"removed\":true}")])
+    assert sent == ["POST /api/v1/library/remove {\"media_id\":\"a\"}"]
+}
+
+test "only a household with a playlist has LIVE among its filters" {
+    let s = at_home([card("a")])
+    s.sources.settings = .Some(BrainSettings { iptv: false })
+    assert !s.library_filters().any({ f => f is .Live })
+    s.sources.settings = .Some(BrainSettings { iptv: true })
+    assert s.library_filters().any({ f => f is .Live })
+}
+
+test "a title that the household doesn't keep can't be taken out of the library" {
+    let wire: fn(str) -> str = { more => "{\"profile_id\":\"p2\",\"hero\":[${card_json("h", more)}],\"shelves\":[]}" }
+    for (more, saved) in [(",\"saved\":false", false), (",\"saved\":true", true), ("", true)] {
+        let (reply, _) = trade(.Home { profile_id: "p2" }, [canned("home?profile_id=p2", 200, wire("$more,\"in_watchlist\":true,\"rating\":7.5,\"cast\":[\"A\",\"B\"]"))])
+        assert reply is .Home { data, .. } && data.heroes.get_cloned(0) is .Some(f) && f.saved == saved && f.wished && f.rating == 7.5 && f.cast == ["A", "B"]
+    }
+}
+
+// ---------------------------------------------------------------- setup
+
+test "Setup lists the paired devices, turns one away after a second press, and has the remote's code" {
+    let list = "{\"devices\":[{\"id\":\"d1\",\"name\":\"iPhone\",\"created_at\":1000,\"last_seen_at\":1767000000000}]}"
+    let (reply, _) = trade(.Devices {}, [canned("pair/devices", 200, list)])
+    let .Devices { devices } = reply else { fail std.NotFound {} }
+    assert devices == [PairedDevice { id: "d1", name: "iPhone", seen_ms: 1_767_000_000_000 }] && devices[0].seen(1_767_000_100) == "TODAY" && devices[0].seen(1_767_100_000) == "YESTERDAY"
+    let (_, sent) = trade(.Devices { revoke: "d1" }, [canned("pair/devices/d1/delete", 200, "{}"), canned("pair/devices", 200, "{\"devices\":[]}")])
+    assert sent.len() == 2 && sent[0].starts_with("POST /api/v1/pair/devices/d1/delete")
+    let s = at_home([])
+    s.brain = .Online
+    send(mut s, [.OpenSetup, .Brain { reply: .Devices { devices } }])
+    s.outbox = []
+    send(mut s, [.AskRevoke { id: "d1" }])
+    assert s.revoking == "d1" && asked(mut s).is_empty()
+    send(mut s, [.Revoke { id: "d1" }])
+    assert s.revoking.is_empty() && asked(mut s).any({ q => q is .Devices { revoke: "d1" } })
+    s.brain_url = "http://192.168.1.20:7878"
+    let url = s.remote_url() ?? fail std.NotFound {}
+    assert url == "http://192.168.1.20:7878/remote" && qr_code(url).is_some()
+    for (w, h) in [(1100.0f32, 700.0f32), (1280.0, 800.0), (1920.0, 1080.0)] { assert laid(s, w, h).a11y_count() > 20 }
+}
+
+test "an update goes by its commit and its day, or by its version if it has none" {
+    let m = keeno.net.updater.Manifest { version: "0.1.0", tag: "latest", commit: "7D66C8A0f65c89a3b562dc5ba38a3a65f0000000", built_at: "2027-01-01T09:00:00Z", min_macos: "15.0", asset: "K.zip", sha256: "", size_bytes: 1 }
+    let u = UpdateState { step: .Found, manifest: .Some(m.clone()) }
+    assert u.headline() == "Update available · 7d66c8a (Jan 1)"
+    assert release_name(keeno.net.updater.Manifest { built_at: "soon", ..m.clone() }) == "7d66c8a" && release_name(keeno.net.updater.Manifest { commit: "?", ..m.clone() }) == "v0.1.0"
+}
+
+test "a preview opens in the size it is given, if that is one" {
+    let a = window_arg(["--window", "1920x1080"])
+    assert a.w == 1920.0 && a.h == 1080.0
+    for odd in ["", "x", "1x1", "99999x800", "1280x", "a×b"] { let b = window_arg(["--window", odd.clone()]); assert b.w == FIRST_SIZE.w && b.h == FIRST_SIZE.h }
+    assert window_arg([]).w == FIRST_SIZE.w
+}

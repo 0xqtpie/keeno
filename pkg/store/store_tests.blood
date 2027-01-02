@@ -105,7 +105,7 @@ test "a fresh open creates every table, and opening again keeps the data" {
             let s = Store.open(path)?
             defer Store.close(move s)
             assert s.schema_version()? == SCHEMA_VERSION
-            assert number(mut s, "SELECT count(*) FROM sqlite_schema WHERE type = 'table'")? == 23
+            assert number(mut s, "SELECT count(*) FROM sqlite_schema WHERE type = 'table'")? == 24
             s.upsert_profile(a_profile("you", .Solo, 1))?
             applied_at = number(mut s, "SELECT max(applied_at) FROM schema_migrations")?
             assert applied_at > 1_700_000_000_000
@@ -1734,7 +1734,7 @@ test "a library from before several players reported keeps its progress, and kno
         for _ in 0..2 {
             let s = Store.open(path)?
             defer Store.close(move s)
-            assert s.schema_version()? == 8 && number(mut s, "SELECT count(*) FROM schema_migrations")? == 8
+            assert s.schema_version()? == SCHEMA_VERSION && number(mut s, "SELECT count(*) FROM schema_migrations")? == SCHEMA_VERSION.to_i64()
             assert s.get_watch_state("you", "heat", .None)? == .Some(WatchState { reporter: "mac-1", report_seq: 8, ..a_watch("heat", 480, false, 1_000) })
             assert s.get_watch_state("you", "rome", .None)? == .Some(WatchState { interrupted: true, ..a_watch("rome", 60, false, 5) })
             assert [w.media_id.clone() for w in s.list_continue_watching("you", 5)?] == ["heat", "rome"] && s.list_track_prefs("you")?.is_empty()
@@ -1941,5 +1941,228 @@ test "two rows of one series take along who reported what, what was taken off, a
         assert s.get_track_pref("you", "imdb:tt0092455")? is .Some(t) && t.audio_lang == "ja" && t.updated_at == 5
         assert s.get_track_pref("partner", "imdb:tt0092455")? is .Some(t) && t.audio_lang == "en"
         assert number(mut s, "SELECT count(*) FROM track_prefs")? == 2 && number(mut s, "SELECT count(*) FROM watch_progress_writers")? == 1
+    }
+}
+
+test "a library from before watchlists keeps every title, and gets one" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("keeno-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = db_path(tmp.path())
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            run_script(mut db, "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)")?
+            for i in 0..8u64 {
+                run_script(mut db, migrations()[i])?
+                run_script(mut db, "INSERT INTO schema_migrations (version, applied_at) VALUES (${i + 1}, 1)")?
+            }
+            run_script(mut db, "INSERT INTO profiles (id, name, kind, avatar_color, created_at) VALUES ('you', 'Name of you', 'solo', '#c8a45c', 1)")?
+            run_script(mut db, "INSERT INTO media_items (id, kind, tmdb_id, title, genres_json, updated_at, aspect_measured) VALUES ('heat', 'movie', 949, 'Heat', '[]', 1, 0), ('rome', 'movie', 307, 'Rome, Open City', '[]', 1, 0)")?
+            run_script(mut db, "INSERT INTO letterboxd_entries VALUES ('you', 'rome', 1, 0, NULL, '[]', 1)")?
+            run_script(mut db, "INSERT INTO watch_state (profile_id, media_id, position_sec, duration_sec, completed, play_count, last_watched_at) VALUES ('you', 'heat', 480, 7200, 0, 1, 1000)")?
+        }
+        // The second open finds nothing left to do.
+        for _ in 0..2 {
+            let s = Store.open(path)?
+            defer Store.close(move s)
+            assert s.schema_version()? == 9 && number(mut s, "SELECT count(*) FROM schema_migrations")? == 9
+            assert s.list_media()? == [a_film("heat", "Heat", 949), a_film("rome", "Rome, Open City", 307)]
+            assert s.get_media("heat")? is .Some(m) && m.saved && m.rating is .None && m.cast_json == "[]"
+            assert ids(s.list_watchlist("you")?) == ["rome"] && place_in_heat(mut s)? == 480 && number(mut s, "SELECT count(*) FROM watchlist")? == 0
+        }
+        let s = Store.open(path)?
+        defer Store.close(move s)
+        s.set_watchlist("you", "heat", true, 2_000)?
+        assert ids(s.list_watchlist("you")?) == ["heat", "rome"]
+        assert (try run_script(mut s.db, "UPDATE media_items SET saved = 2")) == breaks(.Check)
+    }
+}
+
+priv fn ids(titles: Vec<MediaItem>) -> Vec<str> { titles.map({ m => m.id.clone() }) }
+
+priv fn is_saved(mut s: Store, id: str) -> bool needs { std.sys.Fs } fails { Error } { if s.get_media(id)? is .Some(m) { m.saved } else { false } }
+
+/// A title that somebody only looked at.
+priv fn a_glance(id: str, title: str, tmdb_id: i64) -> MediaItem { MediaItem { saved: false, ..a_film(id, title, tmdb_id) } }
+
+test "a watchlist holds what was put there here and on Letterboxd, each title once and the latest first" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        s.upsert_media(a_glance("alien", "Alien", 348))?
+        s.upsert_letterboxd_entry(LetterboxdEntry { synced_at: 50, ..a_wish("you", "rome") })?
+        s.upsert_letterboxd_entry(LetterboxdEntry { synced_at: 50, ..a_wish("you", "heat") })?
+        s.set_watchlist("you", "alien", true, 40)?
+        s.set_watchlist("you", "tng", true, 60)?
+        assert ids(s.list_watchlist("you")?) == ["tng", "heat", "rome", "alien"] && s.list_watchlist("partner")?.is_empty()
+        // What is on a watchlist is in the library.
+        assert is_saved(mut s, "alien")?
+        // On both lists, it is there once, where the later one puts it.
+        s.set_watchlist("you", "rome", true, 70)?
+        assert ids(s.list_watchlist("you")?) == ["rome", "tng", "heat", "alien"]
+        // Putting it there again is news.
+        s.set_watchlist("you", "alien", true, 80)?
+        assert ids(s.list_watchlist("you")?) == ["alien", "rome", "tng", "heat"] && number(mut s, "SELECT count(*) FROM watchlist")? == 3
+        assert s.is_in_watchlist("you", "heat")? && s.is_in_watchlist("you", "alien")? && !s.is_in_watchlist("partner", "alien")? && !s.is_in_watchlist("you", "nothing")?
+
+        // Off is off both, and the rest of what Letterboxd said stays.
+        s.upsert_letterboxd_entry(LetterboxdEntry { watched: true, rating_half_stars: .Some(9), synced_at: 50, ..a_wish("you", "rome") })?
+        s.set_watchlist("you", "rome", false, 90)?
+        s.set_watchlist("you", "tng", false, 90)?
+        assert !s.is_in_watchlist("you", "rome")? && ids(s.list_watchlist("you")?) == ["alien", "heat"] && is_saved(mut s, "tng")?
+        assert s.get_letterboxd_entry("you", "rome")? == .Some(LetterboxdEntry { in_watchlist: false, watched: true, rating_half_stars: .Some(9), synced_at: 50, ..a_wish("you", "rome") })
+        // Nothing to take off.
+        s.set_watchlist("you", "nothing", false, 90)?
+        assert (try s.set_watchlist("you", "nothing", true, 90)) == breaks(.ForeignKey) && (try s.set_watchlist("nobody", "heat", true, 90)) == breaks(.ForeignKey)
+    }
+}
+
+test "what everybody wants counts wherever each of them said so" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        s.add_together_member("us", "you")?
+        s.add_together_member("us", "partner")?
+        // One member wanting it twice is still one.
+        s.upsert_letterboxd_entry(a_wish("you", "rome"))?
+        s.set_watchlist("you", "rome", true, 5)?
+        assert s.list_watchlist_overlap("us")?.is_empty()
+        s.set_watchlist("partner", "rome", true, 6)?
+        s.set_watchlist("you", "heat", true, 7)?
+        s.upsert_letterboxd_entry(a_wish("partner", "heat"))?
+        // Their shared profile is none of the members.
+        s.set_watchlist("us", "tng", true, 8)?
+        s.set_watchlist("you", "tng", true, 8)?
+        assert ids(s.list_watchlist_overlap("us")?) == ["heat", "rome"] && ids(s.list_watchlist("us")?) == ["tng"]
+        s.set_watchlist("partner", "heat", false, 9)?
+        assert ids(s.list_watchlist_overlap("us")?) == ["rome"]
+    }
+}
+
+test "a title in the library is never put out of it by what is said about it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        let known = MediaItem { rating: .Some(8.3), cast_json: "[\"Al Pacino\"]", ..a_film("heat", "Heat", 949) }
+        s.upsert_media(MediaItem { saved: false, ..known.clone() })?
+        assert s.get_media("heat")? == .Some(known)
+        // One that was only looked at stays so until somebody adds it.
+        s.upsert_media(a_glance("alien", "Alien", 348))?
+        s.upsert_media(MediaItem { rating: .Some(8.2), ..a_glance("alien", "Alien", 348) })?
+        s.add_title(a_glance("alien", "Alien", 348), [])?
+        assert s.get_media("alien")? == .Some(MediaItem { rating: .Some(8.2), ..a_glance("alien", "Alien", 348) })
+        s.add_title(a_film("alien", "Alien", 348), [])?
+        assert s.get_media("alien")? == .Some(MediaItem { rating: .Some(8.2), ..a_film("alien", "Alien", 348) })
+        s.set_media_saved("alien", false)?
+        assert !is_saved(mut s, "alien")?
+        s.upsert_media(a_film("alien", "Alien", 348))?
+        assert is_saved(mut s, "alien")?
+        s.set_media_saved("nothing", true)?
+    }
+}
+
+test "a title leaves the library and every watchlist, and comes back when it is played" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        assert s.record_progress(said_by("mac", 5, 480, 1_000))?.applied
+        s.set_watchlist("you", "heat", true, 1)?
+        s.upsert_letterboxd_entry(a_wish("partner", "heat"))?
+        s.remove_from_library("heat")?
+        assert !is_saved(mut s, "heat")? && s.list_watchlist("you")?.is_empty() && s.list_watchlist("partner")?.is_empty() && place_in_heat(mut s)? == 480
+        // Reports that were held up, and marking it as not watched, aren't playing it.
+        assert !s.record_progress(said_by("mac", 4, 400, 900))?.applied
+        s.upsert_watch_state(a_watch("heat", 300, false, 10))?
+        let _ = s.mark_watch_state("you", "heat", .None, false, 2_000)?
+        assert !is_saved(mut s, "heat")?
+        assert s.record_progress(said_by("mac", 6, 500, 3_000))?.applied && is_saved(mut s, "heat")?
+        s.remove_from_library("heat")?
+        let _ = s.mark_watch_state("you", "heat", .None, true, 4_000)?
+        assert is_saved(mut s, "heat")?
+        s.remove_from_library("heat")?
+        s.upsert_watch_state(a_watch("heat", 300, false, 5_000))?
+        assert is_saved(mut s, "heat")?
+        // A refused episode saves nothing.
+        s.remove_from_library("tng")?
+        assert (try s.upsert_watch_state(WatchState { episode_id: .Some("x"), ..a_watch("tng", 60, false, 1) })) == .Err(.UnknownEpisode) && !is_saved(mut s, "tng")?
+        s.upsert_watch_state(WatchState { episode_id: .Some("tng-1-1"), ..a_watch("tng", 60, false, 1) })?
+        assert is_saved(mut s, "tng")?
+    }
+}
+
+test "what a channel plays is in the library" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        for id in ["tng", "heat", "rome"] { s.set_media_saved(id, false)? }
+        let mix: fn(str) -> Channel = { shows => Channel { id: "mix", profile_id: "you", name: "Mix", shows_json: shows.clone(), season_filters_json: "[]", audio_preset: .Flat, sleep_min: .None, created_at: 1 } }
+        for odd in ["", "{}", "[1,null,\"tng\",{\"series_id\":7},{}]", "[{\"series_id\":\"gone\"}]"] { s.upsert_channel(mix(odd))? }
+        assert !is_saved(mut s, "tng")?
+        s.upsert_channel(mix("[{\"series_id\":\"tng\",\"weight\":1,\"kind\":\"series\"},{\"series_id\":\"heat\",\"weight\":1,\"kind\":\"movie\"}]"))?
+        assert is_saved(mut s, "tng")? && is_saved(mut s, "heat")? && !is_saved(mut s, "rome")?
+    }
+}
+
+test "the library comes in pages that miss nothing and repeat nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        s.upsert_media(a_film("heat-2", "heat", 950))?
+        s.upsert_media(a_film("alien", "alien", 348))?
+        s.upsert_media(a_glance("zorro", "Zorro", 7))?
+        let (all, total) = s.list_library_page(100, 0, .None, false)?
+        // Whatever the case of a title, and by id where titles are the same.
+        assert ids(all) == ["alien", "heat", "heat-2", "rome", "tng", "zorro"] && total == 6
+        let paged: Vec<str> = []
+        for page in 0..4u64 {
+            let (items, count) = s.list_library_page(2, page * 2, .None, false)?
+            assert count == 6
+            paged.append_cloned(ids(items))
+        }
+        assert paged == ids(all)
+        let (films, film_count) = s.list_library_page(2, 1, .Some(.Movie), true)?
+        assert ids(films) == ["heat", "heat-2"] && film_count == 4
+        let (shows, show_count) = s.list_library_page(9, 0, .Some(.Series), true)?
+        assert ids(shows) == ["tng"] && show_count == 1
+        let (none, still) = s.list_library_page(0, 0, .None, true)?
+        assert none.is_empty() && still == 5
+        let (past, same) = s.list_library_page(std.u64.MAX, std.u64.MAX, .None, true)?
+        assert past.is_empty() && same == 5
+    }
+}
+
+test "two rows of one film keep their place on watchlists and in the library" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        seed(mut s)?
+        s.upsert_media(MediaItem { tmdb_id: .None, rating: .Some(8.3), cast_json: "[\"Al Pacino\"]", ..a_glance("imdb:tt0113277", "Heat", 1) })?
+        s.set_watchlist("you", "heat", true, 20)?
+        s.set_watchlist("partner", "heat", true, 20)?
+        s.set_watchlist("partner", "imdb:tt0113277", true, 10)?
+        s.set_media_saved("imdb:tt0113277", false)?
+        assert s.merge_media("heat", "imdb:tt0113277")?
+        let kept = s.get_media("heat")? ?? fail Error.File
+        assert kept.id == "imdb:tt0113277" && kept.saved && kept.rating == .Some(8.3) && kept.cast_json == "[\"Al Pacino\"]"
+        assert number(mut s, "SELECT count(*) FROM watchlist WHERE media_id = 'imdb:tt0113277' AND added_at = 20")? == 2
+        // The old id still names it.
+        assert s.is_in_watchlist("you", "heat")?
+        s.set_watchlist("you", "heat", false, 30)?
+        assert !s.is_in_watchlist("you", "imdb:tt0113277")?
+        s.remove_from_library("heat")?
+        assert !is_saved(mut s, "imdb:tt0113277")? && s.list_watchlist("partner")?.is_empty()
+
+        // Two that were both taken out stay out, though one was watched once.
+        s.upsert_media(a_film("film:rome", "Rome", 8))?
+        s.upsert_watch_state(a_watch("film:rome", 60, false, 1))?
+        for id in ["rome", "film:rome"] { s.remove_from_library(id)? }
+        assert s.merge_media("film:rome", "rome")? && !is_saved(mut s, "rome")? && s.get_watch_state("you", "rome", .None)? is .Some(_)
     }
 }

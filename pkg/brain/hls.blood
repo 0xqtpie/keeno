@@ -53,6 +53,8 @@ priv const EARLIER: str = "earlier.vtt"
 
 /// What `ffprobe` found in the film.
 priv const PROBED: str = "probe.json"
+/// Where `ffprobe` says what came of asking a host for a byte in the middle. Nobody reads it.
+priv const SOUGHT_BYTE: str = "range.json"
 
 /// When the first picture is due that `ffmpeg` copied, in its `framecrc` format.
 priv const PICTURE: str = "picture.txt"
@@ -187,6 +189,12 @@ priv struct Session {
     /// How long the film is, and its picture alone, as far as `ffprobe` could tell before the film began.
     priv length_sec: Option<f64>
     priv picture_sec: Option<f64>
+    /// The `ffprobe` that asks a stream's host for a byte in the middle: nobody or one.
+    priv seekers: Vec<std.sys.IoChild>
+    /// Whether the host gives a film from wherever it is asked to. A file does.
+    priv is_seekable: bool
+    /// How long a stream seems to be that isn't known well enough for a whole playlist.
+    priv likely_sec: Option<f64>
     /// Whether the playlist is whole from the start. Everything up to `init_turn` is only for that.
     priv is_vod: bool
     /// How many `ffmpeg`s have begun. The last one's turn is one less.
@@ -253,7 +261,7 @@ priv const FILE_FORMATS: str = "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts
 /// no redirect takes a signed `https` link out into the open.
 priv fn stream_protocols(address: str) -> str {
     let http = if std.text.ascii_lower_str(address).starts_with("http://") { "http," } else { "" }
-    "pipe,fd,${http}https,tcp,tls,crypto"
+    "${http}https,tcp,tls,crypto"
 }
 
 /// Seconds as `ffmpeg` reads them, such as `754.250`.
@@ -271,7 +279,7 @@ priv fn opened(input: Input) -> Vec<str> {
     match input {
         // Files may open only files, and streams only the web: neither can pull in the other.
         .File(path) => ["-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS.clone(), "-i", "file:$path"]
-        .Address(address) => ["-f", "concat", "-safe", "0", "-protocol_whitelist", stream_protocols(address.expose()), "-i", "pipe:0"]
+        .Address(address) => ["-f", "concat", "-safe", "0", "-protocol_whitelist", "pipe,fd,${stream_protocols(address.expose())}", "-i", "pipe:0"]
     }
 }
 
@@ -367,11 +375,28 @@ priv fn vod_playlist(length_sec: f64, count: u64) -> str {
 /// Whether a whole playlist can be written for a film of that length. Not if it isn't a number.
 priv fn is_film_length(sec: f64) -> bool { sec > SEG_SEC && sec <= MAX_FILM_SEC }
 
-/// `ffprobe` listing the film's tracks, and how long it is.
+/// `ffprobe` listing the film's tracks, and how long it is. It opens a stream itself, since a list doesn't pass on how
+/// long its entries are. `-/i` has it read the address from its standard input, where nobody can see it.
 priv fn probe_arguments(input: Input) -> Vec<str> {
     let args: Vec<str> = ["-v", "error", "-of", "json", "-o", PROBED.clone()]
-    args.append_cloned(["-show_entries", "format=duration:stream=index,codec_type,codec_name,channels,duration:stream_tags=language,title,DURATION:stream_disposition=forced,default,comment,visual_impaired,attached_pic"])
-    args.append_cloned(opened(input))
+    args.append_cloned(["-show_entries", "format=duration,format_name,size:stream=index,codec_type,codec_name,channels,duration,bit_rate:stream_tags=language,title,DURATION:stream_disposition=forced,default,comment,visual_impaired,attached_pic"])
+    match input {
+        .File(_) => { args.append_cloned(opened(input)) }
+        .Address(address) => {
+            args.append_cloned(["-protocol_whitelist", stream_protocols(address.expose()), "-reconnect", "1", "-reconnect_streamed", "1"])
+            args.append_cloned(["-tls_verify", "1", "-ca_file", AUTHORITIES.clone(), "-/i", "pipe:0"])
+        }
+    }
+    args
+}
+
+/// `ffprobe` asking a stream's host for its second byte and nothing else. It fails if the host begins at the first one
+/// all the same, or says nothing of which bytes it gives. This is how `ffmpeg` itself goes anywhere in a film, so what a host promises
+/// in `Accept-Ranges` doesn't matter, and it also goes through the same redirects.
+priv fn seek_arguments(address: std.Redacted<str>) -> Vec<str> {
+    let args: Vec<str> = ["-v", "error", "-of", "json", "-o", SOUGHT_BYTE.clone(), "-show_entries", "format=size"]
+    args.append_cloned(["-f", "data", "-offset", "1", "-end_offset", "2", "-probesize", "32", "-analyzeduration", "0"])
+    args.append_cloned(["-protocol_whitelist", stream_protocols(address.expose()), "-tls_verify", "1", "-ca_file", AUTHORITIES.clone(), "-/i", "pipe:0"])
     args
 }
 
@@ -401,10 +426,10 @@ priv fn subtitle_arguments(input: Input, from_sec: f64, origin_sec: f64, index: 
 priv struct Probed { streams: Vec<ProbedStream> = [], format: ProbedFormat = ProbedFormat {} }
 
 @derive(std.Json)
-priv struct ProbedFormat { duration: str = "" }
+priv struct ProbedFormat { duration: str = "", format_name: str = "", size: str = "" }
 
 @derive(std.Json)
-priv struct ProbedStream { index: u64, codec_type: str = "", codec_name: str = "", channels: u64 = 0, duration: str = "", disposition: ProbedUse = ProbedUse {}, tags: ProbedTags = ProbedTags {} }
+priv struct ProbedStream { index: u64, codec_type: str = "", codec_name: str = "", channels: u64 = 0, duration: str = "", bit_rate: str = "", disposition: ProbedUse = ProbedUse {}, tags: ProbedTags = ProbedTags {} }
 
 @derive(Copy, std.Json)
 priv struct ProbedUse { forced: i64 = 0, default: i64 = 0, comment: i64 = 0, visual_impaired: i64 = 0, attached_pic: i64 = 0 }
@@ -412,8 +437,29 @@ priv struct ProbedUse { forced: i64 = 0, default: i64 = 0, comment: i64 = 0, vis
 @derive(std.Json)
 priv struct ProbedTags { language: str = "", title: str = "", DURATION: str = "" }
 
-/// How long the film is, in seconds, if that can be told. A stream doesn't say it as a whole, but each track of most
-/// Matroska files does, as `01:42:03.120000000`.
+/// The least part of an MP4 file that its tracks fill once all of them is known. The rest is what describes them.
+priv const KNOWN_SHARE: f64 = 0.9
+
+/// Whether what `ffprobe` says of a stream's length is the whole film's, and not that of a part or a guess. A host that
+/// doesn't say how large the film is can't be searched either.
+priv fn is_measured(found: Probed) -> bool {
+    let size = std.num.parse_f64(found.format.size.trim()) ?? return false
+    if !(size > 0.0) { return false }
+    // Matroska says it for the film as a whole. Where a track seems to, `ffprobe` has guessed from the size.
+    if found.format.format_name.starts_with("matroska") { return !found.streams.any({ s => is_picture(s) && (std.num.parse_f64(s.duration.trim()) ?? 0.0) > 0.0 }) }
+    if !found.format.format_name.starts_with("mov,") { return false }
+    // An MP4 may come in pieces that each say only how long they are themselves. If the host can't skip to the others,
+    // `ffprobe` knows the first alone, which fills little of the file.
+    let known: f64 = 0.0
+    for s in found.streams { known += (std.num.parse_f64(s.bit_rate.trim()) ?? 0.0) * (std.num.parse_f64(s.duration.trim()) ?? 0.0) / 8.0 }
+    known >= size * KNOWN_SHARE
+}
+
+/// A cover is a picture too, and none that goes on.
+priv fn is_picture(s: ProbedStream) -> bool { s.codec_type == "video" && s.disposition.attached_pic == 0 }
+
+/// How long the film is, in seconds, if that can be told. Some Matroska files say it only for each track, as
+/// `01:42:03.120000000`.
 priv fn length_of(found: Probed) -> Option<f64> {
     let whole = std.num.parse_f64(found.format.duration.trim()) ?? 0.0
     if whole > 0.0 && whole <= MAX_FILM_SEC { .Some(whole) } else { picture_length_of(found) }
@@ -422,8 +468,7 @@ priv fn length_of(found: Probed) -> Option<f64> {
 /// How long the picture alone goes on, in seconds, if that can be told. Sound often outlasts it.
 priv fn picture_length_of(found: Probed) -> Option<f64> {
     for s in found.streams {
-        // A cover is a picture too, and none that goes on.
-        if s.codec_type != "video" || s.disposition.attached_pic != 0 { continue }
+        if !is_picture(s) { continue }
         let own = std.num.parse_f64(s.duration.trim()) ?? 0.0
         if own > 0.0 && own <= MAX_FILM_SEC { return .Some(own) }
         let parts = s.tags.DURATION.split(":")
@@ -550,12 +595,21 @@ pub fn audio_filter(preset: keeno.core.models.AudioPreset) -> str {
     }
 }
 
+/// Whom to believe that a host is who it says.
+priv const AUTHORITIES: str = "/etc/ssl/cert.pem"
+
+/// An address as `ffmpeg` and `ffprobe` are given it.
+priv fn quoted(address: str) -> str {
+    let text = ""
+    text.push(std.text.replace(address, "'", "%27"))
+    text
+}
+
 /// What `ffmpeg` reads from its standard input to open a stream. Unlike an argument, nobody can see
 /// it with `ps`. Without `tls_verify`, `ffmpeg` would accept any certificate.
 priv fn address_script(address: str, from_sec: f64) -> str {
-    let quoted = std.text.replace(address, "'", "%27")
     // A list can't be searched with `-ss`, only its entries.
-    "ffconcat version 1.0\nfile '$quoted'\ninpoint ${seconds(from_sec)}\noption reconnect 1\noption reconnect_streamed 1\noption tls_verify 1\noption ca_file /etc/ssl/cert.pem\n"
+    "ffconcat version 1.0\nfile '${quoted(address)}'\ninpoint ${seconds(from_sec)}\noption reconnect 1\noption reconnect_streamed 1\noption tls_verify 1\noption ca_file $AUTHORITIES\n"
 }
 
 /// Where a session keeps its files.
@@ -607,11 +661,15 @@ priv fn launch(data_dir: str, move source: Source, waits: Waits) -> Session need
     std.sys.Fs.make_dir_all(dir)?
     let began = std.sys.Clock.now()
     let audio = source.audio ?? 0
+    let source_is_file = source.input is .File(_)
     let session = Session {
         id, dir, film: Vec.new_linear<std.sys.IoChild>(), retired: Vec.new_linear<Retired>(), used_ns: began, source, helpers: Vec.new_linear<std.sys.IoChild>()
         subtitles: .Sought, subtitle_index: 0, failures: 0, retry_at_ns: 0, waits, origin_sec: .None, tracks: .None, audio, length_sec: .None, picture_sec: .None
+        seekers: Vec.new_linear<std.sys.IoChild>(), is_seekable: source_is_file, likely_sec: .None
         is_vod: false, turns: 0, began: 0, made: 0, parts: [], init_turn: .None, sizes: [], first: 0, kept_bytes: 0, wanted: 0, is_resting: false
     }
+    // Both at once, so that the second takes no time of its own.
+    session.ask_for_a_byte()
     session.probe()
     // Only the film itself knows how long it is, and a playlist that is whole from the start can't be mended later. A
     // file says it at once, and a stream takes longer.
@@ -634,8 +692,19 @@ priv fn Session.await_tracks(mut s: Session, deadline: u64) needs { std.sys.Cloc
     }
 }
 
-/// Runs `program` in `dir`. If it is to read an address, it gets that by its standard input.
-priv fn begin(program: str, args: Vec<str>, dir: str, input: Input, from_sec: f64) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+/// What a program that opens a stream from `from_sec` on is told by its standard input. `.None` for a file.
+priv fn told(input: Input, from_sec: f64) -> Option<str> { if input is .Address(address) { .Some(address_script(address.expose(), from_sec)) } else { .None } }
+
+/// What a program that opens a stream by itself is told: the address and nothing else. `.None` for a file.
+priv fn named(input: Input) -> Option<str> {
+    let .Address(address) = input else { return .None }
+    let text = ""
+    text.push(quoted(address.expose()))
+    .Some(text)
+}
+
+/// Runs `program` in `dir`, and gives it `script` by its standard input, which is where it has to read an address.
+priv fn begin(program: str, args: Vec<str>, dir: str, script: Option<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     let command = std.sys.command(program)
     command.args = args.clone()
     command.cwd = dir.clone()
@@ -643,10 +712,10 @@ priv fn begin(program: str, args: Vec<str>, dir: str, input: Input, from_sec: f6
     command.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
     // Its complaints quote addresses, so nothing keeps them.
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
-        stdin: if input is .Address(_) { .Pipe } else { .Null }, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+        stdin: if script is .Some(_) { .Pipe } else { .Null }, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
     })?
-    if input is .Address(address) {
-        let sent = try child.write_all(std.bytes.of_str(address_script(address.expose(), from_sec)))
+    if script is .Some(text) {
+        let sent = try child.write_all(std.bytes.of_str(text))
         if sent is .Err(_) { child.abort(); fail std.sys.IoError { path: "", kind: .BrokenPipe } }
         child.close_stdin()
     }
@@ -655,7 +724,7 @@ priv fn begin(program: str, args: Vec<str>, dir: str, input: Input, from_sec: f6
 
 /// Has `ffmpeg` copy a film of unknown length, with a playlist that grows.
 priv fn Session.make_growing(mut s: Session) needs { std.sys.Process } fails { std.sys.IoError } {
-    s.film.push_linear(begin(s.source.program, arguments(s.source.input, s.source.preset, s.source.from_sec, s.audio), s.dir, s.source.input, s.source.from_sec)?)
+    s.film.push_linear(begin(s.source.program, arguments(s.source.input, s.source.preset, s.source.from_sec, s.audio), s.dir, told(s.source.input, s.source.from_sec))?)
     s.turns += 1
 }
 
@@ -683,7 +752,7 @@ priv fn Session.make_from(mut s: Session, number: u64) needs { std.sys.Fs, std.s
     s.made = number
     s.is_resting = false
     std.sys.Fs.make_dir_all(s.folder(turn))?
-    s.film.push_linear(begin(s.source.program, vod_arguments(s.source.input, s.source.preset, number, s.audio), s.folder(turn), s.source.input, number.to_f64() * SEG_SEC)?)
+    s.film.push_linear(begin(s.source.program, vod_arguments(s.source.input, s.source.preset, number, s.audio), s.folder(turn), told(s.source.input, number.to_f64() * SEG_SEC))?)
 }
 
 /// Kills the running `ffmpeg`, if there is one, and keeps what it has made. Doesn't wait until it is gone, since a drive
@@ -775,10 +844,26 @@ priv fn Session.find_origin(mut s: Session) needs { std.sys.Fs } {
 
 /// Has `ffprobe` look for the tracks.
 priv fn Session.probe(mut s: Session) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
-    match move (try begin(probe_program(s.source.program), probe_arguments(s.source.input), s.dir, s.source.input, 0.0)) {
+    match move (try begin(probe_program(s.source.program), probe_arguments(s.source.input), s.dir, named(s.source.input))) {
         .Ok(probe) => { s.helpers.push_linear(move probe) }
         .Err(_) => { s.look_again() }
     }
+}
+
+/// Has `ffprobe` find out whether a stream's host can begin anywhere. If that can't be told, it can't.
+priv fn Session.ask_for_a_byte(mut s: Session) needs { std.sys.Fs, std.sys.Process } {
+    let .Address(address) = s.source.input else { return }
+    if (move (try begin(probe_program(s.source.program), seek_arguments(address), s.dir, named(s.source.input)))) is .Ok(seeker) { s.seekers.push_linear(move seeker) }
+}
+
+/// Whether it is known by now if the host can begin anywhere.
+priv fn Session.has_sought(mut s: Session) -> bool needs { std.sys.Process } {
+    if s.seekers.len_linear() == 0 { return true }
+    let ended = s.seekers[0].try_wait() catch { std.sys.IoError { .. } => .Some(.Code { code: 1 }) }
+    let .Some(exit) = ended else { return false }
+    s.is_seekable = exit is .Code { code } && code == 0
+    if s.seekers.try_remove(0) is .Some(done) { done.abort() }
+    true
 }
 
 /// Has the subtitles looked for once more in a while, unless that went wrong too often.
@@ -804,6 +889,9 @@ priv fn Session.adopt(mut s: Session, found: Probed) {
     s.tracks = .Some(tracks)
     if s.turns > 0 { return }
     s.audio = audio
+    // A playlist that is whole lists what a host that always begins at the start could never give: its `ffmpeg` would
+    // have to begin in the middle. And what `ffprobe` heard of a film in pieces may then be all but the last few.
+    if s.source.input is .Address(_) && !(s.is_seekable && is_measured(found)) { s.likely_sec = length_of(found); return }
     s.length_sec = length_of(found)
     s.picture_sec = picture_length_of(found)
 }
@@ -814,6 +902,8 @@ priv fn Session.step(mut s: Session) needs { std.sys.Clock, std.sys.Fs, std.sys.
     s.reap()
     s.collect()
     s.find_origin()
+    // What `ffprobe` finds counts only together with this. Once the film has begun, it no longer matters.
+    if !s.has_sought() && s.turns == 0 { return }
     if s.helpers.len_linear() > 0 {
         let ended = s.helpers[0].try_wait() catch { std.sys.IoError { .. } => return }
         let .Some(exit) = ended else { return }
@@ -822,7 +912,7 @@ priv fn Session.step(mut s: Session) needs { std.sys.Clock, std.sys.Fs, std.sys.
     } else if s.subtitles == .Sought && std.sys.Clock.now() >= s.retry_at_ns { s.probe() }
     let .Found(index) = s.subtitles else { return }
     let .Some(origin_sec) = s.origin_sec else { return }
-    match move (try begin(s.source.program, subtitle_arguments(s.source.input, s.source.from_sec, origin_sec, index), s.dir, s.source.input, s.source.from_sec)) {
+    match move (try begin(s.source.program, subtitle_arguments(s.source.input, s.source.from_sec, origin_sec, index), s.dir, told(s.source.input, s.source.from_sec))) {
         .Ok(writer) => { s.helpers.push_linear(move writer); s.subtitles = .Growing; s.subtitle_index = index }
         .Err(_) => { s.look_again() }
     }
@@ -835,7 +925,7 @@ priv fn Session.hear_writer(mut s: Session) needs { std.sys.Clock, std.sys.Fs, s
     if size_of(std.path.join(s.dir, SUBTITLES)) == 0 { s.look_again(); return }
     s.subtitles = .Whole
     if !s.is_vod || !(s.source.from_sec > 0.0) { return }
-    match move (try begin(s.source.program, earlier_arguments(s.source.input, s.source.from_sec, s.subtitle_index), s.dir, s.source.input, 0.0)) {
+    match move (try begin(s.source.program, earlier_arguments(s.source.input, s.source.from_sec, s.subtitle_index), s.dir, told(s.source.input, 0.0))) {
         .Ok(writer) => { s.helpers.push_linear(move writer); s.subtitles = .Completing }
         .Err(_) => {}
     }
@@ -1026,7 +1116,7 @@ priv fn segment_number(name: str) -> Option<u64> {
 }
 
 /// A session as [[HlsManager.read]] finds it.
-priv struct Look { dir: str, has_ended: bool, first: u64, subtitles: Subtitles, is_vod: bool }
+priv struct Look { dir: str, has_ended: bool, first: u64, subtitles: Subtitles, is_vod: bool, likely_sec: f64 }
 
 /// What becomes of a request for a segment.
 priv enum Reach {
@@ -1129,7 +1219,7 @@ pub fn HlsManager.read(hls: HlsManager, id: str, name: str) -> Served needs { st
         // Asked first, so that nothing that counts is made after that.
         let has_ended = d.sessions[at].ended() is .Some(_)
         d.sessions[at].step()
-        .Some(Look { dir: d.sessions[at].dir.clone(), has_ended, first: d.sessions[at].first, subtitles: d.sessions[at].subtitles, is_vod: d.sessions[at].is_vod })
+        .Some(Look { dir: d.sessions[at].dir.clone(), has_ended, first: d.sessions[at].first, subtitles: d.sessions[at].subtitles, is_vod: d.sessions[at].is_vod, likely_sec: (d.sessions[at].likely_sec ?? 0.0) - d.sessions[at].source.from_sec })
     }
     let .Some(look) = found else { return .Missing }
     if name == SUBTITLES { return read_subtitles(look) }
@@ -1148,12 +1238,25 @@ priv fn read_playlist(look: Look) -> Served needs { std.sys.Fs } {
     }
     let text = std.bytes.to_str(bytes) ?? return .Damaged
     if !text.starts_with("#EXTM3U\n") || !text.ends_with("\n") { return .Damaged }
+    if is_stump(text, look.likely_sec) { return .Failed }
     // Says so before a player starts on a film it can't show. One that isn't there may have been removed just now.
     for name in [INIT.clone(), segment_name(look.first)] {
         let found: Option<std.sys.Stat> = try std.sys.Fs.stat(std.path.join(look.dir, name))
         if found is .Some(stat) && stat.len == 0 { return .Damaged }
     }
     .Ready(std.bytes.of_str(without_removed(text, look.first)))
+}
+
+/// The least part of a film that there has to be of one that is over.
+priv const STUMP_SHARE: f64 = 0.1
+
+/// Whether the film is over and next to nothing came of the `likely_sec` seconds it should last. `ffmpeg` says that all
+/// went well even if the host couldn't go back to where the film is, as with an MP4 that says last what is in it.
+priv fn is_stump(playlist: str, likely_sec: f64) -> bool {
+    if !playlist.contains("\n#EXT-X-ENDLIST") || !(likely_sec > SEG_SEC) { return false }
+    let sec: f64 = 0.0
+    for line in playlist.lines() { if (try line.strip_prefix("#EXTINF:")) is .Ok(rest) { sec += std.num.parse_f64(rest.split(",").get_cloned(0) ?? "") ?? 0.0 } }
+    sec < likely_sec * STUMP_SHARE
 }
 
 /// Whether the disk takes another 64 KB.
@@ -1360,12 +1463,14 @@ priv fn end_all(move sessions: Vec<Session>) needs { std.sys.Fs, std.sys.Process
 
 /// Kills every `ffmpeg` and helper, waits until they are gone, and removes their folder.
 priv fn end(move session: Session) needs { std.sys.Fs, std.sys.Process } {
-    let Session { dir, film, retired, helpers, .. } = move session
+    let Session { dir, film, retired, helpers, seekers, .. } = move session
     // The helper before waiting for any, in case one hangs. One that ended leaves the list at once. Those retired were
     // killed before.
     for i in 0..helpers.len_linear() { let _ = try std.sys.Process.kill(helpers[i].pid().to_u64(), 9) }
+    for i in 0..seekers.len_linear() { let _ = try std.sys.Process.kill(seekers[i].pid().to_u64(), 9) }
     film.drain_with { move child => child.abort() }
     helpers.drain_with { move helper => helper.abort() }
+    seekers.drain_with { move seeker => seeker.abort() }
     retired.drain_with { move gone =>
         let Retired { child, turn: _ } = move gone
         child.abort()

@@ -1,6 +1,10 @@
 namespace keeno.brain.api
 
-// The whole library as one list, for a client to filter and sort by itself.
+// The library page by page, for a client to filter and sort by itself, and what gets a title in and out of it.
+
+/// Titles in one page without `limit`, and the most there can be.
+priv const LIBRARY_PAGE: u64 = 500
+priv const MAX_LIBRARY_PAGE: u64 = 1_000
 
 @derive(std.Json)
 priv struct LibraryItem {
@@ -30,16 +34,33 @@ priv struct LibraryItem {
 }
 
 @derive(std.Json)
-priv struct LibraryView { items: Vec<LibraryItem> }
+priv struct LibraryView {
+    /// By title.
+    items: Vec<LibraryItem>
+    /// How many there are on all pages.
+    total: u64
+    /// Whether to ask again, with `next_offset` as `offset`.
+    has_more: bool
+    next_offset: u64
+}
 
-/// Every title there is. Without `?profile_id=` nothing is on a watchlist.
+/// Answers `GET /api/v1/library?profile_id=ada&kind=movie&limit=500&offset=0`. `kind` may also be `series` or `all`.
+/// Only what somebody saved, played or wished for is there, and not what was just looked at. Without `profile_id`
+/// nothing is on a watchlist.
 priv fn get_library(config: Config, mut store: keeno.store.Store, req: http.Request) -> http.Response needs { std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let only: Option<keeno.core.MediaKind> = match query_param(req, "kind") ?? "all" {
+        "all" => .None
+        "movie" => .Some(.Movie)
+        "series" => .Some(.Series)
+        _ => fail bad("`kind` should be `all`, `movie` or `series`")
+    }
+    let limit = query_number(req, "limit", LIBRARY_PAGE, 1, MAX_LIBRARY_PAGE)?
+    let offset = query_number(req, "offset", 0, 0, std.u32.MAX.to_u64())?
     let wished: Set<str> = []
     let agreed: Set<str> = []
     if query_param(req, "profile_id") is .Some(id) {
         let profile = find_profile(mut store, id)?
-        let people: Vec<keeno.store.Profile> = if profile.kind == .Together { store.list_together_members(profile.id)? } else { [profile.clone()] }
-        for person in people { for m in store.list_watchlist(person.id)? { wished.insert(m.id.clone()) } }
+        wished = wished_ids(mut store, profile)?
         for other in store.list_profiles()? {
             if other.kind != .Together { continue }
             let is_ours = other.id == profile.id || store.list_together_members(other.id)?.any({ m => m.id == profile.id })
@@ -60,7 +81,9 @@ priv fn get_library(config: Config, mut store: keeno.store.Store, req: http.Requ
     for e in store.list_cache_entries()? {
         if e.media_id is .Some(id) && keeno.brain.ssd_cache.media_path(config.data_dir, e.id) is .Some(_) { copied.insert(id.clone()) }
     }
-    http.Response.json(200, LibraryView { items: [LibraryItem {
+    let (page, total) = store.list_library_page(limit, offset, only, true)?
+    let next_offset = offset + page.len()
+    http.Response.json(200, LibraryView { total, has_more: !page.is_empty() && next_offset < total, next_offset, items: [LibraryItem {
         media_id: m.id.clone(), title: m.title.clone()
         original_title: if (m.original_title ?? m.title.clone()) == m.title { .None } else { m.original_title.clone() }
         original_language: m.original_language.clone()
@@ -68,5 +91,74 @@ priv fn get_library(config: Config, mut store: keeno.store.Store, req: http.Requ
         director: m.director.clone(), cinematographer: m.cinematographer.clone(), palette: palette_of(m)
         has_local: local.contains(m.id), in_watchlist: wished.contains(m.id), in_overlap: agreed.contains(m.id)
         cached_4k: sharp.contains(m.id), cached_ssd: copied.contains(m.id)
-    } for m in store.list_media()?] })
+    } for m in page] })
+}
+
+// ---------------------------------------------------------------- watchlists
+
+/// What the profile wants to watch, here or on Letterboxd, the latest first. A Together profile wants what any of its
+/// members does, too.
+priv fn wishes_of(mut store: keeno.store.Store, profile: keeno.store.Profile) -> Vec<keeno.store.MediaItem> needs { std.sys.Fs } fails { keeno.store.Error } {
+    let wishes = store.list_watchlist(profile.id)?
+    if profile.kind != .Together { return wishes }
+    let seen: Set<str> = []
+    for m in wishes { seen.insert(m.id.clone()) }
+    for member in store.list_together_members(profile.id)? {
+        for m in store.list_watchlist(member.id)? { if seen.insert(m.id.clone()) { wishes.push(m.clone()) } }
+    }
+    wishes
+}
+
+priv fn wished_ids(mut store: keeno.store.Store, profile: keeno.store.Profile) -> Set<str> needs { std.sys.Fs } fails { keeno.store.Error } {
+    let ids: Set<str> = []
+    for m in wishes_of(mut store, profile)? { ids.insert(m.id.clone()) }
+    ids
+}
+
+priv fn mark_wishes(wished: Set<str>, mut cards: Vec<Card>) { for c in mut cards { c.in_watchlist = wished.contains(c.id) } }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WatchlistChange { profile_id: str, media_id: str, in_watchlist: bool }
+
+@derive(Copy, std.Json)
+priv struct WatchlistReply {
+    /// Whether the profile wants to watch it now. Taken off the own list of a Together profile, a title stays on it
+    /// for as long as a member wants it.
+    in_watchlist: bool
+}
+
+/// Puts a title on a profile's watchlist, and so in the library, or takes it off. One that nobody has opened yet is
+/// added first.
+priv fn set_watchlist(config: Config, state: State, mut store: keeno.store.Store, req: http.Request) -> http.Response needs {
+    http.SseHub, keeno.net.HttpsClient, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+} fails { Refusal, keeno.store.Error } {
+    let body = read_json<WatchlistChange>(req)?
+    let profile = find_profile(mut store, body.profile_id)?
+    // Nobody has to ask the online catalog about a title to take it off.
+    let found = if body.in_watchlist { find_or_add_title(config, state, mut store, body.media_id, .None)? } else { known_title(mut store, body.media_id)? }
+    let media = found ?? fail missing("title")
+    store.set_watchlist(profile.id, media.id, body.in_watchlist, now_ms())?
+    keeno.brain.sse.publish_change()
+    http.Response.json(200, WatchlistReply { in_watchlist: wished_ids(mut store, profile)?.contains(media.id) })
+}
+
+// ---------------------------------------------------------------- out of the library
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RemoveRequest { media_id: str }
+
+@derive(Copy, std.Json)
+priv struct RemoveReply {
+    /// False if it wasn't in the library.
+    removed: bool
+}
+
+/// Takes a title out of the library and off every watchlist. Its files and what was watched of it stay.
+priv fn remove_from_library(mut store: keeno.store.Store, req: http.Request) -> http.Response needs { http.SseHub, std.sys.Fs } fails { Refusal, keeno.store.Error } {
+    let media = known_title(mut store, read_json<RemoveRequest>(req)?.media_id)? ?? fail missing("title")
+    store.remove_from_library(media.id)?
+    keeno.brain.sse.publish_change()
+    http.Response.json(200, RemoveReply { removed: media.saved })
 }

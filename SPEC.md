@@ -247,13 +247,14 @@ keeno/
 - `GET /media/{id}` — full Archival Dossier + seasons/episodes + local/Letterboxd status.
 - `POST /streams/resolve` — parallel race across Local / Cache / TorBox / Stremio addons; accepts client capability profile; returns ranked `StreamCandidate[]`. `fast: true` answers 350 ms after the first good stream (4K at once); `fast: false` lists every source, and `patient: true` gives slow ones 8 s. A full list is kept for 15 minutes and answers both.
 - `POST /streams/prewarm` — fire-and-forget speculative resolver & range pre-warmer. `full: true` also gets the whole list ready.
-- `POST /watch/progress` — heartbeat watch position & completion (syncs live over SSE to all connected clients).
+- `POST /watch/progress` — heartbeat watch position & completion (syncs live over SSE to all connected clients). `transient: true` is only passed on, and `paused` says whether the film stands still.
 - `GET/POST /channels` & `POST /channels/{id}/next` — Comfort Channels CRUD + anti-repeat next episode + speculative prefetch trigger.
 - `POST /sources` & `POST /sources/sync` — manage AIOStreams/Torrentio/TorBox/Local/M3U + trigger Letterboxd/Local scans.
-- `POST /remote/throw` — throw a live HLS/stream URL or title directly to a connected `keeno-mac` (or Phase 2 TV) player.
+- `POST /remote/throw` — throw a live HLS/stream URL or title directly to a connected `keeno-mac` (or Phase 2 TV) player. `volume_delta` turns the sound up or down from where it is, `volume` sets it.
 - `GET /hls/{session_id}/index.m3u8` — on-demand `ffmpeg -c:v copy` remux stream for iPhone/iPad Watch Here.
 - `GET /events` (SSE) — real-time watch progress, now-playing state, cache progress, and remote commands.
 - `WS /match/{room_id}` — synchronized **Tonight's Pick** swipe session between two phones and the living-room/desktop screen.
+- `POST /match/{room_id}/start` & `POST /match/{room_id}/cancel` — decide once whether the room's film starts (`now_playing`) or is called off (`match_cancelled`); asking again gives the same answer.
 - `GET /art/{media_id}/{variant}` — pre-sized, locally cached WebP/JPEG artwork served straight from the LaCie SSD.
 - `POST /sommelier/chat` *(Phase 1.5)* — SSE conversational recommendations grounded in profile history + availability.
 
