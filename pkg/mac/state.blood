@@ -47,7 +47,7 @@ pub struct FilmCard {
     pub runtime_min: u32 = 0
     /// Width over height; 0 when unknown.
     pub aspect: f64 = 0.0
-    /// Whether that is the film's own shape. A guess still frames its pictures, but is never printed.
+    /// Whether that is the film's own shape. A guess is never printed.
     pub aspect_measured: bool = false
     pub director: str = ""
     pub cinematographer: str = ""
@@ -78,7 +78,13 @@ pub struct FilmCard {
     pub your_stars: u8 = 0
     pub their_stars: u8 = 0
     pub overview: str = ""
+    /// What viewers give it, out of ten. 0 when unknown.
+    pub rating: f64 = 0.0
+    pub cast: Vec<str> = []
+    pub genres: Vec<str> = []
     pub imdb_id: str = ""
+    /// The household keeps it, so that it can be taken out of the library.
+    pub saved: bool = true
     /// False for a title only the online catalog has so far. Opening it adds it to the library.
     pub in_library: bool = true
 }
@@ -109,11 +115,10 @@ pub fn Place.label(p: Place) -> str {
     match p { .Unknown => "", .Ssd => "LOCAL", .TorBox => "TORBOX CACHED", .Live => "LIVE" }
 }
 
-/// `1.66:1 · 2000 · 98 MIN · ENDS 23:18 · 4K HDR · TORBOX CACHED`, leaving out what is unknown.
+/// `2000 · 98 MIN · ENDS 23:18 · 4K HDR · TORBOX CACHED`, leaving out what is unknown.
 pub fn FilmCard.telemetry(f: FilmCard, now_min: u32) -> str {
     let left = f.remaining()
     dotted([
-        f.shape()
         if f.year > 0 { "${f.year}" } else { "" }
         if f.progress > 0.0 && f.left_min > 0 { "${left} MIN LEFT" } else if left > 0 { "${left} MIN" } else { "" }
         if left > 0 { ends_at_label(now_min, left) } else { "" }
@@ -123,7 +128,7 @@ pub fn FilmCard.telemetry(f: FilmCard, now_min: u32) -> str {
 }
 
 @derive(Copy, std.Eq, std.Show)
-pub enum ShelfKind { ContinueWatching, WatchlistOverlap, Comfort, BecauseYouWatched, Other }
+pub enum ShelfKind { ContinueWatching, Watchlist, WatchlistOverlap, Comfort, BecauseYouWatched, Other }
 
 @derive(std.Eq, std.Show)
 pub struct Shelf {
@@ -143,8 +148,14 @@ pub struct HomeData {
     pub shelves: Vec<Shelf> = []
     /// Everything the household has: `indexed`, and what Home mentions beyond it.
     pub library: Vec<FilmCard> = []
-    /// The brain's own list. An older brain has none.
+    /// The brain's own list, as far as it was sent. An older brain has none.
     pub indexed: Option<Vec<FilmCard>> = .None
+    /// How many titles that list has in all, 0 from a brain that doesn't say, and where its next page starts.
+    pub index_total: u64 = 0
+    pub index_more: bool = false
+    pub index_next: u64 = 0
+    /// That page was asked for.
+    pub paging: bool = false
     /// What Home shows of the household's titles, each once.
     pub mentioned: Vec<FilmCard> = []
     pub loaded: bool = false
@@ -160,6 +171,7 @@ fn HomeData.relist(mut h: HomeData) {
         if at == listed { all.push(m.clone()); continue }
         if m.on_yours { all[at].on_yours = true }
         if m.on_theirs { all[at].on_theirs = true }
+        if m.wished { all[at].wished = true }
         if !m.quality.is_empty() { all[at].quality = m.quality.clone() }
         if !(m.place is .Unknown) { all[at].place = m.place }
         if m.progress > 0.0 { all[at].progress = m.progress; all[at].left_min = m.left_min }
@@ -359,10 +371,16 @@ pub struct EpisodeItem {
     pub watched: bool = false
     /// It has been shown somewhere. One that is only announced has nothing to play.
     pub aired: bool = true
+    pub overview: str = ""
+    /// `2024-03-01`, or empty.
+    pub air_date: str = ""
 }
 
 /// `S01E04`
 pub fn EpisodeItem.code(e: EpisodeItem) -> str { episode_code(e.season, e.episode) }
+
+/// `airs Feb 11, 2027`, for one that nobody can have seen yet.
+fn EpisodeItem.airs(e: EpisodeItem) -> str { if e.air_date.is_empty() { "hasn’t aired yet" } else { "airs ${long_day(e.air_date)}" } }
 
 /// Where it comes in its series, for comparing two.
 fn EpisodeItem.place(e: EpisodeItem) -> u64 { (e.season.to_u64() << 32) | e.episode.to_u64() }
@@ -414,6 +432,8 @@ pub struct DossierState {
     pub faults: Vec<SourceFault> = []
     /// `START OVER` was pressed: the place somebody was at doesn't count.
     pub from_start: bool = false
+    /// The watchlist button was pressed here, and with what in mind.
+    pub wish: Option<bool> = .None
 }
 
 /// Versions that a dossier lists at most. The best are first.
@@ -662,8 +682,6 @@ pub fn LibraryFilter.label(f: LibraryFilter) -> str {
     }
 }
 
-fn library_filters() -> [LibraryFilter; 6] { [.All, .Watchlist, .Overlap, .LocalSsd, .TorBox, .Live] }
-
 @derive(Copy, std.Eq, std.Show)
 pub enum MatchRule { Overlap, UnderTwoHours, Cached4k }
 
@@ -686,8 +704,9 @@ pub struct MatchState {
     pub gen: u64 = 0
     /// The deck the brain dealt for the room.
     pub dealt: Vec<FilmCard> = []
-    /// The film both of you want.
+    /// The film both of you want, and the seconds until it begins by itself, 0 if it doesn't.
     pub found: Option<FilmCard> = .None
+    pub left: u32 = 0
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -711,6 +730,8 @@ pub struct Artwork {
     pub asked_wide: bool = false
     pub asked_card: bool = false
     pub asked_poster: bool = false
+    /// How bright the poster is, from 0 to 1.
+    pub light: f32 = 0.0
 }
 
 pub struct ArtEntry { pub id: str, pub art: Artwork }
@@ -934,8 +955,27 @@ pub struct AppState {
     pub track_prefs: Vec<KeptTracks> = []
     /// Titles the brain was asked to have ready lately.
     pub warmed: Vec<Warmed> = []
-    /// Library rows shown.
+    /// Library rows shown, and in which order.
     pub rows: u64 = LIBRARY_PAGE
+    pub sort: LibrarySort = .Title
+    /// The title whose `REMOVE` in the Library was pressed, and has yet to be confirmed.
+    pub forgetting: str = ""
+    /// The title that Home shows in place of its own film, and counts of what led there. See `featured`.
+    pub peeked: Option<FilmCard> = .None
+    pub peek_gen: u64 = 0
+    /// The title on a shelf that the pointer is on.
+    pub pointed: str = ""
+    /// Counts films that Match Night found, for the clock that starts them.
+    pub reveal_gen: u64 = 0
+    /// What a film may take at most on this Mac.
+    pub quality: QualityCap = .Best
+    /// The devices that were let into the household, once the brain has said.
+    pub devices: Vec<PairedDevice> = []
+    pub devices_known: bool = false
+    /// The device whose `REVOKE` was pressed, and has yet to be confirmed.
+    pub revoking: str = ""
+    /// What was typed in ⌘K when a title was opened from there, for the way back.
+    pub came_from: Option<SearchOverlay> = .None
     /// The window's size, for lists that are scrolled from here and for which pictures are in view.
     pub window_w: f32 = 1280.0
     pub window_h: f32 = 800.0
@@ -1047,7 +1087,28 @@ pub enum AppMsg {
     SetSleep { to: Sleep }
 
     Filter { to: LibraryFilter }
+    SortLibrary { to: LibrarySort }
     MoreRows
+    /// `REMOVE` on a row of the Library, which asks, and the answer. Without an id nothing is asked any more.
+    AskForget { id: str }
+    ForgetTitle { id: str }
+    /// Puts the open title on the watchlist, or takes it off.
+    ToggleWish
+    /// The pointer came to a title on a shelf of Home, or left it.
+    HoverCard { id: str }
+    LeaveCard { id: str }
+    /// It has stayed for a while, unless `gen` is no longer the latest.
+    RestOnCard { id: str, gen: u64 }
+    /// Looks for somebody by name.
+    SearchPerson { name: str }
+    /// One second less until the film you both want begins, and its `NOT TONIGHT`.
+    RevealTick { gen: u64 }
+    NotTonight
+    /// What a film may take at most on this Mac.
+    SetQuality { to: QualityCap }
+    /// `REVOKE` beside a device, which asks, and the answer.
+    AskRevoke { id: str }
+    Revoke { id: str }
     ToggleMatch { rule: MatchRule }
     /// Deals from one genre, or from all with the one that was chosen.
     MatchGenre { to: str }
@@ -1193,7 +1254,9 @@ fn AppState.start_look(mut s: AppState) {
 
 pub fn AppState.home(s: AppState) -> view HomeData { s.homes[s.profile.index()] }
 
+/// The film Home is about: the title that somebody went to on a shelf, or else one of its own.
 pub fn AppState.featured(s: AppState) -> Option<FilmCard> {
+    if s.tab is .Home && s.peeked is .Some(f) { return .Some(f.clone()) }
     let n = s.homes[s.profile.index()].heroes.len()
     if n == 0 { .None } else { s.homes[s.profile.index()].heroes.get_cloned(s.hero % n) }
 }
@@ -1206,6 +1269,7 @@ pub fn AppState.world(s: AppState) -> keeno.core.color_world.ColorWorld {
     if s.tab is .Channels {
         if s.film_on_air() is .Some(f) { return f.world }
     }
+    if s.tab is .Match && s.matched() is .Some(f) { return f.world }
     if s.featured() is .Some(f) { f.world } else { keeno.core.color_world.default_world() }
 }
 
@@ -1275,11 +1339,8 @@ pub fn AppState.count(s: AppState, filter: LibraryFilter) -> u64 {
 
 /// The Library rows on screen.
 pub fn AppState.listed(s: AppState) -> Vec<FilmCard> {
-    let out: Vec<FilmCard> = []
-    for f in s.homes[s.profile.index()].library {
-        if out.len() >= s.rows { break }
-        if admits(s.filter, f, s.profile) { out.push(f.clone()) }
-    }
+    let out = s.sorted()
+    out.truncate(s.rows)
     out
 }
 
@@ -1375,6 +1436,8 @@ pub fn update(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
     let sheet = s.dossier_gen
     apply(mut s, move msg, mut c)
     s.drop_left_sheet()
+    s.follow_spot()
+    if s.dossier.is_none() && s.search.is_none() { s.came_from = .None }
     // A question about a channel is about the one on screen.
     if s.confirming is .Some(id) && !(s.tab is .Channels && s.channel < s.channels.len() && s.channels[s.channel].id == id) { s.confirming = .None }
     s.start_waiting()
@@ -1392,6 +1455,7 @@ priv fn apply(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
             s.rows = LIBRARY_PAGE
             if tab is .Channels { s.preview_channel() }
             if tab is .Match { s.ask_genres() }
+            if tab is .Library { s.fill_library() }
             if tab is .Discover {
                 // The rail leads to the catalog, where it was left. A finished search is no place to land.
                 if !s.discover.query.is_empty() { s.browse_catalog() } else if !s.discover.begun || (s.can_ask() && s.discover.lacks_start()) { s.load_grid() }
@@ -1402,6 +1466,7 @@ priv fn apply(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
             if s.profile != to {
                 s.profile = to
                 s.hero = 0
+                s.peeked = .None
                 s.rows = LIBRARY_PAGE
                 s.dossier = .None
                 s.spot = .None
@@ -1439,9 +1504,9 @@ priv fn apply(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
             if s.dossier is .Some(d) && season != d.season && d.first_of(season) is .Some(e) { s.pick_episode(e.id); s.look_ahead(); s.rest_on_episode(mut c) }
         }
         .MoreEpisodes => { if s.dossier is .Some(d) { s.dossier = .Some(DossierState { rows: d.rows + EPISODE_PAGE, ..d.clone() }) } }
-        .PickEpisode { id } => { s.pick_episode(id); s.rest_on_episode(mut c) }
+        .PickEpisode { id } => { if s.still_to_come(id) is .None { s.pick_episode(id); s.rest_on_episode(mut c) } }
         .RestOnEpisode { gen } => { if gen == s.dossier_gen { s.warm_chosen() } }
-        .PlayEpisode { id } => s.play_episode(id, mut c)
+        .PlayEpisode { id } => if s.still_to_come(id) is .Some(e) { s.tell("${e.code()} ${e.airs()}.", mut c) } else { s.play_episode(id, mut c) }
         .HoverEpisode { id } => s.hover_episode(id, mut c)
         .LeaveEpisode { id } => {
             if s.dossier is .Some(d) && d.hover == id { s.hover_gen += 1; s.dossier = .Some(DossierState { hover: "", ..d.clone() }) }
@@ -1525,8 +1590,24 @@ priv fn apply(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
             if stored != to.minutes() { s.save_channel(s.channel) }
         }
 
-        .Filter { to } => { s.filter = to; s.rows = LIBRARY_PAGE; s.spot = .None }
-        .MoreRows => { if s.count(s.filter) > s.rows { s.rows += LIBRARY_PAGE } }
+        .Filter { to } => { s.filter = to; s.rows = LIBRARY_PAGE; s.spot = .None; s.forgetting = ""; s.fill_library() }
+        .SortLibrary { to } => { s.sort = to; s.rows = LIBRARY_PAGE; s.spot = .None; s.forgetting = ""; s.fill_library() }
+        .MoreRows => s.more_rows()
+        .AskForget { id } => s.forgetting = id
+        .ForgetTitle { id } => s.forget_title(id, mut c)
+        .ToggleWish => s.toggle_wish(mut c)
+        .HoverCard { id } => {
+            s.pointed = id.clone()
+            if s.peeked is .Some(p) && p.id == id { return }
+            s.peek_gen += 1
+            c.after(std.time.millis(CARD_REST_MS), .RestOnCard { id, gen: s.peek_gen })
+        }
+        .LeaveCard { id } => { if s.pointed == id { s.pointed = "" }; s.peek_gen += 1 }
+        .RestOnCard { id, gen } => s.rest_on_card(id, gen)
+        .SearchPerson { name } => { update(mut s, .OpenSearch, mut c); s.type_search(name, mut c) }
+        .SetQuality { to } => s.set_quality(to)
+        .AskRevoke { id } => s.revoking = id
+        .Revoke { id } => s.revoke(id)
         .ToggleMatch { rule } => {
             match rule {
                 .Overlap => s.match_night.overlap = !s.match_night.overlap
@@ -1541,7 +1622,10 @@ priv fn apply(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
             if s.brain is .Online { s.close_room() }
         }
         .CloseRoom => s.close_room()
+        .RevealTick { gen } => s.reveal_tick(gen, mut c)
+        .NotTonight => s.not_tonight()
         .PlayMatch => {
+            s.match_night.left = 0
             // It was found on somebody's evening, maybe not this one's.
             if s.match_night.found.clone() is .Some(f) { s.play_title(s.find(f.id) ?? f.for_anybody(), s.preset, mut c) }
         }
@@ -1625,6 +1709,7 @@ priv fn apply(mut s: AppState, move msg: AppMsg, mut c: ui.Cmds<AppMsg>) {
                 voices: [p.voice() for p in s.people], voice_of: s.profile
             })
             s.look_at_sources()
+            s.look_at_devices()
             c.focus(setup_field_id("brain"))
         }
         .SetupVoice { of } => { if s.setup is .Some(f) { let next = f.clone(); next.voice_of = of; s.setup = .Some(next) } }
@@ -1756,6 +1841,12 @@ fn AppState.turn_of(s: AppState, ask: BrainAsk) -> u64 {
 
 fn AppState.next_hero(mut s: AppState) {
     let n = s.homes[s.profile.index()].heroes.len()
+    // Back from a shelf to what the evening began with.
+    if s.peeked.is_some() {
+        s.peeked = .None
+        if s.spot is .Some(at) && at.row > 0 { s.spot = .None }
+        return
+    }
     if n == 0 { return }
     s.hero = (s.hero + 1) % n
     if s.featured() is .Some(f) { s.warm(f) }
@@ -1773,7 +1864,7 @@ fn AppState.warm(mut s: AppState, f: FilmCard, episode_id: Option<str> = .None, 
     let who = s.who()
     if s.warmed.any({ w => w.id == id && w.who == who && (w.full || !full) }) { return }
     s.warmed.push(Warmed { id: id.clone(), at: s.now_sec, who: who.clone(), full })
-    s.outbox.push(.Prewarm { want: Prewarm { media_id: f.id.clone(), episode_id: episode_id.clone(), series: f.series, imdb_id: f.imdb_id.clone(), caps: s.caps, profile_id: who, full } })
+    s.outbox.push(.Prewarm { want: Prewarm { media_id: f.id.clone(), episode_id: episode_id.clone(), series: f.series, imdb_id: f.imdb_id.clone(), caps: s.wanted_caps(), profile_id: who, full } })
 }
 
 /// Has the chosen episode and those after it ready, so that a click on one shows its versions at once.
@@ -1829,7 +1920,7 @@ fn AppState.warm_after(mut s: AppState, on: Playable) {
 /// clock here stands still during a film.
 fn AppState.warm_next(mut s: AppState, series_id: str, episode_id: Option<str>, who: str, binge_group: str = "") {
     if !(s.brain is .Online) { return }
-    s.outbox.push(.Prewarm { want: Prewarm { media_id: series_id.clone(), episode_id: episode_id.clone(), series: episode_id.is_some(), imdb_id: "", caps: s.caps, profile_id: who.clone(), binge_group: binge_group.clone() } })
+    s.outbox.push(.Prewarm { want: Prewarm { media_id: series_id.clone(), episode_id: episode_id.clone(), series: episode_id.is_some(), imdb_id: "", caps: s.wanted_caps(), profile_id: who.clone(), binge_group: binge_group.clone() } })
 }
 
 /// Esc: gives up a film that is still being looked for, or else closes the topmost layer, and
@@ -1841,10 +1932,18 @@ fn AppState.back(mut s: AppState) {
     else if s.confirming.is_some() && s.search.is_none() && s.setup.is_none() { s.confirming = .None }
     else if s.search.is_some() { s.search = .None }
     else if s.setup.is_some() && !s.sources.confirming.is_empty() { s.sources.confirming = "" }
+    else if s.setup.is_some() && !s.revoking.is_empty() { s.revoking = "" }
     else if s.setup is .Some(f) { if !f.saving { s.setup = .None } }
-    else if s.dossier is .Some(d) { s.dossier = if d.adding { .Some(DossierState { adding: false, ..d.clone() }) } else { .None } }
+    else if s.dossier is .Some(d) {
+        if d.adding { s.dossier = .Some(DossierState { adding: false, ..d.clone() }); return }
+        s.dossier = .None
+        // To what was being looked for, as it was left.
+        if s.came_from.clone() is .Some(o) { s.search = .Some(o.clone()); s.came_from = .None }
+    }
+    else if !s.forgetting.is_empty() { s.forgetting = "" }
     else if !std.text.trim(s.mix.query).is_empty() { s.mix = MixSearch { gen: s.mix.gen + 1 } }
-    else if s.spot.is_some() { s.spot = .None; s.nudge = 0.0 - TO_TOP; s.reveal = REVEAL_TRIES }
+    else if s.tab is .Match && s.match_night.found.is_some() { s.not_tonight() }
+    else if s.spot.is_some() || (s.tab is .Home && s.peeked.is_some()) { s.spot = .None; s.peeked = .None; s.nudge = 0.0 - TO_TOP; s.reveal = REVEAL_TRIES }
     else if s.tab is .Discover && !s.discover.query.is_empty() { s.browse_catalog() }
     else { s.tab = .Home }
 }
@@ -1941,7 +2040,7 @@ fn AppState.open_film(mut s: AppState, f: FilmCard) {
 /// row, and what every source has for the list.
 fn AppState.seek_versions(mut s: AppState, f: FilmCard, episode_id: Option<str>) {
     for quick in [true, false] {
-        s.ask(.Streams { media_id: f.id.clone(), episode_id: episode_id.clone(), quick, first: quick, gen: s.dossier_gen, kind: f.kind(), caps: s.caps, profile_id: s.who() })
+        s.ask(.Streams { media_id: f.id.clone(), episode_id: episode_id.clone(), quick, first: quick, gen: s.dossier_gen, kind: f.kind(), caps: s.wanted_caps(), profile_id: s.who() })
     }
 }
 
@@ -1970,6 +2069,11 @@ fn AppState.pick_episode(mut s: AppState, id: str) {
 }
 
 /// Plays an episode's best version, or the one picked if the episode is the chosen one.
+/// The episode of the open dossier with this id, if it is only announced.
+fn AppState.still_to_come(s: AppState, id: str) -> Option<EpisodeItem> {
+    if s.dossier is .Some(d) { [e.clone() for e in d.episodes if e.id == id && !e.aired].get_cloned(0) } else { .None }
+}
+
 fn AppState.play_episode(mut s: AppState, id: str, mut c: ui.Cmds<AppMsg>) {
     let .Some(d) = s.dossier.clone() else { return }
     if d.episode == id && !d.streams.is_empty() { s.play_selected(mut c); return }
@@ -1977,7 +2081,7 @@ fn AppState.play_episode(mut s: AppState, id: str, mut c: ui.Cmds<AppMsg>) {
         if e.id != id { continue }
         if !(s.brain is .Online) { s.play_title(d.film, d.audio, mut c); return }
         let gen = s.await_play(episode_to_play(d, e, s.who()))
-        s.ask(.Streams { media_id: d.film.id.clone(), episode_id: .Some(id.clone()), quick: true, gen, kind: d.film.kind(), caps: s.caps, profile_id: s.who() })
+        s.ask(.Streams { media_id: d.film.id.clone(), episode_id: .Some(id.clone()), quick: true, gen, kind: d.film.kind(), caps: s.wanted_caps(), profile_id: s.who() })
         return
     }
 }
@@ -2016,7 +2120,7 @@ fn AppState.play_following(mut s: AppState, on: Playable, mini: bool, audio: kee
 /// Has the brain find what can start right now for `p`, which then plays.
 fn AppState.look_for(mut s: AppState, p: Playable) {
     let gen = s.await_play(p)
-    s.ask(.Streams { media_id: p.media_id.clone(), episode_id: p.episode_id.clone(), quick: true, gen, kind: if p.episode_id.is_some() { "series" } else { "movie" }, caps: s.caps, profile_id: p.profile_id.clone(), binge_group: p.binge_group.clone() })
+    s.ask(.Streams { media_id: p.media_id.clone(), episode_id: p.episode_id.clone(), quick: true, gen, kind: if p.episode_id.is_some() { "series" } else { "movie" }, caps: s.wanted_caps(), profile_id: p.profile_id.clone(), binge_group: p.binge_group.clone() })
 }
 
 /// Goes on with a series, at the episode its viewer is at: only the brain knows which.
@@ -2042,7 +2146,7 @@ fn AppState.heard_series(mut s: AppState, film: FilmCard, episodes: Vec<EpisodeI
     one.gen = gen
     one.mini = p.mini
     s.pending_play = .Some(one.clone())
-    s.ask(.Streams { media_id: one.media_id.clone(), episode_id: one.episode_id.clone(), quick: true, gen, kind: "series", caps: s.caps, profile_id: one.profile_id.clone() })
+    s.ask(.Streams { media_id: one.media_id.clone(), episode_id: one.episode_id.clone(), quick: true, gen, kind: "series", caps: s.wanted_caps(), profile_id: one.profile_id.clone() })
 }
 
 /// Lists what matches `text` here at once, and has the online catalog asked once typing pauses.
@@ -2212,7 +2316,7 @@ fn AppState.play_title(mut s: AppState, f: FilmCard, audio: keeno.core.models.Au
     if f.series && !f.in_library { s.open_film(f); return }
     if f.series { s.play_series(f, audio); return }
     let gen = s.await_play(Playable { path: "", media_id: f.id.clone(), title: f.title.clone(), original: f.pairing(), audio, resume_at: f.progress.to_f64(), profile_id: s.who(), language: f.language.clone() })
-    s.ask(.Streams { media_id: f.id.clone(), episode_id: .None, quick: true, gen, kind: f.kind(), caps: s.caps, profile_id: s.who() })
+    s.ask(.Streams { media_id: f.id.clone(), episode_id: .None, quick: true, gen, kind: f.kind(), caps: s.wanted_caps(), profile_id: s.who() })
 }
 
 /// Plays the version picked in the dossier. A series without a chosen episode is shuffled.
@@ -2259,7 +2363,7 @@ fn AppState.play_early(mut s: AppState, d: DossierState, mut c: ui.Cmds<AppMsg>)
     // It is on its way. A second press must not start it twice.
     if s.pending_play is .Some(p) && p.sheet == s.dossier_gen { s.tell(still_looking(p.title), mut c); return }
     let gen = s.await_play(Playable { sheet: s.dossier_gen, quick_due: true, ..film_to_play(d, s.who()) })
-    s.ask(.Streams { media_id: d.film.id.clone(), episode_id: .None, quick: true, gen, kind: d.film.kind(), caps: s.caps, profile_id: s.who() })
+    s.ask(.Streams { media_id: d.film.id.clone(), episode_id: .None, quick: true, gen, kind: d.film.kind(), caps: s.wanted_caps(), profile_id: s.who() })
     c.after(std.time.millis(QUIET_WAIT_MS), .PlayWaits { gen })
 }
 
@@ -2354,7 +2458,7 @@ fn AppState.next_version(s: AppState, p: Playable) -> Option<Playable> {
 /// didn't play is tried again under its old address.
 fn AppState.look_afresh(mut s: AppState, on: Playable) {
     let gen = s.await_play(Playable { path: "", fallback: "", versions: [], tried: 0, sheet: 0, quick_due: false, held: .None, ..on.clone() })
-    s.ask(.Streams { media_id: on.media_id.clone(), episode_id: on.episode_id.clone(), quick: true, gen, kind: if on.episode_id.is_some() { "series" } else { "movie" }, caps: s.caps, profile_id: on.profile_id.clone(), binge_group: on.binge_group.clone(), fresh: true })
+    s.ask(.Streams { media_id: on.media_id.clone(), episode_id: on.episode_id.clone(), quick: true, gen, kind: if on.episode_id.is_some() { "series" } else { "movie" }, caps: s.wanted_caps(), profile_id: on.profile_id.clone(), binge_group: on.binge_group.clone(), fresh: true })
 }
 
 /// `p` from its best version again.
@@ -2408,7 +2512,7 @@ fn AppState.go_to_hit(mut s: AppState, ix: u64, mut c: ui.Cmds<AppMsg>) {
     let .Some(hit) = s.hits(o.query).get_cloned(ix) else { return }
     s.search = .None
     match hit {
-        .Film { film } => s.open_film(film)
+        .Film { film } => { s.open_film(film); s.came_from = .Some(SearchOverlay { selected: ix, searching: false, ..o.clone() }) }
         .Channel { ix: channel, .. } => update(mut s, .TuneIn { ix: channel }, mut c)
         .Screen { tab } => update(mut s, .Go { tab }, mut c)
     }
@@ -2459,7 +2563,7 @@ fn AppState.told(mut s: AppState, event: FeedEvent, mut c: ui.Cmds<AppMsg>) {
             })
             // Their Home may be old, or not here at all. A new one that comes before the film starts counts.
             if whose != s.who() { s.ask(.Home { profile_id: whose.clone() }) }
-            s.ask(.Streams { media_id: media_id.clone(), episode_id: episode_id.clone(), quick: true, gen, caps: s.caps, profile_id: whose })
+            s.ask(.Streams { media_id: media_id.clone(), episode_id: episode_id.clone(), quick: true, gen, caps: s.wanted_caps(), profile_id: whose })
         }
         .ThrowChannel { title } => s.tell("${if title.is_empty() { "Live channels" } else { title }} can't be sent to this Mac yet.", mut c)
         .Matched { room_id, media_id, title } => {
@@ -2467,8 +2571,7 @@ fn AppState.told(mut s: AppState, event: FeedEvent, mut c: ui.Cmds<AppMsg>) {
             // Without a room of its own, this screen shows the one the phones opened.
             if !ours && !(s.tab is .Match && s.match_night.room.is_empty()) { return }
             let f = s.named(media_id, title)
-            s.match_night.found = .Some(f.clone())
-            if s.tab is .Match { s.tell("You both want ${f.title}. Press Space to play it.", mut c) }
+            s.heard_match(f, mut c)
         }
         .LibraryChanged => s.see_synced()
         // Somebody watched on a phone, or on another Mac.
@@ -2482,7 +2585,7 @@ fn AppState.told(mut s: AppState, event: FeedEvent, mut c: ui.Cmds<AppMsg>) {
             c.after(std.time.seconds(PAIR_ASK_S), .PairGone { request_id: request_id.clone() })
         }
         // For the film that plays, if one does.
-        .Play | .Pause | .TogglePause | .SeekBy { .. } | .SeekTo { .. } | .Audio { .. } | .Next => {}
+        .Play | .Pause | .TogglePause | .SeekBy { .. } | .SeekTo { .. } | .Audio { .. } | .Next | .Volume { .. } | .Mute | .Subtitles | .SkipIntro => {}
     }
 }
 
@@ -2619,7 +2722,7 @@ fn AppState.unplayable(s: AppState, title: str, purpose: str) -> str {
     if s.brain is .Sample { "$title is part of the sample library. Start keeno-brain $purpose." } else { "$title can’t play now: $NO_BRAIN" }
 }
 
-/// What the player measured of a title's picture. Its frames take that shape at once, and the brain hears it
+/// What the player measured of a title's picture. Its dossier says so at once, and the brain hears it
 /// once, for everybody's screens.
 fn AppState.learn_shape(mut s: AppState, id: str, aspect: f64) {
     if id.is_empty() || !(aspect >= 1.0 && aspect <= 3.0) || s.measured.contains(id) { return }
@@ -2708,7 +2811,7 @@ fn AppState.play_on_air(mut s: AppState, mini: bool, mut c: ui.Cmds<AppMsg>) {
     if !(s.brain is .Online) { s.tell(s.unplayable(a.series, "to play your own channels"), mut c); return }
     let language = if s.find(a.series_id) is .Some(f) { f.language.clone() } else { "" }
     let gen = s.await_play(Playable { path: "", language, media_id: a.series_id.clone(), episode_id: a.episode(), title: a.name(), audio: ch.audio, mini, channel: ch.id.clone(), profile_id: s.who() })
-    s.ask(.Streams { media_id: a.series_id.clone(), episode_id: a.episode(), quick: true, gen, caps: s.caps, profile_id: s.who() })
+    s.ask(.Streams { media_id: a.series_id.clone(), episode_id: a.episode(), quick: true, gen, caps: s.wanted_caps(), profile_id: s.who() })
 }
 
 /// Any series in one tap: its own channel, made the first time.
